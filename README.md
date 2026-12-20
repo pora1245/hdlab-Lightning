@@ -78,7 +78,7 @@ All runs verified with `post_seal_calls = 0` and zero register spills (`STACK:0 
 |---|---|---|---|---:|---:|---:|---:|
 | RTX 3060 12 GB (Linux) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `RhtInt8Kv` | 29.2 tok/s | 532.6 tok/s (`B=30`) | 1,381 tok/s (`P=512`) | 159.9 tok/s (`DFlash-2`) |
 | RTX 5080 16 GB (WSL2) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `RhtInt8Kv` | 69.0 tok/s | 1,971.6 tok/s (`B=64`) | 5,172 tok/s (`P=512`) | 288.9 tok/s (`DFlash-2`) |
-| RTX 5080 16 GB (WSL2) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `RhtInt8Kv` | 53.0 tok/s | 1,370.7 tok/s (`B=32`) | 5,285 tok/s (`P=512`) | target-only |
+| RTX 5080 16 GB (WSL2) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `RhtInt8Kv` | 53.0 tok/s | 1,370.7 tok/s (`B=32`) | 5,285 tok/s (`P=512`) | NoDraft |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 110.7 tok/s | 1,361.4 tok/s (`c=32`) | 7,627 tok/s (`16K`) | 129.0 tok/s (`DSpark`) |
 
 Full concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).

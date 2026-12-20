@@ -19,11 +19,11 @@ Hardware and setup:
 - RTX 5080 16 GB (Windows WSL2 WDDM Docker, `sm_120`, 84 SMs, `15.92 GiB` total / `13.60-14.60 GiB` CUDA-visible VRAM, `960 GB/s` GDDR7, `100 KB` shared mem/SM).
 - Common flags: `RhtInt8Kv` default (`S_slot = 50.27 MiB`, or `42.73-45.25 MiB` in `DFlash-2` draft mode), `HDLAB_GLIMMER_HOST_EMBED=1` (BF16 `embed_tokens` `2.505 GiB` in host RAM), `HDLAB_GLIMMER_GRAPH=1` (except `PROFILE=1` breakdown rows), `post_seal_alloc_calls = 0`.
 - Checkpoints: `t3` (`glimmer15-t3-embBF16-head4`, `3.053 bpw` active, `9.424 GiB` GPU weights, decoder `t3` + `lm_head` `t4`), `t4` (`glimmer15-t4-embBF16-head8`, `4.205 bpw` active, `12.980 GiB` GPU weights, decoder `t4` + `lm_head` `plain8`), `DFlash-2` drafter (`drafter.fitq`, `1.393 GiB`, 36 `t4` + 13 `plain8` tensors, 0 `cuBLASLt` matmuls).
-- Target-only decode uses `P=16` prompt + steady-state decode; `P=512` prefill reports TTFT; `DFlash-2` sweeps run 64 generated tokens/user at draft depth 15 with greedy exact-match verification.
+- NoDraft decode uses `P=16` prompt + steady-state decode; `P=512` prefill reports TTFT; `DFlash-2` sweeps run 64 generated tokens/user at draft depth 15 with greedy exact-match verification.
 
 ### RTX 3060 12 GB (`t3`, Linux, `sm_86`)
 
-Target-only sweep (`W = 9,651.3 MiB`, `F = 186.2 MiB`, `n_active = 30`, `kv_pages = 611` / `39,104 tok`; `n_active = 32` exceeds 12 GB decode graph budget):
+NoDraft sweep (`W = 9,651.3 MiB`, `F = 186.2 MiB`, `n_active = 30`, `kv_pages = 611` / `39,104 tok`; `n_active = 32` exceeds 12 GB decode graph budget):
 
 | Batch | Step (ms) | Total (`tok/s`) | Per-user (`tok/s`) | Notes |
 |---:|---:|---:|---:|---|
@@ -47,7 +47,7 @@ Target-only sweep (`W = 9,651.3 MiB`, `F = 186.2 MiB`, `n_active = 30`, `kv_page
 
 ### RTX 5080 16 GB (`t3`, WSL2 WDDM, `sm_120`)
 
-Target-only sweep (`W = 9,651.3 MiB`, `KV = 157,440 tok` at `n_active=48`, `39,104 tok` at `n_active=72..80`):
+NoDraft sweep (`W = 9,651.3 MiB`, `KV = 157,440 tok` at `n_active=48`, `39,104 tok` at `n_active=72..80`):
 
 | Batch | Step (ms) | Total (`tok/s`) | Per-user (`tok/s`) | Notes |
 |---:|---:|---:|---:|---|
@@ -76,9 +76,9 @@ Target-only sweep (`W = 9,651.3 MiB`, `KV = 157,440 tok` at `n_active=48`, `39,1
 | `C=8` | 382.49 | 47.81 | 4.362 | 5.362 | 512/512 |
 | `C=12` | 348.21 | 29.02 | 3.527 | 4.527 | 768/768 |
 
-### RTX 5080 16 GB (`t4`, target-only, WSL2 WDDM, `sm_120`)
+### RTX 5080 16 GB (`t4`, NoDraft, WSL2 WDDM, `sm_120`)
 
-Target-only sweep (`W = 13,303.8 MiB`, `F = 186.7 MiB`, `n_active = 32`, `KV = 39,104 tok`; `t4` + drafter does not fit in WSL2 CUDA-visible `14.60 GiB` with `512 MiB` guard):
+NoDraft sweep (`W = 13,303.8 MiB`, `F = 186.7 MiB`, `n_active = 32`, `KV = 39,104 tok`; `t4` + drafter does not fit in WSL2 CUDA-visible `14.60 GiB` with `512 MiB` guard):
 
 | Batch | Step (ms) | Total (`tok/s`) | Per-user (`tok/s`) | Notes |
 |---:|---:|---:|---:|---|
