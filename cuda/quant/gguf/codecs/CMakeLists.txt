@@ -1,0 +1,5 @@
+add_library(hdlab_gguf_codecs STATIC ../gguf_codecs.cpp)
+add_library(hdlab::gguf_codecs ALIAS hdlab_gguf_codecs)
+target_compile_definitions(hdlab_gguf_codecs PUBLIC HDLAB_ENABLE_GGUF_CODECS=1)
+target_link_libraries(hdlab_gguf_codecs PUBLIC hdlab::quant_bf16)
+set_target_properties(hdlab_gguf_codecs PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -1,0 +1,34 @@
+[package]
+name = "hdlab-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["model-qwen38-fn", "quant-fitq10", "capability-vision", "capability-drafter"]
+model-qwen38-fn = ["hdlab-sys/model-qwen38-fn"]
+model-glm53-flash = ["hdlab-sys/model-glm53-flash"]
+model-deepseek-v41-flash = ["hdlab-sys/model-deepseek-v41-flash"]
+quant-fitq10 = ["hdlab-sys/quant-fitq10", "hdlab-core/quant-fitq10"]
+quant-gguf-compat = ["hdlab-sys/quant-gguf-compat", "hdlab-core/quant-gguf-compat"]
+capability-vision = ["hdlab-sys/capability-vision", "hdlab-core/capability-vision"]
+capability-drafter = ["hdlab-sys/capability-drafter", "hdlab-core/capability-drafter"]
+
+[dependencies]
+hdlab-sys.workspace = true
+hdlab-core.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+
+[[test]]
+name = "isolation"
+path = "../../tests/serving/isolation.rs"
+
+[[test]]
+name = "gateway_lifetime"
+path = "../../tests/serving/gateway_lifetime.rs"
+
+[[test]]
+name = "profiles"
+path = "../../tests/serving/profiles.rs"

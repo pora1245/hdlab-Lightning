@@ -1,0 +1,646 @@
+//! All byte values are integral. Physical strides come from the caps query.
+use crate::{
+    scheduler::{ConfidenceThrottle, KvAdmission, KvWatermarks, Throttle},
+    state::{BundleHeader, ExecMode, Execution, PageLayout},
+};
+use anyhow::{Context, Result, ensure};
+use hdlab_sys::{ArenaConfigC, DeviceC, GroupHandle, ModelCapsC, RankCapsC};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const GIB: u64 = 1 << 30;
+fn sum(items: &[u64]) -> Result<u64> {
+    items
+        .iter()
+        .try_fold(0u64, |a, b| a.checked_add(*b))
+        .context("byte sum overflow")
+}
+fn mul(a: u64, b: u64) -> Result<u64> {
+    a.checked_mul(b).context("byte product overflow")
+}
+pub fn align(n: u64, a: u64) -> Result<u64> {
+    ensure!(a.is_power_of_two());
+    Ok(sum(&[n, a - 1])? & !(a - 1))
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Slots {
+    pub n_active: u32,
+    pub n_pm: u32,
+    pub n_transit: u32,
+    pub n_verify_cap: u32,
+}
+impl Slots {
+    pub fn n_verify(self) -> u32 {
+        self.n_active.min(self.n_verify_cap)
+    }
+    pub fn resident(self) -> Result<u64> {
+        ensure!(self.n_active > 0 && self.n_transit > 0);
+        Ok(u64::from(self.n_active) + u64::from(self.n_pm) + u64::from(self.n_transit))
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Kv {
+    pub target: u64,
+    pub draft: u64,
+    pub separate_draft: u64,
+}
+impl Kv {
+    pub fn kv_tok(self) -> Result<u64> {
+        ensure!(self.target != 0 && (self.draft == 0 || self.separate_draft == 0));
+        sum(&[self.target, self.draft])
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct RankBudget {
+    pub w: u64,
+    pub f: u64,
+    pub c: u64,
+    pub s: u64,
+    pub p: u64,
+    pub t: u64,
+    pub g: u64,
+    pub usable: u64,
+    pub residual: u64,
+    pub page_limit: u64,
+}
+pub fn rank_budget(
+    slots: Slots,
+    kv: Kv,
+    ceiling: u64,
+    device: &DeviceC,
+    r: &RankCapsC,
+) -> Result<RankBudget> {
+    let usable = ceiling
+        .min(device.available_bytes)
+        .min(device.total_bytes)
+        .min(r.usable_bytes);
+    ensure!(r.page_tokens == 64 && r.kv_bytes_per_token == kv.kv_tok()? && r.S_slot > 0);
+    ensure!(
+        align(mul(kv.kv_tok()?, 64)?, r.page_align)? <= r.page_bytes
+            && align(r.page_bytes, r.page_align)? == r.page_bytes
+    );
+    let s = mul(
+        slots.resident()? + u64::from(slots.n_verify()),
+        align(r.S_slot, r.state_align)?,
+    )?;
+    let base = sum(&[r.W, r.F, r.C, s, r.T, r.G, kv.separate_draft])?;
+    let free = usable
+        .checked_sub(base)
+        .context("fixed or separate draft pool exceeds rank")?;
+    let p = sum(&[kv.separate_draft, mul(r.page_count, r.page_bytes)?])?;
+    ensure!(
+        sum(&[r.init_peak_bytes.max(r.serve_peak_bytes), r.G])? <= usable,
+        "peak exceeds rank"
+    );
+    let residual = free
+        .checked_sub(p - kv.separate_draft)
+        .context("page pool exceeds rank")?;
+    Ok(RankBudget {
+        w: r.W,
+        f: r.F,
+        c: r.C,
+        s,
+        p,
+        t: r.T,
+        g: r.G,
+        usable,
+        residual,
+        page_limit: free / r.page_bytes,
+    })
+}
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub config: ArenaConfigC,
+    pub layout_id: u64,
+    pub bundle: BundleHeader,
+    pub caps: ModelCapsC,
+    pub driver_caps: ModelCapsC,
+    pub ranks: Vec<RankBudget>,
+}
+impl Plan {
+    pub fn admission(&self, limits: KvWatermarks) -> Result<KvAdmission> {
+        KvAdmission::for_layout(self.config.pages, limits, self.bundle)
+    }
+    pub fn init_and_seal(&self, group: &mut GroupHandle) -> Result<()> {
+        // The frozen ABI requires the opaque cookie from the exact query.
+        group.init_and_seal_with_degree(
+            &self.config,
+            self.driver_caps.layout_id,
+            self.bundle.cp_kv_degree(),
+        )?;
+        Ok(())
+    }
+}
+/// Bits 0..7 are the original backend capabilities. The next two encode
+/// log2(degree), followed by the attention mode tag.
+const KV_FEATURE_MASK: u64 = 0b111 << 8;
+
+pub fn bundle_page_bytes_per_rank(
+    full_page_bytes: u64,
+    cp_kv_degree: u8,
+    alignment: u64,
+) -> Result<u64> {
+    PageLayout::new(cp_kv_degree)?;
+    ensure!(full_page_bytes > 0 && alignment >= 64 && alignment.is_power_of_two());
+    if cp_kv_degree == 1 {
+        return Ok(full_page_bytes);
+    }
+    align(full_page_bytes.div_ceil(u64::from(cp_kv_degree)), alignment)
+}
+
+/// Bind a fresh query to the Rust catalog. A backend already reporting the
+/// requested split has included the slack and stride in its sizes. Otherwise
+/// project full serialized sizes into the split layout exactly once.
+pub fn bind_layout(caps: &mut ModelCapsC, execution: Execution) -> Result<BundleHeader> {
+    execution.validate_for_ranks(caps.rank_count)?;
+    ensure!(caps.layout_id != 0);
+    let degree = execution.cp_kv_degree;
+    let bits =
+        (u64::from(degree.trailing_zeros()) << 8) | ((execution.attn_kv_shard_mode as u64) << 10);
+    let reported = caps.feature_bits & KV_FEATURE_MASK;
+    ensure!(
+        reported == 0 || reported == bits,
+        "incompatible backend KV layout"
+    );
+    let mut bound = *caps;
+    if reported == 0 && degree > 1 {
+        ensure!(
+            caps.rank_count as usize <= caps.bundle_align.len(),
+            "rank count exceeds backend ABI"
+        );
+        let n = caps.rank_count as usize;
+        let alignment = *caps.bundle_align[..n].iter().max().unwrap();
+        for r in 0..n {
+            let full = caps.bundle_page_bytes[r];
+            // A fingerprint-only query has no serialized extents.
+            if full == 0 && caps.bundle_state_bytes[r] == 0 && alignment == 0 {
+                continue;
+            }
+            ensure!(
+                caps.bundle_state_bytes[r] > 0
+                    && caps.bundle_align[r] >= 64
+                    && caps.bundle_align[r].is_power_of_two()
+            );
+            bound.bundle_page_bytes[r] = bundle_page_bytes_per_rank(full, degree, alignment)?;
+            bound.bundle_state_bytes[r] = sum(&[caps.bundle_state_bytes[r], full])?;
+        }
+    }
+    let header = BundleHeader::new(caps.layout_id, caps.generation, caps.rank_count, execution);
+    bound.feature_bits |= bits;
+    bound.layout_id = header.layout_id();
+    *caps = bound;
+    Ok(header)
+}
+pub struct Search<'a> {
+    pub devices: &'a [DeviceC],
+    pub ceiling: u64,
+    pub kv: Kv,
+    pub min_active: u32,
+    pub min_chunk: u32,
+    pub min_context: u64,
+    pub extra_pages: u64,
+}
+impl Search<'_> {
+    /// Try the largest ordinary concurrency first. Re-query at each whole-page
+    /// candidate because F, T and initialization peak can depend on page count.
+    pub fn choose(
+        &self,
+        a: ArenaConfigC,
+        query: impl FnMut(&ArenaConfigC) -> Result<(ModelCapsC, Vec<RankCapsC>)>,
+    ) -> Result<Plan> {
+        self.choose_with_execution(a, Execution::default(), query)
+    }
+    pub fn choose_with_execution(
+        &self,
+        mut a: ArenaConfigC,
+        execution: Execution,
+        mut query: impl FnMut(&ArenaConfigC) -> Result<(ModelCapsC, Vec<RankCapsC>)>,
+    ) -> Result<Plan> {
+        execution.validate_for_ranks(self.devices.len().try_into()?)?;
+        ensure!(
+            matches!(self.devices.len(), 1 | 2 | 4 | 8)
+                && self.min_active > 0
+                && self.min_context > 0
+                && self.min_chunk > 0
+                && a.n_transit > 0
+        );
+        ensure!(
+            a.draft_kv_bytes == self.kv.separate_draft
+                && a.draft_mask.count_ones() <= 1
+                && a.draft_mask <= 8
+        );
+        ensure!(
+            a.draft_mask != 0
+                || (self.kv.draft == 0 && a.draft_kv_bytes == 0 && a.n_verify_cap == 0)
+        );
+        let max_chunk = a.chunk_tokens;
+        let verify = a.n_verify_cap;
+        let initial_slots = u64::from(a.n_active) + u64::from(a.n_pm) + u64::from(a.n_transit);
+        for n in (self.min_active..=a.n_active).rev() {
+            a.n_active = n;
+            a.n_verify_cap = n.min(verify);
+            let slots = Slots {
+                n_active: n,
+                n_pm: a.n_pm,
+                n_transit: a.n_transit,
+                n_verify_cap: a.n_verify_cap,
+            };
+            let mut kv = self.kv;
+            if a.draft_mask == 8 {
+                ensure!(kv.separate_draft.is_multiple_of(initial_slots));
+                kv.separate_draft = mul(kv.separate_draft / initial_slots, slots.resident()?)?;
+                a.draft_kv_bytes = kv.separate_draft;
+            }
+            let min = sum(&[
+                mul(slots.resident()?, self.min_context.div_ceil(64))?,
+                self.extra_pages,
+            ])?;
+            a.chunk_tokens = max_chunk;
+            while a.chunk_tokens >= self.min_chunk {
+                let mut attempt = |pages: u64| -> Result<Plan> {
+                    let config = ArenaConfigC { pages, ..a };
+                    let (mut c, rs) = query(&config)?;
+                    ensure!(
+                        c.layout_id != 0
+                            && c.rank_count as usize == self.devices.len()
+                            && rs.len() == self.devices.len()
+                            && u64::from(c.context_tokens) >= self.min_context
+                    );
+                    let mut ranks = Vec::new();
+                    for (i, (r, d)) in rs.iter().zip(self.devices).enumerate() {
+                        ensure!(
+                            r.rank as usize == i
+                                && d.rank == r.rank
+                                && r.page_count == pages
+                                && (rs.len() > 1 || r.C == 0)
+                        );
+                        let b = rank_budget(slots, kv, self.ceiling, d, r)?;
+                        ensure!(b.s == r.S && b.p == r.P);
+                        ranks.push(b);
+                    }
+                    let driver_caps = c;
+                    let bundle = bind_layout(&mut c, execution)?;
+                    c.ranks = std::ptr::null_mut();
+                    Ok(Plan {
+                        config,
+                        layout_id: c.layout_id,
+                        driver_caps,
+                        bundle,
+                        caps: c,
+                        ranks,
+                    })
+                };
+                if let Ok(zero) = attempt(0) {
+                    let mut high = zero.ranks.iter().map(|r| r.page_limit).min().unwrap();
+                    let mut low = min;
+                    let mut best = None;
+                    while low <= high {
+                        let mid = low + (high - low) / 2;
+                        if attempt(mid).is_ok() {
+                            best = Some(mid);
+                            low = mid + 1
+                        } else {
+                            high = mid - 1
+                        }
+                    }
+                    if let Some(p) = best {
+                        return attempt(p);
+                    }
+                }
+                if a.chunk_tokens == self.min_chunk {
+                    break;
+                }
+                a.chunk_tokens = ((a.chunk_tokens / 2) / 64 * 64).max(self.min_chunk);
+            }
+        }
+        anyhow::bail!("minimum context and concurrency do not fit")
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Host {
+    pub mem_available: u64,
+    pub pinned_tables: u64,
+    pub cache_tables: u64,
+    pub os_margin: u64,
+    pub unaccounted_pinned: u64,
+    pub pending_reservations: u64,
+    pub shm_free: u64,
+    pub shm_pending: u64,
+    pub cgroup_headroom: u64,
+    pub cgroup_pending: u64,
+}
+impl Host {
+    pub fn budget(self) -> Result<u64> {
+        let signed = |x| i64::try_from(x);
+        signed(sum(&[self.pinned_tables, self.cache_tables])?)?;
+        // Populated locked/tmpfs pages are already absent from MemAvailable.
+        let ram = signed(self.mem_available)?
+            .saturating_sub(signed(self.cache_tables)?)
+            .saturating_sub(signed(self.os_margin)?)
+            .saturating_sub(signed(self.unaccounted_pinned)?)
+            .saturating_sub(signed(self.pending_reservations)?);
+        let mount = signed(self.shm_free)?.saturating_sub(signed(self.shm_pending)?);
+        let cgroup = signed(self.cgroup_headroom)?.saturating_sub(signed(self.cgroup_pending)?);
+        Ok(ram.min(mount).min(cgroup).max(0) as u64)
+    }
+}
+pub fn bundle_extent(c: &ModelCapsC, t: u64, offset: u64) -> Result<u64> {
+    let n = c.rank_count as usize;
+    ensure!(matches!(n, 1 | 2 | 4));
+    let alignments = &c.bundle_align[..n];
+    ensure!(alignments.iter().all(|&a| a >= 64 && a.is_power_of_two()));
+    let a = *alignments.iter().max().unwrap();
+    ensure!(offset % a == 0);
+    let pages = t.div_ceil(64);
+    u32::try_from(pages)?;
+    let mut total = 0;
+    for i in 0..n {
+        ensure!(c.bundle_state_bytes[i] > 0 && c.bundle_page_bytes[i] > 0);
+        total = sum(&[
+            total,
+            align(
+                sum(&[c.bundle_state_bytes[i], mul(pages, c.bundle_page_bytes[i])?])?,
+                a,
+            )?,
+        ])?;
+    }
+    sum(&[offset, total])?;
+    Ok(total)
+}
+/// Distinct backing identities are charged once, including overlapping lifetimes
+/// of the old and unpublished replacement bundles. Call under the host lock.
+#[derive(Default)]
+pub struct Parked {
+    blocks: HashMap<u64, (u64, usize)>,
+    leases: HashMap<u64, Vec<u64>>,
+}
+impl Parked {
+    pub fn n_parked(&self) -> usize {
+        self.leases.len()
+    }
+    pub fn reserve(&mut self, key: u64, extents: &[(u64, u64)], sample: Host) -> Result<u64> {
+        ensure!(!self.leases.contains_key(&key) && !extents.is_empty());
+        let mut unique = HashMap::new();
+        let mut charge = 0;
+        for &(id, bytes) in extents {
+            ensure!(bytes > 0 && unique.insert(id, bytes).is_none());
+            if let Some(&(size, _)) = self.blocks.get(&id) {
+                ensure!(size == bytes)
+            } else {
+                charge = sum(&[charge, bytes])?
+            }
+        }
+        ensure!(charge <= sample.budget()?, "park exceeds host headroom");
+        self.leases.insert(key, unique.keys().copied().collect());
+        for (id, bytes) in unique {
+            self.blocks.entry(id).or_insert((bytes, 0)).1 += 1
+        }
+        Ok(charge)
+    }
+    pub fn release(&mut self, key: u64) -> Result<u64> {
+        let mut bytes = 0;
+        for id in self.leases.remove(&key).context("stale park")? {
+            let (n, count) = self.blocks.get_mut(&id).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                bytes = sum(&[bytes, *n])?;
+                self.blocks.remove(&id);
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+pub const DSPARK_MAX_K: u32 = 6;
+
+fn single_slot() -> u32 {
+    1
+}
+fn default_proposal_cost() -> f32 {
+    0.5
+}
+fn default_verify_cost() -> f32 {
+    1.5
+}
+
+fn default_draft_max_k() -> u32 {
+    DSPARK_MAX_K
+}
+
+fn deserialize_draft_max_k<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(d)?.clamp(1, DSPARK_MAX_K))
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    #[serde(flatten)]
+    pub execution: Execution,
+    #[serde(flatten)]
+    pub watermarks: KvWatermarks,
+    pub model: String,
+    pub quant: String,
+    pub tp: u32,
+    pub n_active: u32,
+    pub n_pm: u32,
+    pub n_transit: u32,
+    pub n_verify_cap: u32,
+    pub chunk_tokens: u32,
+    pub min_context: u64,
+    pub guard_bytes: u64,
+    pub boundary: u64,
+    pub table_mode: String,
+    pub ple_table: Option<String>,
+    pub available_bytes: Option<u64>,
+    pub draft: String,
+    #[serde(default)]
+    pub draft_confidence_threshold: f32,
+    #[serde(
+        default = "default_draft_max_k",
+        deserialize_with = "deserialize_draft_max_k"
+    )]
+    pub draft_max_k: u32,
+    #[serde(default = "single_slot")]
+    pub draft_auto_max_active: u32,
+    /// Cost in ordinary single-token decode steps per proposal and verification.
+    #[serde(default = "default_proposal_cost")]
+    pub draft_proposal_cost: f32,
+    #[serde(default = "default_verify_cost")]
+    pub draft_verify_cost: f32,
+    /// Override the cost-derived minimum accepted tokens per proposal.
+    #[serde(default)]
+    pub draft_min_accept_ema: Option<f32>,
+    pub drafter_path: Option<String>,
+    pub vision: bool,
+    pub max_vision_pixels: u32,
+    pub max_image_tiles: u32,
+    pub graph_count: u32,
+    #[serde(default)]
+    pub graph_rows: [u32; 2],
+}
+impl Profile {
+    pub fn dspark(&self) -> bool {
+        matches!(self.draft.as_str(), "block-tap" | "dspark")
+    }
+    pub fn load(source: &str) -> Result<Self> {
+        let p: Self = toml::from_str(source)?;
+        p.validate()?;
+        Ok(p)
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.execution.validate_for_ranks(self.tp)?;
+        ensure!(
+            (0.0..=1.0).contains(&self.draft_confidence_threshold),
+            "invalid draft confidence threshold"
+        );
+        ensure!(
+            [
+                self.draft_proposal_cost,
+                self.draft_verify_cost,
+                self.draft_min_accept_ema.unwrap_or_default()
+            ]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0)
+                && (self.draft_proposal_cost + self.draft_verify_cost).is_finite(),
+            "invalid draft costs or acceptance threshold"
+        );
+        ensure!(self.available_bytes != Some(0));
+        ensure!(self.ple_table.as_ref().is_none_or(|t| !t.is_empty()));
+        self.watermarks.validate()?;
+        ensure!(!self.model.trim().is_empty() && self.quant == "fitq10");
+        ensure!(self.graph_count <= 2);
+        let (active, unused) = self.graph_rows.split_at(self.graph_count as usize);
+        ensure!(unused.iter().all(|&rows| rows == 0));
+        if !active.is_empty() {
+            ensure!(
+                self.execution.exec_mode == ExecMode::Fast
+                    && (self.draft == "off" || self.dspark())
+            );
+            ensure!(active.iter().all(|rows| (1..=self.n_active).contains(rows)));
+            ensure!(active.len() == 1 || active[0] != active[1]);
+        }
+        ensure!(
+            self.n_active > 0
+                && self
+                    .n_active
+                    .checked_add(self.n_pm)
+                    .and_then(|n| n.checked_add(self.n_transit))
+                    .is_some()
+                && self.n_transit > 0
+                && self.min_context > 0
+                && self.chunk_tokens > 0
+                && self.chunk_tokens.is_multiple_of(64)
+        );
+        ensure!(
+            matches!(self.boundary, 4096 | 8192)
+                && matches!(
+                    self.table_mode.as_str(),
+                    "ram" | "hybrid" | "nvme-cache" | "page_cache"
+                )
+        );
+        ensure!(
+            (self.dspark() || matches!(self.draft.as_str(), "off" | "external-mtp"))
+                && self.n_verify_cap <= self.n_active
+                && (self.draft != "off" || self.n_verify_cap == 0)
+        );
+        if let Some(path) = &self.drafter_path {
+            ensure!(self.draft != "off" && !path.trim().is_empty());
+        }
+        if self.dspark() {
+            ensure!(self.model == "qwen38-fn" && self.tp == 1 && self.n_verify_cap > 0);
+            ensure!(self.drafter_path.is_some(), "DSpark requires drafter_path");
+            ensure!(self.execution.draft_kv_format == crate::state::KvFormat::RhtInt8Kv);
+        }
+        ensure!(
+            self.vision == (self.max_vision_pixels > 0)
+                && self.vision == (self.max_image_tiles > 0)
+        );
+        Ok(())
+    }
+    pub fn validate_build(&self) -> Result<()> {
+        ensure!(cfg!(feature = "quant-fitq10"));
+        ensure!(!self.vision || cfg!(feature = "capability-vision"));
+        ensure!(self.draft == "off" || cfg!(feature = "capability-drafter"));
+        Ok(())
+    }
+    pub fn throttle(&self, max_k: u32) -> Option<ConfidenceThrottle> {
+        if self.draft == "off" || self.n_verify_cap == 0 {
+            return None;
+        }
+        let max_k = if self.dspark() {
+            max_k.min(self.draft_max_k)
+        } else {
+            max_k
+        };
+        Some(ConfidenceThrottle {
+            limits: Throttle {
+                max_k,
+                shadows: self.n_verify_cap,
+                saturation: if self.dspark() {
+                    self.n_active.max(2)
+                } else {
+                    self.n_active
+                },
+                node_budget: self.n_verify_cap.saturating_mul(max_k.saturating_add(1)),
+            },
+            min_confidence: 0.5,
+        })
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn tp_eight_is_valid_for_planning_but_respects_current_abi_width() {
+        let exec = Execution::default();
+        exec.validate_for_ranks(8).unwrap();
+        assert!(exec.validate_for_ranks(9).is_err());
+        let mut caps = ModelCapsC {
+            rank_count: 8,
+            layout_id: 1,
+            ..Default::default()
+        };
+        bind_layout(&mut caps, exec).unwrap();
+        assert!(bundle_extent(&caps, 64, 0).is_err());
+    }
+
+    #[test]
+    fn dspark_profile_defaults_and_limits() -> Result<()> {
+        let source = include_str!("../../../configs/qwen38_fitq10_tp1_c1_dspark.toml");
+        let p = Profile::load(source)?;
+        assert_eq!((p.draft_confidence_threshold, p.draft_max_k), (0.0, 6));
+        assert_eq!((p.draft_auto_max_active, p.draft_min_accept_ema), (1, None));
+        let tuned = Profile::load(&format!(
+            "{source}\ndraft_auto_max_active = 3\ndraft_min_accept_ema = 0.75"
+        ))?;
+        assert_eq!(
+            (tuned.draft_auto_max_active, tuned.draft_min_accept_ema),
+            (3, Some(0.75))
+        );
+        for invalid in [
+            "draft_min_accept_ema = nan",
+            "draft_verify_cost = -1",
+            "draft_proposal_cost = inf",
+        ] {
+            assert!(Profile::load(&format!("{source}\n{invalid}")).is_err());
+        }
+        for (requested, depth) in [(0, 1), (3, 3), (9, 6)] {
+            let p = Profile::load(&format!(
+                "{source}\ndraft_max_k = {requested}\ndraft_confidence_threshold = 0.75"
+            ))?;
+            assert_eq!(p.draft_confidence_threshold, 0.75);
+            assert_eq!(p.draft_max_k, depth);
+            assert_eq!(p.throttle(6).unwrap().limits.depth(1, 0, false), depth);
+        }
+        for invalid in ["-0.1", "1.1", "nan"] {
+            assert!(
+                Profile::load(&format!("{source}\ndraft_confidence_threshold = {invalid}"))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+}

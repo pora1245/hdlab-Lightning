@@ -1,0 +1,22 @@
+[package]
+name = "hdlab-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["quant-fitq10", "capability-vision", "capability-drafter"]
+quant-fitq10 = ["hdlab-sys/quant-fitq10"]
+quant-gguf-compat = ["hdlab-sys/quant-gguf-compat"]
+capability-vision = ["hdlab-sys/capability-vision"]
+capability-drafter = ["hdlab-sys/capability-drafter"]
+
+[dependencies]
+hdlab-sys.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokenizers.workspace = true
+llguidance.workspace = true
+toml.workspace = true

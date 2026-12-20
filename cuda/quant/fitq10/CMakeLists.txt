@@ -1,0 +1,5 @@
+add_library(hdlab_quant_fitq10 STATIC fitq10_loader.cpp fitq10_decode.cpp fitq10_kernels.cu)
+add_library(hdlab::quant_fitq10 ALIAS hdlab_quant_fitq10)
+target_compile_definitions(hdlab_quant_fitq10 PUBLIC HDLAB_ENABLE_QUANT_FITQ10=1)
+target_link_libraries(hdlab_quant_fitq10 PUBLIC hdlab::quant_common)
+set_target_properties(hdlab_quant_fitq10 PROPERTIES POSITION_INDEPENDENT_CODE ON)

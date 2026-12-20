@@ -1,0 +1,6 @@
+add_subdirectory(codecs)
+add_library(hdlab_quant_gguf STATIC gguf_loader.cpp)
+add_library(hdlab::quant_gguf ALIAS hdlab_quant_gguf)
+target_compile_definitions(hdlab_quant_gguf PUBLIC HDLAB_ENABLE_QUANT_GGUF=1)
+target_link_libraries(hdlab_quant_gguf PUBLIC hdlab::gguf_codecs)
+set_target_properties(hdlab_quant_gguf PROPERTIES POSITION_INDEPENDENT_CODE ON)

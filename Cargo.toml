@@ -1,0 +1,41 @@
+[workspace]
+members = ["crates/hdlab-sys", "crates/hdlab-core", "crates/hdlab-worker", "crates/hdlab-serve"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+version = "0.1.0"
+
+[workspace.metadata.hdlab_features]
+model_qwen38_fn = true
+model_glm53_flash = false
+model_deepseek_v41_flash = false
+quant_fitq10 = true
+quant_gguf_compat = false
+capability_vision = true
+capability_drafter = true
+
+[workspace.dependencies]
+hdlab-sys = { path = "crates/hdlab-sys", default-features = false }
+hdlab-core = { path = "crates/hdlab-core", default-features = false }
+hdlab-worker = { path = "crates/hdlab-worker", default-features = false }
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.22.1"
+cc = "1.13.0"
+futures = "0.3.34"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2.191"
+llguidance = "0.7.30"
+memmap2 = "0.9.12"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+tokenizers = { version = "0.21.4", default-features = false, features = ["unstable_wasm"] }
+tokio = { version = "1.54.2", features = ["full"] }
+toml = "0.8.23"
+tower = { version = "0.5.3", features = ["util"] }
+
+[profile.dev]
+debug = 1

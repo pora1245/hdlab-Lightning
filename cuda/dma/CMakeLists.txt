@@ -1,0 +1,8 @@
+find_package(Threads REQUIRED)
+if(HDLAB_WITH_CUDA)
+  set_source_files_properties(bounce_dma.cpp PROPERTIES LANGUAGE CUDA)
+endif()
+add_library(hdlab_dma STATIC bounce_dma.cpp)
+add_library(hdlab::dma ALIAS hdlab_dma)
+target_link_libraries(hdlab_dma PUBLIC hdlab::headers Threads::Threads)
+set_target_properties(hdlab_dma PROPERTIES POSITION_INDEPENDENT_CODE ON)

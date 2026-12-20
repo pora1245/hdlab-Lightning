@@ -1,0 +1,363 @@
+//! Process-wide MPSC recorder. Producers reserve one cell, then publish it with
+//! release ordering. Only the consumer touches files or formats numeric details.
+use std::{
+    cell::UnsafeCell,
+    ffi::CStr,
+    fs::{File, OpenOptions},
+    io::{self, BufWriter, Write},
+    mem::MaybeUninit,
+    path::PathBuf,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::*},
+    },
+    thread,
+    time::Duration,
+};
+
+const CAP: u64 = 262144;
+const HEADER: &str = "lane\tstart_ns\tend_ns\tphase\tspan\tstep_id\treq_id\tn_rows\tdetail";
+static STARTED: AtomicBool = AtomicBool::new(false);
+static LOG: OnceLock<Log> = OnceLock::new();
+static STOP: AtomicBool = AtomicBool::new(false);
+static SIGNAL: AtomicBool = AtomicBool::new(false);
+static STEP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct Event {
+    name: &'static str,
+    detail: &'static str,
+    start: u64,
+    end: u64,
+    step: u64,
+    req: u64,
+    rows: u32,
+}
+struct Cell {
+    ready: AtomicBool,
+    value: UnsafeCell<MaybeUninit<Event>>,
+}
+// SAFETY: tail grants exclusive write access until publication. No cell
+// can be reserved again until head advances past the consumer's read.
+unsafe impl Sync for Cell {}
+struct Log {
+    cells: Box<[Cell]>,
+    head: AtomicU64,
+    tail: AtomicU64,
+    lost: AtomicU64,
+}
+impl Log {
+    fn push(&self, event: Event) {
+        let i = loop {
+            let head = self.head.load(Acquire);
+            let tail = self.tail.load(Relaxed);
+            if tail - head >= CAP {
+                if head != self.head.load(Acquire) {
+                    continue;
+                }
+                self.lost.fetch_add(1, Relaxed);
+                return;
+            }
+            if self
+                .tail
+                .compare_exchange_weak(tail, tail + 1, Relaxed, Relaxed)
+                .is_ok()
+            {
+                break tail;
+            }
+        };
+        let cell = &self.cells[(i % CAP) as usize];
+        // SAFETY: this producer owns the reservation.
+        unsafe { (*cell.value.get()).write(event) };
+        cell.ready.store(true, Release);
+    }
+    fn drain(&self, files: &mut [(File, bool)]) -> io::Result<()> {
+        let start = self.head.load(Relaxed);
+        let mut end = start;
+        while end < start + CAP && self.cells[(end % CAP) as usize].ready.load(Acquire) {
+            end += 1;
+        }
+        for (file, driver) in files {
+            file.lock()?;
+            let mut out = BufWriter::new(&*file);
+            if file.metadata()?.len() == 0 {
+                writeln!(out, "{HEADER}")?;
+            }
+            for i in start..end {
+                // SAFETY: published cells stay immutable until head is released.
+                let e = unsafe { (*self.cells[(i % CAP) as usize].value.get()).assume_init() };
+                let (lane, phase) = match e.name.as_bytes() {
+                    [b'g', b'w', ..] => ("GATEWAY", "req"),
+                    [b'w', b'k', ..] => ("WORKER", "step"),
+                    b"cb_cpu_sha256" => ("CPU_SHA", "coldboot"),
+                    [b'c', b'b', ..] => ("COLDBOOT", "coldboot"),
+                    [b'g', b'p', ..] => ("GPU_EVT", "step"),
+                    _ => ("DRIVER", "step"),
+                };
+                if *driver != matches!(lane, "CPU_SHA" | "COLDBOOT" | "DRIVER" | "GPU_EVT") {
+                    continue;
+                }
+                write!(
+                    out,
+                    "{lane}\t{}\t{}\t{phase}\t{}\t{}\t{}\t{}\t",
+                    e.start, e.end, e.name, e.step, e.req, e.rows
+                )?;
+                if e.name == "wk_collect_wait" {
+                    write!(out, "width={},", e.rows)?;
+                }
+                let detail = if e.detail.is_empty() {
+                    "kind=total"
+                } else {
+                    e.detail
+                };
+                writeln!(out, "{detail}")?;
+            }
+            out.flush()?;
+            file.unlock()?;
+        }
+        for i in start..end {
+            self.cells[(i % CAP) as usize].ready.store(false, Relaxed);
+        }
+        self.head.store(end, Release);
+        let lost = self.lost.swap(0, Relaxed);
+        if lost != 0 {
+            eprintln!("timetable dropped {lost} events");
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+pub fn enabled() -> bool {
+    LOG.get().is_some()
+}
+#[inline]
+pub fn now() -> u64 {
+    if !enabled() {
+        return 0;
+    }
+    raw()
+}
+fn raw() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+#[inline]
+pub fn record(
+    name: &'static str,
+    start: u64,
+    end: u64,
+    step: u64,
+    req: u64,
+    rows: u32,
+    detail: &'static str,
+) {
+    if start != 0
+        && let Some(log) = LOG.get()
+    {
+        log.push(Event {
+            name,
+            start,
+            end,
+            step,
+            req,
+            rows,
+            detail,
+        });
+    }
+}
+pub struct Span(Event);
+impl Span {
+    #[inline]
+    pub fn new(name: &'static str, step: u64, req: u64, rows: u32, detail: &'static str) -> Self {
+        Self(Event {
+            name,
+            start: now(),
+            end: 0,
+            step,
+            req,
+            rows,
+            detail,
+        })
+    }
+}
+impl Drop for Span {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0.start != 0 {
+            self.0.end = raw();
+            if let Some(log) = LOG.get() {
+                log.push(self.0);
+            }
+        }
+    }
+}
+#[inline]
+pub fn step() -> u64 {
+    STEP.load(Relaxed)
+}
+
+// The backend passes only NUL-terminated string literals from the linked
+// library. The library remains loaded for the lifetime of the recorder.
+unsafe extern "C" fn native(
+    name: *const libc::c_char,
+    start: u64,
+    end: u64,
+    step: u64,
+    rows: u32,
+    detail: *const libc::c_char,
+) {
+    let name = unsafe { CStr::from_ptr(name) }
+        .to_str()
+        .unwrap_or("drv_unknown");
+    let detail = unsafe { CStr::from_ptr(detail) }.to_str().unwrap_or("");
+    record(name, start, end, step, 0, rows, detail);
+}
+extern "C" fn stop(_: libc::c_int) {
+    SIGNAL.store(true, Relaxed);
+}
+pub fn stopping() -> bool {
+    SIGNAL.load(Relaxed)
+}
+pub struct Session {
+    pub start: u64,
+    writer: Option<thread::JoinHandle<io::Result<()>>>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            STOP.store(true, Release);
+            writer.thread().unpark();
+            if !matches!(writer.join(), Ok(Ok(()))) {
+                eprintln!("timetable flush failed");
+            }
+        }
+    }
+}
+pub fn init(worker: bool) -> io::Result<Session> {
+    // SAFETY: called during startup, after setting the worker environment.
+    let env = unsafe { libc::getenv(c"HDLAB_TIMETABLE".as_ptr()) };
+    if env.is_null() || unsafe { CStr::from_ptr(env) } != c"1" {
+        return Ok(Session {
+            start: 0,
+            writer: None,
+        });
+    }
+    // A single consumer owns head. Never start a second one, even if a
+    // caller tries to initialize the session again during teardown.
+    if STARTED.swap(true, AcqRel) {
+        return Err(io::Error::other("timetable already initialized"));
+    }
+    let start = raw();
+    let dir = std::env::var_os("HDLAB_TIMETABLE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/ram/tmp/tt_run".into());
+    std::fs::create_dir_all(&dir)?;
+    let open = |name| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(name))
+    };
+    let mut files = if worker {
+        vec![(open("worker.tsv")?, false), (open("driver.tsv")?, true)]
+    } else {
+        vec![(open("serve.tsv")?, false)]
+    };
+    let log = LOG.get_or_init(|| Log {
+        cells: (0..CAP)
+            .map(|_| Cell {
+                ready: AtomicBool::new(false),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            })
+            .collect(),
+        head: 0.into(),
+        tail: 0.into(),
+        lost: 0.into(),
+    });
+    if worker {
+        // SAFETY: only the native backend exports this optional sink installer.
+        unsafe {
+            let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"hdlab_timetable_install".as_ptr());
+            if ptr.is_null() && crate::NATIVE_BACKEND {
+                return Err(io::Error::other("backend missing timetable installer"));
+            }
+            if !ptr.is_null() {
+                type Sink = unsafe extern "C" fn(
+                    *const libc::c_char,
+                    u64,
+                    u64,
+                    u64,
+                    u32,
+                    *const libc::c_char,
+                );
+                std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(Sink)>(ptr)(native);
+            }
+        }
+    }
+    // Workers must retain SIG_IGN during a process-group drain.
+    if !worker {
+        // SAFETY: the gateway installs an atomic-only handler before serving.
+        unsafe {
+            for sig in [libc::SIGTERM, libc::SIGINT] {
+                libc::signal(sig, stop as *const () as libc::sighandler_t);
+            }
+        }
+    }
+    log.drain(&mut files)?;
+    let writer = thread::Builder::new()
+        .name("timetable".into())
+        .spawn(move || {
+            loop {
+                thread::park_timeout(Duration::from_millis(50));
+                let done = STOP.load(Acquire);
+                if done
+                    || stopping()
+                    || log.tail.load(Relaxed) - log.head.load(Relaxed) >= CAP / 4
+                    || std::path::Path::new("/ram/tmp/timetable_dump_now").exists()
+                {
+                    log.drain(&mut files)?;
+                }
+                if done {
+                    return Ok(());
+                }
+            }
+        })?;
+    Ok(Session {
+        start,
+        writer: Some(writer),
+    })
+}
+
+// One coordinator owns the group, including proposal and verification passes.
+static PLAN: AtomicU64 = AtomicU64::new(0);
+#[inline]
+pub fn plan() {
+    if enabled() {
+        PLAN.store(raw(), Relaxed);
+    }
+}
+pub(crate) fn planned(epoch: u64, rows: u32, kind: u32) {
+    STEP.store(epoch, Relaxed);
+    let detail = match kind {
+        1 => "op=PREFILL",
+        2 => "op=TOKEN",
+        3 => "op=PROPOSE",
+        4 => "op=VERIFY",
+        _ => "op=CONTROL",
+    };
+    record(
+        "wk_plan_build",
+        PLAN.swap(0, Relaxed),
+        raw(),
+        epoch,
+        0,
+        rows,
+        detail,
+    );
+}

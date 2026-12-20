@@ -1,0 +1,443 @@
+#include "core/timetable.hpp"
+#include "qwen38_live.hpp"
+#include "qwen38_sha256.hpp"
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include "quant/fitq10/plain8_rows.hpp"
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <cstdio>
+#include <system_error>
+#include <thread>
+
+namespace hdlab::qwen38 {
+namespace {
+namespace fs = std::filesystem;
+using Format = QuantFormatId;
+void require(bool ok,const std::string& msg) {
+    if (!ok) throw std::runtime_error(msg);
+}
+std::vector<fs::path> discover(const DriverOptions& o) {
+    std::vector<fs::path> paths;
+    for (auto& path : {o.checkpoint_dir,o.ple_table_path,o.vision_path,o.drafter_path}) {
+        if (path.empty()) continue;
+        auto add = [&](const fs::path& p) {
+            if (p.extension() == ".fitq" && fs::is_regular_file(p)) paths.push_back(fs::canonical(p));
+        };
+        if (fs::is_directory(path)) {
+            for (auto& e : fs::directory_iterator(path)) add(e.path());
+        } else {
+            require(fs::is_regular_file(path) && fs::path(path).extension() == ".fitq",
+                    "expected FITQ file or directory: "+path);
+            add(path);
+        }
+    }
+    require(!paths.empty(),"no .fitq shards in checkpoint_dir");
+    std::sort(paths.begin(),paths.end());
+    paths.erase(std::unique(paths.begin(),paths.end()),paths.end());
+    return paths;
+}
+// A .weights_sha256 sibling can pin the expected digest independently.
+// Without one, check internal consistency only. Container::open recomputes
+// every tensor hash, directory digest and signature before exposing views.
+std::string pinned_digest(const fs::path& path) {
+    std::ifstream pinned(path.string()+".weights_sha256");
+    std::string digest;
+    if (pinned) {
+        pinned >> digest;
+        require(digest.size() == 64,"invalid FITQ digest sidecar");
+        return digest;
+    }
+    return {};
+}
+// Fault disjoint contiguous ranges before mlock walks the page tables.
+// The shared mapping remains usable even under a small RLIMIT_MEMLOCK.
+void prefault(void* base,size_t bytes,size_t page) {
+    if (!bytes) return;
+    const size_t pages = 1+(bytes-1)/page;
+    const size_t count = bytes > (64u << 20) ? 4 : 1;
+    auto touch = [=](size_t i) {
+        const auto* data = static_cast<const volatile uint8_t*>(base);
+        for (size_t j = pages*i/count; j < pages*(i+1)/count; ++j)
+            (void)data[j*page];
+    };
+    std::jthread workers[3];
+    for (size_t i = 1; i < count; ++i) workers[i-1] = std::jthread(touch,i);
+    touch(0);
+}
+unsigned shard_id(const std::string& name) {
+    auto pos = name.find("shard_")+6;
+    unsigned id = 0;
+    auto end = name.data()+name.size()-7;
+    auto parsed = std::from_chars(name.data()+pos,end,id);
+    require(parsed.ec == std::errc{} && parsed.ptr == end && id < 128,"invalid PLE shard number");
+    return id;
+}
+void read_constants(const std::string& name,const fitq10::Tensor& t,PleConstants& c) {
+    require(t.dtype == "I64" || t.dtype == "U64","expected 64-bit PLE constants");
+    auto bytes = t.parts.at("data").bytes;
+    auto copy = [&](auto& dst) {
+        require(bytes.size() == sizeof(dst),"invalid PLE constant shape");
+        std::memcpy(dst,bytes.data(),sizeof(dst));
+    };
+    if (name.ends_with("layer_multipliers")) copy(c.layer_multipliers);
+    else if (name.ends_with("ngram_heads_offsets")) copy(c.head_offsets);
+    else copy(c.head_vocab_sizes);
+}
+} // namespace
+
+ShardFile::~ShardFile() { if (fd >= 0) close(fd); }
+RamShard::Mapping::~Mapping() { if (base) munmap(base,bytes); }
+
+RamShard::RamShard(const TableDescriptor& t,int fd,bool defer_populate) : desc(t) {
+    // Keep the verified inode mapped even when the process cannot lock 48 GiB.
+    const auto page = sysconf(_SC_PAGESIZE);
+    require(page > 0,"invalid system page size");
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& p = parts[i] = t.parts[i];
+        auto& m = map[i];
+        const auto extra = p.offset%page;
+        m.bytes = p.length+extra;
+        void* base = mmap(nullptr,m.bytes,PROT_READ,MAP_SHARED,fd,p.offset-extra);
+        if (base == MAP_FAILED) throw std::system_error(errno,std::generic_category(),"PLE mmap");
+        m.base = base;
+        m.data = static_cast<const uint8_t*>(base)+extra;
+    }
+    desc.parts = parts;
+    if (!defer_populate) finish_populate(false);
+}
+void RamShard::finish_populate(bool already_faulted) {
+    const auto page = sysconf(_SC_PAGESIZE);
+    require(page > 0,"invalid system page size");
+    bool locked = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& p = parts[i];
+        auto& m = map[i];
+        if (!already_faulted) {
+            (void)madvise(m.base,m.bytes,MADV_SEQUENTIAL);
+            (void)madvise(m.base,m.bytes,MADV_WILLNEED);
+            prefault(m.base,m.bytes,page);
+        }
+        (void)madvise(m.base,m.bytes,MADV_NORMAL);
+        if (mlock(m.base,m.bytes)) {
+            const auto error = errno;
+            if (error != ENOMEM && error != EAGAIN && error != EPERM)
+                throw std::system_error(error,std::generic_category(),"PLE mlock");
+            if (locked) std::fprintf(stderr,"PLE shard %u mlock failed (%s), using pageable RAM. Check RLIMIT_MEMLOCK.\n",
+                                     desc.shard,std::strerror(error));
+            p.backing = PinKind::EvictableCache;
+            locked = false;
+        }
+    }
+    desc.parts = parts;
+}
+DispatchStatus RamShard::lookup(std::span<const uint64_t> ids,uint64_t,MatrixView out,Workspace ws) {
+    if (!out.data || out.rows != ids.size() || out.stride_bytes < 4*ple_width ||
+        uint64_t(out.rows)*out.stride_bytes > out.bytes) return DispatchStatus::Invalid;
+    auto* dst = static_cast<uint8_t*>(out.data);
+    for (auto id : ids) {
+        const auto row = id-desc.first_row;
+        if (row >= desc.row_count) return DispatchStatus::Invalid;
+        StorageView src[] = {{map[0].data+row*ple_width,ple_width,ple_width,1,Dtype::U8},
+                             {map[1].data+row*2,2,2,2,Dtype::F16}};
+        out.data = dst;
+        out.rows = 1;
+        out.bytes = out.stride_bytes;
+        if (decode_ple(desc,src,out,ws) != DispatchStatus::Ok) return DispatchStatus::Invalid;
+        dst += out.stride_bytes;
+    }
+    return DispatchStatus::Ok;
+}
+
+void Live::open(DriverOptions& o) {
+    auto paths = discover(o);
+    files_.reserve(paths.size());
+    options_.mode = o.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict;
+    auto& w = o.weights;
+    w.trunk = w.vision = w.mtp = w.block_drafter = 0;
+    Sha256 hashes;
+    const char* env8 = std::getenv("HDLAB_HC_PLAIN8");
+    const bool convert = env8 && std::string_view(env8) == "1";
+    if (convert) hashes.update("HDLAB_HC_PLAIN8=1",17);
+    const auto external = o.ple_table_path.empty() ? fs::path{} : fs::canonical(o.ple_table_path);
+    fs::path draft;
+    if (o.manifest_draft == 8 && !o.drafter && !o.drafter_path.empty()) {
+        draft = fs::canonical(o.drafter_path);
+        require(fs::is_regular_file(draft) && hidden == 2560 && vocab == 248320,
+                "incompatible DSpark target or path");
+        const char* env = std::getenv("HDLAB_DSPARK_TAP_MODE");
+        std::string_view mode = env ? env : "hc4_mean";
+        if (mode == "hc4_mean") tap_mode_ = TapMode::Mean;
+        else if (mode == "attn_mix") tap_mode_ = TapMode::Attention;
+        else require(mode == "final_mix","invalid HDLAB_DSPARK_TAP_MODE");
+        const char* soff = std::getenv("HDLAB_DSPARK_SAMPLE_OFF");
+        if (soff && *soff) {
+            std::string_view sv(soff);
+            require(sv == "0" || sv == "1","invalid HDLAB_DSPARK_SAMPLE_OFF");
+            dspark_sample_off_ = sv == "1" ? 1u : 0u;
+        } else {
+            dspark_sample_off_ = 0u;
+        }
+        const char* qrows = std::getenv("HDLAB_DSPARK_QUERY_ROWS");
+        if (qrows && *qrows) {
+            std::string_view qv(qrows);
+            require(qv == "6" || qv == "7","invalid HDLAB_DSPARK_QUERY_ROWS");
+            dspark_query_rows_ = qv == "7" ? 7u : 6u;
+        } else {
+            dspark_query_rows_ = dspark_sample_off_ ? 7u : 6u;
+        }
+        require(dspark_query_rows_ >= 6u+dspark_sample_off_ && dspark_query_rows_ <= 7u,
+                "invalid DSpark query row layout");
+    }
+    uint64_t streamed_min_bytes = 64ULL << 20;
+    if (const char* env = std::getenv("HDLAB_STREAMED_MIN_MB"); env && *env) {
+        uint64_t mb = 0;
+        const auto end = env + std::strlen(env);
+        const auto r = std::from_chars(env, end, mb);
+        if (r.ec == std::errc{} && r.ptr == end && mb <= (UINT64_MAX >> 20))
+            streamed_min_bytes = mb << 20;
+    }
+    for (auto& path : paths) {
+        const bool table_source = external.empty() || path == external || path.parent_path() == external;
+        // Hold the same inode from verification through table binding. A
+        // directory update between probe and init cannot redirect PLE reads.
+        auto source = std::make_shared<ShardFile>();
+        source->fd = ::open(path.c_str(),O_RDONLY|O_CLOEXEC);
+        require(source->fd >= 0,"cannot open FITQ "+path.string());
+        auto alias = "/proc/self/fd/"+std::to_string(source->fd);
+        const auto file_bytes = fs::file_size(path);
+        const auto verify_mode = file_bytes >= streamed_min_bytes
+            ? fitq10::VerifyMode::Streamed
+            : fitq10::VerifyMode::Immediate;
+        if (path == draft) {
+            timetable::Span sidecar_load("cb_dspark_load","kind=open");
+            sidecar_ = std::make_unique<DSparkSidecar>(
+                DSparkSidecar::open_pinned(alias,DSparkSidecar::resolve_expected_digest(path.string()),
+                                           options_,verify_mode));
+            dspark_plan_ = sidecar_->weights();
+            w.block_drafter = dspark_plan_.bytes;
+            const auto& digest = sidecar_->weights_sha256();
+            require(digest.size() == 2*w.sidecar_digest.size(),"invalid DSpark digest");
+            for (size_t i = 0; i < w.sidecar_digest.size(); ++i) {
+                const auto* p = digest.data()+2*i;
+                auto result = std::from_chars(p,p+2,w.sidecar_digest[i],16);
+                require(result.ec == std::errc{} && result.ptr == p+2,"invalid DSpark digest");
+            }
+            continue;
+        }
+        const auto pin = pinned_digest(path);
+        auto& file = files_.emplace_back(fitq10::Container::open(alias,{
+            .trusted_weights_sha256 = pin, .verify = verify_mode, .allow_unpinned = pin.empty()}));
+        hashes.update(file.weights_sha256.data(),file.weights_sha256.size());
+        for (const auto& [name,t] : file.tensors) {
+            const auto role = resolve_role(name);
+            require(bool(role),"unknown Qwen tensor "+name);
+            require(accepts_format(role,t.format),"wrong FITQ format for "+name);
+            if (role.layer != HDLAB_NONE)
+                require(t.layer == int(role.layer),"wrong FITQ layer for "+name);
+            // The verified consumer plan already charges its input signs.
+            if (t.format == Format::Signs) continue;
+            if (role.host) {
+                if (!table_source) continue;
+                require(t.weight && t.weight->columns == ple_width &&
+                        (file.is_streamed() ? fitq10::valid_streamed_view(*t.weight) : fitq10::valid_view(*t.weight)),
+                        "invalid int8row PLE shard "+name);
+                shards_.push_back({shard_id(name),t.weight->rows,t.parts.at("u8").offset,
+                                   t.parts.at("scale").offset,source,&file,name});
+                continue;
+            }
+            auto dest = role.name == "vision" ? Destination::Vision :
+                        role.sidecar ? Destination::ExternalMtp : Destination::Device;
+            if (role.name == "table_const") {
+                read_constants(name,t,constants);
+                dest = Destination::HostTable;
+            }
+            uint64_t bytes = 0;
+            const bool row8 = (name.ends_with("input_mix_weight_down.weight") ||
+                               name.ends_with("input_mix_weight_up.weight")) &&
+                ((convert && t.format == Format::Exact && t.dtype == "BF16") ||
+                 (t.format == Format::Plain8 && t.input_rotation == 1 && t.output_rotation == 1));
+            if (row8) {
+                require(t.shape.size()==2 && t.shape[1]%16==0,"invalid HC width");
+                bytes=fitq10::row8_size(t.shape[0],t.shape[1]);
+            } else if (t.format == Format::FitqPacked || t.format == Format::Plain8)
+                bytes = file.sm80_plan(name,options_).bytes();
+            else if (dest != Destination::HostTable)
+                for (auto& [key,part] : t.parts) bytes += part.byte_size();
+            auto& sum = dest == Destination::Vision ? w.vision :
+                        dest == Destination::ExternalMtp ? w.mtp : w.trunk;
+            require(index_.emplace(name,Record{&file,&t,sum,bytes,nullptr,dest,row8}).second,
+                    "duplicate FITQ tensor "+name);
+            require(checked_add(sum,bytes,sum) && align_up(sum,16,sum),"FITQ W overflow");
+        }
+    }
+    w.digest = hashes.finish();
+    if (w.mtp) {
+        if (!has_dspark()) w.sidecar_digest = w.digest;
+        mtp_bytes_ = w.mtp;
+        require(align_up(w.trunk,256,mtp_offset_),"FITQ W extent overflow");
+    }
+    if (w.vision) w.vision_digest = w.digest;
+    std::sort(shards_.begin(),shards_.end(),[](auto& a,auto& b){return a.id < b.id;});
+    uint64_t rows = 0;
+    for (unsigned i = 0; i < shards_.size(); ++i) {
+        require(shards_[i].id == i,"missing or duplicate PLE shard");
+        rows += shards_[i].rows;
+    }
+    require(rows == ple_rows,"missing or incomplete PLE table");
+    for (auto suffix : {"layer_multipliers","ngram_heads_offsets","ngram_heads_vocab_sizes"}) {
+        const auto name = std::string("model.language_model.layers.1.ple.ple_embedding.")+suffix;
+        require(index_.contains(name),"missing required tensor "+name);
+    }
+    PleRows ids;
+    require(ple_ids(constants,{},0,ids),"invalid PLE offsets or vocabularies");
+    if (o.from_manifest && o.manifest_draft == 4)
+        require(has_mtp(),"external-mtp requires a Qwen MTP sidecar");
+    if (o.from_manifest && o.manifest_vision && !o.encoder)
+        require(w.vision != 0,"vision requested without a vision checkpoint or encoder");
+    resolve();
+}
+
+void Live::resolve() {
+    const std::string base = "model.language_model.";
+    auto take = [&](Tensor& dst,const std::string& name,unsigned rows,unsigned cols,
+                    bool optional = false,bool flatten = false) {
+        auto it = index_.find(name);
+        if (optional && it == index_.end()) return;
+        require(it != index_.end(),"missing required tensor "+name);
+        auto& r = it->second;
+        const auto& t = *r.tensor;
+        dst.rows = rows;
+        dst.cols = cols;
+        if (t.format == Format::Exact) {
+            require(t.dtype == "F32" || t.dtype == "F16" || t.dtype == "BF16",
+                    "unsupported exact format "+name);
+            dst.type = t.dtype == "F32" ? Dtype::F32 : t.dtype == "F16" ? Dtype::F16 : Dtype::Bf16;
+            const auto width = quant::item_bytes(dst.type);
+            const auto& data_part = t.parts.at("data");
+            // Norms can span multiple streams, and depthwise filters have
+            // a singleton channel axis. Projections always require [out,in].
+            const bool matrix = t.shape.size() == 2 && t.shape[0] == rows && t.shape[1] == cols;
+            const bool vector = flatten && !t.shape.empty();
+            const bool filter = name.ends_with("conv1d.weight") && t.shape.size() == 3 &&
+                t.shape[0] == rows && t.shape[1] == 1 && t.shape[2] == cols;
+            uint64_t bytes;
+            require((matrix || vector || filter) && checked_mul(uint64_t(rows)*cols,width,bytes) &&
+                    (r.row8 || r.bytes == bytes) && data_part.byte_size() == bytes,"wrong shape for "+name);
+            if (!r.file->is_streamed()) {
+                if (!fitq10::valid_finite_exact(data_part.bytes, dst.type))
+                    throw std::runtime_error("nonfinite exact weight "+name);
+            }
+        } else {
+            require(t.weight && t.weight->rows == rows && t.weight->columns == cols &&
+                    (r.row8 || (r.file->is_streamed() ? fitq10::valid_streamed_view(*t.weight) : fitq10::valid_view(*t.weight))),
+                    "wrong matrix shape for "+name);
+        }
+        if (r.row8) dst.type = Dtype::I8;
+        r.target = &dst;
+    };
+    take(embed_,base+"embed_tokens.weight",vocab,hidden);
+    take(head_,"lm_head.weight",vocab,hidden);
+    auto vector = [&](Tensor& dst,const std::string& name,unsigned size,bool optional = false) {
+        take(dst,name,1,size,optional,true);
+    };
+    vector(norm_,base+"norm.weight",hidden,true);
+    auto mixer = [&](Mixer& m,const std::string& pre,bool inject) {
+        const auto down = pre+"input_mix_weight_down.weight";
+        auto it = index_.find(down);
+        require(it != index_.end() && it->second.tensor->shape.size() == 2,
+                "missing or invalid mixer "+down);
+        auto rank = it->second.tensor->shape.front();
+        require(rank && rank <= hidden,"unsupported HC rank");
+        vector(m.norm,pre+"hc_norm.weight",4*hidden);
+        take(m.down,down,rank,4*hidden);
+        take(m.up,pre+"input_mix_weight_up.weight",4*hidden,rank);
+        if (inject) take(m.inject,pre+"block_inject_weight.weight",4,4*hidden);
+    };
+    mixer(final_,base+"hyper_connection_mixer.",false);
+    if (has_mtp()) {
+        mixer(mtp_final_,"mtp.hyper_connection_mixer.",false);
+        take(mtp_h_,"mtp.fc_hidden.weight",hidden,hidden);
+        take(mtp_e_,"mtp.fc_embedding.weight",hidden,hidden);
+        vector(norm_h_,"mtp.pre_fc_norm_hidden.weight",hidden);
+        vector(norm_e_,"mtp.pre_fc_norm_embedding.weight",hidden);
+        vector(mtp_norm_,"mtp.norm.weight",hidden,true);
+    }
+    for (unsigned i = 0; i < layers+has_mtp(); ++i) {
+        auto& l = layers_[i];
+        auto pre = i == layers ? "mtp.layers.0." : base+"layers."+std::to_string(i)+".";
+        mixer(l.attn,pre+"attn_hyper_connection.",true);
+        mixer(l.mlp,pre+"mlp_hyper_connection.",true);
+        vector(l.input_norm,pre+"input_layernorm.weight",hidden,true);
+        vector(l.post_norm,pre+"post_attention_layernorm.weight",hidden,true);
+        if (i == ple_layer) {
+            take(ple_key_,pre+"ple.key_proj.weight",4*hidden,hidden);
+            take(ple_value_,pre+"ple.value_proj.weight",hidden,hidden);
+            vector(ple_nk_,pre+"ple.norm_key.weight",4*hidden);
+            vector(ple_nq_,pre+"ple.norm_query.weight",4*hidden);
+            vector(ple_nc_,pre+"ple.norm_conv.weight",4*hidden);
+            take(ple_conv_,pre+"ple.conv1d.weight",4*hidden,4);
+        }
+        if (i%4 == 3 || i == layers) {
+            auto a = pre+"self_attn.";
+            take(l.q,a+"q_proj.weight",2*q_heads*head_dim,hidden);
+            take(l.k,a+"k_proj.weight",kv_heads*head_dim,hidden);
+            take(l.v,a+"v_proj.weight",kv_heads*head_dim,hidden);
+            take(l.out,a+"o_proj.weight",hidden,q_heads*head_dim);
+            vector(l.q_norm,a+"q_norm.weight",head_dim);
+            vector(l.k_norm,a+"k_norm.weight",head_dim);
+            take(l.index,a+"indexer.index_qk_proj.weight",5*index_dim,hidden);
+            vector(l.iq_norm,a+"indexer.q_layernorm.weight",index_dim);
+            vector(l.ik_norm,a+"indexer.k_layernorm.weight",index_dim);
+        } else {
+            auto a = pre+"linear_attn.";
+            take(l.qkv,a+"in_proj_qkv.weight",channels,hidden);
+            take(l.z,a+"in_proj_z.weight",gdn_heads*state_dim,hidden);
+            take(l.a,a+"in_proj_a.weight",gdn_heads,hidden);
+            take(l.b,a+"in_proj_b.weight",gdn_heads,hidden);
+            take(l.conv,a+"conv1d.weight",channels,4);
+            vector(l.decay,a+"A_log",gdn_heads);
+            vector(l.bias,a+"dt_bias",gdn_heads);
+            vector(l.gdn_norm,a+"norm.weight",state_dim);
+            take(l.out,a+"out_proj.weight",hidden,gdn_heads*state_dim);
+        }
+        auto m = pre+"mlp.";
+        take(l.router,m+"gate.weight",experts,hidden);
+        take(l.shared_router,m+"shared_expert_gate.weight",1,hidden);
+        take(l.shared_gate,m+"shared_expert.gate_proj.weight",shared_width,hidden);
+        take(l.shared_up,m+"shared_expert.up_proj.weight",shared_width,hidden);
+        take(l.shared_down,m+"shared_expert.down_proj.weight",hidden,shared_width);
+        for (unsigned e = 0; e < experts; ++e) {
+            auto expert = m+"experts."+std::to_string(e)+".";
+            take(l.expert[e].gate_up,expert+"gate_up",2*expert_width,hidden);
+            take(l.expert[e].down,expert+"down",hidden,expert_width);
+        }
+    }
+    for (const auto& [name,r] : index_)
+        require(r.target || r.destination == Destination::HostTable || r.destination == Destination::Vision,"unused Qwen tensor "+name);
+}
+
+DispatchStatus Live::lookup(std::span<const uint64_t> ids,uint64_t generation,MatrixView output,
+                            Workspace scratch) {
+    size_t first = 0;
+    for (const auto& store : tables_) {
+        const auto& t = store->descriptor();
+        size_t end = first;
+        while (end < ids.size() && ids[end] < t.first_row+t.row_count) ++end;
+        if (end == first) continue;
+        auto slice = output;
+        slice.data = static_cast<uint8_t*>(output.data)+first*output.stride_bytes;
+        slice.rows = end-first;
+        slice.bytes = slice.rows*slice.stride_bytes;
+        auto status = store->lookup(ids.subspan(first,end-first),generation,slice,scratch);
+        if (status != DispatchStatus::Ok) return status;
+        first = end;
+    }
+    return first == ids.size() ? DispatchStatus::Ok : DispatchStatus::Invalid;
+}
+} // namespace hdlab::qwen38

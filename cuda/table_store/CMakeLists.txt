@@ -1,0 +1,8 @@
+find_package(Threads REQUIRED)
+if(HDLAB_WITH_CUDA)
+  set_source_files_properties(tiered_table_store.cpp PROPERTIES LANGUAGE CUDA)
+endif()
+add_library(hdlab_table_store STATIC tiered_table_store.cpp io_uring_reader.cpp)
+add_library(hdlab::table_store ALIAS hdlab_table_store)
+target_link_libraries(hdlab_table_store PUBLIC hdlab::headers Threads::Threads)
+set_target_properties(hdlab_table_store PROPERTIES POSITION_INDEPENDENT_CODE ON)

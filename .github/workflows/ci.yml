@@ -1,0 +1,66 @@
+name: CI
+
+'on':
+  pull_request:
+  merge_group:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONWARNINGS: error
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate feature defaults and locked controls
+        run: |
+          test -s rust-toolchain.toml
+          python3 ci/check_features_sync.py --self-test
+          python3 ci/check_features_sync.py
+          python3 - <<'PY'
+          from pathlib import Path
+          from ci.check_features_sync import read
+
+          limits = read(Path("tests/tolerances.toml"))
+          floors = limits["numerical"]
+          if (floors["qwen_top1_floor"], floors["glm_top1_floor"]) != (0.96, 0.95):
+              raise SystemExit("conversion floors disagree with §7")
+          exact = limits["exact"]
+          for key in ("same_format_serialization_diff_bytes", "discrete_codec_vector_diff",
+                      "rollback_diff_bytes", "same_schedule_replay_diff", "replicated_rank_bit_diff"):
+              if exact[key] != 0:
+                  raise SystemExit(f"nonzero tolerance for {key}")
+          for key in ("graph_instances", "spill_store_bytes", "spill_load_bytes", "post_seal_alloc_bytes"):
+              if limits["phase_b"][key] != 0:
+                  raise SystemExit(f"nonzero allowance for {key}")
+          PY
+      - name: Check Tier 2 isolation and kernel evidence parser
+        run: |
+          python3 ci/check_tier2_isolation.py --self-test
+          python3 ci/check_tier2_isolation.py --objects
+          python3 ci/check_spill_and_regs.py --self-test
+          bash -n ci/check_release.sh
+      - name: Exercise LD_PRELOAD, C++20 and compiler evidence
+        run: bash ci/test_native.sh
+      - name: Test the Rust workspace when integrated
+        if: hashFiles('Cargo.toml') != ''
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: |
+          cargo fetch --locked
+          cargo test --workspace --locked --offline | tee "$RUNNER_TEMP/cargo-tests.txt"
+          if grep -Eq '; [1-9][0-9]* ignored;' "$RUNNER_TEMP/cargo-tests.txt"; then
+            echo "Ignored Rust tests block acceptance" >&2
+            exit 1
+          fi

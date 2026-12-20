@@ -1,0 +1,66 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "sm80",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "80-real",
+        "HDLAB_WITH_CUDA": "ON",
+        "HDLAB_ENABLE_MODEL_QWEN38": "ON",
+        "HDLAB_ENABLE_MODEL_GLM53": "OFF",
+        "HDLAB_ENABLE_MODEL_DEEPSEEK_V41": "OFF",
+        "HDLAB_ENABLE_QUANT_FITQ10": "ON",
+        "HDLAB_ENABLE_QUANT_GGUF": "OFF",
+        "HDLAB_ENABLE_VISION": "ON",
+        "HDLAB_ENABLE_DRAFTER": "ON"
+      }
+    },
+    {
+      "name": "host",
+      "inherits": "sm80",
+      "cacheVariables": {
+        "HDLAB_WITH_CUDA": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "sm80",
+      "configurePreset": "sm80"
+    },
+    {
+      "name": "host",
+      "configurePreset": "host"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "sm80",
+      "configurePreset": "sm80",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "host",
+      "configurePreset": "host",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
+  ]
+}

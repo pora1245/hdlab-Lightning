@@ -1,0 +1,25 @@
+[package]
+name = "hdlab-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["model-qwen38-fn", "quant-fitq10", "capability-vision", "capability-drafter"]
+model-qwen38-fn = []
+model-glm53-flash = []
+model-deepseek-v41-flash = []
+quant-fitq10 = []
+quant-gguf-compat = []
+capability-vision = []
+capability-drafter = []
+
+[build-dependencies]
+cc.workspace = true
+
+[[test]]
+name = "ffi"
+path = "../../tests/abi/ffi.rs"
+
+[dependencies]
+libc.workspace = true

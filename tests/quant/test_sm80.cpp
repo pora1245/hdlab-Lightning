@@ -1,0 +1,764 @@
+#include "check.hpp"
+#include "quant/fitq10/fitq10_loader.hpp"
+#include "quant/fitq10/fitq10_sm80.cuh"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <random>
+
+namespace hdlab::fitq10::sm80 {
+void set_test_decode_device(unsigned sms, unsigned l2_bytes);
+}
+
+using namespace hdlab;
+using namespace hdlab::fitq10;
+using S = DispatchStatus;
+
+static MatrixView matrix(void* p, unsigned rows, unsigned cols, Dtype type = Dtype::F32) {
+    const uint64_t stride = cols * quant::item_bytes(type);
+    return {p, rows * stride, stride, rows, cols, 2, type};
+}
+
+struct Prepared {
+    Sm80Weight w;
+    std::vector<uint8_t> arena;
+    size_t writes{};
+    Prepared(const Container& file, std::string_view key, std::span<uint8_t> strip,
+             RepackOptions options = {Mode::Fast}) {
+        const auto plan = file.sm80_plan(key, options);
+        arena.resize(plan.bytes());
+        size_t next = 0;
+        w = file.repack_sm80(key, strip, [&](uint64_t offset, Bytes bytes) {
+            CHECK(offset == next && !bytes.empty() && bytes.size() <= options.init_peak_bytes);
+            CHECK(bytes.data() == strip.data() && next + bytes.size() <= arena.size());
+            std::memcpy(arena.data() + next, bytes.data(), bytes.size());
+            next += bytes.size();
+            ++writes;
+            return true;
+        }, options);
+        CHECK(next == arena.size());
+        w.data = arena.data();
+    }
+};
+
+static void layout(const Container& file, const std::string& name, Prepared& prepared) {
+    const auto& w = prepared.w;
+    const auto& src = *file.tensors.at(name).weight;
+    const auto l = w.layout;
+    const bool plain = src.format == QuantFormatId::Plain8;
+    const unsigned W = plain ? 64 : geometry(Code(src.code)).words;
+    const unsigned kt = (src.columns + 63) / 64;
+    CHECK(l.bytes() == uint64_t(src.rows / 16) * kt * 4 * W * 4);
+    const uint64_t meta = 2ull * src.rows + src.input_signs.bytes + src.output_signs.bytes;
+    CHECK(w.bytes() == l.bytes() + meta + (w.has_row_sum ? 4 * src.rows : 0));
+    CHECK(w.has_row_sum == (name == "t4" || name == "t3p5" || name == "compact"));
+    CHECK(!file.sm80_plan(name).has_row_sum);
+    CHECK(!file.sm80_plan(name, {Mode::Fast, 5}).has_row_sum);
+    auto packed = Bytes(w.data, l.bytes());
+    CHECK(verify_sm80(src, packed));
+    CHECK(!verify_sm80(src, packed.first(packed.size() - 1)));
+    const auto* original = static_cast<const uint8_t*>(src.data.data);
+    std::vector<uint8_t> tile(4 * W);
+    for (unsigned tr = 0; tr < l.n_tiles() * 8; ++tr) {
+        for (unsigned tc = 0; tc < kt * 4; ++tc) {
+            CHECK(unswizzle_tile(l, packed, tr, tc, tile));
+            if (tr >= src.rows / 16 || tc >= src.columns / 16) {
+                CHECK(std::all_of(tile.begin(), tile.end(), [](uint8_t v) { return !v; }));
+                continue;
+            }
+            const unsigned active = std::min(8u, src.rows / 16 - (tr / 8) * 8);
+            for (unsigned p = 0; p < W / 4; ++p) {
+                const auto* expected = plain ? original + (tr * 16 + p) * src.columns + tc * 16
+                    : original + (tr * (src.columns / 16) + tc) * W * 4 + p * 16;
+                // Independently walk the physical block, plane and active lanes.
+                const size_t off = (tr / 8 * 32 * kt + tc / 4 * active * 4) * W * 4 +
+                                   (p * active * 4 + tr % 8 * 4 + tc % 4) * 16;
+                CHECK(!(off % 16) && std::memcmp(expected, packed.data() + off, 16) == 0);
+                CHECK(std::memcmp(expected, tile.data() + p * 16, 16) == 0);
+            }
+        }
+    }
+    for (auto pos : {size_t(0), packed.size() - 1}) {
+        prepared.arena[pos] ^= 1;
+        CHECK(!verify_sm80(src, packed));
+        prepared.arena[pos] ^= 1;
+    }
+    CHECK(!unswizzle_tile(l, packed, l.n_tiles() * 8, 0, tile));
+    for (unsigned r = 0; r < src.rows; ++r) CHECK(w.s_row(r) == scale(src, r));
+}
+
+template<Code C>
+static void dense_fragments() {
+    std::mt19937 random(64);
+    std::vector<uint8_t> tile(4 * tile_words(C));
+    for (auto& byte : tile) byte = uint8_t(random());
+    for (unsigned j = 0; j < 8; ++j) {
+        for (unsigned f = 0; f < 2; ++f) {
+            const auto expected = sm80::u8_fragment<C>(tile.data(), j, f);
+            const auto dense = sm80::u8_fragment<C, true>(tile.data(), j, f);
+            CHECK(dense.x == expected.x && dense.y == expected.y &&
+                  dense.z == expected.z && dense.w == expected.w);
+        }
+    }
+}
+
+static void banks() {
+    constexpr unsigned words[]{16,20,24,28,32,40,48,64}, strides[]{20,20,28,28,36,44,52,68};
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto stride = sm80::stride_u32(words[i]);
+        CHECK(stride == strides[i] && stride % 4 == 0);
+        // Eight simultaneous 16-byte transfers span all 32 banks exactly once.
+        unsigned banks[32]{};
+        for (unsigned l = 0; l < 8; ++l)
+            for (unsigned j = 0; j < 4; ++j) ++banks[(l * stride + j) % 32];
+        for (auto count : banks) CHECK(count == 1);
+    }
+    unsigned owners[128]{};
+    for (unsigned warp = 0; warp < 4; ++warp)
+        for (unsigned j = 2 * warp; j < 2 * warp + 2; ++j)
+            for (unsigned g = 0; g < 8; ++g)
+                for (unsigned b = 0; b < 2; ++b) {
+                    CHECK(sm80::mrow(j, g, b) == 16 * g + 2 * j + b);
+                    ++owners[sm80::mrow(j, g, b)];
+                }
+    for (auto count : owners) CHECK(count == 1);
+    // Each IMMA lane scatters two adjacent pairs. Recover the full 8x128
+    // tile with the warp's float4 loads, including the four words of padding.
+    unsigned z[8 * 132]{};
+    for (unsigned warp = 0; warp < 8; ++warp)
+        for (unsigned lane = 0; lane < 32; ++lane)
+            for (unsigned i = 0; i < 2; ++i) {
+                const unsigned row = sm80::out_col(lane, i);
+                const unsigned local = sm80::mrow(warp, lane / 4, 0);
+                const unsigned dst = row * 132 + 2 * sm80::z_pair(local);
+                CHECK(dst + 1 < row * 132 + 128);
+                z[dst] = 128 * row + local + 1;
+                z[dst + 1] = 128 * row + local + 2;
+            }
+    for (unsigned row = 0; row < 8; ++row)
+        for (unsigned lane = 0; lane < 32; ++lane) {
+            CHECK(sm80::z_group(lane) < 32);
+            for (unsigned i = 0; i < 4; ++i)
+                CHECK(z[row * 132 + 4 * sm80::z_group(lane) + i] == 128 * row + 4 * lane + i + 1);
+        }
+    CHECK(sm80::activation_stride == 36);
+}
+
+// Recover integer q directly from the canonical file, without any layout offsets.
+static std::vector<uint8_t> canonical(const WeightView& src) {
+    std::vector<uint8_t> q(src.rows * src.columns);
+    const auto* data = static_cast<const uint8_t*>(src.data.data);
+    if (src.format == QuantFormatId::Plain8) {
+        std::copy_n(data, q.size(), q.data());
+        return q;
+    }
+    const unsigned bytes = geometry(Code(src.code)).words * 4;
+    for (unsigned r = 0; r < src.rows; r += 16) {
+        for (unsigned k = 0; k < src.columns; k += 16) {
+            std::array<uint8_t, 256> tile;
+            CHECK(decode_piece(Code(src.code), {data, bytes}, tile));
+            data += bytes;
+            for (unsigned j = 0; j < 16; ++j)
+                std::copy_n(tile.data() + j * 16, 16, q.data() + (r + j) * src.columns + k);
+        }
+    }
+    return q;
+}
+
+static void parity(const Sm80Weight& w, const std::vector<uint8_t>& q) {
+    const auto l = w.layout;
+    std::mt19937 rnd(37);
+    std::vector<int8_t> x(l.k_tiles() * 64);
+    for (unsigned rows : {1,2,3,4,5,8}) {
+        CHECK(use_u4v(l.code, Mode::Fast, rows) == (w.has_row_sum && rows <= 4));
+        CHECK(!use_u4v(l.code, Mode::Strict, rows));
+        for (unsigned i = 0; i < l.columns; ++i) x[i] = int8_t(rnd());
+        x[0] = -128; x[1] = -1; x[2] = 0; x[3] = 127;
+        for (unsigned r = 0; r < l.rows; ++r) {
+            const auto* row = q.data() + r * l.columns;
+            const int ref = std::inner_product(row, row + l.columns, x.begin(), 0);
+            if (w.has_row_sum) CHECK(w.row_sum(r) == std::accumulate(row, row + l.columns, 0));
+            CHECK(host_dot(w, x.data(), r, rows, Mode::Strict) == ref);
+            CHECK(host_dot(w, x.data(), r, rows, Mode::Fast) == ref);
+            CHECK(host_dot(w, x.data(), r, rows, Mode::Fast, l.k_tiles()) == ref);
+        }
+    }
+}
+
+static void decode_devices(Code code) {
+    alignas(16) uint8_t data[16]{};
+    std::vector<float> out(32 * 16384);
+    std::vector<uint8_t> scratch(9u << 20);
+    for (unsigned sms : {82u, 108u, 126u, 128u}) {
+        for (unsigned mib : {6u, 40u}) {
+            sm80::set_test_decode_device(sms, mib << 20);
+            for (unsigned n : {1u, 4u, 16u, 32u}) {
+                if (code == Code::plain8 && n != 16) continue;
+                for (unsigned chunks : {20u, 96u, 128u}) {
+                    const bool narrow = chunks == 20;
+                    const unsigned k = narrow ? 6144 : 2560;
+                    SegTab table;
+                    auto append = [&](unsigned m, unsigned offset) {
+                        Sm80Weight w{{m, k, code}, 512, 128, 1.f, false, {}, data};
+                        CHECK(table.append(w.group(1, 0, 0), {w, matrix(out.data()+offset, n, m)}) == S::Ok);
+                    };
+                    if (chunks == 128) {
+                        append(10240, 0);
+                        append(6144, n * 10240);
+                    } else append(chunks * 128, 0);
+                    const unsigned blocks = n == 32 && chunks == 96 ? 192 : chunks;
+                    unsigned expected;
+                    if (n <= 4) {
+                        expected = narrow ? sms / 20 : std::min(5u, 4 * sms / chunks);
+                    } else if (narrow) {
+                        expected = n == 32 || mib == 40 ? 8u : std::min(12u, sms / 10);
+                    } else if (chunks == 96) {
+                        expected = 2;
+                    } else if (n == 32) {
+                        // Nearest wave gives four on 126 SMs, three on 82 and 108.
+                        expected = sms >= 126 ? 4u : 3u;
+                    } else {
+                        expected = mib == 40 ? 1u : sms / 32;
+                    }
+                    const auto bytes = workspace_bytes(table, {Mode::Fast, expected});
+                    CHECK(bytes <= scratch.size());
+                    if (n == 16 && narrow && mib == 40) {
+                        for (unsigned short_k : {3072u, 4096u}) {
+                            Sm80Weight w{{2560, short_k, code}, 512, 128, 1.f, false, {}, data};
+                            SegTab short_o;
+                            CHECK(short_o.append(w.group(1, 0, 0), {w, matrix(out.data(), n, 2560)}) == S::Ok);
+                            CHECK(sm80::decode_splits(short_o, sms, scratch.size()) ==
+                                  (short_k == 3072 ? 4u : 6u));
+                        }
+                    }
+                    if (n == 32) {
+                        const auto pq = sm80::prequant_plan(table, {scratch.data(), scratch.size()}, {Mode::Fast, 1});
+                        CHECK(pq.ok && pq.splits == expected);
+                        CHECK(pq.num_cnt == blocks && pq.split_cnt != nullptr);
+                        if (narrow) {
+                            // One byte short of the eight-split plane, use two token planes.
+                            const auto fallback = sm80::prequant_plan(table, {scratch.data(), bytes - 1}, {Mode::Fast, 1});
+                            CHECK(fallback.ok && fallback.splits == (sms + 39) / 40 && fallback.num_cnt == 40);
+                        }
+                    } else {
+                        CHECK(sm80::decode_splits(table, sms, scratch.size()) == expected);
+                        CHECK(sm80::decode_splits(table, sms, bytes) == expected);
+                        if (n == 16 && expected > 1)
+                            CHECK(sm80::decode_splits(table, sms, bytes - 1) ==
+                                  sm80::small_batch_splits(table, sms, bytes - 1));
+                        CHECK(sm80::decode_splits(table, sms, workspace_bytes(table, {Mode::Fast, 1})) == 1);
+                    }
+                }
+            }
+        }
+    }
+    sm80::set_test_decode_device(0, 0);
+}
+
+static void small_batch_splits() {
+    sm80::set_test_decode_device(128, 6u << 20);
+    // Planning only reads descriptors.
+    alignas(16) uint8_t data[16]{};
+    std::vector<float> out(16 * 16384);
+    for (unsigned n : {1u, 4u, 7u, 8u, 16u}) {
+        auto projection = [&](unsigned k, unsigned m, Code code = Code::t4) {
+            Sm80Weight w{{m, k, code}, 512, 1, 1.f, false, {}, data};
+            SegTab table;
+            CHECK(table.append(w.group(1, 0, 0), {w, matrix(out.data(), n, m)}) == S::Ok);
+            return table;
+        };
+        auto down = projection(6144, 2560);
+        auto need = [&](unsigned splits) { return workspace_bytes(down, {Mode::Fast, splits}); };
+        CHECK(sm80::small_batch_splits(down, 108, need(8)) == 6);
+        CHECK(sm80::small_batch_splits(down, 108, need(6) - 1) == 5);
+        CHECK(sm80::small_batch_splits(down, 108, need(4)) == 4);
+        CHECK(sm80::small_batch_splits(down, 108, need(2) - 1) == 1);
+        for (auto code : {Code::plain8, Code::t5, Code::t6}) {
+            auto dense = projection(6144, 2560, code);
+            // Dense scheduling caps splits at eight and budgets three CTAs
+            // per SM when the projection starts below one wave.
+            CHECK(sm80::small_batch_splits(dense, 108, UINT64_MAX) == 8);
+            CHECK(sm80::small_batch_splits(dense, 108, need(5) - 1) == 4);
+            CHECK(sm80::small_batch_splits(dense, 108, need(2) - 1) == 1);
+            CHECK(sm80::small_batch_splits(projection(6144, 768, code), 108, UINT64_MAX) == 8);
+            CHECK(sm80::small_batch_splits(projection(2560, 12288, code), 108, UINT64_MAX) == 3);
+        }
+        auto mixed = projection(6144, 1280, Code::t6);
+        const auto plain = projection(6144, 1280, Code::plain8);
+        CHECK(mixed.append(plain.group, plain.segments[0]) == S::Ok);
+        CHECK(sm80::small_batch_splits(mixed, 108, UINT64_MAX) == 6);
+        auto q = projection(2560, 12288);
+        CHECK(sm80::small_batch_splits(q, 108, UINT64_MAX) == 2);
+        auto gdn = projection(2560, 10240);
+        auto z = projection(2560, 6144);
+        CHECK(gdn.append(z.group, z.segments[0]) == S::Ok);
+        CHECK(sm80::small_batch_splits(gdn, 108, UINT64_MAX) == 1);
+        if (n == 16) {
+            for (auto code : {Code::plain8, Code::t5, Code::t6}) {
+                auto gf = projection(2560, 10240, code);
+                auto gz = projection(2560, 6144, code);
+                CHECK(gf.append(gz.group, gz.segments[0]) == S::Ok);
+                const auto qsa = projection(2560, 12288, code);
+                const auto narrow = projection(6144, 2560, code);
+                for (const auto& table : {gf, qsa, narrow, projection(3072, 2560, code),
+                                          projection(4096, 2560, code)}) {
+                    const unsigned splits = table.group.K == 2560 ? (table.count == 2 ? 4 : 2) : table.group.K / 512;
+                    const auto bytes = workspace_bytes(table, {Mode::Fast, splits});
+                    CHECK(sm80::decode_splits(table, 128, bytes) == splits);
+                    CHECK(sm80::decode_splits(table, 128, bytes - 1) ==
+                          sm80::small_batch_splits(table, 128, bytes - 1));
+                    CHECK(sm80::decode_splits(table, 108, bytes) ==
+                          (table.group.K == 2560 ? (table.count == 2 ? 3u : 2u) : std::min(10u, splits)));
+                }
+            }
+        }
+        if (n > 4 && n <= 8) {
+            for (auto code : {Code::t5, Code::t6}) {
+                for (auto table : {projection(2560, 16384, code), projection(2560, 12288, code),
+                                   projection(6144, 2560, code)})
+                    CHECK(sm80::decode_splits(table, 108, UINT64_MAX) ==
+                          sm80::small_batch_splits(table, 108, UINT64_MAX));
+            }
+        }
+        if (n <= 4) {
+            for (auto code : {Code::t5, Code::t6}) {
+                // Wide packed projections use four 256-thread CTAs per SM.
+                auto gf = projection(2560, 10240, code);
+                auto gz = projection(2560, 6144, code);
+                CHECK(gf.append(gz.group, gz.segments[0]) == S::Ok);
+                CHECK(sm80::decode_splits(gf, 108, UINT64_MAX) == 3u);
+                CHECK(sm80::decode_splits(gf, 128, UINT64_MAX) == 4u);
+                const auto bytes = workspace_bytes(gf, {Mode::Fast, 3});
+                CHECK(sm80::decode_splits(gf, 108, bytes - 1) == 2u);
+                const auto qsa = projection(2560, 12288, code);
+                CHECK(sm80::decode_splits(qsa, 108, UINT64_MAX) == 4u);
+                CHECK(sm80::decode_splits(qsa, 128, UINT64_MAX) == 5u);
+                const auto narrow = projection(6144, 2560, code);
+                CHECK(sm80::decode_splits(narrow, 108, UINT64_MAX) == 5u);
+                CHECK(sm80::decode_splits(narrow, 128, UINT64_MAX) == 6u);
+                // Narrow DSpark/GLM projection (20 chunks, K=2560 -> kt=40, min_kt=8 -> cap 5).
+                CHECK(sm80::decode_splits(projection(2560, 2560, code), 108, UINT64_MAX) == 5u);
+            }
+        }
+        if (n <= 8) {
+            // SM-balanced plain8_k4 splits: avoid 2-CTA wave tail on 128-SM & 108-SM GPUs.
+            CHECK(sm80::decode_splits(projection(6144, 2560, Code::plain8), 128, UINT64_MAX) == 6u);
+            CHECK(sm80::decode_splits(projection(6144, 2560, Code::plain8), 108, UINT64_MAX) == 5u);
+            CHECK(sm80::decode_splits(projection(2560, 12288, Code::plain8), 128, UINT64_MAX) == 1u);
+            CHECK(sm80::decode_splits(projection(2560, 6144, Code::plain8), 128, UINT64_MAX) == (n == 1 ? 5u : 2u));
+        }
+    }
+    // Only full 32-row decode uses the wider grids. Check exact-fit scratch
+    // and the two-plane QSA vs single-plane fused GDN counter layout.
+    for (auto code : {Code::plain8, Code::t5, Code::t6}) {
+        for (unsigned n : {17u, 23u, 24u, 32u, 33u, 128u}) {
+            const auto budget = 9u << 20;
+            std::vector<uint8_t> scratch(budget);
+            std::vector<float> y(n * 16384);
+            SegTab table;
+            auto append = [&](unsigned m, unsigned offset) {
+                Sm80Weight w{{m, 2560, code}, 512, 128, 1.f, false, {}, data};
+                CHECK(table.append(w.group(1, 0, 0), {w, matrix(y.data()+offset, n, m)}) == S::Ok);
+            };
+            auto plan = [&](uint64_t bytes, Mode mode = Mode::Fast) {
+                auto pq = sm80::prequant_plan(table, {scratch.data(), bytes}, {mode, 1});
+                CHECK(pq.ok);
+                return pq;
+            };
+            append(12288, 0);
+            auto check = [&](unsigned splits, unsigned counters) {
+                CHECK(plan(budget, Mode::Strict).splits == 1);
+                const auto bytes = workspace_bytes(table, {Mode::Fast, splits});
+                CHECK(bytes <= budget || n != 32);
+                const auto pq = plan(n == 32 ? bytes : budget);
+                CHECK(pq.splits == (n == 32 ? splits : 1u));
+                CHECK(pq.num_cnt == (n == 32 ? counters : 0u));
+                if (n == 32) CHECK(plan(bytes - 1).splits == 1);
+            };
+            check(2, 192);
+            table.count = 0;
+            append(10240, 0);
+            append(6144, n * 10240);
+            check(4, 128);
+        }
+    }
+    // The GDN producer and the prequantized consumer must agree on the
+    // counter layout, even when scratch misses the eight-split plan by a byte.
+    for (auto code : {Code::t5, Code::t6}) {
+        Sm80Weight w{{2560, 6144, code}, 2048, 128, 1.f, false, {}, data};
+        SegTab table;
+        CHECK(table.append(w.group(1, 0, 0), {w, matrix(out.data(), 32, 2560)}) == S::Ok);
+        const auto bytes = workspace_bytes(table, {Mode::Fast, 8});
+        CHECK(bytes == 32u * (6144 + 8) + 32u * 2560 * 8 * 4 + 20 * 4);
+        for (unsigned splits : {1u, 8u}) {
+            const auto pq = sm80::prequant_plan(table, {data, bytes}, {Mode::Fast, splits});
+            CHECK(pq.ok && pq.splits == 8 && pq.num_cnt == 20);
+        }
+        const auto fallback = sm80::prequant_plan(table, {data, bytes - 1}, {Mode::Fast, 1});
+        CHECK(fallback.ok && fallback.splits == 4 && fallback.num_cnt == 40);
+    }
+    // Verify prequant_plan preserves mid-batch (n=32) split-K and prefill (n=64) single-split.
+    for (unsigned n : {16u, 32u, 64u}) {
+        std::vector<float> big_out(n * 2560);
+        Sm80Weight w{{2560, 6144, Code::plain8}, 2048, 1, 1.f, false, {}, data};
+        SegTab table;
+        CHECK(table.append(w.group(1, 0, 0), {w, matrix(big_out.data(), n, 2560)}) == S::Ok);
+        const uint64_t ws_bytes = 16ULL << 20;
+        const auto pq = sm80::prequant_plan(table, {data, ws_bytes}, {Mode::Fast, 1});
+        CHECK(pq.ok && pq.x.stride == 6144u && pq.x.rows == n);
+        if (n == 32u) {
+            CHECK(pq.splits == 4u && pq.split_cnt != nullptr && pq.num_cnt == 40u);
+        } else {
+            CHECK(pq.splits == 1u && pq.split_cnt == nullptr && pq.num_cnt == 0u);
+        }
+    }
+}
+
+static void groups(const Sm80Weight& w, const Sm80Weight& sibling) {
+    static_assert(sizeof(SegTab) < 4096);
+    std::vector<float> out(w.layout.rows * 8);
+    Segment first{w, matrix(out.data(), 1, w.layout.rows)};
+    SegTab table;
+    const auto base = w.group(123, 4, 5);
+    CHECK(table.append(base, first) == S::Ok);
+    for (unsigned i = 0; i < 6; ++i) {
+        auto other = base;
+        switch (i) {
+        case 0: ++other.source_ptr_id; break;
+        case 1: ++other.K; break;
+        case 2: ++other.rot_in; break;
+        case 3: other.sign_in_digest[31] ^= 1; break;
+        case 4: ++other.quant_rounding_policy; break;
+        case 5: ++other.tp_reduction_domain; break;
+        }
+        CHECK(other != base && table.append(other, first) == S::Unsupported);
+        CHECK(table.count == 1);
+    }
+    CHECK(sibling.layout.code != w.layout.code && sibling.rot_out != w.rot_out);
+    for (unsigned i = 1; i < 8; ++i) {
+        first.output.data = out.data() + i * w.layout.rows;
+        CHECK(table.append(base, {sibling, first.output}) == S::Ok);
+    }
+    CHECK(table.append(base, first) == S::Capacity && table.count == 8);
+}
+
+static void hadamard(std::vector<float>& y, unsigned block) {
+    for (size_t start = 0; start < y.size(); start += block)
+        for (unsigned step = 1; step < block; step *= 2)
+            for (unsigned i = 0; i < block; i += 2 * step)
+                for (unsigned j = 0; j < step; ++j) {
+                    auto& a = y[start + i + j];
+                    auto& b = y[start + i + j + step];
+                    const float v = a;
+                    a += b;
+                    b = v - b;
+                }
+}
+
+static void pipeline(const Tensor& tensor, const Sm80Weight& w, const std::vector<uint8_t>& q,
+                     unsigned rows = 4) {
+    const auto& src = *tensor.weight;
+    const unsigned n = src.rows, k = src.columns;
+    std::vector<float> x(k * rows), output(n / 2 * rows);
+    std::vector<uint16_t> bf(output.size());
+    for (unsigned i = k; i < x.size(); ++i) x[i] = (int(i * 47 % 97) - 48) * 0.0009765625f;
+    for (unsigned t = 1; t < rows; ++t) x[(t + 1) * k - 1] = float(t);
+    auto input = matrix(x.data(), rows, k);
+    SegTab table;
+    auto spec = w.group(uintptr_t(x.data()), 0, 1);
+    CHECK(table.append(spec, {w, matrix(output.data(), rows, n / 2), true}) == S::Ok);
+    CHECK(table.append(spec, {w, matrix(bf.data(), rows, n / 2, Dtype::Bf16), true}) == S::Ok);
+    const unsigned stride = 64 * w.layout.k_tiles();
+    const LaunchOptions opts{Mode::Fast, std::min(w.layout.k_tiles(), 3u)};
+    const size_t need = workspace_bytes(table, opts);
+    std::vector<uint8_t> scratch(need);
+    CHECK(integer_mma(input, table, {scratch.data(), need - 1}, opts) == S::Capacity);
+    CHECK(integer_mma(input, table, {scratch.data(), need}, opts) == S::Ok);
+    const auto* maxima = reinterpret_cast<const float*>(scratch.data() + rows * stride);
+    const auto* sums = reinterpret_cast<const int32_t*>(maxima + rows);
+    const auto* xq = reinterpret_cast<const int8_t*>(scratch.data());
+    const bool plain = src.format == QuantFormatId::Plain8;
+    const float c = plain ? 128.f : geometry(Code(src.code)).centre;
+    const float g = (plain ? 1.f : tensor.unit) /
+                    (127.f * std::sqrt(float(src.input_rotation)) * std::sqrt(float(src.output_rotation)));
+    CHECK(g == w.g);
+    for (unsigned t = 0; t < rows; ++t) {
+        std::vector<float> y(k), z(n);
+        for (unsigned i = 0; i < k; ++i) y[i] = x[t * k + i] * sign(src.input_signs, i);
+        hadamard(y, src.input_rotation);
+        float m = 0;
+        for (auto a : y) m = std::max(m, std::abs(a));
+        CHECK(maxima[t] == m);
+        int sum = 0;
+        for (unsigned i = 0; i < stride; ++i) {
+            int v = m && i < k ? int(std::nearbyint(127.f * y[i] / m)) : 0;
+            CHECK(v == xq[t * stride + i]);
+            sum += v;
+        }
+        CHECK(sum == sums[t]);
+        for (unsigned r = 0; r < n; ++r) {
+            int dot = 0;
+            for (unsigned i = 0; i < k; ++i) dot += int(q[r * k + i]) * xq[t * stride + i];
+            z[r] = (float(dot) - c * float(sum)) * ((m * g) * scale(src, r));
+        }
+        hadamard(z, src.output_rotation);
+        for (unsigned r = 0; r < n; ++r) z[r] *= sign(src.output_signs, r);
+        for (unsigned r = 0; r < n / 2; ++r) {
+            const auto expected = z[r] / (1.f + std::exp(-z[r])) * z[r + n / 2];
+            CHECK(quant::bits(output[t * n / 2 + r]) == quant::bits(expected));
+            CHECK(bf[t * n / 2 + r] == quant::to_bf16(expected));
+        }
+    }
+    const auto fast = output;
+    CHECK(integer_mma(input, table, {scratch.data(), need}) == S::Ok);
+    CHECK(std::memcmp(output.data(), fast.data(), output.size() * 4) == 0);
+}
+
+static void routed(const Container& file, std::span<uint8_t> strip) {
+    Prepared a(file, "t4", strip), b(file, "t3p5", strip);
+    Prepared da(file, "down_a", strip), db(file, "down_b", strip);
+    constexpr unsigned rows = 12, hidden = 144, ff = 160, fanout = 2;
+    std::array<ExpertDesc, 3> experts{{{a.w, da.w}, {b.w, db.w}, {a.w, db.w}}};
+    std::vector<float> x(rows * hidden), actual(x.size()), ref(x.size());
+    std::vector<Selection> selection;
+    for (unsigned i = 0; i < x.size(); ++i) x[i] = float(int(i * 57 % 193) - 96) / 256;
+    auto input = matrix(x.data(), rows, hidden), output = matrix(actual.data(), rows, hidden);
+    ExpertTable table{experts, nullptr, a.w.group(uintptr_t(x.data()), 0, 0)};
+    // Populations 12, 9, 3. Gate/up and down have different code order.
+    for (unsigned i = 0; i < rows; ++i) {
+        selection.push_back({0, 0.375f});
+        selection.push_back({i < 9 ? 1u : 2u, 0.625f});
+    }
+    auto need = routed_bytes(rows, fanout, hidden, ff);
+    CHECK(need.l2_prefix + rows * fanout * ff * 4 == need.scratch);
+    std::vector<uint8_t> tasks(need.queues), scratch(need.scratch);
+    Workspace queues{tasks.data(), tasks.size()}, ws{scratch.data(), scratch.size()};
+    CHECK(routed_moe(input, table, selection, output, queues, ws, Mode::Fast) == S::Ok);
+
+    // Compare against serial whole projections for each route independently.
+    auto project = [&](const Sm80Weight& w, MatrixView in, MatrixView out, bool gate) {
+        SegTab single;
+        CHECK(single.append(w.group(uintptr_t(in.data), 0, 0), {w, out, gate}) == S::Ok);
+        CHECK(integer_mma(in, single, ws) == S::Ok);
+    };
+    std::array<float, ff> h;
+    std::array<float, hidden> y;
+    for (unsigned i = 0; i < selection.size(); ++i) {
+        const auto& e = experts[selection[i].expert];
+        auto row = i / fanout * hidden;
+        project(e.gate_up, matrix(x.data() + row, 1, hidden), matrix(h.data(), 1, ff), true);
+        project(e.down, matrix(h.data(), 1, ff), matrix(y.data(), 1, hidden), false);
+        for (unsigned c = 0; c < hidden; ++c) ref[row + c] += selection[i].weight * y[c];
+    }
+    CHECK(std::memcmp(actual.data(), ref.data(), actual.size() * 4) == 0);
+    --queues.bytes;
+    CHECK(routed_moe(input, table, selection, output, queues, ws) == S::Capacity);
+    ++queues.bytes;
+    experts[1].gate_up.sign_in_digest[5] ^= 1;
+    CHECK(routed_moe(input, table, selection, output, queues, ws) == S::Unsupported);
+    CHECK(sm80::token_tile(8) == 8 && sm80::token_tile(9) == 16 && sm80::token_tile(23) == 16);
+    CHECK(sm80::token_tile(24) == 32 && sm80::token_tile(65) == 64);
+}
+
+// The normal C++ build exercises host replay. A CUDA build can run the
+// same cases against the device kernels without the host-only file fixtures.
+template<class T>
+struct ParityBuffer {
+#ifdef __CUDACC__
+    T* ptr{};
+    explicit ParityBuffer(size_t n) { CHECK(cudaMallocManaged(&ptr, n * sizeof(T)) == cudaSuccess); }
+    ~ParityBuffer() { CHECK(cudaFree(ptr) == cudaSuccess); }
+    T* data() { return ptr; }
+#else
+    std::vector<T> storage;
+    explicit ParityBuffer(size_t n) : storage(n) {}
+    T* data() { return storage.data(); }
+#endif
+};
+
+static void dense_parity(Code code, unsigned k, unsigned rot_out) {
+    constexpr unsigned m = 128, max_rows = 512;
+    Sm80Weight w{{m, k, code}, 512, rot_out, 0x1p-12f, false, {}, nullptr};
+    ParityBuffer<uint8_t> packed(w.bytes());
+    std::mt19937 rng(13);
+    for (size_t i = 0; i < w.bytes(); ++i) packed.data()[i] = uint8_t(rng());
+    for (unsigned r = 0; r < m; ++r)
+        quant::store16(packed.data() + w.layout.bytes() + 2 * r, 0x3800 + r);
+    w.data = packed.data();
+    ParityBuffer<float> x(max_rows * k), strict(max_rows * m), fast(max_rows * m);
+    for (unsigned i = 0; i < max_rows * k; ++i)
+        x.data()[i] = (int(rng() % 257) - 128) * 0x1p-7f;
+    for (unsigned n : {1u, 7u, 8u, 16u, 32u, 64u, 128u, 512u}) {
+        const auto input = matrix(x.data(), n, k);
+        SegTab table;
+        CHECK(table.append(w.group(uintptr_t(x.data()), 0, 0),
+                           {w, matrix(strict.data(), n, m)}) == S::Ok);
+        // Cover the split cap, the 20-chunk decode choice, an unsplit
+        // tail-free tile and uneven K partitions. Allow parallel RHT.
+        const unsigned splits = n == 1 ? 16 : n == 7 ? 5 : n == 16 ? 7 : 1;
+        const LaunchOptions opt{Mode::Fast, splits};
+        const auto bytes = std::max(workspace_bytes(table, opt), uint64_t(n) * (6 * k + 128));
+        ParityBuffer<uint8_t> scratch(bytes);
+        const Workspace ws{scratch.data(), bytes};
+        std::fill_n(strict.data(), n * m, -1.f);
+        std::fill_n(fast.data(), n * m, 1.f);
+        CHECK(integer_mma(input, table, ws, {Mode::Strict, 1}) == S::Ok);
+        table.segments[0].output.data = fast.data();
+        CHECK(integer_mma(input, table, ws, opt) == S::Ok);
+#ifdef __CUDACC__
+        CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+        if (splits > 1) {
+            // One output chunk and one token tile leave a single counter.
+            const auto offset = workspace_bytes(table, opt) - sizeof(uint32_t);
+            CHECK(quant::load32(scratch.data() + offset) == 0);
+        }
+#endif
+        CHECK(std::memcmp(strict.data(), fast.data(), n * m * sizeof(float)) == 0);
+    }
+}
+
+// Same activation transform, three distinct packet strides and centres.
+// The CUDA build also covers a 128-token grid with a partial last CTA.
+static void segment_parity(unsigned n, unsigned chunks, unsigned splits, bool mixed,
+                           unsigned k = 512, Code first = Code::t5) {
+    const unsigned m = chunks * sm80::M_CTA;
+    const unsigned count = mixed ? 3u : 1u;
+    const unsigned elements = n * m * count;
+    ParityBuffer<float> x(n * k), strict(elements), fast(elements);
+    std::mt19937 rng(29);
+    for (unsigned i = 0; i < n * k; ++i)
+        x.data()[i] = (int(rng() % 257) - 128) * 0x1p-7f;
+    const auto input = matrix(x.data(), n, k);
+    const Code codes[]{first, Code::plain8, Code::t6};
+    const size_t stride = size_t(m) * (k + 4);
+    ParityBuffer<uint8_t> packed(count * stride);
+    SegTab table;
+    for (unsigned i = 0; i < count; ++i) {
+        auto* data = packed.data() + i * stride;
+        Sm80Weight w{{m, k, codes[i]}, 1, 128, 0x1p-12f, false, {}, data};
+        CHECK(w.bytes() <= stride);
+        for (size_t j = 0; j < w.bytes(); ++j) data[j] = uint8_t(rng());
+        for (unsigned r = 0; r < m; ++r)
+            quant::store16(data + w.layout.bytes() + 2 * r, 0x3800 + r % 128);
+        CHECK(table.append(w.group(uintptr_t(x.data()), 0, 0),
+                           {w, matrix(strict.data() + i * n * m, n, m)}) == S::Ok);
+    }
+    const LaunchOptions opt{Mode::Fast, splits};
+    const auto bytes = workspace_bytes(table, opt);
+    ParityBuffer<uint8_t> scratch(bytes);
+    const Workspace ws{scratch.data(), bytes};
+    std::fill_n(strict.data(), elements, -1.f);
+    std::fill_n(fast.data(), elements, 1.f);
+    CHECK(integer_mma(input, table, ws, {Mode::Strict, 1}) == S::Ok);
+    for (unsigned i = 0; i < count; ++i) table.segments[i].output.data = fast.data() + i * n * m;
+    CHECK(integer_mma(input, table, ws, opt) == S::Ok);
+#ifdef __CUDACC__
+    CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+#endif
+    CHECK(std::memcmp(strict.data(), fast.data(), elements * sizeof(float)) == 0);
+}
+
+[[maybe_unused]] static void host_fixtures(int argc, char** argv);
+
+static void check_prefill_grid() {
+    for (unsigned chunks : {1u, 19u, 20u, 96u, 128u}) {
+        for (unsigned tiles = 1; tiles <= 39; ++tiles) {
+            std::vector<unsigned> seen(chunks * tiles);
+            for (unsigned i = 0; i < seen.size(); ++i) {
+                const auto pos = sm80::dense_prefill_block(i % chunks, i / chunks, chunks, tiles);
+                CHECK(pos.chunk < chunks && pos.tile < tiles);
+                CHECK(++seen[pos.tile * chunks + pos.chunk] == 1);
+                if (i < chunks * (tiles & ~7u)) {
+                    CHECK(pos.chunk == (i / 8u) % chunks);
+                    CHECK(pos.tile == (i / chunks & ~7u) + i % 8u);
+                }
+            }
+        }
+    }
+}
+
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+    check_prefill_grid();
+#ifdef __CUDACC__
+    CHECK(init_sm80() == S::Ok);
+#else
+    CHECK(init_sm80() == S::Unsupported);
+#endif
+    segment_parity(7, 1, 1, true);
+    segment_parity(15, 2, 3, true);
+    static_assert(sm80::dense_tile(32, 3) == 16);  // Mixed streaming.
+    segment_parity(32, 1, 2, true);
+    for (auto code : {Code::t5, Code::t6})
+        for (unsigned n : {25u, 32u}) segment_parity(n, 20, 8, false, 6144, code);
+#ifdef __CUDACC__
+    static_assert(sm80::dense_tile(31, 3 * 43) == 32);  // Mixed fallback.
+    segment_parity(31, 43, 1, true);
+    segment_parity(577, 128, 1, false);
+    // Exercise a complete swizzled band and a partial row tile in the next band.
+    segment_parity(1025, 64, 1, false);
+    segment_parity(1921, 36, 1, false, 512, Code::t6);
+#endif
+    for (auto code : {Code::plain8, Code::t5, Code::t6})
+        for (unsigned k : {2560u, 6144u})
+            for (unsigned rot : {1u, 128u}) dense_parity(code, k, rot);
+#ifndef __CUDACC__
+    host_fixtures(argc, argv);
+#endif
+}
+
+static void host_fixtures(int argc, char** argv) {
+    CHECK(argc == 2);
+    banks();
+    small_batch_splits();
+    decode_devices(Code::plain8);
+    decode_devices(Code::t5);
+    decode_devices(Code::t6);
+    dense_fragments<Code::t2>();
+    dense_fragments<Code::t2p5>();
+    dense_fragments<Code::t3>();
+    dense_fragments<Code::t3p5>();
+    dense_fragments<Code::t4>();
+    dense_fragments<Code::t5>();
+    dense_fragments<Code::t6>();
+    dense_fragments<Code::plain8>();
+    auto dir = std::filesystem::path(argv[1]) / "sm80-fixtures";
+    std::string hash;
+    std::ifstream(dir / "digest") >> hash;
+    auto file = Container::open(dir / "matrices.fitq", {hash});
+    std::vector<uint8_t> strip(min_strip_bytes);
+    rejects([&] { file.sm80_plan("too_wide"); });
+    rejects([&] { file.sm80_plan("too_tall"); });
+    rejects([&] { file.sm80_plan("plain", {Mode::Strict, 1, max_strip_bytes + 16}); });
+    auto fail = [](uint64_t, Bytes) { return false; };
+    rejects([&] { file.repack_sm80("plain", strip, fail); });
+    rejects([&] { file.repack_sm80("t2", std::span(strip).first(1024), fail); });
+    CHECK(sm80::quantize_rne(0.5f, 127.f) == 0 && sm80::quantize_rne(-1.5f, 127.f) == -2);
+    for (const auto* key : {"t2","t2p5","t3","t3p5","t4","t5","t6","plain","compact","full","wide"}) {
+        Prepared p(file, key, strip);
+        layout(file, key, p);
+        const auto& tensor = file.tensors.at(key);
+        auto q = canonical(*tensor.weight);
+        parity(p.w, q);
+        if (tensor.shape.front() / 2 % tensor.output_rotation == 0) pipeline(tensor, p.w, q);
+        // A full 64-row tile and a tail reaching the last four fragments.
+        // The 160-column gate also forces the up projection across two chunks.
+        if (p.w.layout.code == Code::t4 && p.w.layout.rows == 320)
+            pipeline(tensor, p.w, q, 101);
+    }
+    Prepared fast(file, "t4", strip), other(file, "t2", strip);
+    std::vector<uint8_t> arena(fast.w.bytes());
+    Workspace allocation{arena.data(), arena.size()};
+    const auto bound = file.stage_sm80("t4", strip, allocation, {Mode::Fast});
+    CHECK(bound.data == arena.data() && arena == fast.arena);
+    --allocation.bytes;
+    rejects([&] { file.stage_sm80("t4", strip, allocation, {Mode::Fast}); });
+    groups(fast.w, other.w);
+    routed(file, strip);
+    Prepared large(file, "strips", strip);
+    CHECK(large.writes == 2 && large.w.layout.bytes() == 4112 * 4096);
+    CHECK(verify_sm80(*file.tensors.at("strips").weight, {large.w.data, large.w.layout.bytes()}));
+    std::cout << "SM80 strips, inverse tiles, banks, RHT groups, U4v parity, two-sided SwiGLU and MoE passed\n";
+}

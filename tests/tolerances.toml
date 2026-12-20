@@ -1,0 +1,52 @@
+# Engine spec v1 §7. Ratios are fractions. Limits are inclusive unless marked
+# exclusive. Missing per-shape limits for approximate paths block acceptance.
+[numerical]
+qwen_top1_floor = 0.96
+glm_top1_floor = 0.95
+nonfinite_count = 0
+wrong_discrete_ids = 0
+out_of_tolerance_tensors = 0
+
+[exact]
+same_format_serialization_diff_bytes = 0
+discrete_codec_vector_diff = 0
+rollback_diff_bytes = 0
+same_schedule_replay_diff = 0
+same_schedule_logit_diff = 0
+same_schedule_token_diff = 0
+replicated_rank_bit_diff = 0
+draft_committed_token_diff = 0
+draft_surviving_state_diff_bytes = 0
+wrong_rows = 0
+unsafe_transitions = 0
+
+[phase_b]
+graph_instances = 0
+spill_store_bytes = 0
+spill_load_bytes = 0
+post_seal_alloc_bytes = 0
+disabled_host_bytes = 0
+disabled_device_bytes = 0
+disabled_scratch_bytes = 0
+disabled_extra_instructions = 0
+disabled_extra_launches = 0
+suffix_device_bytes = 0
+resident_major_faults_after_warmup = 0
+ram_steady_state_disk_reads = 0
+anthropic_handlers = 0
+staging_p99_us_max = 20
+decode_staged_bytes = 12160
+shm_publish_acquire_p99_us_exclusive = 15
+failure_fence_ms_max = 100
+tombstone_ms_exclusive = 5
+boundary_lengths = [0, 1, 3, 4, 5, 31, 32, 33, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097, 8191, 8192, 8193, 32768]
+
+[phase_c]
+throughput_ratio_min = 1.0
+ttft_p99_ratio_max = 1.0
+itl_p99_ratio_max = 1.0
+transfer_itl_p99_increase_pct_max = 20
+restore_claim_p99_ms_exclusive = 50
+graph_decode_buckets_min = 1
+graph_decode_buckets_max = 2
+graph_eager_diff = 0

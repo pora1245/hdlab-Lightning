@@ -1,0 +1,36 @@
+[package]
+name = "hdlab-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["model-qwen38-fn", "quant-fitq10", "capability-vision", "capability-drafter"]
+model-qwen38-fn = ["hdlab-worker/model-qwen38-fn"]
+model-glm53-flash = ["hdlab-worker/model-glm53-flash"]
+model-deepseek-v41-flash = ["hdlab-worker/model-deepseek-v41-flash"]
+quant-fitq10 = ["hdlab-core/quant-fitq10", "hdlab-worker/quant-fitq10"]
+quant-gguf-compat = ["hdlab-core/quant-gguf-compat", "hdlab-worker/quant-gguf-compat"]
+capability-vision = ["hdlab-core/capability-vision", "hdlab-worker/capability-vision"]
+capability-drafter = ["hdlab-core/capability-drafter", "hdlab-worker/capability-drafter"]
+
+[dependencies]
+hdlab-core.workspace = true
+hdlab-worker.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+image.workspace = true
+axum.workspace = true
+base64.workspace = true
+tokio.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+tower.workspace = true
+
+[[test]]
+name = "openai"
+path = "../../tests/serving/openai.rs"
