@@ -6,11 +6,11 @@ Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine. 
 
 Measured on the 3-arch (`sm_80;sm_86;sm_120`) Release build (`hdlab-serve` 12.6 MiB + `hdlab-worker` 1.9 MiB + `libhdlab_backend.so` 46.9 MiB):
 
-| Metric | HDLab Lightning | Typical PyTorch/vLLM stack | Relative size |
+| Metric | HDLab Lightning | Typical PyTorch/vLLM stack | Reduction |
 |---|---:|---:|---:|
-| Runtime install (disk) | 61.4 MiB | ~6-8 GB (`pip install vllm` + PyTorch/CUDA) | ~0.8-1.1% (~99% smaller) |
-| Non-weight/KV GPU overhead | 78-205 MiB `F` arena (~200-350 MiB incl. CUDA context, `post_seal_calls = 0`) | ~1.0-4.0 GiB (CUDA context, PyTorch allocator, graph/activation buffers) | ~8-20% (~80-92% smaller) |
-| External ML framework stack | 0 (`libcudart` and `libcublasLt` only) | Python, PyTorch, Triton, cuDNN, NCCL | 0% |
+| Runtime install (disk) | 61.4 MiB | ~6-8 GB (`pip install vllm` + PyTorch/CUDA) | ~99% smaller |
+| Non-weight/KV GPU overhead | 78-205 MiB `F` arena (~200-350 MiB incl. CUDA context, `post_seal_calls = 0`) | ~1.0-4.0 GiB (CUDA context, PyTorch allocator, graph/activation buffers) | ~80-92% smaller |
+| External ML framework stack | 0 (`libcudart` and `libcublasLt` only) | Python, PyTorch, Triton, cuDNN, NCCL | 100% removed |
 | Core source code | 82.4K LOC (17.3K Rust, 65.0K CUDA/C++) | - | - |
 
 ## Layout
