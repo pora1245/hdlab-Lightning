@@ -1,6 +1,6 @@
 # HDLab Lightning
 
-Ultra-lightweight Rust and CUDA LLM inference engine for NVIDIA Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`) GPUs. Supports `FITQ 1.0` (`t3`, `t4`, `plain8`), `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, speculative decoding (`DSpark`, `DFlash-2`), CUDA Graph decode/prefill execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and `libcublasLt.so` is the only external GPU math library linked.
+Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine. Supports `FITQ 1.0` (`t3`, `t4`, `plain8`), `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, speculative decoding (`DSpark`, `DFlash-2`), CUDA Graph decode/prefill execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and `libcublasLt.so` is the only external GPU math library linked. Tested on NVIDIA Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
 
 ## Layout
 
@@ -76,10 +76,10 @@ All runs verified with `post_seal_calls = 0` and zero register spills (`STACK:0 
 
 | Hardware / OS | Arch | Tested model | Format | `B=1` decode | Peak batch decode | Prefill | Speculative (`C=1`) |
 |---|---|---|---|---:|---:|---:|---:|
-| RTX 3060 12 GB (Linux) | `sm_86` | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `RhtInt8Kv` | 29.2 tok/s | 532.6 tok/s (`B=30`) | 1,381 tok/s (`P=512`) | 159.9 tok/s (`DFlash-2`) |
-| RTX 5080 16 GB (WSL2) | `sm_120` | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `RhtInt8Kv` | 69.0 tok/s | 1,971.6 tok/s (`B=64`) | 5,172 tok/s (`P=512`) | 288.9 tok/s (`DFlash-2`) |
-| RTX 5080 16 GB (WSL2) | `sm_120` | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `RhtInt8Kv` | 53.0 tok/s | 1,370.7 tok/s (`B=32`) | 5,285 tok/s (`P=512`) | target-only |
-| Ampere 80 GB (Linux) | `sm_80` | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 110.7 tok/s | 1,361.4 tok/s (`c=32`) | 7,627 tok/s (`16K`) | 129.0 tok/s (`DSpark`) |
+| RTX 3060 12 GB (Linux) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `RhtInt8Kv` | 29.2 tok/s | 532.6 tok/s (`B=30`) | 1,381 tok/s (`P=512`) | 159.9 tok/s (`DFlash-2`) |
+| RTX 5080 16 GB (WSL2) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `RhtInt8Kv` | 69.0 tok/s | 1,971.6 tok/s (`B=64`) | 5,172 tok/s (`P=512`) | 288.9 tok/s (`DFlash-2`) |
+| RTX 5080 16 GB (WSL2) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `RhtInt8Kv` | 53.0 tok/s | 1,370.7 tok/s (`B=32`) | 5,285 tok/s (`P=512`) | target-only |
+| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 110.7 tok/s | 1,361.4 tok/s (`c=32`) | 7,627 tok/s (`16K`) | 129.0 tok/s (`DSpark`) |
 
 Full concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
