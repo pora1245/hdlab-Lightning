@@ -2,6 +2,17 @@
 
 Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine. Supports `FITQ 1.0` (`t3`, `t4`, `plain8`), `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, speculative decoding (`DSpark`, `DFlash-2`), CUDA Graph decode/prefill execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and `libcublasLt.so` is the only external GPU math library linked. Tested on NVIDIA Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
 
+## Footprint
+
+Measured on the 3-arch (`sm_80;sm_86;sm_120`) Release build (`hdlab-serve` 12.6 MiB + `hdlab-worker` 1.9 MiB + `libhdlab_backend.so` 46.9 MiB):
+
+| Metric | HDLab Lightning | Typical PyTorch/vLLM stack | Relative size |
+|---|---:|---:|---:|
+| Runtime install (disk) | 61.4 MiB | ~6-8 GB (`pip install vllm` + PyTorch/CUDA) | ~0.8-1.1% (~99% smaller) |
+| Non-weight/KV GPU overhead | 78-205 MiB `F` arena (~200-350 MiB incl. CUDA context, `post_seal_calls = 0`) | ~1.0-4.0 GiB (CUDA context, PyTorch allocator, graph/activation buffers) | ~8-20% (~80-92% smaller) |
+| External ML framework stack | 0 (`libcudart` and `libcublasLt` only) | Python, PyTorch, Triton, cuDNN, NCCL | 0% |
+| Core source code | 82.4K LOC (17.3K Rust, 65.0K CUDA/C++) | - | - |
+
 ## Layout
 
 | Path | Role |
