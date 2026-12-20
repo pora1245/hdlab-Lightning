@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use hdlab_core::{planner::Kv, sampling::Draw};
 use hdlab_sys::{HDLAB_NONE, RowC, SlotStepDescC};
 
-pub use hdlab_core::planner::DSPARK_MAX_K;
+pub use hdlab_core::planner::{DFLASH2_MAX_K, DSPARK_MAX_K};
+pub const CHAIN_ROWS: u32 = DFLASH2_MAX_K + 1;
 pub const DSPARK_BLOCK_ROWS: u32 = DSPARK_MAX_K + 1;
 pub const DSPARK_KV_TOKEN_BYTES: u64 = 10_560; // 5 layers × 8 heads × K/V × (128 + 4)
 pub const DSPARK_SLACK: u64 = 16;
@@ -27,6 +28,7 @@ pub fn draft_mode_code(mode: &str) -> Result<DraftMode> {
         "off" => ("off", 0, 0, 0),
         "external-mtp" => ("external-mtp", 4, QWEN_DRAFT_K, 0),
         "block-tap" | "dspark" => ("block-tap", 8, DSPARK_MAX_K, DSPARK_BLOCK_ROWS),
+        "dflash2" => ("block-tap", 8, DFLASH2_MAX_K, CHAIN_ROWS),
         _ => bail!("unknown draft mode {mode:?}"),
     };
     Ok(DraftMode {
@@ -55,10 +57,10 @@ pub fn dspark_kv(target: u64, slots: u32, window_cap: u32) -> Result<Kv> {
     })
 }
 
-/// A chain is always at most seven rows. Keep all three ABI arrays inline.
+/// Keep all three ABI arrays inline.
 #[derive(Debug, Default)]
 pub struct ChainRows<T> {
-    data: [T; DSPARK_BLOCK_ROWS as usize],
+    data: [T; CHAIN_ROWS as usize],
     len: usize,
 }
 impl<T> ChainRows<T> {
@@ -96,7 +98,7 @@ pub(crate) fn lookahead_page(
     pos: u64,
     generation: u64,
 ) -> Option<hdlab_sys::PageRefC> {
-    const { assert!(DSPARK_BLOCK_ROWS as u64 <= PAGE_TOKENS) };
+    const { assert!(CHAIN_ROWS as u64 <= PAGE_TOKENS) };
     Some(hdlab_sys::PageRefC {
         id: *pages.get(pos.div_ceil(PAGE_TOKENS) as usize)?,
         generation,
@@ -112,6 +114,20 @@ fn pages_added(pos: u64, advance: u32) -> u32 {
 /// word, so its absolute word index equals its row index. A rejected first
 /// candidate returns None for ordinary decode.
 pub fn build_verify_chain(
+    slot: SlotStepDescC,
+    slot_index: u32,
+    root: u32,
+    candidates: &[(u32, f32)],
+    min_confidence: Option<f32>,
+) -> Result<Option<VerifyChainPlan>> {
+    ensure!(
+        candidates.len() <= DSPARK_MAX_K as usize,
+        "invalid draft length"
+    );
+    build_block_chain(slot, slot_index, root, candidates, min_confidence)
+}
+
+pub(crate) fn build_block_chain(
     mut slot: SlotStepDescC,
     slot_index: u32,
     root: u32,
@@ -119,7 +135,7 @@ pub fn build_verify_chain(
     min_confidence: Option<f32>,
 ) -> Result<Option<VerifyChainPlan>> {
     ensure!(
-        (1..=DSPARK_MAX_K as usize).contains(&candidates.len()),
+        (1..=DFLASH2_MAX_K as usize).contains(&candidates.len()),
         "invalid draft length"
     );
     let threshold = min_confidence.unwrap_or(0.0);
@@ -289,6 +305,7 @@ mod tests {
             ("external-mtp", "external-mtp", 4, 7, 0),
             ("block-tap", "block-tap", 8, 6, 7),
             ("dspark", "block-tap", 8, 6, 7),
+            ("dflash2", "block-tap", 8, 15, 16),
         ] {
             let mode = draft_mode_code(name)?;
             assert_eq!(
@@ -360,10 +377,19 @@ mod tests {
     }
 
     #[test]
+    fn full_dflash2_chain_crosses_one_page() -> Result<()> {
+        let p = build_block_chain(slot(63), 0, 9, &[(10, 1.0); 15], None)?.unwrap();
+        assert_eq!((p.slot.page_count, p.slot.row_count), (1, 16));
+        assert_eq!(p.verify_words[15], 0xffff);
+        Ok(())
+    }
+
+    #[test]
     fn invalid_chains_fail_before_packing() {
         let build = |s, c: &[(u32, f32)], min| build_verify_chain(s, 0, 9, c, min);
         assert!(build(slot(0), &[], None).is_err());
         assert!(build(slot(0), &[(1, 0.5); 7], None).is_err());
+        assert!(build_block_chain(slot(0), 0, 9, &[(1, 0.5); 16], None).is_err());
         assert!(build(slot(0), &[(u32::MAX, 0.5)], None).is_err());
         for bad in [f32::NAN, -0.1, 1.1] {
             assert!(build(slot(0), &[(1, bad)], None).is_err());

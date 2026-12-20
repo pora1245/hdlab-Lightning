@@ -1,4 +1,28 @@
 use super::*;
+
+fn parse_atem_block(src: &str) -> Option<(String, String)> {
+    let inv = src.find("<atem:invoke name=\"")?;
+    let rest = &src[inv + "<atem:invoke name=\"".len()..];
+    let q = rest.find('"')?;
+    let name = rest[..q].to_owned();
+    let mut map = serde_json::Map::new();
+    let mut cur = &rest[q..];
+    while let Some(ps) = cur.find("<atem:parameter name=\"") {
+        let after = &cur[ps + "<atem:parameter name=\"".len()..];
+        let pq = after.find('"')?;
+        let key = after[..pq].to_owned();
+        let gt = after[pq..].find('>')? + pq + 1;
+        let val_start = &after[gt..];
+        let pe = val_start.find("</atem:parameter>")?;
+        let raw_val = &val_start[..pe];
+        let val = serde_json::from_str::<Value>(raw_val)
+            .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
+        map.insert(key, val);
+        cur = &val_start[pe + "</atem:parameter>".len()..];
+    }
+    Some((name, Value::Object(map).to_string()))
+}
+
 use axum::response::sse::{Event, Sse};
 use futures::Stream;
 use hdlab_core::grammar::{IncrementalDecoder, Vocabulary};
@@ -61,6 +85,8 @@ struct OutputState {
     parsed_tools: Vec<(String, String)>,
     visible_content: String,
     visible: usize,
+    glimmer_buf: String,
+    glimmer_channel: u8, // 0=header, 1=self(reasoning), 2=user/commentary(content), 3=tool
 }
 impl OutputState {
     fn record_decoded(&mut self, vocab: &Vocabulary, draw: Option<Draw>, decoded: &str) {
@@ -143,6 +169,99 @@ impl OutputState {
         self.logs(r, vocab, self.raw_len.saturating_sub(self.visible))
     }
 
+    fn process_glimmer_text(&mut self, id: u64, raw: &str, flush_end: bool) -> Vec<(Value, usize)> {
+        let mut deltas = Vec::new();
+        self.glimmer_buf.push_str(raw);
+        loop {
+            if self.glimmer_channel == 0 {
+                if let Some(mpos) = self.glimmer_buf.find("<|message|>") {
+                    let hdr = self.glimmer_buf[..mpos].to_owned();
+                    let rest = self.glimmer_buf[mpos + "<|message|>".len()..].to_owned();
+                    self.glimmer_buf = rest;
+                    if hdr.contains("to=self") {
+                        self.glimmer_channel = 1;
+                    } else if hdr.contains("to=user") || hdr.contains("to=commentary") {
+                        self.glimmer_channel = 2;
+                    } else {
+                        self.glimmer_channel = 3;
+                    }
+                    continue;
+                }
+                if flush_end && !self.glimmer_buf.is_empty() {
+                    let text = std::mem::take(&mut self.glimmer_buf);
+                    self.visible_content.push_str(&text);
+                    deltas.push((json!({"content": text}), self.raw_len));
+                }
+                break;
+            }
+            let eom_pos = self.glimmer_buf.find("<|eom|>");
+            let eot_pos = self.glimmer_buf.find("<|eot|>");
+            let end = match (eom_pos, eot_pos) {
+                (Some(a), Some(b)) => Some((a.min(b), 7usize)),
+                (Some(a), None) => Some((a, 7usize)),
+                (None, Some(b)) => Some((b, 7usize)),
+                (None, None) => None,
+            };
+            let (chunk, closed) = if let Some((pos, elen)) = end {
+                let c = self.glimmer_buf[..pos].to_owned();
+                let rest = self.glimmer_buf[pos + elen..].to_owned();
+                self.glimmer_buf = rest;
+                (c, true)
+            } else if flush_end {
+                (std::mem::take(&mut self.glimmer_buf), true)
+            } else if self.glimmer_channel == 3 {
+                break; // wait for closing tag on tool call
+            } else {
+                // Hold back up to 8 bytes so <|eom|>/<|eot|> never splits across chunks
+                let hold = 8usize;
+                if self.glimmer_buf.len() <= hold {
+                    break;
+                }
+                let mut cut = self.glimmer_buf.len() - hold;
+                while !self.glimmer_buf.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let c = self.glimmer_buf[..cut].to_owned();
+                let rest = self.glimmer_buf[cut..].to_owned();
+                self.glimmer_buf = rest;
+                (c, false)
+            };
+            if !chunk.is_empty() {
+                if self.glimmer_channel == 1 {
+                    self.reasoning.push_str(&chunk);
+                    deltas.push((json!({"reasoning_content": chunk}), self.raw_len));
+                } else if self.glimmer_channel == 2 {
+                    self.visible_content.push_str(&chunk);
+                    deltas.push((json!({"content": chunk}), self.raw_len));
+                } else if self.glimmer_channel == 3 {
+                    // Parse simple <atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>
+                    if let Some((name, args)) = parse_atem_block(&chunk) {
+                        let idx = self.parsed_tools.len();
+                        self.parsed_tools.push((name.clone(), args.clone()));
+                        deltas.push((
+                            json!({"tool_calls": [{
+                                "index": idx,
+                                "id": format!("call_{id:x}_{idx}"),
+                                "type": "function",
+                                "function": {"name": name, "arguments": args}
+                            }]}),
+                            self.raw_len,
+                        ));
+                    } else {
+                        self.visible_content.push_str(&chunk);
+                        deltas.push((json!({"content": chunk}), self.raw_len));
+                    }
+                }
+            }
+            if closed {
+                self.glimmer_channel = 0;
+            } else {
+                break;
+            }
+        }
+        deltas
+    }
+
     fn process_structured_text(
         &mut self,
         r: &Prepared,
@@ -151,6 +270,9 @@ impl OutputState {
         flush_end: bool,
     ) -> Vec<(Value, usize)> {
         self.raw_len += raw.len();
+        if r.muse_glimmer {
+            return self.process_glimmer_text(id, raw, flush_end);
+        }
         let mut deltas = Vec::new();
         let mut content_part = String::new();
         if r.thinking_enabled {
@@ -472,6 +594,7 @@ impl Generation {
             && r.tool.is_none()
             && !r.thinking_enabled
             && !r.auto_tools
+            && !r.muse_glimmer
             && r.sampler.logprobs_requested == 0)
         .then(
                 || {
@@ -1057,7 +1180,10 @@ impl Generation {
             self.deferred_text = Some((token, draw));
             return Ok((String::new(), token, active));
         }
-        let text = self.decoder.push(&model.vocab, token)?.unwrap_or_default();
+        let text = self
+            .decoder
+            .push_with_specials(&model.vocab, token, self.r.muse_glimmer)?
+            .unwrap_or_default();
         self.output.record_decoded(&model.vocab, draw, &text);
         self.reasoning_usage.consume(&text);
         let mut piece = self.r.stop.push(text.as_bytes())?;
@@ -1103,7 +1229,7 @@ impl Generation {
         // scalar. With no string stops there is no matcher suffix to hold.
         let text = self
             .decoder
-            .push(&self.gateway.0.model.vocab, token)?
+            .push_with_specials(&self.gateway.0.model.vocab, token, self.r.muse_glimmer)?
             .unwrap_or_default();
         self.output
             .record_decoded(&self.gateway.0.model.vocab, draw, &text);
@@ -1154,13 +1280,17 @@ impl Generation {
             let next = self.step(None, |job| decoded = job.finish_text(String::new()));
             self.check_cancelled()?;
             let d1 = decoded?;
-            if (self.r.thinking_enabled || self.r.auto_tools) && !d1.is_empty() {
+            if (self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer)
+                && !d1.is_empty()
+            {
                 let _ = self
                     .output
                     .process_structured_text(&self.r, self.id, &d1, false);
             }
             let d2 = next?;
-            if (self.r.thinking_enabled || self.r.auto_tools) && !d2.is_empty() {
+            if (self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer)
+                && !d2.is_empty()
+            {
                 let _ = self
                     .output
                     .process_structured_text(&self.r, self.id, &d2, false);
@@ -1168,7 +1298,7 @@ impl Generation {
             self.emitted();
         }
         let tail = self.finish_text(String::new())?;
-        if self.r.thinking_enabled || self.r.auto_tools {
+        if self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer {
             let _ = self
                 .output
                 .process_structured_text(&self.r, self.id, &tail, true);
@@ -1205,7 +1335,7 @@ impl Generation {
                     msg["reasoning_content"] = json!(self.output.reasoning);
                 }
                 msg
-            } else if self.r.thinking_enabled || self.r.auto_tools {
+            } else if self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer {
                 let mut msg = json!({"role":"assistant","content":self.output.visible_content});
                 if !self.output.reasoning.is_empty() {
                     msg["reasoning_content"] = json!(self.output.reasoning);
@@ -1317,7 +1447,7 @@ impl Generation {
                     .to_string())
             }
             Stage::Content => {
-                if self.r.thinking_enabled || self.r.auto_tools {
+                if self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer {
                     while self.reason.is_none() {
                         ensure!(!tx.is_closed(), "stream closed");
                         let piece = self.step(active.take(), |_| {})?;
@@ -2286,5 +2416,170 @@ mod tests {
                 assert_eq!(fast, expected.to_string());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod glimmer_response_tests {
+    use super::*;
+    use crate::request;
+    use crate::vision::Bounds;
+    #[test]
+    fn muse_glimmer_channel_and_atem() {
+        let bytes = Vocabulary::byte_level()
+            .unwrap()
+            .tokenizer
+            .to_string(false)
+            .unwrap();
+        let cfg = json!({"chat_template": "<|start|>system<|message|>Reasoning strength: {{ reasoning_effort }}.<|eot|><|start|>assistant"});
+        let model = Model::from_bytes("muse-glimmer-1.5".into(), bytes.as_bytes(), &cfg).unwrap();
+        assert!(model.muse_glimmer && !model.chatml);
+        let req = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "check weather"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+            "reasoning_effort": "high"
+        }))
+        .unwrap();
+        let prep = request::prepare(req, true, &model, Bounds::default(), 2048).unwrap();
+        assert!(prep.muse_glimmer && prep.thinking_enabled);
+        let prompt_str = model.vocab.tokenizer.decode(&prep.prompt, false).unwrap();
+        assert!(prompt_str.contains("Reasoning strength: 256."));
+        assert!(prompt_str.contains("<|start|>assistant"));
+        assert!(prompt_str.contains("<atem:function_calls>"));
+
+        let mut st = OutputState::default();
+        let raw_chunks = [
+            " to=self<|mes",
+            "sage|>thinking ",
+            "hard<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Seoul</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+            "<|start|>assistant to=user<|message|>Done!<|eot|>",
+        ];
+        let mut all_deltas = Vec::new();
+        for ch in raw_chunks {
+            all_deltas.extend(st.process_structured_text(&prep, 42, ch, false));
+        }
+        all_deltas.extend(st.process_structured_text(&prep, 42, "", true));
+        assert_eq!(st.reasoning, "thinking hard");
+        assert_eq!(st.visible_content, "Done!");
+        assert_eq!(st.parsed_tools.len(), 1);
+        assert_eq!(st.parsed_tools[0].0, "get_weather");
+        let args: Value = serde_json::from_str(&st.parsed_tools[0].1).unwrap();
+        assert_eq!(args["city"], "Seoul");
+    }
+
+    #[test]
+    fn muse_glimmer_incremental_decoder_preserves_channel_tags_for_buffered_and_streaming() {
+        let mut spec: Value = serde_json::from_str(
+            &Vocabulary::byte_level()
+                .unwrap()
+                .tokenizer
+                .to_string(false)
+                .unwrap(),
+        )
+        .unwrap();
+        let base_id = spec["added_tokens"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t["id"].as_u64())
+                    .max()
+                    .unwrap_or(255)
+                    + 1
+            })
+            .unwrap_or(256);
+        let added = spec["added_tokens"].as_array_mut().unwrap();
+        for (i, tok) in ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+            .iter()
+            .enumerate()
+        {
+            added.push(json!({
+                "id": base_id + i as u64,
+                "content": tok,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+        let bytes = serde_json::to_string(&spec).unwrap();
+        let cfg = json!({"chat_template": "<|start|>system<|message|>hi<|eot|><|start|>assistant"});
+        let model = Model::from_bytes("muse-glimmer-1.5".into(), bytes.as_bytes(), &cfg).unwrap();
+        let req = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium"
+        }))
+        .unwrap();
+        let prep = request::prepare(req, true, &model, Bounds::default(), 2048).unwrap();
+        assert!(prep.muse_glimmer);
+
+        let raw = " to=self<|message|>inner thought<|eom|><|start|>assistant to=user<|message|>final answer<|eot|>";
+        let ids = model
+            .vocab
+            .tokenizer
+            .encode(raw, false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+
+        // Non-Glimmer default push must still strip special tokens.
+        let mut dec_default = IncrementalDecoder::default();
+        let mut stripped = String::new();
+        for &id in &ids {
+            if let Some(s) = dec_default.push(&model.vocab, id).unwrap() {
+                stripped.push_str(&s);
+            }
+        }
+        assert!(!stripped.contains("<|message|>"));
+        assert!(!stripped.contains("<|eom|>"));
+        assert!(!stripped.contains("<|eot|>"));
+
+        // Glimmer streaming decode preserves channel markers and splits cleanly.
+        let mut dec_stream = IncrementalDecoder::default();
+        let mut st_stream = OutputState::default();
+        let mut stream_reasoning = String::new();
+        let mut stream_content = String::new();
+        for &id in &ids {
+            let piece = dec_stream
+                .push_with_specials(&model.vocab, id, true)
+                .unwrap()
+                .unwrap_or_default();
+            if !piece.is_empty() {
+                for (delta, _) in st_stream.process_structured_text(&prep, 7, &piece, false) {
+                    if let Some(r) = delta["reasoning_content"].as_str() {
+                        stream_reasoning.push_str(r);
+                    }
+                    if let Some(c) = delta["content"].as_str() {
+                        stream_content.push_str(c);
+                    }
+                }
+            }
+        }
+        for (delta, _) in st_stream.process_structured_text(&prep, 7, "", true) {
+            if let Some(r) = delta["reasoning_content"].as_str() {
+                stream_reasoning.push_str(r);
+            }
+            if let Some(c) = delta["content"].as_str() {
+                stream_content.push_str(c);
+            }
+        }
+        assert_eq!(stream_reasoning, "inner thought");
+        assert_eq!(stream_content, "final answer");
+        assert_eq!(st_stream.reasoning, "inner thought");
+        assert_eq!(st_stream.visible_content, "final answer");
+
+        // Buffered decode path produces the exact same split.
+        let mut dec_buf = IncrementalDecoder::default();
+        let mut full = String::new();
+        for &id in &ids {
+            if let Some(s) = dec_buf.push_with_specials(&model.vocab, id, true).unwrap() {
+                full.push_str(&s);
+            }
+        }
+        let mut st_buf = OutputState::default();
+        let _ = st_buf.process_structured_text(&prep, 7, &full, true);
+        assert_eq!(st_buf.reasoning, "inner thought");
+        assert_eq!(st_buf.visible_content, "final answer");
     }
 }

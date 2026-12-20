@@ -150,6 +150,29 @@ HDLAB_HD constexpr DenseBlock dense_prefill_block(unsigned x, unsigned y, unsign
 struct Frag { uint32_t x, y, z, w; };
 struct alignas(16) Acc { int x, y, z, w; };
 
+// A t3 row pair advances eight 12-bit symbols in a circular 24-word lane.
+struct T3Pair {
+    uint32_t prev, w0, w1, w2;
+
+    template<unsigned P>
+    HDLAB_HD static uint32_t step(uint32_t state) {
+        const uint32_t r = state * K_T2(P);
+        return r + (r & syav_mask) * syav_mul;
+    }
+
+    HDLAB_HD void fragments(Frag& lo, Frag& hi) const {
+        lo = {step<0>((prev << 12) | (w0 >> 20)), step<0>((w0 << 28) | (w1 >> 4)),
+              step<1>((prev << 24) | (w0 >> 8)), step<1>((w1 << 8) | (w2 >> 24))};
+        hi = {step<2>((w0 << 4) | (w1 >> 28)), step<2>((w1 << 20) | (w2 >> 12)),
+              step<3>((w0 << 16) | (w1 >> 16)), step<3>(w2)};
+    }
+};
+
+HDLAB_HD T3Pair t3_pair(const uint32_t* tile, unsigned j) {
+    const unsigned i = 3u * j;
+    return {tile[(i + 23u) % 24u], tile[i], tile[i + 1], tile[i + 2]};
+}
+
 #ifdef __CUDACC__
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"

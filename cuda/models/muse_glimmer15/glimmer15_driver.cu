@@ -1,0 +1,2242 @@
+#include "models/muse_glimmer15/glimmer15_driver.hpp"
+#include "models/muse_glimmer15/glimmer15_dflash2.cuh"
+#include "core/sampling_ops.hpp"
+#include "quant/safetensors/safetensors.hpp"
+#include "quant/fitq10/fitq10_loader.hpp"
+#include <mutex>
+#include <unordered_map>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cublasLt.h>
+#include <sstream>
+#include <type_traits>
+#include <vector>
+
+namespace hdlab::glimmer15 {
+
+namespace {
+constexpr uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); }
+
+constexpr uint32_t decode_rows = 16u;
+
+// Fill one wave of active query heads, capped by the four-way attention reduction.
+constexpr uint32_t attention_splits(unsigned sms, uint32_t heads, uint32_t rows) {
+    const uint64_t blocks = uint64_t(heads) * rows;
+    if (!blocks || !sms) return 0;
+    return std::min(4u, 1u + unsigned((sms - 1u) / blocks));
+}
+
+// One layout for both the capacity query and the actual F allocation.
+struct LinearScratch {
+    uint64_t lt_ws_bytes{}, act_q_bytes{}, act_s_bytes{}, act_g_bytes{};
+    uint32_t max_k{}, split_limit{};
+    uint64_t split_bytes{}, fitq_in_bytes{}, fitq_out_bytes{}, fitq_ws_bytes{};
+
+    LinearScratch(const ModelConfig& cfg, uint32_t rows, qlinear::QuantKind kind,
+                  unsigned sms = 0, uint32_t verify_rows = 0, ExecMode mode = ExecMode::Fast,
+                  uint32_t draft_input = 0) {
+        if (kind == qlinear::QuantKind::Bf16) {
+            lt_ws_bytes = 16ull << 20;
+            return;
+        }
+        if (kind == qlinear::QuantKind::Fitq10) {
+            max_k = std::max({cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
+            // The five concatenated taps widen only the input of draft fc.
+            const auto input_k = std::max(max_k, draft_input);
+            fitq_in_bytes = align_up(uint64_t(rows) * input_k * sizeof(float), 256);
+            fitq_ws_bytes = 152ull << 20;
+#if HDLAB_FAST_FMAD
+            if (mode == ExecMode::Fast && fitq10::t4_prefill_direct())
+                fitq_ws_bytes = 64ull << 20;
+            if (mode == ExecMode::Strict)
+#endif
+                fitq_out_bytes = align_up(uint64_t(rows) * max_k * 2 * sizeof(float), 256);
+            fitq_ws_bytes = std::max(fitq_ws_bytes, align_up(uint64_t(rows) * (align_up(input_k, 64) + 8), 256));
+            if (mode == ExecMode::Strict) return;
+        } else {
+            max_k = std::max({cfg.hidden_size * 5u, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
+            act_q_bytes = align_up(uint64_t(rows) * max_k, 256);
+            act_s_bytes = align_up(uint64_t(rows) * sizeof(float), 256);
+            act_g_bytes = align_up(uint64_t(rows) * (max_k / fq4::GROUP_SIZE) * sizeof(int32_t), 256);
+        }
+        // Match single-token split reductions even for large verify batches.
+        if (sms && cfg.head_dim == decode_head_dim) {
+            split_limit = attention_splits(sms, cfg.num_attention_heads, 1);
+            split_bytes = uint64_t(std::max(decode_rows, verify_rows)) * cfg.num_attention_heads * split_limit *
+                          sizeof(AttentionPartial);
+        }
+    }
+
+    uint64_t split_offset() const {
+        return lt_ws_bytes + act_q_bytes + act_s_bytes + act_g_bytes + fitq_in_bytes + fitq_out_bytes + fitq_ws_bytes;
+    }
+
+    uint64_t bytes() const {
+        return align_up(split_offset() + split_bytes + 4096, 4096);
+    }
+
+    void bind_activations(qlinear::Context& ctx, uint8_t* base) const {
+        ctx.max_k = max_k;
+        ctx.act_q = act_q_bytes ? reinterpret_cast<int8_t*>(base) : nullptr;
+        ctx.act_scale = act_s_bytes ? reinterpret_cast<float*>(base + act_q_bytes) : nullptr;
+        ctx.act_gsum = act_g_bytes ? reinterpret_cast<int32_t*>(base + act_q_bytes + act_s_bytes) : nullptr;
+    }
+};
+
+bool cuda_ok(cudaError_t e) { return e == cudaSuccess; }
+
+bool env_use_graph() {
+    if (const char* v = std::getenv("HDLAB_GLIMMER_GRAPH")) {
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) return false;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0) return true;
+    }
+    return true;
+}
+
+bool env_host_embed(uint64_t total_vram) {
+    if (const char* v = std::getenv("HDLAB_GLIMMER_HOST_EMBED")) {
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0) return true;
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) return false;
+    }
+    return total_vram > 0 && total_vram <= (20ull << 30);
+}
+
+bool valid_int4_mode() {
+    const char* s = std::getenv("HDLAB_GLIMMER_INT4_MODE");
+    return !s || !*s || std::strcmp(s, "w4a8") == 0 || std::strcmp(s, "W4A8") == 0;
+}
+
+struct LayerWeights {
+    qlinear::Weight q_proj, k_proj, v_proj, gate_attn, o_proj;
+    qlinear::Weight mlp_gate, mlp_up, mlp_down;
+    const __nv_bfloat16* input_norm{};
+    const __nv_bfloat16* post_attn_norm{};
+    const __nv_bfloat16* pre_ffn_norm{};
+    const __nv_bfloat16* post_ffn_norm{};
+};
+
+} // namespace
+
+bool model_name(std::string_view name) {
+    return name == "muse-glimmer-1.5" || name == "muse_glimmer15" ||
+           name == "muse-glimmer-1.5-30b" || name == "Muse-Glimmer-1.5-30B" ||
+           name == "Muse-Glimmer-1.5-30B-INT4" || name == "muse_glimmer";
+}
+
+bool configure(const abi::ManifestSpec& s, DriverOptions& out) {
+    if (s.mock || !model_name(s.model) || s.checkpoint_dir.empty()) return false;
+    out.checkpoint_dir = s.checkpoint_dir;
+    out.available_bytes = s.available_bytes;
+    out.exec_mode = (s.exec_mode == "strict" || s.exec_mode == "Strict") ? ExecMode::Strict : ExecMode::Fast;
+    if (s.drafter_mode != "off" && s.drafter_mode != "block-tap") return false;
+    out.draft_enabled = s.drafter_mode == "block-tap";
+    if (out.draft_enabled) out.draft_dir = s.drafter_path;
+    auto parse_format = [](std::string name, KvFormat& format, bool draft) {
+        for (char& c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (name == "bf16") format = KvFormat::Bf16;
+        else if (name == "rht_int8_kv" || name == "rhtint8kv" || name == "rht_int8" ||
+                 (draft && name == "draft_rht_int8_128_kv")) format = KvFormat::RhtInt8Kv;
+        else return false;
+        return true;
+    };
+    if (!parse_format(s.kv_format, out.kv_format, false) ||
+        (out.draft_enabled && !parse_format(s.draft_kv_format, out.draft_kv_format, true))) return false;
+    if ((out.kv_format == KvFormat::RhtInt8Kv ||
+         (out.draft_enabled && out.draft_kv_format == KvFormat::RhtInt8Kv)) &&
+        (!s.v_rot_enabled || s.sign_mask_version != quant::rht_kv::sign_mask_version)) return false;
+    out.from_manifest = true;
+    return true;
+}
+
+struct Driver::Impl {
+    DriverOptions opts;
+    ModelConfig cfg;
+    int device{0};
+    unsigned sms{1};
+    uint64_t total_vram{};
+    uint64_t avail_vram{};
+    uint64_t group_id{1};
+    uint64_t generation{0};
+    uint64_t layout_id{0};
+    bool initialized{false};
+    bool sealed{false};
+    uint64_t post_seal_allocs{0};
+
+    cudaStream_t stream{};
+    cublasLtHandle_t lt{};
+    qlinear::Context lctx{}, draft_ctx{};
+    dflash2::DFlash2Engine draft;
+    uint32_t draft_limit{}, verify_slot_limit{};
+    uint32_t swa_capacity{};
+    uint32_t max_logit_rows{};
+    uint64_t guard_bytes{};
+    AttentionPartial* partials{};
+    uint32_t split_limit{};
+    std::vector<int32_t> toks, picked;
+    std::vector<uint32_t> pos, sids, sample_rows;
+    std::vector<VerifyRow> verify_rows;
+    std::vector<uint8_t> seen_slots, page_access;
+    std::vector<float> host_logits;
+    std::vector<Candidate> candidates;
+    std::vector<uint32_t> token_counts, token_history;
+    std::string step_error;
+
+    // Optional host-RAM BF16 embedding table (reduces GPU W by ~2.5 GiB on 16 GiB cards)
+    bool use_host_embed{false};
+    bool prof_enabled{false};
+    static constexpr uint32_t kMaxProfRec = 512u;
+    struct ProfRec { cudaEvent_t a{}, b{}; double* dst{}; };
+    std::vector<ProfRec> prof_recs;
+    uint32_t prof_idx{0};
+    Driver::StageProfile prof_acc{};
+    std::vector<uint8_t> h_embed_vec;
+    __nv_bfloat16* h_embed_stage{};
+    uint64_t h_embed_stage_bytes{};
+
+    bool prepare_draft(const ArenaConfigC& ac, std::string& err) {
+        if ((ac.draft_mask && ac.draft_mask != 8) ||
+            (opts.from_manifest && opts.draft_enabled != bool(ac.draft_mask))) {
+            err = "Glimmer requires matching block-tap draft strategy";
+            return false;
+        }
+        if (!ac.draft_mask && !opts.draft_enabled && opts.draft_dir.empty()) return true;
+        if (opts.draft_dir.empty()) {
+            if (const char* dir = std::getenv("HDLAB_GLIMMER_DRAFT_DIR"); dir && *dir) {
+                opts.draft_dir = dir;
+            } else {
+                opts.draft_dir = opts.checkpoint_dir;
+                while (opts.draft_dir.size() > 1 && opts.draft_dir.back() == '/') opts.draft_dir.pop_back();
+                opts.draft_dir += "-assistant";
+            }
+        }
+        auto& dc = draft.cfg;
+        const auto mode = opts.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict;
+        if (!dc.hidden_size && !DFlash2Config::load(opts.draft_dir, dc, &err, mode)) {
+            dc = {};
+            return false;
+        }
+        if (bool(dc.fitq) != (cfg.quant_kind == qlinear::QuantKind::Fitq10)) {
+            err = "FITQ10 targets and drafters must be paired";
+            return false;
+        }
+        dc.kv_format = opts.draft_kv_format;
+        constexpr std::array<uint32_t, 5> tap_layers{0, 12, 24, 36, 48};
+        if (dc.hidden_size != cfg.hidden_size || dc.vocab_size != cfg.vocab_size ||
+            !std::equal(tap_layers.begin(), tap_layers.end(), dc.capture_layer_zero.begin(), dc.capture_layer_zero.end()) ||
+            dc.capture_layer_zero.back() >= cfg.num_hidden_layers || ac.max_k > dc.max_draft_k() ||
+            dc.intermediate_size > 5ull * cfg.hidden_size || dc.num_attention_heads * dc.head_dim > 5ull * cfg.hidden_size) {
+            err = "incompatible DFlash-2 dimensions, taps or draft depth";
+            return false;
+        }
+        draft_limit = ac.max_k ? ac.max_k : dc.max_draft_k();
+        return true;
+    }
+
+    uint32_t draft_input_width() const {
+        return draft_limit && draft.cfg.fitq ? draft.cfg.hidden_size * draft.cfg.num_taps() : 0u;
+    }
+
+    uint32_t verify_capacity(const ArenaConfigC& ac, uint32_t rows) const {
+        if (!draft_limit) return 0;
+        const uint32_t slots = std::max(1u, ac.n_active + ac.n_pm + ac.n_transit);
+        const auto limit = ac.n_verify_cap ? std::min(slots, ac.n_verify_cap) : slots;
+        return uint32_t(std::min<uint64_t>(rows, uint64_t(limit) * (draft_limit + 1u)));
+    }
+
+    uint64_t ring_slot_bytes(uint32_t rows) const {
+        return cfg.swa_ring_bytes_per_slot(rows);
+    }
+
+    uint64_t kv_layout_id(uint32_t rows) const {
+        const bool rotated = cfg.kv_format == KvFormat::RhtInt8Kv;
+        const bool draft_rotated = draft_limit && draft.cfg.kv_format == KvFormat::RhtInt8Kv;
+        const uint64_t version = (rotated || draft_rotated) ? quant::rht_kv::sign_mask_version : 0;
+        return (uint64_t(cfg.ring_capacity(rows)) << 32) | (version << 4) |
+               (uint64_t(bool(draft_limit)) << 3) | (uint64_t(draft_rotated) << 2) |
+               (uint64_t(rotated) << 1) | 1ull;
+    }
+
+    bool ingest(uint32_t slot, uint32_t first, uint32_t count, std::string* err) {
+        if (!draft.loaded || !count) return true;
+        // Only the newest ringful can be visible at the next proposal.
+        const uint32_t skip = count > draft.ring_cap ? count - draft.ring_cap : 0;
+        first += skip;
+        return draft.ingest_context(stream, slot, d_positions + first,
+                                    count - skip, first, err, opts.draft_trace);
+    }
+
+    bool prepare_linear_plans() const {
+        const auto& target = layers.front();
+        for (const auto* w : {&target.q_proj, &target.k_proj, &target.o_proj, &target.mlp_gate,
+                              &target.mlp_down})
+            if (!lctx.prepare_bf16(device, *w, max_chunk_rows)) return false;
+        if (!lctx.prepare_concat(device, {&target.q_proj, &target.k_proj, &target.v_proj, &target.gate_attn},
+                                 decode_rows)) return false;
+        if (!draft.loaded) return lctx.prepare_bf16(device, lm_head_w, max_logit_rows, true);
+        const auto& dl = draft.layers.front();
+        const uint32_t block = draft.cfg.block_size;
+        for (const auto* w : {&draft.fc_w, &dl.k_proj})
+            if (!lctx.prepare_bf16(device, *w, max_chunk_rows)) return false;
+        if (!lctx.prepare_concat(device, {&dl.k_proj, &dl.v_proj}, decode_rows) ||
+            !lctx.prepare_concat(device, {&dl.q_proj, &dl.k_proj, &dl.v_proj}, std::min(block, decode_rows)))
+            return false;
+        for (const auto* w : {&dl.attn_conv_proj, &dl.q_proj, &dl.o_proj, &dl.mlp_gate, &dl.mlp_down, &draft.sel_proj})
+            if (!lctx.prepare_bf16(device, *w, block)) return false;
+        return lctx.prepare_bf16(device, lm_head_w, std::max(block, max_logit_rows), true);
+    }
+
+    // Arena allocations (single static allocations at init() time; ZERO post-seal allocations)
+    uint8_t* w_buf{};
+    uint64_t w_bytes{};
+    uint8_t* s_buf{};
+    uint64_t s_bytes{};
+    uint8_t* p_buf{};
+    uint64_t p_bytes{};
+    uint8_t* c_buf{};
+    uint64_t c_bytes{};
+    uint8_t* f_buf{};
+    uint64_t f_bytes{};
+
+    uint32_t max_slots{1};
+    uint32_t max_pages{0};
+    uint32_t max_pages_per_slot{0};
+    uint32_t max_chunk_rows{1024};
+
+    // Weight descriptors pointing inside w_buf
+    qlinear::Weight embed_w;
+    qlinear::Weight lm_head_w;
+    const __nv_bfloat16* final_norm{};
+    std::vector<LayerWeights> layers;
+
+    // KV cache pointers inside s_buf (sliding) and p_buf (global)
+    // BF16 layouts below. RHT replaces each token/head slab with pages (glimmer15_kv.hpp).
+    // Sliding layout: [slot][sliding_layer][2(K/V)][sliding_window][kv_heads][head_dim]
+    // Global layout:  [page][global_layer][2(K/V)][64][kv_heads][head_dim]
+    __nv_bfloat16* swa_kv_base{};
+    __nv_bfloat16* global_kv_base{};
+    uint64_t swa_slot_stride_elems{};
+    uint64_t swa_layer_stride_elems{};
+    uint64_t global_page_stride_elems{};
+    uint64_t global_layer_stride_elems{};
+    int32_t* d_page_tables{}; // [max_slots * max_pages_per_slot]
+    std::vector<int32_t> h_page_tables;
+
+    bool page_bound(uint32_t slot, uint32_t page) const {
+        const int32_t phys = h_page_tables[size_t(slot) * max_pages_per_slot + page];
+        return phys >= 0 && uint32_t(phys) < max_pages;
+    }
+
+    // Decode CUDA Graph cache (killswitch: HDLAB_GLIMMER_GRAPH=0)
+    bool opt_decode{true};
+    std::array<cudaGraphExec_t, decode_rows + 1> decode_graphs{};
+    void destroy_graphs() {
+        for (auto& exec : decode_graphs) {
+            if (exec) cudaGraphExecDestroy(exec);
+            exec = nullptr;
+        }
+    }
+
+    // Optional HDLAB_GLIMMER_PROFILE=1 per-stage CUDA-event profiler
+    // (allocated only at init() time when enabled; zero overhead & zero post-seal allocs otherwise)
+    enum ProfStage : int {
+        PS_EMBED = 0,
+        PS_PREQUANT_ATTN,
+        PS_QKVG,
+        PS_QK_ROPE,
+        PS_ATTN,
+        PS_OPROJ,
+        PS_NORMS_ATTN,
+        PS_PREQUANT_MLP,
+        PS_MLP_GU,
+        PS_MLP_DOWN,
+        PS_NORMS_FFN,
+        PS_FINAL_NORM,
+        PS_LM_HEAD,
+        PS_SOFTCAP_ARGMAX,
+        PS_COUNT
+    };
+    bool profile_enabled{false};
+    std::vector<cudaEvent_t> prof_events;
+    uint32_t prof_cur_rows{0};
+    uint32_t prof_cur_lrows{0};
+    uint32_t prof_calls{0};
+    uint32_t prof_counted{0};
+    std::array<double, PS_COUNT> prof_sum_ms{};
+    double prof_gpu_total_ms{0.0};
+    double prof_wall_total_ms{0.0};
+    bool prof_pending{false};
+    void prof_mark(uint32_t idx) {
+        if (profile_enabled && idx < prof_events.size()) cudaEventRecord(prof_events[idx], stream);
+    }
+    void prof_flush_bucket() {
+        if (!profile_enabled || prof_counted == 0) return;
+        const double inv = 1.0 / double(prof_counted);
+        const char* names[PS_COUNT] = {
+            "embed_norm", "prequant_attn", "qkvg", "qk_rope", "attn", "oproj",
+            "norms_attn", "prequant_mlp", "mlp_gu", "mlp_down", "norms_ffn",
+            "final_norm", "lm_head", "softcap_argmax"
+        };
+        const double gpu = prof_gpu_total_ms * inv;
+        const double wall = prof_wall_total_ms * inv;
+        const double host_sync = wall - gpu;
+        std::printf("\n[PROF] rows=%u logit_rows=%u (n=%u)  wall=%.3f ms  gpu=%.3f ms  host/sync=%.3f ms (%.1f%%)\n",
+                    prof_cur_rows, prof_cur_lrows, prof_counted, wall, gpu, host_sync,
+                    wall > 0 ? 100.0 * host_sync / wall : 0.0);
+        for (int i = 0; i < PS_COUNT; ++i) {
+            const double v = prof_sum_ms[i] * inv;
+            std::printf("  %-15s %8.3f ms  (%5.1f%%)\n", names[i], v, gpu > 0 ? 100.0 * v / gpu : 0.0);
+        }
+        std::fflush(stdout);
+        prof_sum_ms.fill(0.0);
+        prof_gpu_total_ms = 0.0;
+        prof_wall_total_ms = 0.0;
+        prof_counted = 0;
+        prof_calls = 0;
+    }
+    void prof_collect(double wall_ms) {
+        if (!profile_enabled || !prof_pending) return;
+        prof_pending = false;
+        ++prof_calls;
+        if (prof_calls == 1) return; // skip first warmup call per bucket
+        auto dt = [&](uint32_t a, uint32_t b) -> double {
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, prof_events[a], prof_events[b]);
+            return double(ms);
+        };
+        const uint32_t L = cfg.num_hidden_layers;
+        const uint32_t S = 11u;
+        prof_sum_ms[PS_EMBED] += dt(0, 1);
+        for (uint32_t l = 0; l < L; ++l) {
+            const uint32_t b = 1u + l * S;
+            prof_sum_ms[PS_NORMS_ATTN]    += dt(b + 0, b + 1);
+            prof_sum_ms[PS_PREQUANT_ATTN] += dt(b + 1, b + 2);
+            prof_sum_ms[PS_QKVG]          += dt(b + 2, b + 3);
+            prof_sum_ms[PS_QK_ROPE]       += dt(b + 3, b + 4);
+            prof_sum_ms[PS_ATTN]          += dt(b + 4, b + 5);
+            prof_sum_ms[PS_OPROJ]         += dt(b + 5, b + 6);
+            prof_sum_ms[PS_NORMS_ATTN]    += dt(b + 6, b + 7);
+            prof_sum_ms[PS_PREQUANT_MLP]  += dt(b + 7, b + 8);
+            prof_sum_ms[PS_MLP_GU]        += dt(b + 8, b + 9);
+            prof_sum_ms[PS_MLP_DOWN]      += dt(b + 9, b + 10);
+            prof_sum_ms[PS_NORMS_FFN]     += dt(b + 10, b + 11);
+        }
+        const uint32_t tail = 1u + L * S;
+        prof_sum_ms[PS_FINAL_NORM]     += dt(tail + 0, tail + 1);
+        prof_sum_ms[PS_LM_HEAD]        += dt(tail + 1, tail + 2);
+        prof_sum_ms[PS_SOFTCAP_ARGMAX] += dt(tail + 2, tail + 3);
+        prof_gpu_total_ms += dt(0, tail + 3);
+        prof_wall_total_ms += wall_ms;
+        ++prof_counted;
+    }
+
+    // Activations inside c_buf
+    __nv_bfloat16* d_hidden{};
+    __nv_bfloat16* d_norm{};
+    __nv_bfloat16* d_q{};
+    __nv_bfloat16* d_k{};
+    __nv_bfloat16* d_v{};
+    __nv_bfloat16* d_gate{};
+    __nv_bfloat16* d_attn_out{};
+    __nv_bfloat16* d_proj_out{};
+    __nv_bfloat16* d_mlp_gate{};
+    __nv_bfloat16* d_mlp_up{};
+    __nv_bfloat16* d_mlp_act{};
+    float* d_logits{};
+    int32_t* d_token_ids{};
+    uint32_t* d_positions{};
+    uint32_t* d_slot_ids{};
+    VerifyRow* d_verify_rows{};
+    int32_t* d_greedy_out{};
+    float* d_greedy_val{};
+    // Preallocated sampler buffers
+    uint32_t* d_last_rows{};
+
+    uint64_t compute_w_bytes(const safetensors::Checkpoint& ckpt) const {
+        uint64_t total = 0;
+        for (const auto& [name, tv] : ckpt.tensors()) {
+            (void)name;
+            total = align_up(total, 256);
+            total += tv.nbytes;
+        }
+        return align_up(total, 4096);
+    }
+
+    uint64_t estimate_w_bytes() const {
+        const uint64_t assistant = draft_limit ? draft.estimate_w_bytes() : 0;
+        if (cfg.quant_kind == qlinear::QuantKind::Fitq10) return w_bytes + assistant;
+        const uint64_t H = cfg.hidden_size;
+        const uint64_t I = cfg.intermediate_size;
+        const uint64_t Q = uint64_t(cfg.num_attention_heads) * cfg.head_dim;
+        const uint64_t KV = uint64_t(cfg.num_key_value_heads) * cfg.head_dim;
+        const uint64_t V = cfg.vocab_size;
+        auto mat_bytes = [&](uint64_t n, uint64_t k) {
+            if (cfg.quant_kind == qlinear::QuantKind::Bf16) return align_up(n * k * 2, 256);
+            uint64_t pk = align_up(n * (k / 2), 256);
+            uint64_t md = align_up(n * (k / cfg.quant_group_size) * 2, 256);
+            return pk + 2 * md;
+        };
+        uint64_t total = 0;
+        total += mat_bytes(V, H); // embed
+        total += mat_bytes(V, H); // lm_head
+        total += align_up(H * 2, 256); // final norm
+        uint64_t per_layer =
+            mat_bytes(Q, H) + mat_bytes(KV, H) + mat_bytes(KV, H) + mat_bytes(Q, H) + mat_bytes(H, Q) +
+            mat_bytes(I, H) + mat_bytes(I, H) + mat_bytes(H, I) +
+            4 * align_up(H * 2, 256);
+        total += per_layer * cfg.num_hidden_layers;
+        return align_up(total + (16ull << 20), 1ull << 20) + assistant;
+    }
+
+    void note_allocation() {
+        if (sealed) ++post_seal_allocs;
+    }
+
+    cudaError_t allocate(uint8_t** ptr, uint64_t bytes) {
+        note_allocation();
+        return cudaMalloc(ptr, bytes);
+    }
+
+    bool load_weights_to_gpu(std::string* err) {
+        auto keep = [](std::string_view name) {
+            return name == "lm_head.weight" || name.starts_with("lm_head.") ||
+                   name.starts_with("model.language_model.");
+        };
+        safetensors::Checkpoint ckpt;
+        if (!ckpt.open_dir(opts.checkpoint_dir, keep, err)) return false;
+
+        w_bytes = compute_w_bytes(ckpt);
+        if (!cuda_ok(allocate(&w_buf, w_bytes))) {
+            if (err) *err = "cudaMalloc W arena failed";
+            return false;
+        }
+        uint64_t cur = 0;
+        auto upload = [&](const std::string& name, const uint8_t** out_dev_ptr, uint64_t* out_bytes = nullptr) -> bool {
+            const auto* tv = ckpt.find(name);
+            if (!tv) {
+                if (err) *err = "missing tensor: " + name;
+                return false;
+            }
+            cur = align_up(cur, 256);
+            uint8_t* dst = w_buf + cur;
+            if (!cuda_ok(cudaMemcpy(dst, tv->data, tv->nbytes, cudaMemcpyHostToDevice))) {
+                if (err) *err = "cudaMemcpy failed for: " + name;
+                return false;
+            }
+            if (out_dev_ptr) *out_dev_ptr = dst;
+            if (out_bytes) *out_bytes = tv->nbytes;
+            cur += tv->nbytes;
+            return true;
+        };
+
+        auto load_linear = [&](const std::string& prefix, uint32_t N, uint32_t K, qlinear::Weight& w) -> bool {
+            if (cfg.quant_kind == qlinear::QuantKind::Bf16) {
+                const uint8_t* p = nullptr;
+                if (!upload(prefix + ".weight", &p)) return false;
+                w.kind = qlinear::QuantKind::Bf16;
+                w.bf16 = {reinterpret_cast<const uint16_t*>(p), N, K};
+                return true;
+            } else {
+                const uint8_t *pp = nullptr, *ps = nullptr, *po = nullptr;
+                if (!upload(prefix + ".weight_packed", &pp)) return false;
+                if (!upload(prefix + ".weight_scale", &ps)) return false;
+                if (!upload(prefix + ".weight_offset", &po)) return false;
+                w.kind = qlinear::QuantKind::FractionalQ4;
+                w.fq4 = {pp, reinterpret_cast<const uint16_t*>(ps), reinterpret_cast<const uint16_t*>(po),
+                         N, K, cfg.quant_group_size};
+                return true;
+            }
+        };
+
+        auto load_norm = [&](const std::string& name, const __nv_bfloat16*& dst) -> bool {
+            const uint8_t* p = nullptr;
+            if (!upload(name, &p)) return false;
+            dst = reinterpret_cast<const __nv_bfloat16*>(p);
+            return true;
+        };
+
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t Q = cfg.num_attention_heads * cfg.head_dim;
+        const uint32_t KV = cfg.num_key_value_heads * cfg.head_dim;
+        const uint32_t V = cfg.vocab_size;
+
+        if (!load_linear("model.language_model.embed_tokens", V, H, embed_w)) return false;
+        if (!load_linear("lm_head", V, H, lm_head_w)) return false;
+        if (!load_norm("model.language_model.norm.weight", final_norm)) return false;
+
+        layers.resize(cfg.num_hidden_layers);
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string p = "model.language_model.layers." + std::to_string(l);
+            auto& lw = layers[l];
+            if (!load_norm(p + ".input_layernorm.weight", lw.input_norm)) return false;
+            if (!load_norm(p + ".post_attention_layernorm.weight", lw.post_attn_norm)) return false;
+            if (!load_norm(p + ".pre_feedforward_layernorm.weight", lw.pre_ffn_norm)) return false;
+            if (!load_norm(p + ".post_feedforward_layernorm.weight", lw.post_ffn_norm)) return false;
+            if (!load_linear(p + ".self_attn.q_proj", Q, H, lw.q_proj)) return false;
+            if (!load_linear(p + ".self_attn.k_proj", KV, H, lw.k_proj)) return false;
+            if (!load_linear(p + ".self_attn.v_proj", KV, H, lw.v_proj)) return false;
+            if (!load_linear(p + ".self_attn.gate_proj", Q, H, lw.gate_attn)) return false;
+            if (!load_linear(p + ".self_attn.o_proj", H, Q, lw.o_proj)) return false;
+            if (!load_linear(p + ".mlp.gate_proj", I, H, lw.mlp_gate)) return false;
+            if (!load_linear(p + ".mlp.up_proj", I, H, lw.mlp_up)) return false;
+            if (!load_linear(p + ".mlp.down_proj", H, I, lw.mlp_down)) return false;
+        }
+        return true;
+    }
+
+    bool plan_fitq10(std::string* err, bool load) {
+        if (load && fitq10::init_sm80() != DispatchStatus::Ok) {
+            if (err) *err = "fitq10::init_sm80 failed";
+            return false;
+        }
+        const fitq10::Mode fmode = (opts.exec_mode == ExecMode::Strict)
+            ? fitq10::Mode::Strict : fitq10::Mode::Fast;
+        fitq10::ReadOptions ropt{};
+        ropt.verify = fitq10::VerifyMode::Streamed;
+        ropt.allow_unpinned = true;
+
+        fitq10::Container cont;
+        try {
+            cont = fitq10::Container::open(opts.checkpoint_dir + "/model.fitq", ropt);
+        } catch (const std::exception& e) {
+            if (err) *err = std::string("FITQ10 open failed: ") + e.what();
+            return false;
+        }
+
+        const fitq10::RepackOptions repack_opt{fmode, 1u, fitq10::min_strip_bytes};
+        struct Slot {
+            std::string name;
+            enum Kind { Matrix, Norm, Embed } kind;
+            qlinear::Weight* w_dst{};
+            const __nv_bfloat16** norm_dst{};
+            uint64_t bytes{};
+            uint8_t* dst_dev{};
+            uint8_t* dst_host{};
+            bool ok{false};
+        };
+        std::vector<Slot> slots;
+        layers.assign(cfg.num_hidden_layers, LayerWeights{});
+        slots.reserve(4 + size_t(cfg.num_hidden_layers) * 12);
+
+        auto add_mat = [&](const std::string& name, qlinear::Weight& dst) {
+            slots.push_back({name, Slot::Matrix, &dst, nullptr, 0, nullptr, nullptr, false});
+        };
+        auto add_norm = [&](const std::string& name, const __nv_bfloat16*& dst) {
+            slots.push_back({name, Slot::Norm, nullptr, &dst, 0, nullptr, nullptr, false});
+        };
+        slots.push_back({"model.language_model.embed_tokens.weight", Slot::Embed, &embed_w, nullptr, 0, nullptr, nullptr, false});
+        add_mat("lm_head.weight", lm_head_w);
+        add_norm("model.language_model.norm.weight", final_norm);
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string p = "model.language_model.layers." + std::to_string(l);
+            auto& lw = layers[l];
+            add_norm(p + ".input_layernorm.weight", lw.input_norm);
+            add_norm(p + ".post_attention_layernorm.weight", lw.post_attn_norm);
+            add_norm(p + ".pre_feedforward_layernorm.weight", lw.pre_ffn_norm);
+            add_norm(p + ".post_feedforward_layernorm.weight", lw.post_ffn_norm);
+            add_mat(p + ".self_attn.q_proj.weight", lw.q_proj);
+            add_mat(p + ".self_attn.k_proj.weight", lw.k_proj);
+            add_mat(p + ".self_attn.v_proj.weight", lw.v_proj);
+            add_mat(p + ".self_attn.gate_proj.weight", lw.gate_attn);
+            add_mat(p + ".self_attn.o_proj.weight", lw.o_proj);
+            add_mat(p + ".mlp.gate_proj.weight", lw.mlp_gate);
+            add_mat(p + ".mlp.up_proj.weight", lw.mlp_up);
+            add_mat(p + ".mlp.down_proj.weight", lw.mlp_down);
+        }
+
+        // Plan exact GPU W size (and host RAM embed size if use_host_embed)
+        std::unordered_map<std::string, Slot*> by_name;
+        by_name.reserve(slots.size() * 2);
+        uint64_t gpu_cur = 0;
+        uint64_t host_embed_bytes = 0;
+        try {
+            for (auto& sl : slots) {
+                auto it = cont.tensors.find(sl.name);
+                if (it == cont.tensors.end()) {
+                    if (err) *err = "FITQ10 missing tensor: " + sl.name;
+                    return false;
+                }
+                const auto& t = it->second;
+                if (sl.kind == Slot::Matrix) {
+                    const auto plan = cont.sm80_plan(sl.name, repack_opt);
+                    sl.bytes = plan.bytes();
+                    gpu_cur = align_up(gpu_cur, 256);
+                    sl.dst_dev = reinterpret_cast<uint8_t*>(gpu_cur); // offset temporarily
+                    gpu_cur += sl.bytes;
+                } else if (sl.kind == Slot::Norm) {
+                    if (t.format != QuantFormatId::Exact || t.dtype != "BF16") {
+                        if (err) *err = "FITQ10 norm is not exact BF16: " + sl.name;
+                        return false;
+                    }
+                    sl.bytes = t.parts.at("data").byte_size();
+                    gpu_cur = align_up(gpu_cur, 256);
+                    sl.dst_dev = reinterpret_cast<uint8_t*>(gpu_cur);
+                    gpu_cur += sl.bytes;
+                } else {
+                    if (t.format != QuantFormatId::Exact || t.dtype != "BF16") {
+                        if (err) *err = "FITQ10 embed_tokens is not exact BF16";
+                        return false;
+                    }
+                    sl.bytes = t.parts.at("data").byte_size();
+                    host_embed_bytes = sl.bytes;
+                    if (!use_host_embed) {
+                        gpu_cur = align_up(gpu_cur, 256);
+                        sl.dst_dev = reinterpret_cast<uint8_t*>(gpu_cur);
+                        gpu_cur += sl.bytes;
+                    }
+                }
+                by_name.emplace(sl.name, &sl);
+            }
+        } catch (const std::exception& e) {
+            if (err) *err = std::string("FITQ10 plan failed: ") + e.what();
+            return false;
+        }
+
+        const uint64_t planned = align_up(gpu_cur, 4096);
+        if (load && w_bytes && w_bytes != planned) {
+            if (err) *err = "FITQ10 weight size changed after probe";
+            return false;
+        }
+        w_bytes = planned;
+        // Probe uses exactly the same signed, aligned SM80 layout as init.
+        if (!load) return true;
+        if (!cuda_ok(allocate(&w_buf, w_bytes))) {
+            if (err) *err = "cudaMalloc W arena failed for FITQ10";
+            return false;
+        }
+        if (const char* pv = std::getenv("HDLAB_GLIMMER_PROFILE")) {
+            prof_enabled = (std::strcmp(pv, "1") == 0);
+        }
+        if (prof_enabled) {
+            prof_recs.resize(kMaxProfRec);
+            for (auto& r : prof_recs) {
+                cudaEventCreate(&r.a);
+                cudaEventCreate(&r.b);
+                r.dst = nullptr;
+            }
+        }
+
+        if (use_host_embed) {
+            h_embed_vec.resize(host_embed_bytes);
+        }
+        for (auto& sl : slots) {
+            if (sl.kind == Slot::Embed && use_host_embed) {
+                sl.dst_host = h_embed_vec.data();
+            } else {
+                sl.dst_dev = w_buf + reinterpret_cast<uintptr_t>(sl.dst_dev);
+            }
+        }
+
+        auto session = cont.prepare_stream([&](std::string_view name, const fitq10::Tensor&) {
+            fitq10::Container::StreamPlan sp{};
+            auto it = by_name.find(std::string(name));
+            if (it == by_name.end()) {
+                sp.action = fitq10::Container::StreamAction::VerifyOnly;
+                return sp;
+            }
+            Slot* sl = it->second;
+            sp.user = sl;
+            if (sl->kind == Slot::Matrix) {
+                sp.action = fitq10::Container::StreamAction::RepackSm80;
+                sp.repack_options = repack_opt;
+            } else {
+                sp.action = fitq10::Container::StreamAction::StreamRaw;
+                sp.check_exact_finite = true;
+            }
+            return sp;
+        }, 8);
+
+        std::mutex copy_mu;
+        std::atomic<bool> failed{false};
+        try {
+            fitq10::Container::StreamScratch scratch;
+            cont.run_stream_worker(
+                *session, scratch,
+                [&](void* user, uint64_t rel_off, fitq10::Bytes b) -> bool {
+                    auto* sl = static_cast<Slot*>(user);
+                    if (rel_off + b.size() > sl->bytes) return false;
+                    if (sl->dst_host) {
+                        std::memcpy(sl->dst_host + rel_off, b.data(), b.size());
+                        sl->ok = true;
+                        return true;
+                    }
+                    std::lock_guard<std::mutex> lk(copy_mu);
+                    if (!cuda_ok(cudaMemcpyAsync(sl->dst_dev + rel_off, b.data(), b.size(),
+                                                 cudaMemcpyHostToDevice, stream)) ||
+                        !cuda_ok(cudaStreamSynchronize(stream))) {
+                        return false;
+                    }
+                    sl->ok = true;
+                    return true;
+                },
+                [&](void* user, const fitq10::Sm80Weight& plan) {
+                    auto* sl = static_cast<Slot*>(user);
+                    sl->w_dst->kind = qlinear::QuantKind::Fitq10;
+                    sl->w_dst->fitq.w = plan;
+                    sl->w_dst->fitq.w.data = sl->dst_dev;
+                    sl->ok = true;
+                },
+                &failed);
+            cont.finalize_stream(8);
+        } catch (const std::exception& e) {
+            if (err) *err = std::string("FITQ10 stream load failed: ") + e.what();
+            return false;
+        }
+
+        for (const auto& sl : slots) {
+            if (!sl.ok) {
+                if (err) *err = "FITQ10 tensor not loaded: " + sl.name;
+                return false;
+            }
+            if (sl.kind == Slot::Norm) {
+                *sl.norm_dst = reinterpret_cast<const __nv_bfloat16*>(sl.dst_dev);
+            } else if (sl.kind == Slot::Embed) {
+                embed_w.kind = qlinear::QuantKind::Bf16;
+                embed_w.bf16 = {sl.dst_host ? nullptr : reinterpret_cast<const uint16_t*>(sl.dst_dev),
+                                cfg.vocab_size, cfg.hidden_size};
+            }
+        }
+        return true;
+    }
+
+    bool allocate_arenas(const ArenaConfigC& ac, std::string* err) {
+        const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
+        if (is_fitq && !qlinear::configure_kernels(
+                bf16_lin::bf16_embed_lookup_kernel,
+                fitq10_lin::bf16_to_f32_vec_kernel, fitq10_lin::f32_to_bf16_vec_kernel,
+                rht_attention_kernel<true, true, float>, rht_attention_kernel<false, true, float>,
+                fitq_kernels::rmsnorm_centered_kernel<false, float>,
+                fitq_kernels::rmsnorm_centered_kernel<true, __nv_bfloat16>,
+                fitq_kernels::rmsnorm_post_res_pre_kernel<float>, fitq_kernels::rmsnorm_standard_kernel<float>,
+                fitq_kernels::decode_res_prenorm_kernel, fitq_kernels::split_attention_kernel,
+                fitq_kernels::merge_attention_kernel, fitq_kernels::gqa_attn_gated_kernel<float>,
+                fitq_kernels::gqa_attn_gated_tc16_kernel<float>, fitq_kernels::swiglu_kernel<float>,
+                rht_attention_kernel<true, false, float>, rht_attention_kernel<false, false, float>,
+                merge_rht_kernel<float>, gqa_attn_prefill_tc_kernel<true, float>)) {
+            if (err) *err = "failed to configure FITQ kernels";
+            return false;
+        }
+        if ((!is_fitq && !qlinear::configure_linear_kernels()) || !qlinear::configure_kernels(
+                rmsnorm_weightless_kernel, rmsnorm_centered_kernel<true>, rmsnorm_centered_kernel<false>,
+                rmsnorm_centered_res_prenorm_kernel, rmsnorm_centered_prequant_kernel,
+                rmsnorm_centered_res_prenorm_prequant_kernel, rmsnorm_standard_indexed_kernel,
+                decode_res_prenorm_kernel<true>, decode_res_prenorm_kernel<false>,
+                qk_norm_rope_store_kv_kernel<true>, qk_norm_rope_store_kv_kernel<false>,
+                gqa_attn_gated_kernel<true, false>, gqa_attn_gated_kernel<false, false>,
+                gqa_attn_gated_kernel<true, true>, gqa_attn_gated_kernel<false, true>, merge_attention_kernel,
+                qk_norm_rope_store_kv_kernel<true, true>, qk_norm_rope_store_kv_kernel<false, true>,
+                rht_attention_kernel<true, false, __nv_bfloat16>, rht_attention_kernel<false, false, __nv_bfloat16>,
+                rht_attention_kernel<true, true, __nv_bfloat16>, rht_attention_kernel<false, true, __nv_bfloat16>,
+                merge_rht_kernel<__nv_bfloat16>, gqa_attn_prefill_tc_kernel<true>,
+                gqa_attn_prefill_tc_kernel<false>, swiglu_kernel, logit_softcap_kernel, argmax_f32_batched_kernel,
+                dflash2::dflash2_res_add_kernel, dflash2::dflash2_grouped_conv_kernel,
+                dflash2::dflash2_ctx_store_kv_kernel<true>, dflash2::dflash2_ctx_store_kv_kernel<false>,
+                rht_attention_kernel<false, false, __nv_bfloat16, true>, dflash2::dflash2_qk_norm_rope_kernel,
+                dflash2::dflash2_attn_kernel, dflash2::dflash2_capture_tap_kernel,
+                dflash2::dflash2_topk_kernel, dflash2::dflash2_selector_walk_kernel<SelectorRows8>,
+                dflash2::dflash2_selector_walk_kernel<dflash2::SelectorRowsBF16>)) {
+            if (err) *err = "failed to configure shared memory carveout";
+            return false;
+        }
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t Q = cfg.num_attention_heads * cfg.head_dim;
+        const uint32_t KV = cfg.num_key_value_heads * cfg.head_dim;
+        const uint32_t V = cfg.vocab_size;
+
+        max_slots = std::max(1u, ac.n_active + ac.n_pm + ac.n_transit);
+        max_chunk_rows = std::max(32u, ac.chunk_tokens ? ac.chunk_tokens : 1024u);
+
+        guard_bytes = ac.guard_bytes ? ac.guard_bytes : (512ull << 20);
+        swa_capacity = cfg.ring_capacity(max_chunk_rows);
+        toks.resize(max_chunk_rows);
+        pos.resize(max_chunk_rows);
+        sids.resize(max_chunk_rows);
+        sample_rows.reserve(max_chunk_rows);
+        verify_slot_limit = ac.n_verify_cap ? std::min(max_slots, ac.n_verify_cap) : max_slots;
+        const uint32_t max_verify = verify_capacity(ac, max_chunk_rows);
+        if (max_verify) {
+            verify_rows.resize(max_chunk_rows);
+            seen_slots.resize(max_slots);
+        }
+        step_error.reserve(192);
+        host_logits.resize(V);
+        candidates.resize(V);
+        token_counts.resize(V);
+
+        // 1) Weights W
+        if (is_fitq) {
+            if (!plan_fitq10(err, true)) return false;
+        } else if (!load_weights_to_gpu(err)) return false;
+        if (use_host_embed) {
+            h_embed_stage_bytes = align_up(uint64_t(max_chunk_rows) * H * sizeof(__nv_bfloat16), 4096);
+            if (sealed) ++post_seal_allocs;
+            if (!cuda_ok(cudaHostAlloc(&h_embed_stage, h_embed_stage_bytes, cudaHostAllocDefault))) {
+                if (err) *err = "cudaHostAlloc embed stage failed";
+                return false;
+            }
+        }
+
+        if (draft_limit && !draft.init(opts.draft_dir, max_slots, max_chunk_rows, 0, stream, err,
+                [this](uint8_t** ptr, uint64_t bytes) { return allocate(ptr, bytes); })) return false;
+
+        // 2) Fixed scratch F
+        const LinearScratch scratch(cfg, max_chunk_rows, cfg.quant_kind, sms, max_verify, opts.exec_mode, draft_input_width());
+        f_bytes = scratch.bytes();
+        if (!cuda_ok(allocate(&f_buf, f_bytes))) {
+            if (err) *err = "cudaMalloc F arena failed";
+            return false;
+        }
+        lctx.lt = lt;
+        lctx.sms = sms;
+        lctx.lt_workspace = scratch.lt_ws_bytes ? f_buf : nullptr;
+        lctx.lt_workspace_bytes = scratch.lt_ws_bytes;
+        lctx.max_rows = max_chunk_rows;
+        scratch.bind_activations(lctx, f_buf);
+        if (is_fitq) {
+            const auto mode = opts.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict;
+            auto* input = reinterpret_cast<float*>(f_buf);
+            auto* output = reinterpret_cast<float*>(f_buf + scratch.fitq_in_bytes);
+            auto* workspace = f_buf + scratch.fitq_in_bytes + scratch.fitq_out_bytes;
+            const auto in_elems = scratch.fitq_in_bytes / sizeof(float);
+            const auto out_elems = scratch.fitq_out_bytes / sizeof(float);
+            if (draft.loaded)
+                draft.lctx = {nullptr, mode, sms, input, in_elems, output, out_elems, workspace, scratch.fitq_ws_bytes};
+            lctx.fitq_mode = mode;
+            lctx.fitq_in = input;
+            lctx.fitq_in_elems = in_elems;
+            lctx.fitq_out = output;
+            lctx.fitq_out_elems = out_elems;
+            lctx.fitq_ws = workspace;
+            lctx.fitq_ws_bytes = scratch.fitq_ws_bytes;
+        }
+        split_limit = scratch.split_limit;
+        partials = split_limit ? reinterpret_cast<AttentionPartial*>(f_buf + scratch.split_offset()) : nullptr;
+
+        // 3) Compute buffers C
+        uint64_t co = 0;
+        auto reserve_c = [&](uint64_t bytes) -> uint64_t {
+            uint64_t off = align_up(co, 256);
+            co = off + bytes;
+            return off;
+        };
+        const uint64_t o_hid  = reserve_c(uint64_t(max_chunk_rows) * H * 2);
+        const uint64_t o_nrm  = reserve_c(uint64_t(max_chunk_rows) * H * 2);
+        const uint64_t o_q    = reserve_c(uint64_t(max_chunk_rows) * Q * 2);
+        const uint64_t o_k    = reserve_c(uint64_t(max_chunk_rows) * KV * 2);
+        const uint64_t o_v    = reserve_c(uint64_t(max_chunk_rows) * KV * 2);
+        const uint64_t o_gate = reserve_c(uint64_t(max_chunk_rows) * Q * 2);
+        const uint64_t o_aout = is_fitq ? 0 : reserve_c(uint64_t(max_chunk_rows) * Q * 2);
+        // In FITQ the embedding is consumed before the first projection.
+        // Q/K/V/gate and MLP gate/up have disjoint lifetimes on the same stream.
+        const uint64_t o_pout = is_fitq ? o_nrm : reserve_c(uint64_t(max_chunk_rows) * H * 2);
+        const uint64_t attention_end = co;
+        if (is_fitq) co = o_q;
+        const uint64_t o_mg   = reserve_c(uint64_t(max_chunk_rows) * I * 2);
+        const uint64_t o_mu   = reserve_c(uint64_t(max_chunk_rows) * I * 2);
+        const uint64_t o_ma   = is_fitq ? 0 : reserve_c(uint64_t(max_chunk_rows) * I * 2);
+        co = std::max(co, attention_end);
+        max_logit_rows = std::max(max_verify, ac.logits_rows ? ac.logits_rows : 32u);
+        if (lt && !prepare_linear_plans()) {
+            if (err) *err = "failed to prepare BF16 plans before seal";
+            return false;
+        }
+        picked.resize(max_logit_rows);
+        const uint64_t o_lgt  = reserve_c(uint64_t(max_logit_rows) * V * sizeof(float));
+        const uint64_t o_tid  = reserve_c(uint64_t(max_chunk_rows) * sizeof(int32_t));
+        const uint64_t o_pos  = reserve_c(uint64_t(max_chunk_rows) * sizeof(uint32_t));
+        const uint64_t o_sid  = reserve_c(uint64_t(max_chunk_rows) * sizeof(uint32_t));
+        const uint64_t o_verify = reserve_c(verify_rows.size() * sizeof(VerifyRow));
+        const uint64_t o_go   = reserve_c(uint64_t(max_logit_rows) * sizeof(int32_t));
+        const uint64_t o_gv   = reserve_c(uint64_t(max_logit_rows) * sizeof(float));
+        const uint64_t o_lr   = reserve_c(uint64_t(max_logit_rows) * sizeof(uint32_t));
+        c_bytes = align_up(co, 4096);
+        if (!cuda_ok(allocate(&c_buf, c_bytes))) {
+            if (err) *err = "cudaMalloc C arena failed";
+            return false;
+        }
+        d_hidden   = reinterpret_cast<__nv_bfloat16*>(c_buf + o_hid);
+        d_norm     = reinterpret_cast<__nv_bfloat16*>(c_buf + o_nrm);
+        d_q        = reinterpret_cast<__nv_bfloat16*>(c_buf + o_q);
+        d_k        = reinterpret_cast<__nv_bfloat16*>(c_buf + o_k);
+        d_v        = reinterpret_cast<__nv_bfloat16*>(c_buf + o_v);
+        d_gate     = reinterpret_cast<__nv_bfloat16*>(c_buf + o_gate);
+        d_attn_out = is_fitq ? nullptr : reinterpret_cast<__nv_bfloat16*>(c_buf + o_aout);
+        d_proj_out = reinterpret_cast<__nv_bfloat16*>(c_buf + o_pout);
+        d_mlp_gate = reinterpret_cast<__nv_bfloat16*>(c_buf + o_mg);
+        d_mlp_up   = reinterpret_cast<__nv_bfloat16*>(c_buf + o_mu);
+        d_mlp_act  = is_fitq ? nullptr : reinterpret_cast<__nv_bfloat16*>(c_buf + o_ma);
+        d_logits   = reinterpret_cast<float*>(c_buf + o_lgt);
+        d_token_ids = reinterpret_cast<int32_t*>(c_buf + o_tid);
+        d_positions = reinterpret_cast<uint32_t*>(c_buf + o_pos);
+        d_slot_ids  = reinterpret_cast<uint32_t*>(c_buf + o_sid);
+        d_verify_rows = reinterpret_cast<VerifyRow*>(c_buf + o_verify);
+        d_greedy_out = reinterpret_cast<int32_t*>(c_buf + o_go);
+        d_greedy_val = reinterpret_cast<float*>(c_buf + o_gv);
+        d_last_rows  = reinterpret_cast<uint32_t*>(c_buf + o_lr);
+
+        // QKVG and draft projections all precede or follow
+        // the target MLP on the same stream. Its activation is dead here.
+        lctx.concat_scratch = d_mlp_act;
+        lctx.concat_bytes = uint64_t(max_chunk_rows) * I * sizeof(__nv_bfloat16);
+        if (draft.loaded && !is_fitq) {
+            draft_ctx = lctx;
+            draft.lctx.legacy = &draft_ctx;
+        }
+        if (draft.loaded && cfg.quant_kind == qlinear::QuantKind::Bf16 &&
+            draft.cfg.quant_kind == qlinear::QuantKind::FractionalQ4) {
+            // A quantized assistant paired with a BF16 target can borrow C.
+            // The target's token IDs, positions and logits remain live.
+            const LinearScratch assistant(cfg, max_chunk_rows, draft.cfg.quant_kind);
+            if (assistant.bytes() > o_lgt) {
+                if (err) *err = "insufficient compute scratch for quantized drafter";
+                return false;
+            }
+            assistant.bind_activations(draft_ctx, c_buf);
+        }
+
+        // 4) SWA rings S (39 sliding layers per slot)
+        swa_layer_stride_elems = uint64_t(swa_capacity) * cfg.num_key_value_heads * kv_row_bytes(cfg.kv_format) / 2;
+        const uint64_t s_per_slot = align_up(ring_slot_bytes(max_chunk_rows), 256);
+        swa_slot_stride_elems = s_per_slot / sizeof(uint16_t);
+        s_bytes = s_per_slot * max_slots;
+        if (!cuda_ok(allocate(&s_buf, s_bytes))) {
+            if (err) *err = "cudaMalloc S arena failed";
+            return false;
+        }
+        cudaMemset(s_buf, 0, s_bytes);
+        swa_kv_base = reinterpret_cast<__nv_bfloat16*>(s_buf);
+
+        // 5) Paged global KV pool P (13 NoPE layers, 64 tok/page)
+        const uint64_t page_bytes = cfg.global_page_bytes(64);
+        global_layer_stride_elems = 64ull * cfg.num_key_value_heads * kv_row_bytes(cfg.kv_format) / 2;
+        global_page_stride_elems  = uint64_t(cfg.num_global_layers) * 2ull * global_layer_stride_elems;
+        uint64_t req_pages = ac.pages ? ac.pages : 0u;
+        if (req_pages == 0) {
+            size_t free_b = 0, tot_b = 0;
+            cudaMemGetInfo(&free_b, &tot_b);
+            const uint64_t guard = ac.guard_bytes ? ac.guard_bytes : (512ull << 20);
+            if (draft.cfg.fitq) {
+                // W, fixed scratch and both rings are already resident. Keep the
+                // requested guard and page tables free even on a 12 GiB card.
+                const uint64_t reserve = guard + align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                const uint64_t fixed = w_bytes + draft.w_bytes + f_bytes + c_bytes + s_bytes + draft.s_bytes;
+                const uint64_t budget = std::min<uint64_t>(free_b, avail_vram > fixed ? avail_vram - fixed : 0);
+                req_pages = budget > reserve ? (budget - reserve) / page_bytes : 0;
+                if (req_pages < max_slots) {
+                    if (err) *err = "insufficient memory for FITQ draft KV pages and guard";
+                    return false;
+                }
+            } else {
+                const uint64_t usable_p = (free_b > guard + (1ull << 30)) ? (free_b - guard - (1ull << 30)) : (256ull << 20);
+                req_pages = std::max(uint64_t(64), usable_p / page_bytes);
+            }
+        }
+        max_pages = uint32_t(req_pages);
+        if (max_verify) page_access.resize(max_pages);
+        max_pages_per_slot = std::min(max_pages, uint32_t((cfg.max_position_embeddings ? cfg.max_position_embeddings : 131072u) / 64u));
+        max_pages_per_slot = std::min(max_pages_per_slot, 2048u); // up to 128K ctx per slot table
+        const uint64_t pt_bytes = align_up(uint64_t(max_slots) * max_pages_per_slot * sizeof(int32_t), 4096);
+        p_bytes = align_up(uint64_t(max_pages) * page_bytes + pt_bytes, 4096);
+        if (!cuda_ok(allocate(&p_buf, p_bytes))) {
+            size_t fb = 0, tb = 0; cudaMemGetInfo(&fb, &tb);
+            if (err) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "cudaMalloc P failed: req=%lluMiB free=%lluMiB W=%lluMiB F=%lluMiB C=%lluMiB S=%lluMiB",
+                    (unsigned long long)(p_bytes>>20), (unsigned long long)(fb>>20),
+                    (unsigned long long)(w_bytes>>20), (unsigned long long)(f_bytes>>20),
+                    (unsigned long long)(c_bytes>>20), (unsigned long long)(s_bytes>>20));
+                *err = buf;
+            }
+            return false;
+        }
+        global_kv_base = reinterpret_cast<__nv_bfloat16*>(p_buf);
+        d_page_tables = reinterpret_cast<int32_t*>(p_buf + uint64_t(max_pages) * page_bytes);
+        h_page_tables.assign(size_t(max_slots) * max_pages_per_slot, -1);
+        // Assign identity default pages for standalone mode
+        uint32_t next_p = 0;
+        for (uint32_t s = 0; !opts.from_manifest && s < max_slots && next_p < max_pages; ++s) {
+            const uint32_t per = std::min(max_pages_per_slot, (max_pages - next_p) / (max_slots - s));
+            for (uint32_t j = 0; j < per; ++j) h_page_tables[size_t(s) * max_pages_per_slot + j] = int32_t(next_p++);
+        }
+        cudaMemcpy(d_page_tables, h_page_tables.data(), h_page_tables.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        token_history.resize(size_t(max_slots) * max_pages_per_slot * 64u);
+        const char* opt = std::getenv("HDLAB_GLIMMER_OPT_DECODE");
+        opt_decode = !opt || opt[0] != '0';
+        if (const char* pe = std::getenv("HDLAB_GLIMMER_PROFILE"); !is_fitq && pe && pe[0] == '1') {
+            profile_enabled = true;
+            const uint32_t nev = 1u + cfg.num_hidden_layers * 11u + 4u;
+            prof_events.resize(nev, nullptr);
+            for (uint32_t i = 0; i < nev; ++i) cudaEventCreate(&prof_events[i]);
+        }
+        if (!draft.loaded && opts.exec_mode == ExecMode::Fast && !profile_enabled && !prof_enabled && env_use_graph()) {
+            // Capture only full-batch decode. Capture records operations without
+            // running them, so it must neither invoke trace hooks nor read inputs.
+            auto* trace = opts.trace;
+            opts.trace = nullptr;
+            const bool ready = prepare_decode_graphs(err);
+            opts.trace = trace;
+            if (!ready) return false;
+        }
+        initialized = true;
+        return true;
+    }
+
+    bool emit_trace(const char* tag, const void* ptr, uint64_t elems, bool is_fp32) {
+        if (!opts.trace || !opts.trace->on_tensor) return true;
+        cudaStreamSynchronize(stream);
+        opts.trace->on_tensor(tag, ptr, elems, is_fp32);
+        return true;
+    }
+
+    bool stage_host_embed(uint32_t rows, const int32_t* host_token_ids, std::string* err,
+                          __nv_bfloat16* dest = nullptr) {
+        if (!use_host_embed) return true;
+        if (!host_token_ids || !h_embed_stage) {
+            if (err) *err = "host_embed missing token IDs or staging buffer";
+            return false;
+        }
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t V = cfg.vocab_size;
+        const size_t row_bytes = size_t(H) * sizeof(__nv_bfloat16);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(h_embed_stage);
+        for (uint32_t r = 0; r < rows; ++r) {
+            const int32_t tid = host_token_ids[r];
+            const uint32_t utid = (tid >= 0 && uint32_t(tid) < V) ? uint32_t(tid) : 0u;
+            std::memcpy(dst + size_t(r) * row_bytes, h_embed_vec.data() + size_t(utid) * row_bytes, row_bytes);
+        }
+        if (!cuda_ok(cudaMemcpyAsync(dest ? dest : d_norm, h_embed_stage, uint64_t(rows) * row_bytes,
+                                     cudaMemcpyHostToDevice, stream))) {
+            if (err) *err = "host_embed H2D failed";
+            return false;
+        }
+        return true;
+    }
+
+    void launch_qk_rope(uint32_t l, uint32_t rows, bool sliding, __nv_bfloat16* layer_kv,
+                        bool decode, bool verify = false) {
+        const uint32_t heads = cfg.num_attention_heads;
+        const uint64_t warps = uint64_t(rows) * (heads + cfg.num_key_value_heads);
+        auto launch_qk = [&](auto fast, auto rotated) {
+            constexpr bool per_head = decltype(fast)::value;
+            const uint32_t total = heads + cfg.num_key_value_heads;
+            const dim3 grid = per_head ? dim3(total, rows) : dim3(unsigned((warps + 7u) / 8u));
+            qk_norm_rope_store_kv_kernel<per_head, decltype(rotated)::value><<<grid, per_head ? 32 : 256, 0, stream>>>(
+                d_q, d_k, d_v, d_positions, d_slot_ids,
+                sliding ? nullptr : d_page_tables, layer_kv,
+                rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                cfg.rms_norm_eps, cfg.qk_scale_factor, cfg.layer_rope[l],
+                sliding ? 1u : 0u,
+                sliding ? swa_capacity : max_pages_per_slot,
+                sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                sliding ? swa_slot_stride_elems : global_page_stride_elems);
+        };
+        // Use one CTA per head while eight-warp blocks underfill a wave. Preserve E1 verify grids.
+        auto dispatch = [&](auto rotated) {
+            if (decode && (verify || warps <= 8ull * sms)) launch_qk(std::true_type{}, rotated);
+            else launch_qk(std::false_type{}, rotated);
+        };
+        if (cfg.kv_format == KvFormat::RhtInt8Kv) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
+    }
+
+    template<class Out>
+    void launch_rht_attention(uint32_t rows, bool sliding, const __nv_bfloat16* layer_kv, Out* out,
+                              float scale, bool uniform_slot, uint32_t splits, const VerifyRow* verify) {
+        const uint32_t heads = cfg.num_attention_heads;
+        const RhtAttention a{d_q, d_gate, layer_kv, d_positions, d_slot_ids, sliding ? nullptr : d_page_tables,
+                             heads, cfg.num_key_value_heads, sliding ? swa_capacity : max_pages_per_slot,
+                             sliding ? cfg.sliding_window : 0u,
+                             sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                             sliding ? swa_slot_stride_elems : global_page_stride_elems, scale, verify};
+        if (!verify && uniform_slot && rows > decode_rows && (heads / a.kv_heads) % 16u == 0) {
+            gqa_attn_prefill_tc_kernel<true, Out><<<dim3(heads / 16, (rows + 3) / 4), 128, 0, stream>>>(
+                a.q, a.gate, a.pool, a.positions, a.slots, a.tables, out, rows, heads, a.kv_heads,
+                sliding, a.capacity, a.window, a.v_stride, a.stride, scale);
+            return;
+        }
+        const dim3 grid(heads, rows, splits ? splits : 1u);
+        auto launch = [&](auto split) {
+            if (verify) {
+                rht_attention_kernel<decltype(split)::value, true, Out><<<grid, 128, 0, stream>>>(a, out, partials);
+                return;
+            }
+            rht_attention_kernel<decltype(split)::value, false, Out><<<grid, 128, 0, stream>>>(a, out, partials);
+        };
+        if (splits) {
+            launch(std::true_type{});
+            merge_rht_kernel<Out><<<dim3((heads + 15) / 16, rows), 128, 0, stream>>>(partials, a, out, splits);
+        } else {
+            launch(std::false_type{});
+        }
+    }
+
+    void capture_tap(uint32_t layer, uint32_t rows) {
+        if (!draft.loaded) return;
+        const int32_t tap = draft.tap_slot_for_layer(layer);
+        if (tap < 0) return;
+        const uint32_t h = cfg.hidden_size;
+        dflash2::dflash2_capture_tap_kernel<<<dim3((h + 255u) / 256u, rows), 256, 0, stream>>>(
+            d_hidden, draft.d_tap_buf, rows, h, draft.cfg.num_taps(), uint32_t(tap));
+    }
+
+    bool run_fitq(const int32_t* host_ids, uint32_t rows, const uint32_t* logit_rows, uint32_t num_logit_rows,
+                  bool uniform_slot, std::string* err, const VerifyRow* verify) {
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t V = cfg.vocab_size;
+        const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
+        const bool fast_decode = (rows <= decode_rows || verify) && opts.exec_mode != ExecMode::Strict;
+        auto residual_norm = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre) {
+            if (fast_decode && H <= norm_threads * 8u && H % 8u == 0) {
+                fitq_kernels::decode_res_prenorm_kernel<<<rows, norm_threads, 0, stream>>>(
+                    lctx.fitq_in, d_hidden, d_proj_out, post, pre, H, cfg.post_norm_eps, cfg.rms_norm_eps);
+            } else {
+                fitq_kernels::rmsnorm_post_res_pre_kernel<float><<<rows, 256, 0, stream>>>(
+                    lctx.fitq_in, d_hidden, d_proj_out, post, pre, rows, H, cfg.post_norm_eps, cfg.rms_norm_eps);
+            }
+        };
+        prof_idx = 0;
+        lctx.fitq_prof = nullptr;
+        auto t_begin = [&]() {
+            if (prof_enabled && prof_idx < kMaxProfRec) cudaEventRecord(prof_recs[prof_idx].a, stream);
+        };
+        auto t_end = [&](double& dst) {
+            if (!prof_enabled || prof_idx >= kMaxProfRec) return;
+            cudaEventRecord(prof_recs[prof_idx].b, stream);
+            prof_recs[prof_idx].dst = &dst;
+            ++prof_idx;
+        };
+        const auto wall0 = prof_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+        // 1) Embedding lookup (GPU or host-RAM gather) + weight-less RMSNorm
+        t_begin();
+        if (use_host_embed) {
+            // Graph capture has no token IDs. Replay stages the selected rows before launch.
+            if (host_ids && !stage_host_embed(rows, host_ids, err)) return false;
+        } else {
+            lctx.embed_lookup(stream, embed_w, d_token_ids, rows, d_norm);
+        }
+        t_end(prof_acc.embed_h2d_ms);
+        t_begin();
+        rmsnorm_weightless_kernel<<<rows, 256, 0, stream>>>(d_hidden, d_norm, rows, H, cfg.rms_norm_eps);
+        t_end(prof_acc.norms_act_ms);
+        if (opts.trace) emit_trace("embed_out", d_hidden + size_t(rows - 1) * H, H, false);
+
+        // 2) 52 Decoder Layers
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const auto& lw = layers[l];
+            const bool sliding = cfg.is_sliding[l] != 0;
+            const int32_t lidx = sliding ? cfg.sliding_idx[l] : cfg.global_idx[l];
+
+            // Pre-attention CenteredRMSNorm (eps = rms_norm_eps = 1e-5; fused into previous layer post-FFN norm for l>0)
+            if (l == 0) {
+                t_begin();
+                fitq_kernels::rmsnorm_centered_kernel<false, float><<<rows, 256, 0, stream>>>(
+                    lctx.fitq_in, nullptr, d_hidden, lw.input_norm, rows, H, cfg.rms_norm_eps);
+                t_end(prof_acc.norms_act_ms);
+            }
+
+            // Q, K, V, Gate projections (share single RHT / INT8 activation quant!)
+            const qlinear::Weight qkvg_w[4]{lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_attn};
+            __nv_bfloat16* const qkvg_out[4]{d_q, d_k, d_v, d_gate};
+            t_begin();
+            if (!lctx.linear_fitq_group<__nv_bfloat16>(stream, qkvg_w, qkvg_out, 4u, nullptr, rows,
+                                                       uint64_t(l) * 16ull + 1ull)) {
+                if (err) *err = "FITQ10 attention QKV/gate projection failed";
+                return false;
+            }
+            t_end(prof_acc.qkvg_ms);
+
+            // Fused QK-Norm + optional half-split RoPE + KV cache store
+            __nv_bfloat16* layer_kv = sliding
+                ? (swa_kv_base + size_t(lidx) * 2ull * swa_layer_stride_elems)
+                : (global_kv_base + size_t(lidx) * 2ull * global_layer_stride_elems);
+            t_begin();
+            launch_qk_rope(l, rows, sliding, layer_kv, fast_decode, verify != nullptr);
+
+            // GQA Attention + fused sigmoid(gate) (Tensor Core GQA=16 fast path for prefill)
+            const bool use_tc16 = (!verify && rows >= 16u && cfg.head_dim == 128u &&
+                                   cfg.num_key_value_heads > 0u &&
+                                   cfg.num_attention_heads == cfg.num_key_value_heads * 16u);
+            const uint32_t heads = cfg.num_attention_heads;
+            // Verification accepts only contiguous prefix masks, so BF16 causal
+            // attention already covers precisely the allowed keys.
+            const uint32_t splits = verify ? split_limit : std::min(split_limit, attention_splits(sms, heads, rows));
+            if (cfg.kv_format == KvFormat::RhtInt8Kv) {
+                launch_rht_attention(rows, sliding, layer_kv, lctx.fitq_in, attn_scale, uniform_slot,
+                                     fast_decode && splits > 1 ? splits : 0u, verify);
+            } else if (fast_decode && splits > 1 && !use_tc16) {
+                fitq_kernels::split_attention_kernel<<<dim3(heads, rows, splits), 512, 0, stream>>>(
+                    d_q, layer_kv, d_positions, d_slot_ids, sliding ? nullptr : d_page_tables,
+                    rows, heads, cfg.num_key_value_heads, sliding ? 1u : 0u,
+                    sliding ? swa_capacity : max_pages_per_slot, cfg.sliding_window,
+                    sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                    sliding ? swa_slot_stride_elems : global_page_stride_elems, attn_scale, partials);
+                fitq_kernels::merge_attention_kernel<<<dim3((heads + 3u) / 4u, rows), 128, 0, stream>>>(
+                    partials, d_gate, d_positions, heads, sliding ? cfg.sliding_window : 0u, splits, lctx.fitq_in);
+            } else if (use_tc16) {
+                const dim3 tc_grid(cfg.num_key_value_heads, rows);
+                fitq_kernels::gqa_attn_gated_tc16_kernel<float><<<tc_grid, 128, 0, stream>>>(
+                    d_q, d_gate, layer_kv, d_positions, d_slot_ids,
+                    sliding ? nullptr : d_page_tables, lctx.fitq_in,
+                    rows, cfg.num_attention_heads, cfg.num_key_value_heads,
+                    sliding ? 1u : 0u,
+                    sliding ? swa_capacity : max_pages_per_slot,
+                    cfg.sliding_window,
+                    sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                    sliding ? swa_slot_stride_elems : global_page_stride_elems,
+                    attn_scale);
+            } else {
+                const dim3 attn_grid(cfg.num_attention_heads, rows);
+                fitq_kernels::gqa_attn_gated_kernel<float><<<attn_grid, 128, 0, stream>>>(
+                    d_q, d_gate, layer_kv, d_positions, d_slot_ids,
+                    sliding ? nullptr : d_page_tables, lctx.fitq_in,
+                    rows, cfg.num_attention_heads, cfg.num_key_value_heads,
+                    sliding ? 1u : 0u,
+                    sliding ? swa_capacity : max_pages_per_slot,
+                    cfg.sliding_window,
+                    sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                    sliding ? swa_slot_stride_elems : global_page_stride_elems,
+                    attn_scale);
+            }
+            t_end(prof_acc.qk_rope_attn_ms);
+
+            // O projection
+            t_begin();
+            const bool o_ok = lctx.linear_fitq_group<__nv_bfloat16>(stream, &lw.o_proj, &d_proj_out, 1u, nullptr, rows,
+                                                        uint64_t(l) * 16ull + 3ull);
+            if (!o_ok) {
+                if (err) *err = "o_proj failed";
+                return false;
+            }
+            t_end(prof_acc.o_proj_ms);
+            if (opts.trace && l == 0) emit_trace("l0_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == 3) emit_trace("l3_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
+
+            // Fused post-attention CenteredRMSNorm + residual add + pre-FFN CenteredRMSNorm
+            t_begin();
+            residual_norm(lw.post_attn_norm, lw.pre_ffn_norm);
+            t_end(prof_acc.norms_act_ms);
+
+            const qlinear::Weight gu_w[2]{lw.mlp_gate, lw.mlp_up};
+            __nv_bfloat16* const gu_out[2]{d_mlp_gate, d_mlp_up};
+            t_begin();
+            if (!lctx.linear_fitq_group<__nv_bfloat16>(stream, gu_w, gu_out, 2u, nullptr, rows,
+                                                       uint64_t(l) * 16ull + 2ull)) {
+                if (err) *err = "FITQ10 mlp gate/up failed";
+                return false;
+            }
+            t_end(prof_acc.mlp_gu_ms);
+            const uint64_t total_i = uint64_t(rows) * I;
+            t_begin();
+            const uint32_t sw_blocks = uint32_t((((total_i + 3ull) / 4ull) + 255ull) / 256ull);
+            fitq_kernels::swiglu_kernel<float><<<sw_blocks, 256, 0, stream>>>(
+                d_mlp_gate, d_mlp_up, lctx.fitq_in, total_i);
+            t_end(prof_acc.norms_act_ms);
+
+            t_begin();
+            const bool dn_ok = lctx.linear_fitq_group<__nv_bfloat16>(stream, &lw.mlp_down, &d_proj_out, 1u, nullptr, rows,
+                                                        uint64_t(l) * 16ull + 4ull);
+            if (!dn_ok) {
+                if (err) *err = "mlp down failed";
+                return false;
+            }
+            t_end(prof_acc.mlp_down_ms);
+
+            // Post-FFN CenteredRMSNorm + res_add (fused with next layer input_norm for l+1 < num_layers)
+            t_begin();
+            if (l + 1u < cfg.num_hidden_layers) {
+                const auto& nw = layers[l + 1u];
+                residual_norm(lw.post_ffn_norm, nw.input_norm);
+            } else {
+                fitq_kernels::rmsnorm_centered_kernel<true, __nv_bfloat16><<<rows, 256, 0, stream>>>(
+                    nullptr, d_hidden, d_proj_out, lw.post_ffn_norm, rows, H, cfg.post_norm_eps);
+            }
+            t_end(prof_acc.norms_act_ms);
+
+            capture_tap(l, rows);
+            if (opts.trace && l == 0) emit_trace("l0_out", d_hidden + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == 3) emit_trace("l3_out", d_hidden + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == cfg.num_hidden_layers - 1) emit_trace("l51_out", d_hidden + size_t(rows - 1) * H, H, false);
+        }
+
+        // 3) Final STANDARD RMSNorm (w, NOT 1.0 + w!)
+        if (num_logit_rows > 0) {
+            t_begin();
+            fitq_kernels::rmsnorm_standard_kernel<float><<<num_logit_rows, 256, 0, stream>>>(
+                lctx.fitq_in, d_hidden, final_norm, logit_rows, num_logit_rows, H, cfg.rms_norm_eps);
+            t_end(prof_acc.norms_act_ms);
+            if (opts.trace) {
+                emit_trace("final_hidden", lctx.fitq_in + size_t(num_logit_rows - 1) * H, H, true);
+            }
+
+            // 4) lm_head -> FP32 logits -> output_multiplier + softcap tanh
+            t_begin();
+            const bool lh_ok = lctx.linear_fitq_group<float>(stream, &lm_head_w, &d_logits, 1u, nullptr, num_logit_rows,
+                                                uint64_t(cfg.num_hidden_layers) * 16ull + 1ull);
+            if (!lh_ok) {
+                if (err) *err = "lm_head failed";
+                return false;
+            }
+            t_end(prof_acc.lm_head_ms);
+            t_begin();
+            const uint64_t total_l = uint64_t(num_logit_rows) * V;
+            logit_softcap_kernel<<<uint32_t((total_l + 255ull) / 256ull), 256, 0, stream>>>(
+                d_logits, total_l, cfg.output_multiplier, cfg.final_logit_softcapping);
+            t_end(prof_acc.norms_act_ms);
+            if (opts.trace) emit_trace("final_logits", d_logits + size_t(num_logit_rows - 1) * V, V, true);
+
+            t_begin();
+            argmax_f32_batched_kernel<<<num_logit_rows, 256, 0, stream>>>(
+                d_logits, V, num_logit_rows, d_greedy_out, d_greedy_val);
+            t_end(prof_acc.norms_act_ms);
+        }
+        if (prof_enabled) {
+            cudaStreamSynchronize(stream);
+            for (uint32_t i = 0; i < prof_idx; ++i) {
+                float ms = 0.f;
+                cudaEventElapsedTime(&ms, prof_recs[i].a, prof_recs[i].b);
+                if (prof_recs[i].dst) *prof_recs[i].dst += double(ms);
+            }
+            prof_acc.wall_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - wall0).count();
+            prof_acc.steps += 1;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool prepare_decode_graphs(std::string* err) {
+        for (uint32_t rows = 1; rows <= std::min(decode_rows, max_logit_rows); ++rows) {
+            cudaError_t status = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+            if (status == cudaSuccess) {
+                const bool ok = run_forward_eager(rows, nullptr, rows, false, err);
+                cudaGraph_t graph = nullptr;
+                status = cudaStreamEndCapture(stream, &graph);
+                auto& exec = decode_graphs[rows];
+                if (ok && status == cudaSuccess) {
+                    note_allocation();
+                    status = cudaGraphInstantiate(&exec, graph, 0);
+                }
+                if (graph) cudaGraphDestroy(graph);
+                if (!ok) return false;
+                if (status == cudaSuccess) status = cudaGraphUpload(exec, stream);
+                if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
+            }
+            if (status != cudaSuccess) {
+                if (err) *err = std::string("decode graph setup failed: ") + cudaGetErrorString(status);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool run_forward(const int32_t* host_ids, uint32_t rows, const uint32_t* d_logit_rows_ptr, uint32_t num_logit_rows, bool uniform_slot,
+                     std::string* err, const VerifyRow* verify = nullptr) {
+        if (!verify && rows <= decode_rows && num_logit_rows == rows && !d_logit_rows_ptr &&
+            decode_graphs[rows] && !(opts.trace && opts.trace->on_tensor)) {
+            if (!stage_host_embed(rows, host_ids, err)) return false;
+            return cuda_ok(cudaGraphLaunch(decode_graphs[rows], stream));
+        }
+        return run_forward_eager(rows, d_logit_rows_ptr, num_logit_rows, uniform_slot, err, verify, host_ids);
+    }
+
+    bool run_forward_eager(uint32_t rows, const uint32_t* d_logit_rows_ptr, uint32_t num_logit_rows,
+                           bool uniform_slot, std::string* err, const VerifyRow* verify = nullptr,
+                           const int32_t* host_ids = nullptr) {
+        if (cfg.quant_kind == qlinear::QuantKind::Fitq10)
+            return run_fitq(host_ids, rows, d_logit_rows_ptr, num_logit_rows, uniform_slot, err, verify);
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t V = cfg.vocab_size;
+        const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
+        const bool is_w4a8 = (cfg.quant_kind == qlinear::QuantKind::FractionalQ4 &&
+                              lctx.int4_mode == qlinear::Int4Mode::W4A8);
+
+        const uint32_t heads = cfg.num_attention_heads;
+        const bool decode = opt_decode && opts.exec_mode == ExecMode::Fast && (rows <= decode_rows || verify);
+        const bool fast_q8 = decode && is_w4a8;
+        const bool fuse_norm = decode && (is_w4a8 || cfg.quant_kind == qlinear::QuantKind::Bf16) &&
+                               H <= norm_threads * 8u && H % (is_w4a8 ? fq4::GROUP_SIZE : 8u) == 0u;
+        // Device positions select live splits under the same limit for every batch.
+        const bool split_kv = fast_q8 && split_limit;
+        const auto hidden_act = is_w4a8
+            ? fq4::ActQ8View{lctx.act_q, lctx.act_scale, lctx.act_gsum, rows, H}
+            : fq4::ActQ8View{nullptr, nullptr, nullptr, rows, H};
+        auto norm_pair = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre) {
+            if (is_w4a8) {
+                decode_res_prenorm_kernel<true><<<rows, norm_threads, size_t(H) * sizeof(__nv_bfloat16), stream>>>(
+                    nullptr, d_hidden, d_proj_out, post, pre, hidden_act, cfg.post_norm_eps, cfg.rms_norm_eps);
+            } else {
+                decode_res_prenorm_kernel<false><<<rows, norm_threads, 0, stream>>>(
+                    d_norm, d_hidden, d_proj_out, post, pre, hidden_act, cfg.post_norm_eps, cfg.rms_norm_eps);
+            }
+        };
+
+        if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) {
+            if (prof_cur_rows != rows || prof_cur_lrows != num_logit_rows) {
+                prof_flush_bucket();
+                prof_cur_rows = rows;
+                prof_cur_lrows = num_logit_rows;
+            }
+            prof_pending = true;
+            prof_mark(0);
+        }
+        // 1) Embedding lookup + weight-less RMSNorm
+        lctx.embed_lookup(stream, embed_w, d_token_ids, rows, d_norm);
+        rmsnorm_weightless_kernel<<<rows, 256, 0, stream>>>(d_hidden, d_norm, rows, H, cfg.rms_norm_eps);
+        if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(1);
+        if (opts.trace) emit_trace("embed_out", d_hidden + size_t(rows - 1) * H, H, false);
+
+        // 2) 52 Decoder Layers
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const auto& lw = layers[l];
+            const uint32_t pb = 1u + l * 11u;
+            const bool sliding = cfg.is_sliding[l] != 0;
+            const int32_t lidx = sliding ? cfg.sliding_idx[l] : cfg.global_idx[l];
+
+            const qlinear::MultiTarget qkvg_t[4] = {
+                {&lw.q_proj, d_q}, {&lw.k_proj, d_k}, {&lw.v_proj, d_v}, {&lw.gate_attn, d_gate}
+            };
+            if (is_w4a8) {
+                auto act = hidden_act;
+                if (fuse_norm && l != 0u) {
+                    // The previous FFN already produced this layer's activation.
+                    if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) { prof_mark(pb + 1); prof_mark(pb + 2); }
+                } else if (H <= 16384u && (H % fq4::GROUP_SIZE) == 0u) {
+                    rmsnorm_centered_prequant_kernel<<<rows, 256, size_t(H) * sizeof(__nv_bfloat16), stream>>>(
+                        nullptr, act.q, act.scale, act.gsum, d_hidden, lw.input_norm, rows, H, cfg.rms_norm_eps);
+                    if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) { prof_mark(pb + 1); prof_mark(pb + 2); }
+                } else {
+                    rmsnorm_centered_kernel<false><<<rows, 256, 0, stream>>>(
+                        d_norm, nullptr, d_hidden, lw.input_norm, rows, H, cfg.rms_norm_eps);
+                    if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 1);
+                    act = lctx.prequant(stream, d_norm, rows, H);
+                    if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 2);
+                }
+                if (!lctx.try_fused_multi(stream, qkvg_t, 4u, d_norm, rows, &act)) {
+                    if (!lctx.linear_prequant(stream, lw.q_proj, act, d_norm, d_q) ||
+                        !lctx.linear_prequant(stream, lw.k_proj, act, d_norm, d_k) ||
+                        !lctx.linear_prequant(stream, lw.v_proj, act, d_norm, d_v) ||
+                        !lctx.linear_prequant(stream, lw.gate_attn, act, d_norm, d_gate)) {
+                        if (err) *err = "attention QKV/gate projection failed";
+                        return false;
+                    }
+                }
+            } else {
+                if (!fuse_norm || l == 0u) {
+                    rmsnorm_centered_kernel<false><<<rows, 256, 0, stream>>>(
+                        d_norm, nullptr, d_hidden, lw.input_norm, rows, H, cfg.rms_norm_eps);
+                }
+                if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) { prof_mark(pb + 1); prof_mark(pb + 2); }
+                if (!lctx.try_fused_multi(stream, qkvg_t, 4u, d_norm, rows, nullptr)) {
+                    if (!lctx.linear(stream, lw.q_proj, d_norm, rows, d_q) ||
+                        !lctx.linear(stream, lw.k_proj, d_norm, rows, d_k) ||
+                        !lctx.linear(stream, lw.v_proj, d_norm, rows, d_v) ||
+                        !lctx.linear(stream, lw.gate_attn, d_norm, rows, d_gate)) {
+                        if (err) *err = "attention QKV/gate projection failed";
+                        return false;
+                    }
+                }
+            }
+
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 3);
+            // Fused QK-Norm + optional half-split RoPE + KV cache store
+            __nv_bfloat16* layer_kv = sliding
+                ? (swa_kv_base + size_t(lidx) * 2ull * swa_layer_stride_elems)
+                : (global_kv_base + size_t(lidx) * 2ull * global_layer_stride_elems);
+            launch_qk_rope(l, rows, sliding, layer_kv, fast_q8, verify != nullptr);
+
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 4);
+            // GQA Attention + fused sigmoid(gate)
+            const uint32_t q_per_kv = cfg.num_attention_heads / cfg.num_key_value_heads;
+            if (cfg.kv_format == KvFormat::RhtInt8Kv) {
+                launch_rht_attention(rows, sliding, layer_kv, d_attn_out, attn_scale, uniform_slot,
+                                     split_kv ? split_limit : 0u, verify);
+            } else if (!verify && rows > decode_rows && uniform_slot && cfg.head_dim == decode_head_dim && (q_per_kv % 16u) == 0u) {
+                const dim3 attn_grid(cfg.num_attention_heads / 16u, (rows + 3u) / 4u);
+                gqa_attn_prefill_tc_kernel<false><<<attn_grid, 128, 0, stream>>>(
+                    d_q, d_gate, layer_kv, d_positions, d_slot_ids,
+                    sliding ? nullptr : d_page_tables, d_attn_out,
+                    rows, cfg.num_attention_heads, cfg.num_key_value_heads,
+                    sliding ? 1u : 0u,
+                    sliding ? swa_capacity : max_pages_per_slot,
+                    cfg.sliding_window,
+                    sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                    sliding ? swa_slot_stride_elems : global_page_stride_elems,
+                    attn_scale);
+            } else {
+                auto launch_attn = [&](auto fast, auto masked) {
+                    constexpr bool split = decltype(fast)::value;
+                    const dim3 grid(heads, rows, split ? split_limit : 1u);
+                    gqa_attn_gated_kernel<split, decltype(masked)::value><<<grid, 512, 0, stream>>>(
+                        d_q, d_gate, layer_kv, d_positions, d_slot_ids,
+                        sliding ? nullptr : d_page_tables, d_attn_out,
+                        rows, cfg.num_attention_heads, cfg.num_key_value_heads,
+                        sliding ? 1u : 0u,
+                        sliding ? swa_capacity : max_pages_per_slot,
+                        cfg.sliding_window,
+                        sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                        sliding ? swa_slot_stride_elems : global_page_stride_elems,
+                        attn_scale, split ? partials : nullptr, verify);
+                };
+                auto dispatch_attn = [&](auto split) {
+                    if (verify) launch_attn(split, std::true_type{});
+                    else launch_attn(split, std::false_type{});
+                };
+                if (split_kv) {
+                    dispatch_attn(std::true_type{});
+                    merge_attention_kernel<<<dim3((heads + 3u) / 4u, rows), 128, 0, stream>>>(
+                        partials, d_gate, d_positions, heads, sliding ? cfg.sliding_window : 0u, split_limit, d_attn_out);
+                } else {
+                    dispatch_attn(std::false_type{});
+                }
+            }
+
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 5);
+            // O projection
+            if (!lctx.linear(stream, lw.o_proj, d_attn_out, rows, d_proj_out)) {
+                if (err) *err = "o_proj failed";
+                return false;
+            }
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 6);
+            if (opts.trace && l == 0) emit_trace("l0_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == 3) emit_trace("l3_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
+
+            if (is_w4a8) {
+                auto act = hidden_act;
+                if (fuse_norm) {
+                    norm_pair(lw.post_attn_norm, lw.pre_ffn_norm);
+                    if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) { prof_mark(pb + 7); prof_mark(pb + 8); }
+                } else if (H <= 16384u && (H % fq4::GROUP_SIZE) == 0u) {
+                    rmsnorm_centered_res_prenorm_prequant_kernel<<<rows, 256, size_t(H) * sizeof(__nv_bfloat16), stream>>>(
+                        nullptr, act.q, act.scale, act.gsum, d_hidden, d_proj_out,
+                        lw.post_attn_norm, lw.pre_ffn_norm, rows, H, cfg.post_norm_eps, cfg.rms_norm_eps);
+                    if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) { prof_mark(pb + 7); prof_mark(pb + 8); }
+                } else {
+                    rmsnorm_centered_res_prenorm_kernel<<<rows, 256, 0, stream>>>(
+                        d_norm, d_hidden, d_proj_out, lw.post_attn_norm, lw.pre_ffn_norm,
+                        rows, H, cfg.post_norm_eps, cfg.rms_norm_eps);
+                    if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 7);
+                    act = lctx.prequant(stream, d_norm, rows, H);
+                    if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 8);
+                }
+                if (!lctx.try_fused_gate_up_swiglu(stream, lw.mlp_gate, lw.mlp_up, d_norm, rows, d_mlp_act, &act)) {
+                    if (!lctx.linear_prequant(stream, lw.mlp_gate, act, d_norm, d_mlp_gate) ||
+                        !lctx.linear_prequant(stream, lw.mlp_up, act, d_norm, d_mlp_up)) {
+                        if (err) *err = "mlp gate/up failed";
+                        return false;
+                    }
+                    const uint64_t total_i = uint64_t(rows) * I;
+                    swiglu_kernel<<<uint32_t((total_i + 255ull) / 256ull), 256, 0, stream>>>(
+                        d_mlp_gate, d_mlp_up, d_mlp_act, total_i);
+                }
+            } else {
+                if (fuse_norm) {
+                    norm_pair(lw.post_attn_norm, lw.pre_ffn_norm);
+                } else {
+                    rmsnorm_centered_res_prenorm_kernel<<<rows, 256, 0, stream>>>(
+                        d_norm, d_hidden, d_proj_out, lw.post_attn_norm, lw.pre_ffn_norm,
+                        rows, H, cfg.post_norm_eps, cfg.rms_norm_eps);
+                }
+                if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) { prof_mark(pb + 7); prof_mark(pb + 8); }
+                if (!lctx.try_fused_gate_up_swiglu(stream, lw.mlp_gate, lw.mlp_up, d_norm, rows, d_mlp_act)) {
+                    if (!lctx.linear(stream, lw.mlp_gate, d_norm, rows, d_mlp_gate) ||
+                        !lctx.linear(stream, lw.mlp_up, d_norm, rows, d_mlp_up)) {
+                        if (err) *err = "mlp gate/up failed";
+                        return false;
+                    }
+                    const uint64_t total_i = uint64_t(rows) * I;
+                    swiglu_kernel<<<uint32_t((total_i + 255ull) / 256ull), 256, 0, stream>>>(
+                        d_mlp_gate, d_mlp_up, d_mlp_act, total_i);
+                }
+            }
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 9);
+
+            if (!lctx.linear(stream, lw.mlp_down, d_mlp_act, rows, d_proj_out)) {
+                if (err) *err = "mlp down failed";
+                return false;
+            }
+
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 10);
+            // Post-FFN CenteredRMSNorm (eps = post_norm_eps = 1e-8) + fused residual add
+            if (fuse_norm && l + 1u < cfg.num_hidden_layers) {
+                norm_pair(lw.post_ffn_norm, layers[l + 1u].input_norm);
+            } else {
+                rmsnorm_centered_kernel<true><<<rows, 256, 0, stream>>>(
+                    nullptr, d_hidden, d_proj_out, lw.post_ffn_norm, rows, H, cfg.post_norm_eps);
+            }
+
+            // Both paths leave the rounded post-add residual in d_hidden. Only
+            // d_norm or hidden_act receives the next layer's normalized input.
+            capture_tap(l, rows);
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 11);
+            if (opts.trace && l == 0) emit_trace("l0_out", d_hidden + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == 3) emit_trace("l3_out", d_hidden + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == cfg.num_hidden_layers - 1) emit_trace("l51_out", d_hidden + size_t(rows - 1) * H, H, false);
+        }
+
+        const uint32_t ptail = 1u + cfg.num_hidden_layers * 11u;
+        // 3) Final STANDARD RMSNorm (w, NOT 1.0 + w!)
+        if (num_logit_rows > 0) {
+            rmsnorm_standard_indexed_kernel<<<num_logit_rows, 256, 0, stream>>>(
+                d_norm, d_hidden, final_norm, d_logit_rows_ptr, num_logit_rows, H, cfg.rms_norm_eps);
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(ptail + 1);
+            if (opts.trace) emit_trace("final_hidden", d_norm + size_t(num_logit_rows - 1) * H, H, false);
+
+            // 4) lm_head -> FP32 logits -> output_multiplier + softcap tanh
+            if (!lctx.linear<float>(stream, lm_head_w, d_norm, num_logit_rows, d_logits)) {
+                if (err) *err = "lm_head failed";
+                return false;
+            }
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(ptail + 2);
+            const uint64_t total_l = uint64_t(num_logit_rows) * V;
+            logit_softcap_kernel<<<uint32_t((total_l + 255ull) / 256ull), 256, 0, stream>>>(
+                d_logits, total_l, cfg.output_multiplier, cfg.final_logit_softcapping);
+            if (opts.trace) emit_trace("final_logits", d_logits + size_t(num_logit_rows - 1) * V, V, true);
+
+            argmax_f32_batched_kernel<<<num_logit_rows, 256, 0, stream>>>(
+                d_logits, V, num_logit_rows, d_greedy_out, d_greedy_val);
+            if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(ptail + 3);
+        } else if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) {
+            prof_mark(ptail + 1);
+            prof_mark(ptail + 2);
+            prof_mark(ptail + 3);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    void cleanup() {
+        destroy_graphs();
+        for (auto& r : prof_recs) {
+            if (r.a) cudaEventDestroy(r.a);
+            if (r.b) cudaEventDestroy(r.b);
+        }
+        prof_recs.clear();
+        if (h_embed_stage) { cudaFreeHost(h_embed_stage); h_embed_stage = nullptr; h_embed_stage_bytes = 0; }
+        h_embed_vec.clear();
+        h_embed_vec.shrink_to_fit();
+        draft.cleanup();
+        prof_flush_bucket();
+        for (auto ev : prof_events) if (ev) cudaEventDestroy(ev);
+        prof_events.clear();
+        if (w_buf) { cudaFree(w_buf); w_buf = nullptr; }
+        if (s_buf) { cudaFree(s_buf); s_buf = nullptr; }
+        if (p_buf) { cudaFree(p_buf); p_buf = nullptr; }
+        if (c_buf) { cudaFree(c_buf); c_buf = nullptr; }
+        if (f_buf) { cudaFree(f_buf); f_buf = nullptr; }
+        if (lt) { cublasLtDestroy(lt); lt = nullptr; }
+        if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        initialized = false;
+        lctx.post_seal_allocs = draft_ctx.post_seal_allocs = nullptr;
+        sealed = false;
+    }
+    ~Impl() { cleanup(); }
+};
+
+Driver::Driver(DriverOptions options) : options_(std::move(options)), impl_(std::make_unique<Impl>()) {
+    if (const char* v = std::getenv("HDLAB_GLIMMER_KV_BF16"); v && !std::strcmp(v, "1"))
+        options_.kv_format = options_.draft_kv_format = KvFormat::Bf16;
+    impl_->opts = options_;
+}
+Driver::~Driver() = default;
+
+KvFormat Driver::kv_format() const { return options_.kv_format; }
+const ModelConfig& Driver::config() const { return impl_->cfg; }
+uint64_t Driver::post_seal_alloc_calls() const { return impl_->post_seal_allocs; }
+bool Driver::host_embed() const { return impl_->use_host_embed; }
+void Driver::reset_profile() { impl_->prof_acc = {}; }
+Driver::StageProfile Driver::profile() const { return impl_->prof_acc; }
+
+StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
+    if (!abi::header(&o) || !abi::header(&g) || !abi::header(&out) || o.device_count != 1 || !o.device_ids)
+        return abi::status(1, "invalid probe request");
+    if (options_.int4_mode != qlinear::Int4Mode::W4A8 || (options_.prefer_env_int4_mode && !valid_int4_mode()))
+        return abi::status(1, "only w4a8 is supported for INT4");
+    auto supported = [](KvFormat f) { return f == KvFormat::Bf16 || f == KvFormat::RhtInt8Kv; };
+    if (!supported(options_.kv_format) || !supported(options_.draft_kv_format))
+        return abi::status(1, "unsupported Glimmer KV format");
+    impl_->device = o.device_ids[0];
+    if (!cuda_ok(cudaSetDevice(impl_->device))) return abi::status(2, "cudaSetDevice failed");
+    cudaDeviceProp prop{};
+    if (!cuda_ok(cudaGetDeviceProperties(&prop, impl_->device))) return abi::status(2, "cudaGetDeviceProperties failed");
+    if (!((prop.major == 8 && (prop.minor == 0 || prop.minor == 6)) ||
+          (prop.major == 12 && prop.minor == 0)))
+        return abi::status(2, "muse_glimmer15 currently supports SM80/SM86/SM120");
+    impl_->sms = unsigned(prop.multiProcessorCount);
+    if (!cuda_ok(cudaStreamCreate(&impl_->stream))) return abi::status(2, "cudaStreamCreate failed");
+    std::string err;
+    if (!ModelConfig::load(options_.checkpoint_dir, impl_->cfg, &err))
+        return abi::status(2, err.c_str());
+
+    impl_->cfg.kv_format = options_.kv_format;
+    if (impl_->cfg.quant_kind == qlinear::QuantKind::Bf16 &&
+        cublasLtCreate(&impl_->lt) != CUBLAS_STATUS_SUCCESS)
+        return abi::status(2, "cublasLtCreate failed");
+    size_t free_b = 0, tot_b = 0;
+    if (!cuda_ok(cudaMemGetInfo(&free_b, &tot_b))) return abi::status(2, "cudaMemGetInfo failed");
+    impl_->total_vram = tot_b;
+    if (impl_->cfg.quant_kind == qlinear::QuantKind::Fitq10) {
+        impl_->use_host_embed = env_host_embed(tot_b);
+        if (!impl_->plan_fitq10(&err, false)) return abi::status(2, err.c_str());
+    }
+    if (options_.draft_enabled || !options_.draft_dir.empty()) {
+        auto ac = abi::record<ArenaConfigC>();
+        ac.draft_mask = 8;
+        if (!impl_->prepare_draft(ac, err)) return abi::status(1, err.c_str());
+    }
+    // FITQ drafting accounts for both W arenas explicitly and reserves G in the layout.
+    const uint64_t safe_free = !impl_->draft.cfg.fitq && free_b > (1ull << 30) ? free_b - (1ull << 30) : free_b;
+    impl_->avail_vram = options_.available_bytes ? std::min<uint64_t>(options_.available_bytes, safe_free) : safe_free;
+    impl_->generation = o.generation;
+    g.id = impl_->group_id;
+    g.generation = o.generation;
+    out.feature_bits = 8ull << 1;
+    out.device_count = 1;
+    if (out.devices && out.device_capacity >= 1) {
+        auto& d = out.devices[0];
+        d = abi::record<DeviceC>();
+        d.rank = 0;
+        d.sm_count = impl_->sms;
+        d.device_id = uint64_t(impl_->device);
+        d.total_bytes = tot_b;
+        d.available_bytes = impl_->avail_vram;
+    }
+    return abi::status(0, "ok");
+}
+
+StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
+    if (!abi::header(&g) || !abi::header(&c) || !abi::header(&out)) return abi::status(1, "invalid query");
+    std::string err;
+    if (!impl_->prepare_draft(c, err)) return abi::status(1, err.c_str());
+    const auto& cfg = impl_->cfg;
+    const uint64_t kv_tok = cfg.kv_bytes_per_global_token();
+    const uint64_t page_b = cfg.global_page_bytes(64);
+    const uint64_t est_w = impl_->estimate_w_bytes();
+    if (!est_w) return abi::status(1, "probe must plan weights before query");
+    const uint32_t max_r = std::max(32u, c.chunk_tokens ? c.chunk_tokens : 1024u);
+    const uint32_t max_verify = impl_->verify_capacity(c, max_r);
+    const uint64_t est_f = LinearScratch(cfg, max_r, cfg.quant_kind, impl_->sms, max_verify, options_.exec_mode,
+                                         impl_->draft_input_width()).bytes();
+    const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
+    const uint64_t q = uint64_t(cfg.num_attention_heads) * cfg.head_dim;
+    const uint64_t kv = uint64_t(cfg.num_key_value_heads) * cfg.head_dim;
+    const uint64_t act_cols = is_fitq
+        ? 2ull * cfg.hidden_size + 2ull * std::max<uint64_t>(q + kv, cfg.intermediate_size)
+        : 3ull * (cfg.hidden_size + q + cfg.intermediate_size) + 2ull * kv;
+    const uint64_t est_c = align_up(max_r * act_cols * 2 +
+                                    (max_verify ? uint64_t(max_r) * sizeof(VerifyRow) : 0) +
+                                    uint64_t(std::max(max_verify, c.logits_rows ? c.logits_rows : 32u)) * cfg.vocab_size * 4 + (4ull << 20), 4096);
+    const uint64_t s_slot = impl_->ring_slot_bytes(max_r);
+    out.feature_bits = 8ull << 1;
+    out.generation = impl_->generation;
+    out.layout_id = impl_->kv_layout_id(max_r);
+    out.context_tokens = cfg.max_position_embeddings ? cfg.max_position_embeddings : 131072u;
+    out.vocab = cfg.vocab_size;
+    out.rank_count = 1;
+    out.bundle_align[0] = 256;
+    out.bundle_state_bytes[0] = align_up(s_slot, 256);
+    out.bundle_page_bytes[0] = page_b;
+    if (out.ranks && out.rank_capacity >= 1) {
+        auto& r = out.ranks[0];
+        r = abi::record<RankCapsC>();
+        r.rank = 0;
+        r.W = est_w;
+        const uint32_t resident = std::max(1u, c.n_active + c.n_pm + c.n_transit);
+        const uint64_t assistant = impl_->draft_limit ? impl_->draft.scratch_bytes(resident, max_r, 0) : 0;
+        r.F = est_f + est_c + assistant + align_up(uint64_t(resident) * 2048u * sizeof(int32_t), 4096);
+        r.C = 0;
+        r.S_slot = s_slot;
+        r.S = resident * align_up(s_slot, 256);
+        r.P = uint64_t(c.pages) * page_b;
+        r.arena_align = 4096;
+        r.state_align = 256;
+        r.io_align = 4096;
+        r.T = 0;
+        r.G = c.guard_bytes ? c.guard_bytes : (512ull << 20);
+        r.page_tokens = 64;
+        r.page_count = c.pages;
+        r.kv_bytes_per_token = kv_tok;
+        r.page_bytes = page_b;
+        r.page_align = 256;
+        r.usable_bytes = impl_->avail_vram;
+        r.init_peak_bytes = r.W + r.F + r.S + r.P;
+        r.serve_peak_bytes = r.init_peak_bytes;
+    }
+    return abi::status(0, "ok");
+}
+
+StatusC Driver::init(const GroupC& g, const ArenaConfigC& c, uint64_t layout_id, ArenaLayoutC& l) {
+    if (!abi::header(&g) || !abi::header(&c) || !abi::header(&l)) return abi::status(1, "invalid init");
+    std::string err;
+    if (impl_->initialized || impl_->sealed) return abi::status(1, "arena already initialized");
+    if (!impl_->prepare_draft(c, err)) return abi::status(1, err.c_str());
+    if (layout_id != impl_->kv_layout_id(std::max(32u, c.chunk_tokens ? c.chunk_tokens : 1024u)))
+        return abi::status(1, "Glimmer KV layout mismatch");
+    if (!impl_->allocate_arenas(c, &err)) return abi::status(2, err.c_str());
+    impl_->layout_id = layout_id;
+    return stats(g, l);
+}
+
+StatusC Driver::seal(const GroupC& g) {
+    if (!abi::header(&g) || !impl_->initialized) return abi::status(2, "not initialized");
+    if (impl_->sealed) return abi::status(0, "ok");
+    impl_->post_seal_allocs = 0;
+    impl_->lctx.post_seal_allocs = impl_->draft_ctx.post_seal_allocs = &impl_->post_seal_allocs;
+    impl_->sealed = true;
+    return abi::status(0, "ok");
+}
+
+StatusC Driver::stats(const GroupC& g, ArenaLayoutC& l) {
+    if (!abi::header(&g) || !abi::header(&l)) return abi::status(1, "invalid stats");
+    l.generation = impl_->generation;
+    l.layout_id = impl_->layout_id;
+    l.sealed = impl_->sealed ? 1u : 0u;
+    l.rank_count = 1;
+    if (l.ranks && l.rank_capacity >= 1) {
+        auto& r = l.ranks[0];
+        r = abi::record<RankCapsC>();
+        r.rank = 0;
+        const uint64_t exact_p = uint64_t(impl_->max_pages) * impl_->cfg.global_page_bytes(64);
+        const uint64_t pt_extra = impl_->p_bytes > exact_p ? (impl_->p_bytes - exact_p) : 0ull;
+        r.W = impl_->w_bytes + impl_->draft.w_bytes;
+        r.F = impl_->f_bytes + impl_->c_bytes + pt_extra + impl_->draft.s_bytes;
+        r.C = 0;
+        r.S_slot = impl_->ring_slot_bytes(impl_->max_chunk_rows);
+        r.S = impl_->s_bytes;
+        r.P = exact_p;
+        r.arena_align = 4096;
+        r.state_align = 256;
+        r.io_align = 4096;
+        r.T = 0;
+        r.G = impl_->guard_bytes;
+        r.page_tokens = 64;
+        r.page_count = impl_->max_pages;
+        r.kv_bytes_per_token = impl_->cfg.kv_bytes_per_global_token();
+        r.page_bytes = impl_->cfg.global_page_bytes(64);
+        r.page_align = 256;
+        r.usable_bytes = impl_->avail_vram;
+        r.init_peak_bytes = r.W + r.F + r.S + r.P;
+        r.serve_peak_bytes = r.init_peak_bytes;
+    }
+    return abi::status(0, "ok");
+}
+
+bool Driver::forward_raw(const int32_t* host_token_ids,
+                         const uint32_t* host_positions,
+                         const uint32_t* host_slot_ids,
+                         uint32_t num_rows,
+                         bool compute_logits_all,
+                         int32_t* out_greedy_ids,
+                         float* host_last_logits_out,
+                         std::string* err) {
+    if (!impl_->initialized || !host_token_ids || !host_positions || !host_slot_ids || !out_greedy_ids || num_rows == 0 || num_rows > impl_->max_chunk_rows ||
+        (compute_logits_all && num_rows > impl_->max_logit_rows)) {
+        if (err) *err = "invalid forward_raw rows";
+        return false;
+    }
+    for (uint32_t i = 0; i < num_rows; ++i) {
+        if (host_slot_ids[i] >= impl_->max_slots || host_positions[i] / 64u >= impl_->max_pages_per_slot ||
+            !impl_->page_bound(host_slot_ids[i], host_positions[i] / 64u)) {
+            if (err) *err = "invalid forward_raw slot or position";
+            return false;
+        }
+    }
+    const auto wall_t0 = impl_->profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    cudaMemcpyAsync(impl_->d_token_ids, host_token_ids, num_rows * sizeof(int32_t), cudaMemcpyHostToDevice, impl_->stream);
+    cudaMemcpyAsync(impl_->d_positions, host_positions, num_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, impl_->stream);
+    cudaMemcpyAsync(impl_->d_slot_ids, host_slot_ids, num_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, impl_->stream);
+    bool uniform_slot = true;
+    for (uint32_t i = 1; i < num_rows; ++i) {
+        if (host_slot_ids[i] != host_slot_ids[0]) { uniform_slot = false; break; }
+    }
+    uint32_t num_lg = compute_logits_all ? num_rows : 1u;
+    const uint32_t* d_lr_ptr = nullptr;
+    if (!compute_logits_all && num_rows > 1u) {
+        uint32_t last_idx = num_rows - 1;
+        cudaMemcpyAsync(impl_->d_last_rows, &last_idx, sizeof(uint32_t), cudaMemcpyHostToDevice, impl_->stream);
+        d_lr_ptr = impl_->d_last_rows;
+    }
+    if (!impl_->run_forward(host_token_ids, num_rows, d_lr_ptr, num_lg, uniform_slot, err)) return false;
+    cudaMemcpyAsync(out_greedy_ids, impl_->d_greedy_out, num_lg * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream);
+    if (host_last_logits_out) {
+        cudaMemcpyAsync(host_last_logits_out, impl_->d_logits + size_t(num_lg - 1) * impl_->cfg.vocab_size,
+                        impl_->cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream);
+    }
+    const bool ok = cuda_ok(cudaStreamSynchronize(impl_->stream));
+    if (ok && impl_->profile_enabled) {
+        const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+        impl_->prof_collect(wall_ms);
+    }
+    return ok;
+}
+
+StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
+    auto& b = *impl_;
+    if (!abi::header(&g) || !abi::header(&p) || !abi::header(&out) || !b.sealed)
+        return abi::status(2, "step rejected (not sealed)");
+    if (p.layout_id != b.layout_id) return abi::status(1, "Glimmer KV layout mismatch");
+    const bool propose = p.step_kind == 3;
+    const bool verify = p.step_kind == 4;
+    if (p.step_kind > 4 || p.num_rows > b.max_chunk_rows || p.num_slots > out.capacity ||
+        (p.num_slots && (!p.slots || !out.results)) || (p.num_rows && (!p.rows || !p.input_token_ids)) ||
+        (p.flat_page_ids_len && !p.flat_page_ids) || (p.num_grammar_masks && !p.grammar_masks) ||
+        (p.num_rows && !p.step_kind))
+        return abi::status(1, "invalid step buffers");
+    if (propose || verify) {
+        if (!b.draft.loaded || p.draft_strategy != 8 || !p.num_slots || p.num_slots > b.max_slots ||
+            (verify && (p.num_slots > b.verify_slot_limit || !p.verify_words || p.verify_words_len != p.num_rows)))
+            return abi::status(1, "invalid block-tap batch");
+        std::fill(b.seen_slots.begin(), b.seen_slots.end(), 0);
+    }
+
+    out.generation = p.generation;
+    out.group_epoch = p.group_epoch;
+    out.step_epoch = p.step_epoch;
+    out.next_collective_seq = p.collective_seq + 1;
+    out.num_results = p.num_slots;
+    out.num_tokens = out.num_topk = 0;
+    b.step_error.clear();
+    b.sample_rows.clear();
+    uint32_t rows = 0;
+    uint64_t proposals = 0;
+    const uint32_t vocab = b.cfg.vocab_size;
+    const uint32_t context = b.max_pages_per_slot * 64u;
+    for (uint32_t s = 0; s < p.num_slots; ++s) {
+        const auto& d = p.slots[s];
+        if (d.slot_id >= b.max_slots || d.row_start != rows || d.row_count > p.num_rows - rows ||
+            d.committed_pos > context || d.row_count > context - d.committed_pos ||
+            d.page_start > p.flat_page_ids_len || d.page_count > p.flat_page_ids_len - d.page_start ||
+            d.page_count > b.max_pages_per_slot - (d.committed_pos + 63) / 64)
+            return abi::status(1, "invalid slot range");
+        if (propose || verify) {
+            if (b.seen_slots[d.slot_id] || !d.draft_k || d.draft_k > b.draft_limit ||
+                d.row_count != (propose ? 1u : d.draft_k + 1u) || (verify && d.verify_kind != 1))
+                return abi::status(1, "invalid block-tap chain or duplicate slot");
+            b.seen_slots[d.slot_id] = 1;
+            if (propose) proposals += d.draft_k;
+        }
+        for (uint32_t j = 0; j < d.row_count; ++j, ++rows) {
+            const auto& r = p.rows[rows];
+            if (r.slot_index != s || r.position != d.committed_pos + j || r.token_index >= p.input_tokens_len ||
+                uint32_t(p.input_token_ids[r.token_index]) >= vocab ||
+                ((propose || verify) && r.token_index != rows) ||
+                (verify && (!r.sample || !r.write_mask || r.parent_row != (j ? rows - 1 : HDLAB_NONE) ||
+                            r.verify_word_start != rows || r.verify_word_count != 1 ||
+                            p.verify_words[rows] != (1u << (j + 1)) - 1u)))
+                return abi::status(1, "invalid target row or verify mask");
+            b.toks[rows] = p.input_token_ids[r.token_index];
+            b.pos[rows] = uint32_t(r.position);
+            b.sids[rows] = d.slot_id;
+            if (verify) b.verify_rows[rows] = {d.row_start, p.verify_words[rows]};
+            if (!propose && r.sample) {
+                if (r.grammar_index != HDLAB_NONE &&
+                    (r.grammar_index >= p.num_grammar_masks || !p.grammar_masks[r.grammar_index].ptr ||
+                     p.grammar_masks[r.grammar_index].bytes != ((vocab + 31u) / 32u) * sizeof(uint32_t)))
+                    return abi::status(1, "invalid vocabulary mask");
+                b.sample_rows.push_back(rows);
+            }
+        }
+        auto& sr = out.results[s];
+        sr = abi::record<SlotResultC>();
+        sr.slot_id = d.slot_id;
+        sr.seq_id = d.seq_id;
+        sr.slot_generation = d.slot_generation;
+        sr.cache_salt = d.cache_salt;
+        sr.new_committed_pos = sr.rollback_token_cursor = sr.state_restore_cursor = d.committed_pos;
+        sr.pending_index = HDLAB_NONE;
+        sr.next_rng_offset = d.sampler.rng_offset;
+    }
+    const uint32_t samples = uint32_t(b.sample_rows.size());
+    const uint64_t needed = propose ? proposals : samples;
+    if (rows != p.num_rows || samples > b.max_logit_rows ||
+        needed > out.token_capacity || (needed && !out.tokens))
+        return abi::status(1, "invalid row or output capacity");
+    if (!rows) return abi::status();
+
+    if (propose) {
+        // propose_block synchronizes its host result before the next slot
+        // reuses projection scratch. Persistent context is indexed by slot_id.
+        for (uint32_t s = 0; s < p.num_slots; ++s) {
+            const auto& d = p.slots[s];
+            auto& sr = out.results[s];
+            sr.token_start = out.num_tokens;
+            float confidence[16]{};
+            auto embed = [&](const int32_t* ids, int32_t* device_ids, uint32_t n, __nv_bfloat16* dst) {
+                if (b.use_host_embed) return b.stage_host_embed(n, ids, &b.step_error, dst);
+                if (!cuda_ok(cudaMemcpyAsync(device_ids, ids, n * sizeof(int32_t),
+                                             cudaMemcpyHostToDevice, b.stream))) return false;
+                if (b.draft.cfg.fitq) bf16_lin::launch_embed_lookup(b.stream, b.embed_w.bf16, device_ids, n, dst);
+                else b.draft_ctx.embed_lookup(b.stream, b.embed_w, device_ids, n, dst);
+                return true;
+            };
+            if (!b.draft.propose_block(b.stream, embed, b.lm_head_w, d.slot_id,
+                                       b.toks[d.row_start], b.pos[d.row_start], d.draft_k, b.picked.data(),
+                                       d.sampler.logprobs_requested ? confidence : nullptr,
+                                       &b.step_error, b.opts.draft_trace))
+                return abi::status(2, b.step_error.empty() ? "DFlash-2 proposal failed" : b.step_error.c_str());
+            for (uint32_t j = 0; j < d.draft_k; ++j) {
+                auto& t = out.tokens[out.num_tokens++];
+                t = abi::record<TokenResultC>();
+                t.token_id = b.picked[j];
+                t.flags = 4;
+                t.logprob = confidence[j];
+                t.source_row = d.row_start;
+                t.rng_offset = d.sampler.rng_offset;
+            }
+            sr.token_count = d.draft_k;
+        }
+        return abi::status();
+    }
+
+    // Proposals above use only the assistant ring. Validate target bindings
+    // including pending deltas before changing either copy of any page table.
+    if (verify) std::fill(b.page_access.begin(), b.page_access.end(), 0);
+    for (uint32_t s = 0; s < p.num_slots; ++s) {
+        const auto& d = p.slots[s];
+        const uint32_t first_new = uint32_t((d.committed_pos + 63) / 64);
+        for (uint32_t j = 0; j < d.page_count; ++j) {
+            const auto phys = p.flat_page_ids[d.page_start + j].id;
+            if (phys >= b.max_pages || phys > INT32_MAX) return abi::status(1, "invalid physical page");
+        }
+        if (!d.row_count) continue;
+        const uint32_t end = uint32_t((d.committed_pos + d.row_count + 63) / 64);
+        // Global attention also reads the prefix before the first written row.
+        for (uint32_t pg = 0; pg < end; ++pg) {
+            const bool delta = pg >= first_new && pg - first_new < d.page_count;
+            if (!delta && !b.page_bound(d.slot_id, pg)) return abi::status(1, "unbound target page");
+            if (verify) {
+                // Only immutable prefix pages may be shared. Include a partially
+                // filled last page among the writes, even without a page delta.
+                const uint32_t phys = delta ? p.flat_page_ids[d.page_start + (pg - first_new)].id
+                    : uint32_t(b.h_page_tables[size_t(d.slot_id) * b.max_pages_per_slot + pg]);
+                const bool writes = pg >= d.committed_pos / 64;
+                auto& access = b.page_access[phys];
+                if (access && (writes || access == 2))
+                    return abi::status(1, "aliased writable verify page");
+                access = writes ? 2 : 1;
+            }
+        }
+    }
+
+    // Worker page lists are deltas. A rejected lookahead page is invisible
+    // below the cut and will be rebound when another step crosses it.
+    for (uint32_t s = 0; s < p.num_slots; ++s) {
+        const auto& d = p.slots[s];
+        const size_t base = size_t(d.slot_id) * b.max_pages_per_slot + (d.committed_pos + 63) / 64;
+        for (uint32_t j = 0; j < d.page_count; ++j) {
+            const auto phys = p.flat_page_ids[d.page_start + j].id;
+            b.h_page_tables[base + j] = int32_t(phys);
+        }
+        if (d.page_count && !cuda_ok(cudaMemcpyAsync(b.d_page_tables + base, b.h_page_tables.data() + base,
+                d.page_count * sizeof(int32_t), cudaMemcpyHostToDevice, b.stream)))
+            return abi::status(2, "page upload failed");
+    }
+    const uint32_t* indices = samples && samples != rows ? b.d_last_rows : nullptr;
+    auto upload = [&](void* dst, const void* src, size_t bytes) {
+        return cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, b.stream));
+    };
+    if (!upload(b.d_token_ids, b.toks.data(), rows * sizeof(int32_t)) ||
+        !upload(b.d_positions, b.pos.data(), rows * sizeof(uint32_t)) ||
+        !upload(b.d_slot_ids, b.sids.data(), rows * sizeof(uint32_t)) ||
+        (verify && !upload(b.d_verify_rows, b.verify_rows.data(), rows * sizeof(VerifyRow))) ||
+        (indices && !upload(b.d_last_rows, b.sample_rows.data(), samples * sizeof(uint32_t))))
+        return abi::status(2, "step upload failed");
+    if (!b.run_forward(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error, verify ? b.d_verify_rows : nullptr))
+        return abi::status(2, b.step_error.empty() ? "target forward failed" : b.step_error.c_str());
+    if ((samples && !cuda_ok(cudaMemcpyAsync(b.picked.data(), b.d_greedy_out, samples * sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, b.stream))) ||
+        !cuda_ok(cudaStreamSynchronize(b.stream)))
+        return abi::status(2, "target synchronization failed");
+
+    uint32_t sample_index = 0;
+    for (uint32_t s = 0; s < p.num_slots; ++s) {
+        const auto& d = p.slots[s];
+        const auto& a = d.sampler;
+        auto& sr = out.results[s];
+        sr.token_start = out.num_tokens;
+        auto* history = b.token_history.data() + size_t(d.slot_id) * context;
+        const bool penalties = (a.repetition_penalty && a.repetition_penalty != 1.f) ||
+                               a.presence_penalty || a.frequency_penalty;
+        if (penalties) {
+            std::fill(b.token_counts.begin(), b.token_counts.end(), 0u);
+            for (uint64_t j = 0; j < d.committed_pos; ++j) ++b.token_counts[history[j]];
+        }
+        for (uint32_t j = 0; j < d.row_count; ++j) {
+            const uint32_t row = d.row_start + j;
+            const auto& r = p.rows[row];
+            history[r.position] = uint32_t(b.toks[row]);
+            if (penalties) ++b.token_counts[history[r.position]];
+            if (!r.sample) continue;
+            auto& t = out.tokens[out.num_tokens++];
+            t = abi::record<TokenResultC>();
+            t.source_row = row;
+            t.topk_offset = out.num_topk;
+            // Every verify row has logits, including rejected suffixes.
+            // Only ordinary steps compact their sampled rows.
+            const uint32_t k = verify ? row : sample_index++;
+            t.token_id = b.picked[k];
+            TokenMask mask{};
+            if (r.grammar_index != HDLAB_NONE)
+                mask = {static_cast<const uint32_t*>(p.grammar_masks[r.grammar_index].ptr), (vocab + 31u) / 32u};
+            // The common greedy path needs only the GPU argmax. Reuse the
+            // core sampler for penalties, excluded maxima and random draws.
+            if (a.temperature || penalties || a.logprobs_requested ||
+                !sampling_detail::allows(mask, uint32_t(t.token_id))) {
+                if (!cuda_ok(cudaMemcpy(b.host_logits.data(), b.d_logits + size_t(k) * vocab,
+                                        vocab * sizeof(float), cudaMemcpyDeviceToHost)))
+                    return abi::status(2, "logit download failed");
+                SampleInput input{b.host_logits.data(), vocab, penalties ? b.token_counts.data() : nullptr, mask, {},
+                    {a.temperature, a.top_p, a.min_p, a.repetition_penalty ? a.repetition_penalty : 1.f,
+                     a.presence_penalty, a.frequency_penalty, a.top_k, a.logprobs_k,
+                     bool(a.logprobs_requested), a.rng_seed, sr.next_rng_offset}};
+                Logprob top[20];
+                SampleOutput draw{};
+                if (sample_token(input, {b.candidates.data(), vocab, top, 20}, draw) != SampleStatus::Ok ||
+                    draw.top_count > out.topk_capacity - out.num_topk || (draw.top_count && !out.topk))
+                    return abi::status(1, "invalid target sampler or output capacity");
+                t.token_id = int32_t(draw.chosen.token);
+                t.logprob = draw.chosen.logprob;
+                t.topk_count = draw.top_count;
+                sr.next_rng_offset = draw.next_rng_offset;
+                for (uint32_t n = 0; n < draw.top_count; ++n) {
+                    auto& score = out.topk[out.num_topk++];
+                    score = abi::record<LogprobC>();
+                    score.token_id = int32_t(top[n].token);
+                    score.logprob = top[n].logprob;
+                }
+            }
+            ++sr.token_count;
+            t.rng_offset = sr.next_rng_offset;
+            const bool match = verify && j < d.draft_k && t.token_id == b.toks[row + 1];
+            t.flags = match ? 1u : 2u;
+            if (match) ++sr.accepted_count;
+            else {
+                sr.pending_index = out.num_tokens - 1;
+                if (verify) break;
+            }
+        }
+        const uint32_t advance = verify ? sr.accepted_count + 1u : d.row_count;
+        sr.new_committed_pos = sr.rollback_token_cursor = sr.state_restore_cursor = d.committed_pos + advance;
+        if (!b.ingest(d.slot_id, d.row_start, advance, &b.step_error))
+            return abi::status(2, b.step_error.empty() ? "draft context failed" : b.step_error.c_str());
+    }
+    if (b.draft.loaded && !cuda_ok(cudaStreamSynchronize(b.stream)))
+        return abi::status(2, "draft context synchronization failed");
+    return abi::status();
+}
+
+StatusC Driver::enqueue(const GroupC&, const OffloadC&, TransferIdC&) { return abi::status(2, "offload not implemented for muse_glimmer15"); }
+StatusC Driver::poll(const GroupC&, const TransferIdC&, CompletionC&) { return abi::status(2, "offload not implemented"); }
+StatusC Driver::cancel(const GroupC&, const TransferIdC&) { return abi::status(0, "ok"); }
+StatusC Driver::shutdown(const GroupC&) { impl_->cleanup(); return abi::status(0, "ok"); }
+
+} // namespace hdlab::glimmer15

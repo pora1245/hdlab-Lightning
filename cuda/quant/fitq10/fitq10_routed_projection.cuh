@@ -241,16 +241,7 @@ __device__ __forceinline__ void rk_decode_frags(const uint32_t* bank, unsigned l
         hi = {d2, d6, d3, d7};
     } else if constexpr (C == Code::t3) {
         const auto* tile = bank + lane * stride_u32(24u);
-        const uint32_t wp = tile[(3u * j + 23u) % 24u];
-        const uint32_t w0 = tile[3u * j], w1 = tile[3u * j + 1u], w2 = tile[3u * j + 2u];
-        lo = {rk_t3_step<0>(__funnelshift_lc(w0, wp, 12u)),
-              rk_t3_step<0>(__funnelshift_lc(w1, w0, 28u)),
-              rk_t3_step<1>(__funnelshift_lc(w0, wp, 24u)),
-              rk_t3_step<1>(__funnelshift_lc(w2, w1, 8u))};
-        hi = {rk_t3_step<2>(__funnelshift_lc(w1, w0, 4u)),
-              rk_t3_step<2>(__funnelshift_lc(w2, w1, 20u)),
-              rk_t3_step<3>(__funnelshift_lc(w1, w0, 16u)),
-              rk_t3_step<3>(w2)};
+        t3_pair(tile, j).fragments(lo, hi);
     } else if constexpr (C == Code::plain8) {
         const auto* pair = reinterpret_cast<const uint4*>(bank + lane * stride_u32(64u)) + 2u * j;
         const uint4 even = pair[0], odd = pair[1];
@@ -796,14 +787,7 @@ __device__ __forceinline__ void rs_decode_pack(const RoutedPack<C>& wp, unsigned
         lo = {d0, d4, d1, d5};
         hi = {d2, d6, d3, d7};
     } else if constexpr (C == Code::t3) {
-        lo = {rk_t3_step<0>(__funnelshift_lc(wp.w0, wp.wp, 12u)),
-              rk_t3_step<0>(__funnelshift_lc(wp.w1, wp.w0, 28u)),
-              rk_t3_step<1>(__funnelshift_lc(wp.w0, wp.wp, 24u)),
-              rk_t3_step<1>(__funnelshift_lc(wp.w2, wp.w1, 8u))};
-        hi = {rk_t3_step<2>(__funnelshift_lc(wp.w1, wp.w0, 4u)),
-              rk_t3_step<2>(__funnelshift_lc(wp.w2, wp.w1, 20u)),
-              rk_t3_step<3>(__funnelshift_lc(wp.w1, wp.w0, 16u)),
-              rk_t3_step<3>(wp.w2)};
+        T3Pair{wp.wp, wp.w0, wp.w1, wp.w2}.fragments(lo, hi);
     } else if constexpr (C == Code::plain8) {
         lo = {wp.even.x, wp.odd.x, wp.even.y, wp.odd.y};
         hi = {wp.even.z, wp.odd.z, wp.even.w, wp.odd.w};

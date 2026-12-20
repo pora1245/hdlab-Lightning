@@ -19,7 +19,7 @@ struct Warp {
     __device__ __forceinline__ void rotate() { transform<false>(); }
     __device__ __forceinline__ void inverse() { transform<true>(); }
 
-    template<unsigned Slots>
+    template<unsigned Slots, bool Reciprocal = false>
     __device__ __forceinline__ bool store_rotated(Planes<D, Slots>& planes, unsigned t) const {
         auto* row = planes.row(t);
         if (!row) return false;
@@ -35,20 +35,42 @@ struct Warp {
         const float s = detail::vector_scale(amax);
         if (s == 0.f) return false;
 
-        uint32_t words[4];
-        #pragma unroll
-        for (unsigned w = 0; w < 4; ++w) {
-            uint32_t word = 0;
-            #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
-                const auto q = detail::quantize_one(values[4 * w + i], s);
-                word |= uint32_t(uint8_t(q)) << (8 * i);
-            }
-            words[w] = word;
-        }
-        reinterpret_cast<uint4*>(row)[lane()] = make_uint4(words[0], words[1], words[2], words[3]);
+        // One reciprocal per lane. Near half-integers the extra rounding
+        // can change a code by one. Keep IEEE division at extreme scales.
+        reinterpret_cast<uint4*>(row)[lane()] = Reciprocal && s >= 0x1p-120f && s < 0x1p120f
+            ? pack<true>(__frcp_rn(s)) : pack<false>(s);
         if (lane() == 0) planes.scale[t] = s;
         return true;
+    }
+
+    struct Codes {
+        uint4 q;
+        float scale;
+
+        // Return the factor to apply after FP32 accumulation. Only
+        // extreme scales need saturation before the dot or weighted sum.
+        __device__ __forceinline__ float unpack(Warp& v) const {
+            const uint32_t words[] = {q.x, q.y, q.z, q.w};
+            #pragma unroll
+            for (unsigned j = 0; j < 16; ++j)
+                v.values[j] = float(int8_t(words[j / 4] >> (8 * (j % 4))));
+            if (scale < 0x1p121f) return scale;
+            #pragma unroll
+            for (unsigned j = 0; j < 16; ++j)
+                v.values[j] = detail::clamp_overflow(mul(v.values[j], scale));
+            return 1.f;
+        }
+    };
+
+    // Read-only attention cache. All lanes in a group read the same
+    // scale address, avoiding a separate lane-zero load and shuffle.
+    template<unsigned Slots>
+    __device__ __forceinline__ static Codes load_codes(const Planes<D, Slots>& planes, unsigned t) {
+        const auto* row = planes.row(t);
+        if (!row) return {};
+        const uint4 q = __ldg(reinterpret_cast<const uint4*>(row) + lane());
+        const float s = __ldg(planes.scale + t);
+        return finite(s) && s > 0.f ? Codes{q, s} : Codes{};
     }
 
     // Keep this path in rotated space for both the dot product and weighted sum.
@@ -72,6 +94,25 @@ struct Warp {
     }
 
 private:
+    template<bool Reciprocal>
+    __device__ __forceinline__ uint4 pack(float factor) const {
+        uint32_t words[4];
+        #pragma unroll
+        for (unsigned w = 0; w < 4; ++w) {
+            uint32_t word = 0;
+            #pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const float x = values[4 * w + i];
+                const int q = Reciprocal
+                    ? max(-127, min(127, __float2int_rn(__fmul_rn(x, factor))))
+                    : detail::quantize_one(x, factor);
+                word |= uint32_t(uint8_t(q)) << (8 * i);
+            }
+            words[w] = word;
+        }
+        return make_uint4(words[0], words[1], words[2], words[3]);
+    }
+
     __device__ __forceinline__ static unsigned mask() {
         return (0xffffffffu >> (32 - width)) << (lane_id(cta_thread()) & ~(width - 1));
     }

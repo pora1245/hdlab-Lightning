@@ -69,6 +69,7 @@ pub struct Prepared {
     pub usage: bool,
     pub chat: bool,
     pub thinking_enabled: bool,
+    pub muse_glimmer: bool,
     pub auto_tools: bool,
     pub tool_properties: std::collections::HashMap<String, Value>,
     pub affinity: Option<String>,
@@ -137,20 +138,21 @@ fn messages(
     auto_tools: &[Value],
 ) -> Result<(String, String, bool)> {
     ensure!(!input.is_empty() && input.len() <= 4096);
-    ensure!(!model.live || model.chatml, "unsupported chat template");
+    ensure!(model.supports_chat(), "unsupported chat template");
+    let thinking_enabled = model.thinking_template
+        && chat_template_kwargs
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(Value::as_bool)
+            != Some(false);
+    if model.muse_glimmer {
+        return render_muse_glimmer(input, thinking_enabled, reasoning_effort, auto_tools);
+    }
     let mut urls = Vec::new();
     let mut prompt = String::new();
     let mut last = String::new();
     let mut calls = std::collections::HashSet::new();
     let mut pending_order = Vec::new();
     let mut pending_results = Vec::new();
-
-    let thinking_enabled = model.chatml
-        && model.thinking_template
-        && chat_template_kwargs
-            .and_then(|v| v.get("enable_thinking"))
-            .and_then(Value::as_bool)
-            != Some(false);
 
     let effort_instr = if thinking_enabled {
         match reasoning_effort {
@@ -572,6 +574,7 @@ pub fn prepare(
         usage: r.stream_options.is_some_and(|x| x.include_usage),
         chat,
         thinking_enabled,
+        muse_glimmer: model.muse_glimmer,
         auto_tools,
         tool_properties: r
             .tools
@@ -660,4 +663,185 @@ fn live_chatml_rejects_invalid_tool_history() {
         assistant["tool_calls"][0]["function"]["arguments"] = args;
         assert!(rejected(std::slice::from_ref(&assistant)));
     }
+}
+
+fn esc_glimmer(value: &str) -> String {
+    value
+        .replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn format_atem_call(name: &str, args: &Value) -> String {
+    let mut out = format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n");
+    if let Some(map) = args.as_object() {
+        for (k, v) in map {
+            out.push_str(&format!("<atem:parameter name=\"{k}\">"));
+            if let Some(s) = v.as_str() {
+                out.push_str(&esc_glimmer(s));
+            } else {
+                out.push_str(&esc_glimmer(&v.to_string()));
+            }
+            out.push_str("</atem:parameter>\n");
+        }
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    out
+}
+
+fn render_muse_glimmer(
+    input: &[Value],
+    thinking_enabled: bool,
+    reasoning_effort: Option<&str>,
+    auto_tools: &[Value],
+) -> Result<(String, String, bool)> {
+    let mut prompt = String::new();
+    let mut last = String::new();
+    let strength = match reasoning_effort {
+        Some("low") => 8,
+        Some("medium") => 32,
+        Some("high") => 256,
+        _ => 512,
+    };
+    let mut sys_parts = Vec::new();
+    let mut start_idx = 0usize;
+    if let Some(first) = input.first()
+        && text(&first["role"])? == "system"
+    {
+        if let Value::String(s) = &first["content"] {
+            if !s.trim().is_empty() {
+                sys_parts.push(esc_glimmer(s));
+            }
+        } else if let Value::Array(parts) = &first["content"] {
+            let mut buf = String::new();
+            for part in parts {
+                match text(&part["type"])? {
+                    "text" | "input_text" => buf.push_str(text(&part["text"])?),
+                    _ => bail!("unsupported modality"),
+                }
+            }
+            if !buf.trim().is_empty() {
+                sys_parts.push(esc_glimmer(&buf));
+            }
+        }
+        start_idx = 1;
+    }
+    if !auto_tools.is_empty() {
+        let mut td = String::from(
+            "In this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nHere are the functions available in JSONSchema format:\n",
+        );
+        for tool in auto_tools {
+            let f = tool.get("function").unwrap_or(tool);
+            td.push_str(&f.to_string());
+            td.push('\n');
+        }
+        sys_parts.push(td);
+    }
+    if thinking_enabled {
+        sys_parts.push(format!("Reasoning strength: {strength}."));
+    }
+    prompt.push_str("<|start|>system<|message|>");
+    prompt.push_str(&sys_parts.join("\n\n"));
+    prompt.push_str("<|eot|>");
+
+    for (i, m) in input[start_idx..].iter().enumerate() {
+        let role = text(&m["role"])?;
+        ensure!(matches!(
+            role,
+            "system" | "developer" | "user" | "assistant" | "tool"
+        ));
+        last.clear();
+        match &m["content"] {
+            Value::String(s) => last.push_str(s),
+            Value::Array(parts) => {
+                for part in parts {
+                    match text(&part["type"])? {
+                        "text" | "input_text" | "output_text" => {
+                            last.push_str(text(&part["text"])?)
+                        }
+                        _ => bail!("unsupported modality"),
+                    }
+                }
+            }
+            Value::Null if role == "assistant" => {}
+            _ => bail!("invalid message content"),
+        }
+        let end_tok = if i + 1 < input.len() - start_idx
+            && text(&input[start_idx + i + 1]["role"])? == role
+        {
+            "<|eom|>"
+        } else {
+            "<|eot|>"
+        };
+        match role {
+            "system" | "developer" | "user" => {
+                prompt.push_str(&format!(
+                    "<|start|>{role}<|message|>{}{end_tok}",
+                    esc_glimmer(&last)
+                ));
+            }
+            "tool" => {
+                let tname = m
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .or_else(|| m.get("tool_call_id").and_then(Value::as_str))
+                    .unwrap_or("tool");
+                prompt.push_str(&format!(
+                    "<|start|>tool {tname}<|message|><tool_output name=\"{tname}\">\n{}\n</tool_output><|eot|>",
+                    esc_glimmer(&last)
+                ));
+            }
+            "assistant" => {
+                if let Some(rc) = m
+                    .get("reasoning_content")
+                    .or_else(|| m.get("reasoning"))
+                    .and_then(Value::as_str)
+                    && !rc.is_empty()
+                {
+                    prompt.push_str(&format!(
+                        "<|start|>assistant to=self<|message|>{}<|eom|>",
+                        esc_glimmer(rc)
+                    ));
+                }
+                if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array)
+                    && !tcs.is_empty()
+                {
+                    if !last.is_empty() {
+                        prompt.push_str(&format!(
+                            "<|start|>assistant to=commentary<|message|>{}<|eom|>",
+                            esc_glimmer(&last)
+                        ));
+                    }
+                    for (j, tc) in tcs.iter().enumerate() {
+                        let f = &tc["function"];
+                        let fname = f.get("name").and_then(Value::as_str).unwrap_or("");
+                        let args_val = match f.get("arguments") {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str::<Value>(s).unwrap_or(json!({}))
+                            }
+                            Some(v) => v.clone(),
+                            None => json!({}),
+                        };
+                        let et = if j + 1 == tcs.len() {
+                            end_tok
+                        } else {
+                            "<|eom|>"
+                        };
+                        prompt.push_str(&format!(
+                            "<|start|>assistant to={fname}<|message|>{}{et}",
+                            format_atem_call(fname, &args_val)
+                        ));
+                    }
+                } else {
+                    prompt.push_str(&format!(
+                        "<|start|>assistant to=user<|message|>{}<|eot|>",
+                        esc_glimmer(&last)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    prompt.push_str("<|start|>assistant");
+    Ok((prompt, last, thinking_enabled))
 }

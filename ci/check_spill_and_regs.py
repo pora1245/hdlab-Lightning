@@ -86,7 +86,7 @@ def _parse_ptxas(log):
             if name is not None or line.count("Compiling entry function") != 1:
                 raise ValueError(f"incomplete ptxas record for {name}")
             name, arch = entry.groups()
-            if arch not in {"sm_80", "sm_86"}:
+            if arch not in {"sm_80", "sm_86", "sm_120"}:
                 raise ValueError(f"{name}: unexpected architecture {arch}")
             properties = False
             spills = {}
@@ -138,7 +138,7 @@ def parse_dump(text, *, sass):
             finish()
             name = None
             arch = header[1]
-            if arch not in {"sm_80", "sm_86"}:
+            if arch not in {"sm_80", "sm_86", "sm_120"}:
                 raise ValueError(f"{label}: unexpected architecture {arch}")
             continue
         match = (FUNCTION if sass else RESOURCE).match(line)

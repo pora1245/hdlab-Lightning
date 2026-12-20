@@ -12,7 +12,9 @@ pub(crate) struct Model {
     pub width: usize,
     pub valid_ids: Arc<[u32]>,
     pub chatml: bool,
+    pub muse_glimmer: bool,
     pub thinking_template: bool,
+    pub reasoning_efforts: Vec<String>,
 }
 impl Model {
     pub fn mock() -> Result<Self> {
@@ -25,7 +27,9 @@ impl Model {
             width: 256,
             valid_ids: Arc::from([]),
             chatml: false,
+            muse_glimmer: false,
             thinking_template: false,
+            reasoning_efforts: Vec::new(),
         })
     }
 
@@ -67,11 +71,44 @@ impl Model {
         Self::from_bytes(name, &bytes, &config)
     }
 
-    fn has_thinking(template: &str) -> bool {
-        template.contains("<think>") && template.contains("enable_thinking")
+    pub fn supports_chat(&self) -> bool {
+        !self.live || self.chatml || self.muse_glimmer
     }
 
-    fn from_bytes(name: String, bytes: &[u8], config: &Value) -> Result<Self> {
+    fn has_thinking(template: &str) -> bool {
+        [
+            "reasoning_effort",
+            "enable_thinking",
+            "thinking_level",
+            "Reasoning strength",
+            "<|channel|>analysis",
+            "<think>",
+        ]
+        .iter()
+        .any(|marker| template.contains(marker))
+    }
+
+    fn reasoning_efforts(templates: &[&str]) -> Vec<String> {
+        // Look for complete quoted levels in effort expressions. An on/off
+        // switch alone doesn't declare levels, and "xhigh" doesn't imply "high".
+        let expressions = templates
+            .iter()
+            .flat_map(|template| template.split(['%', '}']))
+            .filter(|expr| expr.contains("reasoning_effort") || expr.contains("thinking_level"));
+        ["low", "medium", "high", "xhigh"]
+            .into_iter()
+            .filter(|level| {
+                let single = format!("'{level}'");
+                let double = format!("\"{level}\"");
+                expressions
+                    .clone()
+                    .any(|expr| expr.contains(&single) || expr.contains(&double))
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(crate) fn from_bytes(name: String, bytes: &[u8], config: &Value) -> Result<Self> {
         let mut vocab = Vocabulary::from_bytes(bytes, 0)?;
         let resolve = |value: &Value| -> Result<u32> {
             if let Some(n) = value.as_u64() {
@@ -103,9 +140,44 @@ impl Model {
                 token => eos.push(resolve(token)?),
             }
         }
+        let template = &config["chat_template"];
+        let template = template
+            .as_array()
+            .and_then(|items| match items.as_slice() {
+                [only] => Some(only),
+                _ => items.iter().find(|t| t["name"] == "default"),
+            })
+            .map_or(template, |t| &t["template"]);
+        let template = template.get("default").unwrap_or(template);
+        let source = template.as_str().unwrap_or_default();
+        // A tokenizer may declare thinking controls only in its named tool
+        // template. Keep the default for format selection, but inspect both.
+        let mut sources = vec![source];
+        if let Some(items) = config["chat_template"].as_array() {
+            sources.extend(
+                items
+                    .iter()
+                    .filter_map(|item| item["template"].as_str())
+                    .filter(|s| *s != source),
+            );
+        }
+        let thinking_template = sources.iter().any(|s| Self::has_thinking(s));
+        let reasoning_efforts = Self::reasoning_efforts(&sources);
+        let muse_glimmer = source.contains("<|start|>")
+            && source.contains("<|message|>")
+            && source.contains("<|eot|>");
         let lookup = |name: &str| vocab.tokenizer.token_to_id(name);
-        if let Some(id) = lookup("<|im_end|>") {
-            eos.push(id);
+        // For Muse-Glimmer, <|eom|> is an inter-channel delimiter (e.g. to=self -> to=user),
+        // NOT end-of-turn. Only <|eot|> (and <|end_of_text|> from config) terminates generation.
+        let stop_tags: &[&str] = if muse_glimmer {
+            &["<|im_end|>", "<|eot|>"]
+        } else {
+            &["<|im_end|>", "<|eot|>", "<|eom|>"]
+        };
+        for tok in stop_tags {
+            if let Some(id) = lookup(tok) {
+                eos.push(id);
+            }
         }
         if eos.is_empty() {
             eos.extend(
@@ -121,26 +193,11 @@ impl Model {
             .find(|v| !v.is_null())
             .map(resolve)
             .transpose()?;
-        let template = &config["chat_template"];
-        let template = template
-            .as_array()
-            .and_then(|items| match items.as_slice() {
-                [only] => Some(only),
-                _ => items.iter().find(|t| t["name"] == "default"),
-            })
-            .map_or(template, |t| &t["template"]);
-        let template = template.get("default").unwrap_or(template);
-        let thinking_template = template.as_str().is_some_and(Self::has_thinking)
-            || config["chat_template"].as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item["template"].as_str().is_some_and(Self::has_thinking))
-            });
-        let chatml = template.is_null()
-            || (template["turn_start"] == "<|im_start|>" && template["turn_end"] == "<|im_end|>")
-            || template
-                .as_str()
-                .is_some_and(|s| s.contains("<|im_start|>") && s.contains("<|im_end|>"));
+        let chatml = !muse_glimmer
+            && (template.is_null()
+                || (template["turn_start"] == "<|im_start|>"
+                    && template["turn_end"] == "<|im_end|>")
+                || (source.contains("<|im_start|>") && source.contains("<|im_end|>")));
         let width = vocab.bytes.len();
         // A tokenizer without an EOS can still serve bounded plain text.
         // Reserve a virtual EOS only for the grammar trie in that case.
@@ -158,7 +215,9 @@ impl Model {
             eos,
             width,
             chatml,
+            muse_glimmer,
             thinking_template,
+            reasoning_efforts,
             valid_ids: Arc::from([]),
         })
     }
@@ -170,6 +229,26 @@ mod tests {
     use crate::{request, vision::Bounds};
     use hdlab_core::{grammar::IncrementalDecoder, sampling::allowed};
     use serde_json::json;
+
+    #[test]
+    fn independent_thinking_markers_and_explicit_efforts() {
+        for marker in [
+            "{{ reasoning_effort }}",
+            "{% if enable_thinking %}",
+            "{{ thinking_level }}",
+            "Reasoning strength: 32.",
+            "<|channel|>analysis",
+            "<think>",
+        ] {
+            assert!(Model::has_thinking(marker), "{marker}");
+            assert!(Model::reasoning_efforts(&[marker]).is_empty(), "{marker}");
+        }
+        let branches = concat!(
+            r#"{% if thinking_level in ["xhigh", 'low', "low"] %}"#,
+            "{% elif detail == 'high' %}{% endif %}"
+        );
+        assert_eq!(Model::reasoning_efforts(&[branches]), ["low", "xhigh"]);
+    }
 
     #[test]
     fn standalone_thinking_template() {
@@ -185,7 +264,7 @@ mod tests {
         assert!(!load().unwrap().thinking_template);
         let path = dir.join("chat_template.jinja");
         fs::write(&path, "<think>").unwrap();
-        assert!(!load().unwrap().thinking_template);
+        assert!(load().unwrap().thinking_template);
         fs::write(&path, "{% if enable_thinking %}<think>{% endif %}").unwrap();
         assert!(load().unwrap().thinking_template);
         fs::write(&path, [0xff]).unwrap();
@@ -203,8 +282,13 @@ mod tests {
         let template = "<|im_start|><|im_end|>{% if enable_thinking %}<think>{% endif %}";
         for config in [
             json!({"chat_template": template}),
+            json!({"chat_template": {"default": template}}),
             json!({"chat_template": [{"template":template}]}),
             json!({"chat_template": [{"name":"tools"}, {"name":"default", "template":template}]}),
+            json!({"chat_template": [
+                {"name":"default", "template":"<|im_start|><|im_end|>"},
+                {"name":"tools", "template":template}
+            ]}),
         ] {
             let model = Model::from_bytes("test".into(), bytes.as_bytes(), &config).unwrap();
             assert!(model.thinking_template);

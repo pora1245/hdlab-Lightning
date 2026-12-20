@@ -355,7 +355,7 @@ fn matching_feature_sets() {
     let features = root["workspace"]["metadata"]["hdlab_features"]
         .as_table()
         .unwrap();
-    assert_eq!(features.len(), 7);
+    assert_eq!(features.len(), 8);
     for dir in ["../hdlab-sys", ".", "../hdlab-worker", "../hdlab-serve"] {
         let package = manifest(dir);
         let listed = package["features"].as_table().unwrap();

@@ -413,6 +413,7 @@ impl Parked {
 }
 
 pub const DSPARK_MAX_K: u32 = 6;
+pub const DFLASH2_MAX_K: u32 = 15;
 
 fn single_slot() -> u32 {
     1
@@ -429,7 +430,7 @@ fn default_draft_max_k() -> u32 {
 }
 
 fn deserialize_draft_max_k<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    Ok(u32::deserialize(d)?.clamp(1, DSPARK_MAX_K))
+    Ok(u32::deserialize(d)?.clamp(1, DFLASH2_MAX_K))
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -481,10 +482,22 @@ pub struct Profile {
 }
 impl Profile {
     pub fn dspark(&self) -> bool {
-        matches!(self.draft.as_str(), "block-tap" | "dspark")
+        matches!(self.draft.as_str(), "block-tap" | "dspark" | "dflash2")
     }
     pub fn load(source: &str) -> Result<Self> {
-        let p: Self = toml::from_str(source)?;
+        let mut p: Self = toml::from_str(source)?;
+        if matches!(
+            p.model.as_str(),
+            "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
+        ) && std::env::var("HDLAB_GLIMMER_KV_BF16").as_deref() == Ok("1")
+        {
+            p.execution.kv_format = crate::state::KvFormat::Bf16;
+            p.execution.draft_kv_format = crate::state::KvFormat::Bf16;
+            p.execution.v_rot_enabled = false;
+        }
+        if p.draft != "dflash2" {
+            p.draft_max_k = p.draft_max_k.min(DSPARK_MAX_K);
+        }
         p.validate()?;
         Ok(p)
     }
@@ -508,7 +521,10 @@ impl Profile {
         ensure!(self.available_bytes != Some(0));
         ensure!(self.ple_table.as_ref().is_none_or(|t| !t.is_empty()));
         self.watermarks.validate()?;
-        ensure!(!self.model.trim().is_empty() && self.quant == "fitq10");
+        ensure!(
+            !self.model.trim().is_empty()
+                && matches!(self.quant.as_str(), "fitq10" | "bf16" | "fractional_q4")
+        );
         ensure!(self.graph_count <= 2);
         let (active, unused) = self.graph_rows.split_at(self.graph_count as usize);
         ensure!(unused.iter().all(|&rows| rows == 0));
@@ -547,7 +563,22 @@ impl Profile {
         if let Some(path) = &self.drafter_path {
             ensure!(self.draft != "off" && !path.trim().is_empty());
         }
-        if self.dspark() {
+        if self.draft == "dflash2" {
+            ensure!(matches!(
+                self.model.as_str(),
+                "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
+            ));
+            ensure!(matches!(
+                self.quant.as_str(),
+                "bf16" | "fractional_q4" | "fitq10"
+            ));
+            ensure!(self.tp == 1 && self.n_verify_cap > 0);
+            ensure!(matches!(
+                self.execution.draft_kv_format,
+                crate::state::KvFormat::RhtInt8Kv | crate::state::KvFormat::Bf16
+            ));
+        } else if self.dspark() {
+            ensure!(self.draft_max_k <= DSPARK_MAX_K);
             ensure!(self.model == "qwen38-fn" && self.tp == 1 && self.n_verify_cap > 0);
             ensure!(self.drafter_path.is_some(), "DSpark requires drafter_path");
             ensure!(self.execution.draft_kv_format == crate::state::KvFormat::RhtInt8Kv);
@@ -605,6 +636,14 @@ mod draft_tests {
         };
         bind_layout(&mut caps, exec).unwrap();
         assert!(bundle_extent(&caps, 64, 0).is_err());
+    }
+
+    #[test]
+    fn dflash2_accepts_fitq10() -> Result<()> {
+        let source = include_str!("../../../configs/glimmer15_bf16_dflash2_tp1_e1.toml");
+        let mut profile = Profile::load(source)?;
+        profile.quant = "fitq10".into();
+        profile.validate()
     }
 
     #[test]

@@ -176,7 +176,7 @@ __device__ __forceinline__ void rht_warp512_load(const MatrixView& input, const 
 }
 
 __device__ __forceinline__ float rht_block_max(float m, unsigned warp, unsigned lane,
-                                               unsigned nwarps, float (&maxima)[16]) {
+                                               unsigned nwarps, float* maxima) {
 #pragma unroll
     for (unsigned d = 16u; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
     if (nwarps > 1u) {
@@ -191,7 +191,7 @@ __device__ __forceinline__ float rht_block_max(float m, unsigned warp, unsigned 
 
 __device__ __forceinline__ void rht_block_finish(int sum, float m, unsigned row, unsigned tid,
                                                  unsigned warp, unsigned lane, unsigned nwarps,
-                                                 int (&sums)[16], RhtRows x) {
+                                                 int* sums, RhtRows x) {
     sum = __reduce_add_sync(0xffffffffu, sum);
     if (nwarps > 1u) {
         if (!lane) sums[warp] = sum;
@@ -319,6 +319,13 @@ struct RhtFive {
         sum = __reduce_add_sync(0xffffffffu,sum);
         if (!lane) sums[threadIdx.x/32] = sum;
         __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        // Fixed offsets avoid keeping a lane-indexed address live across both rows.
+        if (!threadIdx.x) {
+            out.xamax[row] = m;
+            out.xsum[row] = sums[0] + sums[1] + sums[2] + sums[3] + sums[4];
+        }
+#else
         if (threadIdx.x < 32) {
             sum = __reduce_add_sync(0xffffffffu,lane < 5 ? sums[lane] : 0);
             if (!lane) {
@@ -326,6 +333,7 @@ struct RhtFive {
                 out.xsum[row] = sum;
             }
         }
+#endif
     }
 };
 
@@ -368,7 +376,7 @@ __device__ __forceinline__ void rht_pair(MatrixView x,const uint8_t* signs,RhtRo
     }
 }
 
-__global__ __launch_bounds__(160,8)
+__global__ __launch_bounds__(160, sm120_min_blocks(8))
 void rht_reg512_pair_kernel(MatrixView input,const uint8_t* signs,RhtRows x,
                             uint32_t* counters,uint64_t count,const uint32_t* skip) {
     if (skip && *skip) return;
@@ -404,30 +412,38 @@ void rht_reg512_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
     rht_block_finish(sum, m, row, tid, warp, lane, nwarps, sums, x);
 }
 
-// Register-resident RHT + INT8 quant for 8192 < K <= 16384, K % 512 == 0, rot_in <= 512 (all N).
-// Launches 512 threads (16 warps); each warp holds up to two 512-element blocks in registers.
-__global__ __launch_bounds__(512)
+// Register-resident RHT + INT8 quant for 8192 < K <= 24576, K % 512 == 0, rot_in <= 512 (all N).
+// Wide decode distributes up to 48 blocks over 32 warps (at most two per warp).
+template<unsigned Warps>
+__global__ __launch_bounds__(Warps * 32, 1)
 void rht_reg512_wide_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
                             RhtRows x, uint32_t* counters, uint64_t count, const uint32_t* skip) {
     if (skip && *skip) return;
-    __shared__ float maxima[16];
-    __shared__ int sums[16];
+    __shared__ float maxima[Warps];
+    __shared__ int sums[Warps];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, row = blockIdx.x;
     if (!row && count)
-        for (uint64_t i = tid; i < count; i += 512u) counters[i] = 0;
+        for (uint64_t i = tid; i < count; i += Warps * 32u) counters[i] = 0;
     const unsigned nblocks = input.columns >> 9;
     const unsigned base0 = warp * 128u;
     float4 v0, v1, v2, v3;
     rht_warp512_load<false>(input, w, row, base0, lane, v0, v1, v2, v3);
     float m = fmaxf(fmaxf(amax4(v0), amax4(v1)), fmaxf(amax4(v2), amax4(v3)));
-    const bool has1 = (warp + 16u) < nblocks;
+    const bool has1 = (warp + Warps) < nblocks;
     float4 u0{}, u1{}, u2{}, u3{};
-    const unsigned base1 = (warp + 16u) * 128u;
+    const unsigned base1 = (warp + Warps) * 128u;
     if (has1) {
         rht_warp512_load<false>(input, w, row, base1, lane, u0, u1, u2, u3);
         m = fmaxf(m, fmaxf(fmaxf(amax4(u0), amax4(u1)), fmaxf(amax4(u2), amax4(u3))));
     }
-    m = rht_block_max(m, warp, lane, 16u, maxima);
+    const bool has2 = Warps == 16u && (warp + 32u) < nblocks;
+    float4 w0{}, w1{}, w2{}, w3{};
+    const unsigned base2 = (warp + 32u) * 128u;
+    if (has2) {
+        rht_warp512_load<false>(input, w, row, base2, lane, w0, w1, w2, w3);
+        m = fmaxf(m, fmaxf(fmaxf(amax4(w0), amax4(w1)), fmaxf(amax4(w2), amax4(w3))));
+    }
+    m = rht_block_max(m, warp, lane, Warps, maxima);
     int sum = 0;
     auto* dst4 = reinterpret_cast<uint32_t*>(x.xq + size_t(row) * x.stride);
     dst4[base0 + lane] = pack_quant4(v0, m, sum);
@@ -440,7 +456,61 @@ void rht_reg512_wide_kernel(MatrixView input, const __grid_constant__ Sm80Weight
         dst4[base1 + 64u + lane] = pack_quant4(u2, m, sum);
         dst4[base1 + 96u + lane] = pack_quant4(u3, m, sum);
     }
-    rht_block_finish(sum, m, row, tid, warp, lane, 16u, sums, x);
+    if (has2) {
+        dst4[base2 + lane] = pack_quant4(w0, m, sum);
+        dst4[base2 + 32u + lane] = pack_quant4(w1, m, sum);
+        dst4[base2 + 64u + lane] = pack_quant4(w2, m, sum);
+        dst4[base2 + 96u + lane] = pack_quant4(w3, m, sum);
+    }
+    rht_block_finish(sum, m, row, tid, warp, lane, Warps, sums, x);
+}
+
+// Register-resident RHT + INT8 quant for K == 4096, rot_in == 4096 (all N, any rows).
+// 8 warps (256 threads): steps 1..256 in registers, steps 512..2048 via 3 compact SMEM exchanges.
+__global__ __launch_bounds__(256, 2)
+void rht_reg4096_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
+                        RhtRows x, uint32_t* counters, uint64_t count, const uint32_t* skip) {
+    if (skip && *skip) return;
+    __shared__ float4 ex[2][8][128];
+    __shared__ float maxima[16];
+    __shared__ int sums[16];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, row = blockIdx.x;
+    if (!row && count)
+        for (uint64_t i = tid; i < count; i += 256u) counters[i] = 0;
+
+    float4 v[4];
+    rht_warp512_load<true>(input, w, row, warp * 128u, lane, v[0], v[1], v[2], v[3]);
+
+    auto f4_add = [](float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); };
+    auto f4_sub = [](float4 a, float4 b) { return make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); };
+
+    // 3 butterfly stages across 8 warps: stride d = 1 (512), 2 (1024), 4 (2048)
+    #pragma unroll
+    for (unsigned sidx = 0; sidx < 3u; ++sidx) {
+        const unsigned d = 1u << sidx;
+        const bool upper = (warp & d) != 0u;
+        const unsigned buf = sidx & 1u;
+        #pragma unroll
+        for (unsigned c = 0; c < 4u; ++c)
+            ex[buf][warp][c * 32u + lane] = v[c];
+        __syncthreads();
+        const unsigned peer = warp ^ d;
+        #pragma unroll
+        for (unsigned c = 0; c < 4u; ++c) {
+            const float4 pv = ex[buf][peer][c * 32u + lane];
+            v[c] = upper ? f4_sub(pv, v[c]) : f4_add(v[c], pv);
+        }
+        __syncthreads();
+    }
+
+    const float peak = fmaxf(fmaxf(amax4(v[0]), amax4(v[1])), fmaxf(amax4(v[2]), amax4(v[3])));
+    const float m = rht_block_max(peak, warp, lane, 8u, maxima);
+    int sum = 0;
+    auto* dst4 = reinterpret_cast<uint32_t*>(x.xq + size_t(row) * x.stride) + warp * 128u;
+    #pragma unroll
+    for (unsigned c = 0; c < 4u; ++c)
+        dst4[c * 32u + lane] = pack_quant4(v[c], m, sum);
+    rht_block_finish(sum, m, row, tid, warp, lane, 8u, sums, x);
 }
 
 // Register-resident RHT + INT8 quant for K % 1024 == 0, K <= 8192, rot_in == 1024.

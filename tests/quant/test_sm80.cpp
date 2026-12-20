@@ -579,8 +579,9 @@ struct ParityBuffer {
 #endif
 };
 
-static void dense_parity(Code code, unsigned k, unsigned rot_out) {
-    constexpr unsigned m = 128, max_rows = 512;
+static void dense_parity(Code code, unsigned k, unsigned rot_out, unsigned m = 128) {
+    const bool compact = m % sm80::M_CTA != 0;
+    const unsigned max_rows = compact ? 64 : 512;
     Sm80Weight w{{m, k, code}, 512, rot_out, 0x1p-12f, false, {}, nullptr};
     ParityBuffer<uint8_t> packed(w.bytes());
     std::mt19937 rng(13);
@@ -592,13 +593,13 @@ static void dense_parity(Code code, unsigned k, unsigned rot_out) {
     for (unsigned i = 0; i < max_rows * k; ++i)
         x.data()[i] = (int(rng() % 257) - 128) * 0x1p-7f;
     for (unsigned n : {1u, 7u, 8u, 16u, 32u, 64u, 128u, 512u}) {
+        if (n > max_rows) break;
         const auto input = matrix(x.data(), n, k);
         SegTab table;
         CHECK(table.append(w.group(uintptr_t(x.data()), 0, 0),
                            {w, matrix(strict.data(), n, m)}) == S::Ok);
-        // Cover the split cap, the 20-chunk decode choice, an unsplit
-        // tail-free tile and uneven K partitions. Allow parallel RHT.
-        const unsigned splits = n == 1 ? 16 : n == 7 ? 5 : n == 16 ? 7 : 1;
+        // Exercise unsplit single-token tails and uneven K partitions.
+        const unsigned splits = n == 1 && !compact ? 16 : n == 7 ? 5 : n == 16 ? 7 : 1;
         const LaunchOptions opt{Mode::Fast, splits};
         const auto bytes = std::max(workspace_bytes(table, opt), uint64_t(n) * (6 * k + 128));
         ParityBuffer<uint8_t> scratch(bytes);
@@ -611,12 +612,26 @@ static void dense_parity(Code code, unsigned k, unsigned rot_out) {
 #ifdef __CUDACC__
         CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
         if (splits > 1) {
-            // One output chunk and one token tile leave a single counter.
-            const auto offset = workspace_bytes(table, opt) - sizeof(uint32_t);
-            CHECK(quant::load32(scratch.data() + offset) == 0);
+            // Split cases use one token tile and one counter per chunk.
+            for (unsigned c = 1; c <= w.layout.n_tiles(); ++c) {
+                const auto offset = workspace_bytes(table, opt) - c * sizeof(uint32_t);
+                CHECK(quant::load32(scratch.data() + offset) == 0);
+            }
         }
 #endif
         CHECK(std::memcmp(strict.data(), fast.data(), n * m * sizeof(float)) == 0);
+        if (compact) {
+            // Leave a sentinel after the last live half-chunk.
+            ParityBuffer<uint16_t> out(n * m + 64);
+            std::fill_n(out.data(), n * m + 64, 0xffffu);
+            table.segments[0].output = matrix(out.data(), n, m, Dtype::Bf16);
+            CHECK(integer_mma(input, table, ws, opt) == S::Ok);
+#ifdef __CUDACC__
+            CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+#endif
+            for (unsigned i = 0; i < n * m; ++i) CHECK(out.data()[i] == quant::to_bf16(strict.data()[i]));
+            for (unsigned i = 0; i < 64; ++i) CHECK(out.data()[n * m + i] == 0xffffu);
+        }
     }
 }
 
@@ -687,6 +702,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
 #else
     CHECK(init_sm80() == S::Unsupported);
 #endif
+    for (auto code : {Code::plain8, Code::t3, Code::t4, Code::t5, Code::t6})
+        dense_parity(code, 1024, 64, 192);
     segment_parity(7, 1, 1, true);
     segment_parity(15, 2, 3, true);
     static_assert(sm80::dense_tile(32, 3) == 16);  // Mixed streaming.

@@ -953,7 +953,8 @@ __device__ __forceinline__ void project_impl(TileT& s, const Sm80Weight& w, RhtR
 }
 
 template<Code C, bool Swiglu>
-__global__ __launch_bounds__(256, (C == Code::t4 || C == Code::t5) ? 3 : 2)
+__global__ __launch_bounds__(256, sm120_min_blocks((C == Code::t4 || C == Code::t5) ? 3 : 2,
+                                                   C == Code::t4 && Swiglu))
 void linear(const __grid_constant__ Segment seg, RhtRows rows) {
     extern __shared__ __align__(16) unsigned char storage[];
     rows.slots = nullptr;
@@ -1026,7 +1027,8 @@ template<Code C, bool Gate, unsigned T = N, bool Half2Fwht = false, bool FastSwi
 template<Code C, bool Gate, unsigned T = N>
 #endif
 requires (C != Code::invalid || Gate || T != 128)
-__global__ __launch_bounds__(256, T == N && (!Gate || C != Code::invalid) ? 3 : 2)
+__global__ __launch_bounds__(256, T == N && (!Gate || C != Code::invalid) ?
+                                  sm120_min_blocks(3, C == Code::t5) : 2)
 void grouped(const ExpertDesc* experts, Bucket bucket, RhtRows rows, MatrixView out) {
 #if HDLAB_FAST_FMAD
     grouped_impl<C, Gate, T, false, Half2Fwht, FastSwiglu>(experts, bucket, rows, out);
@@ -1144,7 +1146,7 @@ template<Code C>
 #ifdef HDLAB_FITQ10_SMALL_SMEM
 __global__ __launch_bounds__(128, 2)
 #else
-__global__ __launch_bounds__(128, 3)
+__global__ __launch_bounds__(128, sm120_min_blocks(3))
 #endif
 void grouped_down128_4x1(const ExpertDesc* experts, Bucket bucket, RhtRows rows, MatrixView out) {
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)

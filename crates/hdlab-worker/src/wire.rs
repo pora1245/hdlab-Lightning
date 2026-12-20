@@ -186,9 +186,9 @@ pub fn draw(data: &[u8], vocab: u32) -> Result<Draw> {
     })
 }
 
-const CHAIN_BYTES: usize = 1 + crate::dspark::DSPARK_BLOCK_ROWS as usize * (1 + 16 + 20 * 8);
+const CHAIN_BYTES: usize = 1 + crate::dspark::CHAIN_ROWS as usize * (1 + 16 + 20 * 8);
 
-/// Fixed reply for seven authoritative draws with up to 20 alternatives each.
+/// Fixed reply for authoritative draws with up to 20 alternatives each.
 pub struct ChainReply {
     data: [u8; CHAIN_BYTES],
     len: usize,
@@ -241,25 +241,28 @@ mod tests {
     use crate::ring::Endpoint;
     #[test]
     fn chain_framing_preserves_rng_and_top_scores() {
-        let mut reply = ChainReply::new();
-        reply.proposed(6);
-        for i in 0..7 {
-            let draw = Draw {
-                token: i,
-                logprob: -0.5,
-                next_offset: 100 + u64::from(i),
-                top: vec![],
-            };
-            reply.push(&draw, (0..20).map(|id| (id, -2.0))).unwrap();
+        for depth in [6, 15] {
+            let mut reply = ChainReply::new();
+            reply.proposed(depth);
+            for i in 0..=depth {
+                let draw = Draw {
+                    token: i,
+                    logprob: -0.5,
+                    next_offset: 100 + u64::from(i),
+                    top: vec![],
+                };
+                reply.push(&draw, (0..20).map(|id| (id, -2.0))).unwrap();
+            }
+            let bytes = reply.bytes();
+            let draws = chain_draws(bytes, 32, depth).unwrap();
+            let last = draws.last().unwrap();
+            assert_eq!(
+                (draws.len(), last.next_offset, last.top.len()),
+                (depth as usize + 1, 100 + u64::from(depth), 20)
+            );
+            assert!(chain_draws(bytes, 32, depth - 1).is_err());
+            assert!(chain_draws(&bytes[..bytes.len() - 1], 32, depth).is_err());
         }
-        let bytes = reply.bytes();
-        let draws = chain_draws(bytes, 32, 6).unwrap();
-        assert_eq!(
-            (draws.len(), draws[6].next_offset, draws[6].top.len()),
-            (7, 106, 20)
-        );
-        assert!(chain_draws(bytes, 32, 5).is_err());
-        assert!(chain_draws(&bytes[..bytes.len() - 1], 32, 6).is_err());
     }
     #[test]
     fn full_width_prefill_sample_mask_and_reply() {

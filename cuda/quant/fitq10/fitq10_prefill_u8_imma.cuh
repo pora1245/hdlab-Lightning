@@ -85,10 +85,10 @@ __global__ void unpack_dense_u8_kernel(const __grid_constant__ SegTab table, uin
     }
 }
 
-template<unsigned Stages>
+template<unsigned Stages, bool Direct = false>
 union PrefillU8Storage {
     struct {
-        uint4 a[512], b[512];
+        uint4 a[Direct ? 256 : 512], b[512];
     } pipe[Stages];
     struct {
         float4 z[2][32][33];
@@ -169,25 +169,22 @@ void dense_u8s8_imma128_kernel(const __grid_constant__ SegTab table, RhtRows x,
         // A is lane-major after unpack. B is linear K64, with one K16
         // packet per lane and eight rows per N8 tile.
         const auto* base = p.b + n * 32 + prefill_u8_x_packet(lane);
-        Frag fragA[2][A];
+        // Retire one K32 half at a time to bound live fragments at 128 registers.
 #pragma unroll
         for (unsigned h = 0; h < 2; ++h) {
+            Frag fragA[A];
 #pragma unroll
             for (unsigned a = 0; a < A; ++a) {
                 const uint4 v = p.a[h * 256 + (m + a) * 32 + lane];
-                fragA[h][a] = {v.x, v.y, v.z, v.w};
+                fragA[a] = {v.x, v.y, v.z, v.w};
             }
-        }
 #pragma unroll
-        for (unsigned b = 0; b < B; ++b) {
-            // Bound live B packets. Without this split ptxas spills the tile index.
-            if (b == B / 2) __syncwarp();
-            const uint4 v = base[b * 32];
+            for (unsigned b = 0; b < B; ++b) {
+                const uint2 v = reinterpret_cast<const uint2*>(base + b * 32)[h];
 #pragma unroll
-            for (unsigned a = 0; a < A; ++a) {
-                mma_u8s8(d[b][a], fragA[0][a], v.x, v.y);
-                mma_u8s8(d[b][a], fragA[1][a], v.z, v.w);
+                for (unsigned a = 0; a < A; ++a) mma_u8s8(d[b][a], fragA[a], v.x, v.y);
             }
+            __syncwarp();
         }
         cur = cur + 1 == Stages ? 0 : cur + 1;
     }
@@ -339,15 +336,58 @@ void dense_u8s8_imma128_kernel(const __grid_constant__ SegTab table, RhtRows x,
 }
 
 #if HDLAB_FAST_FMAD
-template<bool OutBf16 = false>
-__global__ __launch_bounds__(128, 2)
-void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows x,
-                                  const uint4* weights, const uint32_t* skip,
-                                  bool large_l2 = decode_device().large_l2()) {
-    if (skip && *skip) return;
+using PrefillPackedStage = PrefillU8Storage<3, true>;
+static_assert(sizeof(PrefillPackedStage) == 36 * 1024);
+
+// Each packet supplies two adjacent row pairs. The predecessor wraps
+// within the four coarse planes, independently of the four fine planes.
+__device__ __forceinline__ void t4_fragments(const uint4* packets, unsigned lane, unsigned m,
+                                              Frag (&lo)[4], Frag (&hi)[4]) {
+    const unsigned plane = m / 2;
+    uint32_t prev = packets[((plane + 3) & 3u) * 32 + lane].w;
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint4 c = packets[(plane + i) * 32 + lane];
+        const uint4 f = packets[(plane + i + 4) * 32 + lane];
+        const TrellisPair<Code::t4> even{prev, c.x, c.y, f.x, f.y, 0};
+        const TrellisPair<Code::t4> odd{c.y, c.z, c.w, f.z, f.w, 0};
+        lo[2 * i] = even.fragment(0);
+        hi[2 * i] = even.fragment(1);
+        lo[2 * i + 1] = odd.fragment(0);
+        hi[2 * i + 1] = odd.fragment(1);
+        prev = c.w;
+    }
+}
+
+// The first word of each pair follows its predecessor in the circular lane.
+__device__ __forceinline__ void t3_fragments(const uint4* packets, unsigned lane, unsigned m,
+                                             Frag (&lo)[4], Frag (&hi)[4]) {
+    const unsigned plane = 3u * (m / 4u);
+    const uint4 a = packets[plane * 32 + lane];
+    const uint4 b = packets[(plane + 1) * 32 + lane];
+    const uint4 c = packets[(plane + 2) * 32 + lane];
+    const uint32_t prev = packets[(plane ? 2 : 5) * 32 + lane].w;
+    T3Pair{prev, a.x, a.y, a.z}.fragments(lo[0], hi[0]);
+    T3Pair{a.z, a.w, b.x, b.y}.fragments(lo[1], hi[1]);
+    T3Pair{b.y, b.z, b.w, c.x}.fragments(lo[2], hi[2]);
+    T3Pair{c.x, c.y, c.z, c.w}.fragments(lo[3], hi[3]);
+}
+
+// Bias U8 weights by -128 for signed IMMA, then restore the integer dot before rounding.
+__device__ __forceinline__ void mma_t3(Acc& d, Frag a, uint32_t b0, uint32_t b1) {
+    constexpr uint32_t bias = 0x80808080u;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(d.x), "+r"(d.y), "+r"(d.z), "+r"(d.w)
+                 : "r"(a.x ^ bias), "r"(a.y ^ bias), "r"(a.z ^ bias), "r"(a.w ^ bias), "r"(b0), "r"(b1));
+}
+
+// Both loaders feed the same 2x2 warp tile, scale, rotation and store.
+template<bool OutBf16, Code C>
+__device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x,
+        const uint4* weights, bool large_l2, PrefillU8Storage<3, C != Code::invalid>& s) {
+    constexpr bool Direct = C != Code::invalid;
     constexpr unsigned Stages = 3;
-    extern __shared__ PrefillU8Storage<Stages> pipe128[];
-    auto& s = pipe128[0];
     // A complete 16-tile band gives adjacent CTAs a roughly square
     // working set on large L2. Keep the eight-tile mapping for the tail.
     const unsigned band = blockIdx.y & ~15u;
@@ -360,7 +400,14 @@ void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows
     constexpr unsigned A = 4, B = 8;
     const unsigned m = (warp & 1u) * A, n = (warp >> 1) * B;
     const unsigned kt = x.stride / 64;
-    weights += uint64_t(pos.chunk) * kt * 512 + tid;
+    unsigned chunk = pos.chunk, index = 0;
+    while (chunk >= table.segments[index].output.columns / M_CTA)
+        chunk -= table.segments[index++].output.columns / M_CTA;
+    const auto& seg = table.segments[index];
+    const auto& w = seg.weight;
+    constexpr unsigned packets = Direct ? 8u * tile_words(C) : 512u;
+    if constexpr (Direct) weights = reinterpret_cast<const uint4*>(w.data);
+    weights += uint64_t(Direct ? chunk : pos.chunk) * kt * packets + tid;
     const auto* src0 = x.xq + uint64_t(token + min(tid / 4u, rows - 1u)) * x.stride + (tid & 3u) * 16u;
     const auto* src1 = x.xq + uint64_t(token + min(tid / 4u + 32u, rows - 1u)) * x.stride + (tid & 3u) * 16u;
     const auto* src2 = x.xq + uint64_t(token + min(tid / 4u + 64u, rows - 1u)) * x.stride + (tid & 3u) * 16u;
@@ -371,16 +418,24 @@ void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows
     const unsigned a_off = m * 32u + lane;
     auto load = [&](unsigned st, unsigned k) {
         auto& p = s.pipe[st];
-        const uint64_t wo = uint64_t(k) * 512u;
+        const uint64_t wo = uint64_t(k) * packets;
         cp_async16(p.a + tid + 0u,   weights + wo + 0u);
-        cp_async16(p.a + tid + 128u, weights + wo + 128u);
-        cp_async16(p.a + tid + 256u, weights + wo + 256u);
-        cp_async16(p.a + tid + 384u, weights + wo + 384u);
+        if constexpr (packets >= 256u) {
+            cp_async16(p.a + tid + 128u, weights + wo + 128u);
+        } else if constexpr (packets > 128u) {
+            if (tid + 128u < packets) cp_async16(p.a + tid + 128u, weights + wo + 128u);
+        }
+        if constexpr (!Direct) {
+            cp_async16(p.a + tid + 256u, weights + wo + 256u);
+            cp_async16(p.a + tid + 384u, weights + wo + 384u);
+        }
         const uint64_t xo = uint64_t(k) * 64u;
-        if ((tid >> 2) < rows) cp_async16(p.b + xb0,        src0 + xo);
-        if ((tid >> 2) + 32u < rows) cp_async16(p.b + xb1,        src1 + xo);
-        if ((tid >> 2) + 64u < rows) cp_async16(p.b + xb0 + 256u, src2 + xo);
-        if ((tid >> 2) + 96u < rows) cp_async16(p.b + xb1 + 256u, src3 + xo);
+        // Sources clamp to the last valid row. Keep all packets initialized
+        // even for partial tiles, whose excess results are discarded below.
+        cp_async16(p.b + xb0,        src0 + xo);
+        cp_async16(p.b + xb1,        src1 + xo);
+        cp_async16(p.b + xb0 + 256u, src2 + xo);
+        cp_async16(p.b + xb1 + 256u, src3 + xo);
     };
 #pragma unroll
     for (unsigned i = 0; i < Stages - 1; ++i) {
@@ -396,35 +451,50 @@ void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows
         if (k + Stages - 1 < kt) load(cur ? cur - 1 : Stages - 1, k + Stages - 1);
         asm volatile("cp.async.commit_group;" ::: "memory");
         const auto& p = s.pipe[cur];
-        // A is lane-major after unpack. B is linear K64, with one K16
-        // packet per lane and eight rows per N8 tile.
         const auto* base = p.b + b_off;
-#pragma unroll
-        for (unsigned h = 0; h < 2; ++h) {
-            Frag fragA[A];
-#pragma unroll
-            for (unsigned a = 0; a < A; ++a) {
-                const uint4 v = p.a[h * 256 + a * 32 + a_off];
-                fragA[a] = {v.x, v.y, v.z, v.w};
-            }
-            const uint2* base2 = reinterpret_cast<const uint2*>(base) + h;
+        if constexpr (Direct) {
+            // Same (lane, j) packets as unpack_dense_u8_kernel. Decode each
+            // row pair once for all eight N8 fragments without a global tile.
+            Frag lo[A], hi[A];
+            if constexpr (C == Code::t3) t3_fragments(p.a, lane, m, lo, hi);
+            else t4_fragments(p.a, lane, m, lo, hi);
 #pragma unroll
             for (unsigned b = 0; b < B; ++b) {
-                const uint2 v2 = base2[b * 64];
+                const uint4 v = base[b * 32];
 #pragma unroll
-                for (unsigned a = 0; a < A; ++a)
-                    mma_u8s8(d[b][a], fragA[a], v2.x, v2.y);
+                for (unsigned a = 0; a < A; ++a) {
+                    if constexpr (C == Code::t3) {
+                        mma_t3(d[b][a], lo[a], v.x, v.y);
+                        mma_t3(d[b][a], hi[a], v.z, v.w);
+                    } else {
+                        mma_u8s8(d[b][a], lo[a], v.x, v.y);
+                        mma_u8s8(d[b][a], hi[a], v.z, v.w);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                Frag fragA[A];
+#pragma unroll
+                for (unsigned a = 0; a < A; ++a) {
+                    const uint4 v = p.a[h * 256 + a * 32 + a_off];
+                    fragA[a] = {v.x, v.y, v.z, v.w};
+                }
+                const uint2* base2 = reinterpret_cast<const uint2*>(base) + h;
+#pragma unroll
+                for (unsigned b = 0; b < B; ++b) {
+                    const uint2 v2 = base2[b * 64];
+#pragma unroll
+                    for (unsigned a = 0; a < A; ++a)
+                        mma_u8s8(d[b][a], fragA[a], v2.x, v2.y);
+                }
             }
         }
         cur = cur + 1 == Stages ? 0 : cur + 1;
     }
     __syncthreads();
 
-    unsigned chunk = pos.chunk, index = 0;
-    while (chunk >= table.segments[index].output.columns / M_CTA)
-        chunk -= table.segments[index++].output.columns / M_CTA;
-    const auto& seg = table.segments[index];
-    const auto& w = seg.weight;
     const unsigned local0 = mrow(m, lane / 4, 0), local1 = mrow(m + 2, lane / 4, 0);
     const float centre = w.layout.code == Code::plain8 ? 128.f : geometry(w.layout.code).centre;
     const auto* scales = w.data + w.layout.bytes();
@@ -480,6 +550,7 @@ void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows
                     if (t < rows) {
                         const float2 f = e.scale[t];
                         auto value = [&](int acc, float sc) {
+                            if constexpr (C == Code::t3) acc += 128 * x.xsum[token + t];
                             return __fmul_rn(__fsub_rn(__int2float_rn(acc), f.x), __fmul_rn(f.y, sc));
                         };
                         z[(warp >> 1) * 16 + i * 8 + col][z_group(local / 4)] =
@@ -520,5 +591,24 @@ void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows
             }
         }
     }
+}
+
+template<bool OutBf16 = false>
+__global__ __launch_bounds__(128, 2)
+void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows x,
+                                  const uint4* weights, const uint32_t* skip,
+                                  bool large_l2 = decode_device().large_l2()) {
+    if (skip && *skip) return;
+    extern __shared__ PrefillU8Storage<3> pipe128[];
+    dense_imma128_2x2<OutBf16, Code::invalid>(table, x, weights, large_l2, pipe128[0]);
+}
+
+template<Code C, bool OutBf16>
+__global__ __launch_bounds__(128, 2)
+void dense_packed_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows x,
+                                const uint32_t* skip, bool large_l2) {
+    if (skip && *skip) return;
+    extern __shared__ PrefillPackedStage packed128[];
+    dense_imma128_2x2<OutBf16, C>(table, x, nullptr, large_l2, packed128[0]);
 }
 #endif

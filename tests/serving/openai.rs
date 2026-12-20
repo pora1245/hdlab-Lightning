@@ -414,6 +414,17 @@ fn profiled(text: &str) -> Router {
 
 #[cfg(all(feature = "model-qwen38-fn", feature = "quant-fitq10"))]
 #[tokio::test]
+async fn models_disables_prefix_cache_for_glimmer_driver_even_with_mock_template() {
+    let app = profiled(
+        &include_str!("../../configs/glimmer15_bf16_tp1_e1.toml")
+            .replace("muse-glimmer-1.5", "muse_glimmer15"),
+    );
+    let models = api(&app, "/v1/models", "first", Value::Null, 200).await;
+    assert_eq!(models["data"][0]["capabilities"]["prefix_cache"], false);
+}
+
+#[cfg(all(feature = "model-qwen38-fn", feature = "quant-fitq10"))]
+#[tokio::test]
 async fn page_pressure_reserves_decode_headroom_and_releases_on_disconnect() {
     let app = profiled(
         &include_str!("../../configs/qwen38_fitq10_tp1_p1.toml")
@@ -826,7 +837,11 @@ async fn api_spec_forward_compat_cors_metadata_and_string_errors() {
     let mods = api(&app, "/v1/models", "first", Value::Null, 200).await;
     assert!(mods["data"][0]["max_model_len"].as_u64().unwrap() > 0);
     assert!(mods["data"][0]["max_concurrency"].as_u64().unwrap() > 0);
-    assert_eq!(mods["data"][0]["capabilities"]["tools"], true);
+    let caps = &mods["data"][0]["capabilities"];
+    assert_eq!(caps["tools"], true);
+    assert_eq!(caps["reasoning"], false);
+    assert_eq!(caps["reasoning_efforts"], json!([]));
+    assert_eq!(caps["prefix_cache"], true);
 
     let h = api(&app, "/health", "", Value::Null, 200).await;
     assert_eq!(h["ready"], true);

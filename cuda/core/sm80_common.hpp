@@ -10,8 +10,8 @@
 #else
 #define HDLAB_HD inline
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 800 && __CUDA_ARCH__ != 860
-#error "Only sm_80 and sm_86 are supported"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 800 && __CUDA_ARCH__ != 860 && __CUDA_ARCH__ != 1200
+#error "Only sm_80, sm_86, and sm_120 are supported"
 #endif
 
 namespace hdlab {

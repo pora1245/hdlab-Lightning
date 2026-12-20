@@ -103,7 +103,7 @@ struct Inner {
     context: usize,
     public: bool,
     pm_enabled: bool,
-    vision_enabled: bool,
+    capabilities: Value,
     slots_per_worker: u32,
     start_epoch: u64,
     bounds: vision::Bounds,
@@ -219,7 +219,13 @@ impl Gateway {
         }
         let (slots, bounds) = if let Some(profile) = launch.profile() {
             profile.validate_build()?;
-            ensure!(cfg!(feature = "model-qwen38-fn"));
+            ensure!(
+                cfg!(feature = "model-qwen38-fn")
+                    || matches!(
+                        profile.model.as_str(),
+                        "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
+                    )
+            );
             profile_kv(profile)?;
             (
                 profile.n_active,
@@ -304,12 +310,11 @@ impl Gateway {
             tenants: Mutex::new(tenants),
             next: AtomicU64::new(now + keys.len() as u64 + 1),
             req_seq: AtomicU64::new(1),
+            capabilities: model_capabilities(&model, &launch),
             model,
             context,
             public,
             pm_enabled: profile.is_none_or(|p| p.n_pm > 0),
-            vision_enabled: profile.is_some_and(|p| p.vision)
-                && cfg!(feature = "capability-vision"),
             slots_per_worker: slots,
             start_epoch: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -320,7 +325,7 @@ impl Gateway {
                 .filter(|p| !launch.live() || p.dspark())
                 .and_then(|p| {
                     p.throttle(if p.dspark() {
-                        hdlab_worker::dspark::DSPARK_MAX_K
+                        p.draft_max_k
                     } else {
                         QWEN_DRAFT_K
                     })
@@ -705,28 +710,65 @@ async fn cors_and_request_id(State(g): State<Gateway>, req: AxumRequest, next: N
     }
     resp
 }
-fn model_capabilities(m: &Model, vision_enabled: bool) -> Value {
-    let chat_supported = !m.live || m.chatml;
+fn model_capabilities(m: &Model, launch: &Launch) -> Value {
+    let vision_enabled =
+        launch.profile().is_some_and(|p| p.vision) && cfg!(feature = "capability-vision");
+    let reasoning = m.supports_chat() && m.thinking_template;
     json!({
         "vision": !m.live && vision_enabled,
-        "tools": chat_supported,
-        "reasoning": chat_supported && m.thinking_template,
+        "tools": m.supports_chat(),
+        "reasoning": reasoning,
+        "reasoning_efforts": if reasoning { m.reasoning_efforts.as_slice() } else { &[] },
         "structured_outputs": true,
-        "prefix_cache": true
+        "prefix_cache": launch.supports_checkpoint_offload()
     })
 }
 
 #[test]
-fn live_chat_capabilities_require_chatml() {
-    let mut model = Model::mock().unwrap();
-    model.live = true;
-    model.thinking_template = true;
-    for chatml in [false, true] {
-        model.chatml = chatml;
-        let caps = model_capabilities(&model, false);
-        assert_eq!(caps["tools"], chatml);
-        assert_eq!(caps["reasoning"], chatml);
+fn template_capabilities_match_chat_requests() -> Result<()> {
+    use hdlab_core::grammar::Vocabulary;
+
+    let bytes = Vocabulary::byte_level()?
+        .tokenizer
+        .to_string(false)
+        .unwrap();
+    let mock = Launch::Mock(Default::default());
+    let chatml = "<|im_start|>user<|im_end|>";
+    let thinking_chatml = "<|im_start|>user<|im_end|>{% if enable_thinking %}<think>{% endif %}";
+    let muse = concat!(
+        "<|start|>system<|message|>Reasoning strength: ",
+        r#"{% if reasoning_effort == "xhigh" %}512{% elif reasoning_effort == 'low' %}8"#,
+        "{% elif reasoning_effort == 'high' %}256{% elif reasoning_effort == 'medium' %}32{% endif %}",
+        "<|eot|><|start|>assistant<|channel|>analysis"
+    );
+    let unsupported = "{% if reasoning_effort == 'low' %}<think>{% endif %}";
+    for (template, tools, reasoning, efforts) in [
+        (thinking_chatml, true, true, json!([])),
+        (muse, true, true, json!(["low", "medium", "high", "xhigh"])),
+        (chatml, true, false, json!([])),
+        ("{{ message.content }}", false, false, json!([])),
+        (unsupported, false, false, json!([])),
+    ] {
+        let config = json!({"chat_template": template});
+        let model = Model::from_bytes("public-alias".into(), bytes.as_bytes(), &config)?;
+        let caps = model_capabilities(&model, &mock);
+        assert_eq!(caps["tools"], tools, "{template}");
+        assert_eq!(caps["reasoning"], reasoning, "{template}");
+        assert_eq!(caps["reasoning_efforts"], efforts, "{template}");
+
+        let req = serde_json::from_value(json!({
+            "messages": [{"role":"user","content":"hello"}],
+            "tools": [{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+            "reasoning_effort":"high"
+        }))?;
+        let prepared = request::prepare(req, true, &model, vision::Bounds::default(), 4096);
+        assert_eq!(prepared.is_ok(), tools, "{template}");
+        if let Ok(prepared) = prepared {
+            assert!(prepared.auto_tools);
+            assert_eq!(prepared.thinking_enabled, reasoning, "{template}");
+        }
     }
+    Ok(())
 }
 
 async fn models(State(g): State<Gateway>, h: HeaderMap) -> ApiResult<Json<Value>> {
@@ -739,7 +781,7 @@ async fn models(State(g): State<Gateway>, h: HeaderMap) -> ApiResult<Json<Value>
             "owned_by": "hdlab",
             "max_model_len": g.0.context,
             "max_concurrency": g.0.capacity,
-            "capabilities": model_capabilities(&g.0.model, g.0.vision_enabled)
+            "capabilities": g.0.capabilities
         })]
     } else {
         vec![]

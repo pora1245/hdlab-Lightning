@@ -278,7 +278,7 @@ fn run_chain(
     history: &mut crate::profile::Tail,
     mut run: impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
 ) -> Result<Option<(crate::wire::ChainReply, SlotStepDescC, usize)>> {
-    use crate::dspark::{DSPARK_BLOCK_ROWS, DSPARK_MAX_K, apply_chain_outcome, build_verify_chain};
+    use crate::dspark::{CHAIN_ROWS, DFLASH2_MAX_K, apply_chain_outcome, build_block_chain};
     crate::timetable::plan();
     let root = input.ids[0];
     let mut d = input.desc;
@@ -313,7 +313,7 @@ fn run_chain(
         ..Default::default()
     };
     let mut results = [SlotResultC::default()];
-    let mut tokens = [TokenResultC::default(); DSPARK_BLOCK_ROWS as usize];
+    let mut tokens = [TokenResultC::default(); CHAIN_ROWS as usize];
     // Request proposal log confidence only for filtering. Keep the target
     // sampler's logprob settings intact for verification and fallback.
     let mut proposal = d;
@@ -347,7 +347,7 @@ fn run_chain(
     );
     crate::timetable::plan();
     let proposed = n as u32;
-    let mut candidates = [(0, 1.0); DSPARK_MAX_K as usize];
+    let mut candidates = [(0, 1.0); DFLASH2_MAX_K as usize];
     let mut count = 0;
     for t in &tokens[..n] {
         ensure!(t.flags == 4 && t.source_row == 0 && (t.token_id as u32) < vocab);
@@ -370,7 +370,7 @@ fn run_chain(
         return Ok(None);
     }
     let Some(mut plan) =
-        build_verify_chain(d, 0, root, &candidates[..count], Some(input.min_confidence))?
+        build_block_chain(d, 0, root, &candidates[..count], Some(input.min_confidence))?
     else {
         return Ok(None);
     };
@@ -395,7 +395,7 @@ fn run_chain(
     if plan.slot.page_count != 0 {
         page[0] = lookahead.context("unreserved verification page")?;
     }
-    let mut scores = [LogprobC::default(); DSPARK_BLOCK_ROWS as usize * 20];
+    let mut scores = [LogprobC::default(); CHAIN_ROWS as usize * 20];
     let (_, n, k) = run(
         Step {
             kind: 4,
@@ -426,7 +426,7 @@ fn run_chain(
     );
     let mut reply = crate::wire::ChainReply::new();
     reply.proposed(proposed);
-    let mut draws: [Draw; DSPARK_BLOCK_ROWS as usize] = std::array::from_fn(|_| Draw {
+    let mut draws: [Draw; CHAIN_ROWS as usize] = std::array::from_fn(|_| Draw {
         token: 0,
         logprob: 0.,
         next_offset: 0,

@@ -441,6 +441,9 @@ impl Worker {
         Ok(())
     }
     fn reserve_checkpoint(&self) -> Option<usize> {
+        if !self.launch.supports_checkpoint_offload() {
+            return None;
+        }
         let mut slots = self.checkpoints.lock().unwrap();
         let index = slots
             .iter()
@@ -731,7 +734,8 @@ impl Worker {
         submitted: impl FnOnce(),
     ) -> Result<(Vec<Draw>, usize)> {
         ensure!(self.launch.live() && self.launch.profile().is_some_and(|p| p.dspark()));
-        ensure!(input < self.vocab && (1..=dspark::DSPARK_MAX_K).contains(&depth));
+        let limit = dspark::draft_mode_code(&self.launch.profile().unwrap().draft)?.max_k;
+        ensure!(input < self.vocab && (1..=limit).contains(&depth));
         ensure!(depth < sampler.remaining_tokens && sampler.lang_guard_flags == 0);
         let use_cached = self.matches_cached_mask(valid_ids);
         ensure!(
@@ -1091,7 +1095,7 @@ impl Coordinator<'_> {
                         input.depth = u32::from_le_bytes(bytes[..4].try_into()?);
                         let n = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
                         ensure!(
-                            (1..=dspark::DSPARK_MAX_K).contains(&input.depth)
+                            (1..=dspark::DFLASH2_MAX_K).contains(&input.depth)
                                 && n <= (bytes.len() - 8) / 4
                         );
                         input.depth = input.depth.min(self.draft_max_k);
@@ -1622,10 +1626,15 @@ pub fn child(args: &[String]) -> Result<()> {
         u64::from(capacity) * (32 << 20)
     };
     let dspark = launch.live() && launch.profile().is_some_and(|p| p.dspark());
+    let device_ring = dspark && launch.profile().is_some_and(|p| p.draft != "dflash2");
     // Only the checkpoint extent is advertised to the offload API.
     bundles.set_len(
         budget
-            .checked_add(if dspark { ring::DeviceRing::BYTES } else { 0 })
+            .checked_add(if device_ring {
+                ring::DeviceRing::BYTES
+            } else {
+                0
+            })
             .context("checkpoint trailer overflow")?,
     )?;
     ensure!(
@@ -1637,7 +1646,7 @@ pub fn child(args: &[String]) -> Result<()> {
             )
         } == 0
     );
-    let stream = dspark
+    let stream = device_ring
         .then(|| ring::DeviceRing::attach(&bundles, budget, generation))
         .transpose()?;
     let manifest_fd = (manifest.as_fd(), json.len() as u64);
@@ -1749,10 +1758,10 @@ pub fn child(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod chunk_tests {
     use super::*;
-    #[test]
-    fn cancelled_prefill_and_malformed_save_release_every_lease() -> Result<()> {
+
+    fn test_worker() -> Result<(Worker, Endpoint)> {
         let (endpoint, file) = Endpoint::fresh(1)?;
-        let mut peer = Endpoint::attach(&file, 1)?;
+        let peer = Endpoint::attach(&file, 1)?;
         let child = Command::new("sleep").arg("30").spawn()?;
         let header = BundleHeader::new(1, 1, 1, Execution::default());
         let worker = Worker {
@@ -1774,6 +1783,34 @@ mod chunk_tests {
             checkpoints: Mutex::new(vec![Some(Weak::new())]),
             cached_mask: Arc::from([]),
         };
+        Ok((worker, peer))
+    }
+
+    #[test]
+    fn muse_glimmer_skips_checkpoint_reservation() -> Result<()> {
+        let (mut worker, _peer) = test_worker()?;
+        worker.connection.fence();
+        let mut profile = hdlab_core::planner::Profile::load(include_str!(
+            "../../../configs/glimmer15_bf16_tp1_e1.toml"
+        ))?;
+        for model in ["muse-glimmer-1.5", "muse_glimmer15", "muse-glimmer-1.5-30b"] {
+            profile.model = model.into();
+            worker.launch = Launch::Profile {
+                profile: Box::new(profile.clone()),
+                checkpoint: Some("test".into()),
+            };
+            assert!(!worker.launch.supports_checkpoint_offload(), "{model}");
+            assert_eq!(worker.reserve_checkpoint(), None, "{model}");
+        }
+        worker.launch = Launch::Mock(Default::default());
+        assert!(worker.launch.supports_checkpoint_offload());
+        assert_eq!(worker.reserve_checkpoint(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_prefill_and_malformed_save_release_every_lease() -> Result<()> {
+        let (worker, mut peer) = test_worker()?;
         let ns = Namespace {
             cache_salt: 1,
             namespace_epoch: 1,

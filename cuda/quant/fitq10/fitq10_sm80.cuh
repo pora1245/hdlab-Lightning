@@ -10,6 +10,9 @@
 namespace hdlab::fitq10 {
 
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD
+// Shared by the arena planner and the dense dispatcher.
+bool t4_prefill_direct();
+
 // Both Fast paths share one process-wide rollback switch.
 inline bool qsa_norm_rope_fuse() {
     static const bool enabled = [] {

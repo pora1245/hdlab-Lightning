@@ -1,6 +1,6 @@
 #pragma once
 
-// Zero-SMEM-pipeline HBM-streaming IMMA.16832 dense kernels for plain8, t6, and t5
+// Zero-SMEM-pipeline HBM-streaming IMMA.16832 dense kernels for plain8 and t3 through t6
 // at T=8/16, with plain8 and split packed projections at T=32.
 //
 // Key SM80 HBM saturation properties (verified against 2,150.4 GB/s GPU 1 SOL &
@@ -86,6 +86,14 @@ struct StreamPack<Code::t6> {
 };
 
 template<>
+struct StreamPack<Code::t3> : T3Pair {};
+
+template<>
+struct StreamPack<Code::t4> {
+    uint32_t prev, even, odd, f0, f1;
+};
+
+template<>
 struct StreamPack<Code::t5> {
     uint32_t prev, even, odd, f0, f1, f2;
 };
@@ -93,7 +101,7 @@ struct StreamPack<Code::t5> {
 template<unsigned T, Code C, bool Split>
 HDLAB_HD constexpr unsigned stream_depth() {
     if constexpr (T == 8u) {
-        return C == Code::plain8 ? 4u : (C == Code::t6 ? 3u : 2u);
+        return C == Code::plain8 ? 4u : ((C == Code::t6 || C == Code::t4) ? 3u : 2u);
     } else if constexpr (T == 16u) {
         return (C == Code::plain8 && !Split) ? 3u : 2u;
     } else {
@@ -121,15 +129,24 @@ struct alignas(16) StreamSmem<T, 4u> {
     uint32_t last;
 };
 
-template<unsigned T, Code C, unsigned WK, bool Split, bool Independent, bool Mixed, bool Full>
+template<unsigned T, Code C, unsigned WK, bool Split, bool Independent, bool Mixed, bool Full,
+         unsigned Lanes = 32, bool Compact = false>
 __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0, unsigned idx0,
                                                RhtRows x, SplitK split, Acc (&d)[T / 8u]) {
-    static_assert(C == Code::plain8 || C == Code::t5 || C == Code::t6);
+    static_assert(C == Code::plain8 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6);
+    constexpr bool reuse_x = Compact && T == 8;
     constexpr unsigned W = tile_words(C);
-    constexpr unsigned TileBytes = 32u * W * 4u; // 8192 (plain8), 6144 (t6), 5120 (t5)
-    // Avoid ring-buffer spills when all three decoders share a kernel
-    // or when a split t6 CTA has only 64 registers per thread.
-    constexpr bool shallow = Mixed || (!Full && T == 16 && Split && WK == 2 && C == Code::t6);
+    static_assert(Lanes == 32 || Lanes == 16);
+    constexpr unsigned Packet = Lanes * 16u;
+    constexpr unsigned TileBytes = Lanes * W * 4u;
+    // The masked split CTA has only 64 registers per thread. CUDA 13
+    // also spills the second t5 stage on SM80.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    constexpr bool heavy = C == Code::t6 || C == Code::t5;
+#else
+    constexpr bool heavy = C == Code::t6;
+#endif
+    constexpr bool shallow = Lanes == 16 || Mixed || (!Full && T == 16 && Split && WK == 2 && heavy);
     constexpr unsigned Depth = shallow ? 1u : stream_depth<T, C, Split>();
     constexpr unsigned Slices = T / 8u;
     const unsigned tid = threadIdx.x;
@@ -146,24 +163,37 @@ __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0,
     const uint8_t* x_comp;
     unsigned total;
     unsigned x_mask = 0u;
+    int32_t d_prev_t4 = 0;
     {
         const RhtRows x0 = Independent ? projection_rows(x, idx0) : x;
         const unsigned k_tiles = seg0.weight.layout.k_tiles();
         const unsigned begin = Split ? (k_tiles * blockIdx.z / split.splits) : 0u;
         const unsigned end = Split ? (k_tiles * (blockIdx.z + 1u) / split.splits) : k_tiles;
         total = (end > begin + wk) ? ((end - (begin + wk) + WK - 1u) / WK) : 0u;
+        // Preceding chunks are full. The compact final chunk has half
+        // the K and packet strides. Duplicate its low lanes for IMMA:
+        // g >= 4 produces only rows >= 64, discarded by the epilogue.
         w_load = seg0.weight.data +
-            uint64_t(c0) * uint64_t(k_tiles) * TileBytes +
+            uint64_t(c0) * uint64_t(k_tiles) * (32u * W * 4u) +
             uint64_t(begin + wk) * TileBytes +
-            lane * 16u;
-        if constexpr (C == Code::plain8) w_load += (2u * wn) * 512u;
+            (lane % Lanes) * 16u;
+        if constexpr (C == Code::plain8) w_load += (2u * wn) * Packet;
+        else if constexpr (C == Code::t4) {
+            const unsigned pkt_c = wn >> 1;
+            const bool odd_j = (wn & 1u) != 0u;
+            w_load += pkt_c * Packet + (odd_j ? 8u : 0u);
+            d_prev_t4 = odd_j ? -4 : (pkt_c == 0u ? 3 * int(Packet) + 12 : 12 - int(Packet));
+        }
         const unsigned tok0 = blockIdx.y * T;
 #pragma unroll
         for (unsigned v = 0; v < Slices; ++v) {
             if (tok0 + 8u * v + g < x0.rows) x_mask |= (1u << v);
         }
+        // In the single-slice stream inactive tokens can reuse a live
+        // row. This removes predication and zero fills from the K loop.
+        const unsigned x_row = reuse_x ? min(tok0 + g, x0.rows - 1u) : tok0 + g;
         x_comp = reinterpret_cast<const uint8_t*>(x0.xq) +
-            uint64_t(tok0 + g) * x0.stride +
+            uint64_t(x_row) * x0.stride +
             uint64_t(begin + wk) * 64u +
             t * 16u;
     }
@@ -172,20 +202,39 @@ __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0,
 
     auto load_w = [&](const uint8_t* p) -> StreamPack<C> {
         if constexpr (C == Code::plain8) {
-            return {stream_private_v4(p), stream_private_v4(p + 512u)};
+            return {stream_private_v4(p), stream_private_v4(p + Packet)};
+        } else if constexpr (C == Code::t3) {
+            auto word = [&](unsigned i) {
+                return stream_ld_nc_u32(p + (i >> 2) * Packet + (i & 3u) * 4u);
+            };
+            const unsigned i = 3u * wn;
+            return {{word((i + 23u) % 24u), word(i), word(i + 1), word(i + 2)}};
+        } else if constexpr (C == Code::t4) {
+            uint32_t prev, ev, od;
+            if (wn & 1u) {
+                // Previous, even and odd words share the same 16-byte lane packet.
+                const uint4 c = stream_ld_nc_v4(p - 8u);
+                prev = c.y; ev = c.z; od = c.w;
+            } else {
+                const uint2 c = stream_ld_nc_v2(p);
+                prev = stream_ld_nc_u32(p + d_prev_t4);
+                ev = c.x; od = c.y;
+            }
+            const uint2 f = stream_ld_nc_v2<true>(p + 4u * Packet);
+            return {prev, ev, od, f.x, f.y};
         } else if constexpr (C == Code::t6) {
             const unsigned pkt_c = wn >> 1;
             const bool odd_j = (wn & 1u) != 0u;
             StreamPack<Code::t6> wp;
-            const auto* fine = p + (4u + wn) * 512u;
+            const auto* fine = p + (4u + wn) * Packet;
             wp.fine = stream_private_v4(fine);
             if (odd_j) {
-                const uint4 c = stream_ld_nc_v4(p + pkt_c * 512u);
+                const uint4 c = stream_ld_nc_v4(p + pkt_c * Packet);
                 wp.prev = c.y; wp.even = c.z; wp.odd = c.w;
             } else {
-                const uint2 c2 = stream_ld_nc_v2(p + pkt_c * 512u);
+                const uint2 c2 = stream_ld_nc_v2(p + pkt_c * Packet);
                 wp.even = c2.x; wp.odd = c2.y;
-                wp.prev = stream_ld_nc_u32(p + ((pkt_c + 3u) & 3u) * 512u + 12u);
+                wp.prev = stream_ld_nc_u32(p + ((pkt_c + 3u) & 3u) * Packet + 12u);
             }
             return wp;
         } else {
@@ -193,24 +242,24 @@ __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0,
             const bool odd_j = (wn & 1u) != 0u;
             StreamPack<Code::t5> wp;
             if (odd_j) {
-                const uint4 c = stream_ld_nc_v4(p + pkt_c * 512u);
+                const uint4 c = stream_ld_nc_v4(p + pkt_c * Packet);
                 wp.prev = c.y; wp.even = c.z; wp.odd = c.w;
             } else {
-                const uint2 c2 = stream_ld_nc_v2(p + pkt_c * 512u);
+                const uint2 c2 = stream_ld_nc_v2(p + pkt_c * Packet);
                 wp.even = c2.x; wp.odd = c2.y;
-                wp.prev = stream_ld_nc_u32(p + ((pkt_c + 3u) & 3u) * 512u + 12u);
+                wp.prev = stream_ld_nc_u32(p + ((pkt_c + 3u) & 3u) * Packet + 12u);
             }
             // Adjacent t5 warps share sectors. Retain L1 reuse for fine words.
             const unsigned base_f = 4u + 3u * (wn >> 2);
             const unsigned sub = wn & 3u;
             if (sub == 0u || sub == 3u) {
-                const uint4 a = stream_ld_nc_v4<true>(p + (base_f + (sub == 3u ? 2u : 0u)) * 512u);
+                const uint4 a = stream_ld_nc_v4<true>(p + (base_f + (sub == 3u ? 2u : 0u)) * Packet);
                 wp.f0 = (sub == 0u) ? a.x : a.y;
                 wp.f1 = (sub == 0u) ? a.y : a.z;
                 wp.f2 = (sub == 0u) ? a.z : a.w;
             } else {
-                const uint32_t u = stream_ld_nc_u32<true>(p + ((sub == 1u) ? (base_f * 512u + 12u) : ((base_f + 2u) * 512u)));
-                const uint2 v2 = stream_ld_nc_v2<true>(p + (base_f + 1u) * 512u + ((sub == 2u) ? 8u : 0u));
+                const uint32_t u = stream_ld_nc_u32<true>(p + ((sub == 1u) ? (base_f * Packet + 12u) : ((base_f + 2u) * Packet)));
+                const uint2 v2 = stream_ld_nc_v2<true>(p + (base_f + 1u) * Packet + ((sub == 2u) ? 8u : 0u));
                 wp.f0 = (sub == 1u) ? u : v2.x;
                 wp.f1 = (sub == 1u) ? v2.x : v2.y;
                 wp.f2 = (sub == 1u) ? v2.y : u;
@@ -224,18 +273,25 @@ __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0,
         if constexpr (C == Code::plain8) {
             lo = {wp.even.x, wp.odd.x, wp.even.y, wp.odd.y};
             hi = {wp.even.z, wp.odd.z, wp.even.w, wp.odd.w};
+        } else if constexpr (C == Code::t3) {
+            wp.fragments(lo, hi);
         } else if constexpr (C == Code::t6) {
             lo = {t6_step<0>(wp.prev, wp.even, wp.fine.x), t6_step<0>(wp.even, wp.odd, wp.fine.z),
                   t6_step<1>(wp.prev, wp.even, wp.fine.x), t6_step<1>(wp.even, wp.odd, wp.fine.z)};
             hi = {t6_step<2>(wp.prev, wp.even, wp.fine.y), t6_step<2>(wp.even, wp.odd, wp.fine.w),
                   t6_step<3>(wp.prev, wp.even, wp.fine.y), t6_step<3>(wp.even, wp.odd, wp.fine.w)};
+        } else if constexpr (C == Code::t4) {
+            const TrellisPair<Code::t4> pair{wp.prev, wp.even, wp.odd, wp.f0, wp.f1, 0u};
+            lo = pair.fragment(0);
+            hi = pair.fragment(1);
         } else {
             const TrellisPair<Code::t5> pair{wp.prev, wp.even, wp.odd, wp.f0, wp.f1, wp.f2};
             lo = pair.fragment(0);
             hi = pair.fragment(1);
         }
         if constexpr (Slices == 1u) {
-            const uint4 b0 = (x_mask & 1u) ? __ldg(reinterpret_cast<const uint4*>(xp)) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 b0 = reuse_x || (x_mask & 1u)
+                ? __ldg(reinterpret_cast<const uint4*>(xp)) : make_uint4(0u, 0u, 0u, 0u);
             mma_u8s8(d[0], lo, b0.x, b0.y);
             mma_u8s8(d[0], hi, b0.z, b0.w);
         } else {
@@ -305,8 +361,25 @@ __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0,
     }
 }
 
-template<unsigned T, Code C, unsigned WK, bool Split, bool Independent = false, bool Full = false>
-__global__ __launch_bounds__(256u * WK, (!Full && T >= 16u && Split && WK == 1u) ? 3 : (WK == 1u ? 4 : (WK == 2u ? 2 : 1)))
+HDLAB_HD constexpr unsigned stream_min_blocks(unsigned t, Code c, unsigned wk,
+                                               bool split, bool independent, bool full, bool compact) {
+    if (compact) {
+        // The two constant-stride paths share the epilogue. Allow extra
+        // registers only for variants that spill with CUDA 13.
+        const bool heavy = c == Code::t6 || c == Code::plain8;
+        const unsigned blocks = split && (t >= 16 || heavy) ? 3 : 4;
+        return sm120_min_blocks(blocks, t == 16 && c == (split ? Code::t6 : Code::plain8));
+    }
+    const unsigned blocks = !full && t >= 16 && split && wk == 1 ? 3 : 4 / wk;
+    const bool plain = t == 8 && c == Code::plain8 && wk == 1 && split;
+    const bool packed = t == 16 && ((c == Code::t5 && full) ||
+                                    (c == Code::t6 && wk == 2 && (full || !split)));
+    return sm120_min_blocks(blocks, !independent && (plain || packed));
+}
+
+template<unsigned T, Code C, unsigned WK, bool Split, bool Independent = false, bool Full = false,
+         bool CompactTail = false>
+__global__ __launch_bounds__(256u * WK, stream_min_blocks(T, C, WK, Split, Independent, Full, CompactTail))
 void dense_stream_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK split,
                          const uint32_t* skip) {
     if (skip && *skip) return;
@@ -320,7 +393,15 @@ void dense_stream_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK
     if (blockIdx.y * T >= x.rows) return;
 
     Acc d[Slices]{};
-    {
+    if constexpr (CompactTail) {
+        static_assert(WK == 1 && !Full && !Independent && C != Code::invalid);
+        // One segment. Select a constant packet stride before the K loop.
+        const auto& seg = table.segments[0];
+        if (blockIdx.x + 1u == gridDim.x)
+            stream_product<T, C, WK, Split, false, false, false, 16, true>(seg, blockIdx.x, 0, x, split, d);
+        else
+            stream_product<T, C, WK, Split, false, false, false, 32, true>(seg, blockIdx.x, 0, x, split, d);
+    } else {
         unsigned chunk = blockIdx.x, index = 0u;
         while (chunk >= ceil_div(table.segments[index].output.columns, M_CTA))
             chunk -= ceil_div(table.segments[index++].output.columns, M_CTA);
@@ -332,6 +413,7 @@ void dense_stream_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK
         if constexpr (C == Code::invalid) {
             switch (seg.weight.layout.code) {
             case Code::plain8: product.template operator()<Code::plain8>(); break;
+            case Code::t4: product.template operator()<Code::t4>(); break;
             case Code::t5: product.template operator()<Code::t5>(); break;
             case Code::t6: product.template operator()<Code::t6>(); break;
             default: return;
@@ -384,7 +466,7 @@ void dense_stream_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK
     // Resolve epilogue descriptors AFTER K-loop (0 live regs during K-loop!).
     unsigned chunk = blockIdx.x, index = 0u;
     int32_t* split_ws = split.ws;
-    while (chunk >= ceil_div(table.segments[index].output.columns, M_CTA)) {
+    while (!CompactTail && chunk >= ceil_div(table.segments[index].output.columns, M_CTA)) {
         const auto& prior = table.segments[index++];
         chunk -= ceil_div(prior.output.columns, M_CTA);
         if constexpr (Split)
@@ -409,7 +491,6 @@ void dense_stream_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK
                           (chunk + 1u) * M_CTA <= out_cols &&
                           !(seg.output.stride_bytes & 15u) &&
                           !(uintptr_t(seg.output.data) & 15u));
-
     auto store_row = [&](unsigned row_idx, unsigned row_in_z) {
         float4 val = sm80_warp_h_out(s.z[row_in_z], elane, rot_out);
         if (rot_out > 1u) {
@@ -423,6 +504,19 @@ void dense_stream_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK
                         uint64_t(token + row_idx) * seg.output.stride_bytes;
             reinterpret_cast<float4*>(dst)[chunk * 32u + elane] = val;
         } else {
+            if constexpr (C != Code::t5 && !Full) {
+                if (seg.output.dtype == Dtype::Bf16 && (chunk + 1u) * M_CTA <= out_cols &&
+                    !(seg.output.stride_bytes & 7u) && !(uintptr_t(seg.output.data) & 7u)) {
+                    const __nv_bfloat162 b0 = __floats2bfloat162_rn(val.x, val.y);
+                    const __nv_bfloat162 b1 = __floats2bfloat162_rn(val.z, val.w);
+                    auto* dst = static_cast<uint8_t*>(seg.output.data) +
+                                uint64_t(token + row_idx) * seg.output.stride_bytes;
+                    reinterpret_cast<uint2*>(dst)[chunk * 32u + elane] =
+                        make_uint2(*reinterpret_cast<const uint32_t*>(&b0),
+                                   *reinterpret_cast<const uint32_t*>(&b1));
+                    return;
+                }
+            }
             const float ys[4] = {val.x, val.y, val.z, val.w};
 #pragma unroll
             for (unsigned q = 0; q < 4u; ++q) {

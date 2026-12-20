@@ -1,0 +1,3 @@
+add_library(hdlab_quant_safetensors INTERFACE)
+add_library(hdlab::quant_safetensors ALIAS hdlab_quant_safetensors)
+target_link_libraries(hdlab_quant_safetensors INTERFACE hdlab::headers)

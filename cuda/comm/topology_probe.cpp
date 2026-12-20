@@ -138,7 +138,7 @@ ProbeStatus enumerate(std::span<const int32_t> ids, ProbeTable& t) {
             cudaMemGetInfo(&available, &total) != cudaSuccess ||
             !read_link(id, d, upstream[i]))
             return ProbeStatus::Unavailable;
-        if (prop.major != 8 || (prop.minor != 0 && prop.minor != 6)) return ProbeStatus::Unsupported;
+        if (!((prop.major == 8 && (prop.minor == 0 || prop.minor == 6)) || (prop.major == 12 && prop.minor == 0))) return ProbeStatus::Unsupported;
         d.sm_count = prop.multiProcessorCount;
         d.available_bytes = available;
         d.total_bytes = total;

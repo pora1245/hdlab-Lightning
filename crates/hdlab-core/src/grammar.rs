@@ -49,6 +49,25 @@ impl Vocabulary {
             eos,
         })
     }
+    pub fn glimmer_control_tag(&self, id: u32) -> Option<&'static str> {
+        let bytes = self.bytes.get(id as usize)?;
+        match bytes.as_slice() {
+            b"\xff<|message|>" => return Some("<|message|>"),
+            b"\xff<|eom|>" => return Some("<|eom|>"),
+            b"\xff<|eot|>" => return Some("<|eot|>"),
+            b"\xff<|start|>" => return Some("<|start|>"),
+            _ => {}
+        }
+        let decoder = self.tokenizer.get_added_tokens_decoder();
+        let content = decoder.get(&id)?.content.as_str();
+        match content {
+            "<|message|>" => Some("<|message|>"),
+            "<|eom|>" => Some("<|eom|>"),
+            "<|eot|>" => Some("<|eot|>"),
+            "<|start|>" => Some("<|start|>"),
+            _ => None,
+        }
+    }
     pub fn is_suppressed_special(&self, id: u32) -> bool {
         let bytes = &self.bytes[id as usize];
         bytes != b"\xff</think>"
@@ -222,9 +241,36 @@ pub struct IncrementalDecoder {
 }
 impl IncrementalDecoder {
     pub fn push(&mut self, vocab: &Vocabulary, id: u32) -> Result<Option<String>> {
+        self.push_with_specials(vocab, id, false)
+    }
+
+    /// Decode a token incrementally, optionally preserving Muse-Glimmer channel
+    /// control tags (`<|message|>`, `<|eom|>`, `<|eot|>`) even when marked `special`.
+    pub fn push_with_specials(
+        &mut self,
+        vocab: &Vocabulary,
+        id: u32,
+        preserve_glimmer_tags: bool,
+    ) -> Result<Option<String>> {
         ensure!((id as usize) < vocab.bytes.len(), "unknown token");
         if vocab.bytes[id as usize] == b"\xff</think>" {
             return Ok(Some("</think>".into()));
+        }
+        if preserve_glimmer_tags && let Some(tag) = vocab.glimmer_control_tag(id) {
+            let mut out = String::new();
+            if !self.ids.is_empty() {
+                if let Ok(full) = vocab.tokenizer.decode(&self.ids, true)
+                    && full.len() > self.prefix.len()
+                    && full.is_char_boundary(self.prefix.len())
+                {
+                    out.push_str(&full[self.prefix.len()..]);
+                }
+                self.ids.clear();
+                self.prefix.clear();
+                self.prefix_index = 0;
+            }
+            out.push_str(tag);
+            return Ok(Some(out));
         }
         tokenizers::step_decode_stream(
             &vocab.tokenizer,

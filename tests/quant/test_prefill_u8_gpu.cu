@@ -224,9 +224,9 @@ void test_grouped_down(const ExpertDesc*, Bucket, sm80::RhtRows, MatrixView, Mat
 namespace hdlab::fitq10::sm80 {
 cudaError_t test_dense_128t(SegTab, RhtRows, uint4*, float*, uint16_t*);
 }
-static void dense_128t_parity(unsigned n, unsigned rot) {
+static void dense_128t_parity(unsigned n, unsigned rot, Code code) {
     constexpr unsigned m = 3*128, k = 320;
-    Sm80Weight w{{m, k, Code::t5}, 1, rot, 1.f / 32768};
+    Sm80Weight w{{m, k, code}, 1, rot, 1.f / 32768};
     Buffer<uint8_t> data(w.bytes());
     Buffer<uint4> weights(m * k / 16);
     Buffer<int8_t> q(n * k);
@@ -755,7 +755,8 @@ int main(int argc, char** argv) {
     for (auto code : {Code::t4, Code::t5, Code::t6, Code::t3p5})
         grouped_parity(code, false, true);
     for (unsigned n : {128u, 129u, 255u, 512u, 640u, 2049u})
-        for (unsigned rot : {1u, 128u}) dense_128t_parity(n, rot);
+        for (unsigned rot : {1u, 128u})
+            for (auto code : {Code::t3, Code::t4, Code::t5}) dense_128t_parity(n, rot, code);
 #endif
     if (argc == 2) {
         CHECK(serving_test::enabled());
@@ -784,7 +785,7 @@ int main(int argc, char** argv) {
         tiny_rht(n,2560,512);
         tiny_rht(n,6144,2048);
     }
-    for (auto code : {Code::t5, Code::t6, Code::plain8, Code::t4}) {
+    for (auto code : {Code::t5, Code::t6, Code::plain8, Code::t4, Code::t3}) {
         parity({{code, 10240}, {code, 6144}}, 512, 2560, 512, 128);
         parity({{code, 2560}}, 4096, 6144, 2048, 128);
         parity({{code, 16384}}, 513, 144, 16, 1);

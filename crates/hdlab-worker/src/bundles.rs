@@ -20,7 +20,7 @@ pub fn mapping_budget(profile: &hdlab_core::planner::Profile, slots: u32) -> Res
     let ranks = profile.tp;
     // The recurrent state is resident for every slot. Include one draft
     // ring image and space for serialized state and page headers.
-    let draft = if profile.dspark() {
+    let draft = if profile.dspark() && profile.draft != "dflash2" {
         crate::dspark::dspark_ring_bytes(1, profile.execution.draft_window_cap)?
     } else {
         0

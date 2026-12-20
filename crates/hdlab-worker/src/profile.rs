@@ -12,6 +12,29 @@ pub(crate) const EOS_ID: u32 = 248044;
 const IMAGE_ID: u32 = 248056;
 
 pub fn profile_kv(profile: &Profile) -> Result<Kv> {
+    if matches!(
+        profile.model.as_str(),
+        "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
+    ) {
+        ensure!(matches!(
+            profile.quant.as_str(),
+            "bf16" | "fractional_q4" | "fitq10"
+        ));
+        // The native Glimmer driver charges the assistant rings in F
+        // using checkpoint geometry. They never change target page stride.
+        ensure!(matches!(profile.draft.as_str(), "off" | "dflash2"));
+        // Only the 13 global layers consume pages. SWA rings live in S_slot.
+        let vector_bytes = match profile.execution.kv_format {
+            KvFormat::RhtInt8Kv => 128 + 4,
+            KvFormat::Bf16 => 128 * 2,
+            _ => anyhow::bail!("unsupported Glimmer KV format"),
+        };
+        return Ok(Kv {
+            target: 13 * 2 * 2 * vector_bytes,
+            draft: 0,
+            separate_draft: 0,
+        });
+    }
     ensure!(profile.model == "qwen38-fn" && profile.quant == "fitq10");
     // K and V each have 2 x 256 elements. Pooled keys stay FP32.
     let source = |format| match format {
@@ -52,7 +75,13 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
         n_active: p.n_active,
         n_pm: p.n_pm,
         n_transit: p.n_transit,
-        n_verify_cap: p.n_verify_cap,
+        // DFlash-2 verifies in the resident SWA ring. Keep the scheduler
+        // limit in the profile and omit shadow slots from the arena budget.
+        n_verify_cap: if p.draft == "dflash2" {
+            0
+        } else {
+            p.n_verify_cap
+        },
         bucket_rows: decode_rows,
         graph_count: p.graph_count,
         graph_rows: p.graph_rows,
@@ -144,5 +173,78 @@ impl Tail {
         d.indexer_ring_pos = (self.position % 4) as u32;
         d.ple_tail_count = self.count as u32;
         &self.ids[2 - self.count..]
+    }
+}
+
+#[cfg(test)]
+mod glimmer_tests {
+    use super::*;
+    fn check_formats(text: &str) -> Profile {
+        let p = Profile::load(text).unwrap();
+        let rollback = std::env::var("HDLAB_GLIMMER_KV_BF16").as_deref() == Ok("1");
+        let expected = if rollback {
+            KvFormat::Bf16
+        } else {
+            KvFormat::RhtInt8Kv
+        };
+        assert_eq!(p.execution.kv_format, expected);
+        assert_eq!(p.execution.draft_kv_format, expected);
+        assert_eq!(p.execution.v_rot_enabled, !rollback);
+        assert_eq!(
+            profile_kv(&p).unwrap().kv_tok().unwrap(),
+            if rollback { 13312 } else { 6864 }
+        );
+        let legacy = text
+            .replace("rht_int8_kv", "bf16")
+            .replace("v_rot_enabled = true", "v_rot_enabled = false");
+        assert_eq!(
+            profile_kv(&Profile::load(&legacy).unwrap()).unwrap().target,
+            13312
+        );
+        p
+    }
+
+    #[test]
+    fn glimmer_dflash2_profiles() {
+        for text in [
+            include_str!("../../../configs/glimmer15_bf16_dflash2_tp1_e1.toml"),
+            include_str!("../../../configs/glimmer15_int4_dflash2_tp1_e1.toml"),
+        ] {
+            let p = check_formats(text);
+            let mode = draft_mode_code(&p.draft).unwrap();
+            assert_eq!(
+                (mode.draft_mask, mode.block_rows, p.draft_max_k),
+                (8, 16, 15)
+            );
+            assert_eq!(
+                p.throttle(mode.max_k).unwrap().limits.depth(1, 0, false),
+                15
+            );
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_profile_kv() {
+        for (cfg_txt, q) in [
+            (
+                include_str!("../../../configs/glimmer15_fitq10_tp1_5080.toml"),
+                "fitq10",
+            ),
+            (
+                include_str!("../../../configs/glimmer15_bf16_tp1_e1.toml"),
+                "bf16",
+            ),
+            (
+                include_str!("../../../configs/glimmer15_int4_tp1_e1.toml"),
+                "fractional_q4",
+            ),
+        ] {
+            let p = check_formats(cfg_txt);
+            assert_eq!(p.quant, q);
+            p.validate().unwrap();
+            let kv = profile_kv(&p).unwrap();
+            assert_eq!(kv.draft, 0);
+            assert_eq!(kv.separate_draft, 0);
+        }
     }
 }
