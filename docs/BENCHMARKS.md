@@ -253,10 +253,9 @@ Long-context multi-row decode (`c=16` at `14.5K` tokens) improves from `255.8` t
 
 | Variable | Default | Effect |
 |---|---:|---|
-| `HDLAB_HC_PLAIN8` | `0` |
+| `HDLAB_HC_PLAIN8` | `0` | `Qwen 3.8`: convert BF16 HC weights to `Plain8` at load time (`1`). Native repacked checkpoints use `Plain8` at `0`. |
 | `HDLAB_SHARED_PLAIN8` | `0` | `Qwen 3.8`: convert BF16 shared expert weights to unrotated `Plain8` at load time (`1`, `-224.3 MiB` VRAM). Native repacked checkpoints (`--shared-plain8`) load directly at `0`. |
 | `HDLAB_DRAFT_CONF_CUM` | `0.0` | Cumulative draft confidence threshold (`0.0..=1.0`, overrides `draft_cumulative_confidence_threshold`) for lossless prefix tail trimming. |
- `Qwen 3.8`: convert BF16 HC weights to `Plain8` at load time (`1`). Native repacked checkpoints use `Plain8` at `0`. |
 | `HDLAB_LONG_CTX_MULTI_GRAPH` | `1` | `Qwen 3.8`: capture multi-row long-context (`>2K`) decode graphs (`0` captures single-row long graph only). |
 | `HDLAB_PREFILL_GRAPH` | `1` | `Qwen 3.8`: capture 4,096-token sparse prefill CUDA graph. |
 | `HDLAB_DECODE_GRAPH_PAD` | `1` | `Qwen 3.8`: allow padded decode graph bucket lookup across `{1,2,4,8,16,24,32}`. |
