@@ -866,11 +866,13 @@ fn prefill_budget(rows: u32, active_decodes: usize) -> u32 {
 }
 
 // Earlier first publication starts the deadline earlier too. Protect an
-// intact wide decode batch from a delayed peer up to the existing 1 ms
-// ceiling. A partial pass restores the normal window. All ready streams
+// intact wide decode batch from a delayed peer up to the 3 ms CHAIN / 1 ms
+// TOKEN+PIPE ceiling. All ready streams
 // always dispatch immediately, regardless of the ceiling.
 fn collection_window_us(occupied: usize, _last_decode_width: usize, opcode: u64) -> u64 {
-    if matches!(opcode, TOKEN | PIPE | CHAIN) && occupied >= 2 {
+    if opcode == CHAIN && occupied >= 2 {
+        3000
+    } else if matches!(opcode, TOKEN | PIPE) && occupied >= 2 {
         1000
     } else {
         (100 + 32 * occupied as u64).min(1000)
@@ -1949,7 +1951,11 @@ mod chunk_tests {
             let normal = (100 + width as u64 * 32).min(1000);
             assert_eq!(collection_window_us(width, width, PREFILL), normal);
             for op in [TOKEN, CHAIN] {
-                let expected = if width >= 2 { 1000 } else { normal };
+                let expected = if width >= 2 {
+                    if op == CHAIN { 3000 } else { 1000 }
+                } else {
+                    normal
+                };
                 assert_eq!(collection_window_us(width, width - 1, op), expected);
                 assert_eq!(collection_window_us(width, width, op), expected);
             }

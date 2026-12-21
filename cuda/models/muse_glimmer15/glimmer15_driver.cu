@@ -2167,7 +2167,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             d.page_count > b.max_pages_per_slot - (d.committed_pos + 63) / 64)
             return abi::status(1, "invalid slot range");
         if (propose || verify) {
-            if (b.seen_slots[d.slot_id] || !d.draft_k || d.draft_k > b.draft_limit ||
+            if (b.seen_slots[d.slot_id] || (propose && !d.draft_k) || d.draft_k > b.draft_limit ||
                 d.row_count != (propose ? 1u : d.draft_k + 1u) || (verify && d.verify_kind != 1))
                 return abi::status(1, "invalid block-tap chain or duplicate slot");
             b.seen_slots[d.slot_id] = 1;

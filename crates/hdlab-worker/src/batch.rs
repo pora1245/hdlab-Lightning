@@ -684,22 +684,23 @@ impl DraftBatch<'_> {
                     candidates.push((id, confidence));
                 }
                 used = end;
-                if candidates.is_empty() {
-                    output.fallback.push(index);
-                } else {
-                    // Restore the target's logprob request before verification.
-                    d.sampler.logprobs_requested = input.desc.sampler.logprobs_requested;
-                    d.sampler.logprobs_k = input.desc.sampler.logprobs_k;
-                    verify.push(Proposal {
-                        index,
-                        desc: d,
-                        candidates,
-                    });
-                }
+                // Restore the target's logprob request before verification.
+                d.sampler.logprobs_requested = input.desc.sampler.logprobs_requested;
+                d.sampler.logprobs_k = input.desc.sampler.logprobs_k;
+                verify.push(Proposal {
+                    index,
+                    desc: d,
+                    candidates,
+                });
             }
             ensure!(used == n);
         }
 
+        // Keep empty prefixes as anchor rows unless the whole batch can decode directly.
+        if verify.iter().all(|p| p.candidates.is_empty()) {
+            output.fallback.extend(0..inputs.len());
+            verify.clear();
+        }
         Ok(verify)
     }
 
@@ -710,7 +711,7 @@ impl DraftBatch<'_> {
         output: &mut BatchReplies,
         run: &mut impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
     ) -> Result<usize> {
-        use crate::dspark::{apply_chain_outcome, build_block_chain, lookahead_page};
+        use crate::dspark::{apply_chain_outcome, build_block_chain_with_anchor, lookahead_page};
 
         crate::timetable::plan();
         let mut plans = Vec::new();
@@ -728,14 +729,13 @@ impl DraftBatch<'_> {
             let mut d = proposal.desc;
             d.row_start = rows.len() as u32;
             d.token_offset = d.row_start;
-            let mut plan = build_block_chain(
+            let mut plan = build_block_chain_with_anchor(
                 d,
                 slots.len() as u32,
                 input.ids[0],
                 &proposal.candidates,
                 Some(input.min_confidence),
-            )?
-            .context("empty filtered proposal")?;
+            )?;
             plan.slot.page_start = pages.len() as u32;
             if plan.slot.page_count != 0 {
                 pages.push(
@@ -868,9 +868,11 @@ mod tests {
         // The second case hits the slot cap (6+6+6 would fit), then the row
         // cap (6+16). The last case interleaves EOS and confidence fallbacks.
         for (kept, slot_cap, expected) in [
-            ([15, 5, 5, 0], 4, vec![(3, 28)]),
+            ([15, 5, 5, 0], 4, vec![(4, 29)]),
             ([5, 5, 5, 15], 2, vec![(2, 12), (1, 6), (1, 16)]),
-            ([0, 5, 5, 0], 2, vec![(2, 12)]),
+            ([0, 5, 5, 0], 2, vec![(2, 7), (2, 7)]),
+            ([0, 5, 5, 0], 4, vec![(4, 14)]),
+            ([0; 4], 4, vec![]),
         ] {
             let mut inputs: Vec<_> = (0..4)
                 .map(|i| {
@@ -900,7 +902,8 @@ mod tests {
             let mut tails = vec![crate::profile::Tail::default(); 4];
             let mut chunks = Vec::new();
             let mut proposals = 0;
-            let accepted = [kept[0], 2, 0, 0];
+            let all_empty = kept == [0; 4];
+            let accepted = [kept[0], kept[1].min(2), 0, 0];
             let pending = DraftBatch {
                 vocab: 64,
                 slot_cap,
@@ -929,6 +932,7 @@ mod tests {
                 let mut n = 0;
                 let mut k = 0;
                 let mut masks = 0;
+                let mut pages = 0;
                 for (s, d) in step.slots.iter().enumerate() {
                     let i = (d.seq_id - 100) as usize;
                     let r = &mut out.slots[s];
@@ -970,8 +974,15 @@ mod tests {
                     }
                     assert_eq!(d.row_count, kept[i] + 1);
                     assert_eq!(d.sampler.logprobs_k, 2);
-                    assert_eq!((d.page_start, d.page_count), (s as u32, 1));
-                    assert_eq!(step.pages[s].id, 10 + u64::from(d.slot_id));
+                    assert_eq!((d.verify_kind, d.draft_k), (1, kept[i]));
+                    assert_eq!(
+                        (d.page_start, d.page_count),
+                        (pages as u32, u32::from(kept[i] >= 4))
+                    );
+                    if d.page_count != 0 {
+                        assert_eq!(step.pages[pages].id, 10 + u64::from(d.slot_id));
+                        pages += 1;
+                    }
                     let grammar = if i < 2 {
                         assert_eq!(step.masks[masks], if i == 0 { &[8, 9] } else { &[11, 12] });
                         masks += 1;
@@ -1026,11 +1037,7 @@ mod tests {
                 calls += 1;
                 assert_eq!(
                     fallback.iter().map(|f| f.desc.seq_id).collect::<Vec<_>>(),
-                    if kept[0] == 0 {
-                        vec![100, 103]
-                    } else {
-                        vec![103]
-                    }
+                    vec![100, 101, 102, 103]
                 );
                 Ok(fallback
                     .iter()
@@ -1042,7 +1049,7 @@ mod tests {
                     })
                     .collect())
             })?;
-            assert_eq!(calls, usize::from(kept[3] == 0));
+            assert_eq!(calls, usize::from(all_empty));
             assert_eq!(total, accepted.iter().sum::<u32>());
             assert_eq!(replies.len(), 4);
             for (i, (id, reply)) in replies.iter().enumerate() {
@@ -1052,7 +1059,7 @@ mod tests {
                 assert_eq!(draws.len(), accepted[i] as usize + 1);
                 let last = draws.last().unwrap();
                 assert_eq!(last.token, 50 + i as u32);
-                if kept[i] == 0 {
+                if all_empty {
                     assert_eq!(last.top, [(1, -1.0)]);
                     continue;
                 }

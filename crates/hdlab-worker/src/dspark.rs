@@ -128,14 +128,37 @@ pub fn build_verify_chain(
 }
 
 pub(crate) fn build_block_chain(
-    mut slot: SlotStepDescC,
+    slot: SlotStepDescC,
     slot_index: u32,
     root: u32,
     candidates: &[(u32, f32)],
     min_confidence: Option<f32>,
 ) -> Result<Option<VerifyChainPlan>> {
+    ensure!(!candidates.is_empty(), "invalid draft length");
+    build_chain(slot, slot_index, root, candidates, min_confidence, false)
+}
+
+pub(crate) fn build_block_chain_with_anchor(
+    slot: SlotStepDescC,
+    slot_index: u32,
+    root: u32,
+    candidates: &[(u32, f32)],
+    min_confidence: Option<f32>,
+) -> Result<VerifyChainPlan> {
+    build_chain(slot, slot_index, root, candidates, min_confidence, true)?
+        .context("missing verification anchor")
+}
+
+fn build_chain(
+    mut slot: SlotStepDescC,
+    slot_index: u32,
+    root: u32,
+    candidates: &[(u32, f32)],
+    min_confidence: Option<f32>,
+    keep_anchor: bool,
+) -> Result<Option<VerifyChainPlan>> {
     ensure!(
-        (1..=DFLASH2_MAX_K as usize).contains(&candidates.len()),
+        candidates.len() <= DFLASH2_MAX_K as usize,
         "invalid draft length"
     );
     let threshold = min_confidence.unwrap_or(0.0);
@@ -155,7 +178,7 @@ pub(crate) fn build_block_chain(
         }
         ids.push(i32::try_from(token)?);
     }
-    if ids.len() == 1 {
+    if !keep_anchor && ids.len() == 1 {
         return Ok(None);
     }
     let n = ids.len() as u32;
@@ -400,6 +423,27 @@ mod tests {
         let mut s = slot(0);
         s.row_start = u32::MAX - 6;
         assert!(build(s, &CANDIDATES, None).is_err());
+    }
+
+    #[test]
+    fn anchor_only_advances_one_row_and_one_draw() -> Result<()> {
+        for pos in [63, 64] {
+            let p = build_block_chain_with_anchor(slot(pos), 2, 9, &[], Some(0.3))?;
+            assert_eq!((p.slot.draft_k, p.slot.verify_kind), (0, 1));
+            assert_eq!((p.slot.row_count, p.slot.token_count), (1, 1));
+            assert_eq!(&p.ids[..], &[9]);
+            assert_eq!(&p.verify_words[..], &[1]);
+            assert_eq!(p.rows[0].parent_row, HDLAB_NONE);
+            let draws = [draw(10, 101)];
+            let out = apply_chain_outcome(&p, &Tail::default(), 0, &draws)?;
+            assert_eq!(
+                (out.advance, out.committed_pos, out.next_rng_offset),
+                (1, pos + 1, 101)
+            );
+            assert_eq!(p.slot.page_count, u32::from(pos == 64));
+            assert_eq!(out.page_delta, p.slot.page_count);
+        }
+        Ok(())
     }
 
     #[test]

@@ -11,7 +11,7 @@
 | GPU parallel sampling differential test | pass | `1,670 / 1,670` core cases + `16` full-202K-vocab cases (incl. `temperature = 1e-38`, grammar masks, logprobs, DFlash-2 verify RNG offsets) across `Qwen 3.8` and `Muse-Glimmer 1.5` |
 | `Qwen 3.8` GPU parity (`gdn32`, `prod`, `graph`) | pass | `cosine_sim = 1.000000000`, 48-layer FITQ + MTP max KL `6.3e-6` (`top-1 10/10`), CUDA Graph decode / VerifyChain / DSpark replay `0-diff` |
 | `Muse-Glimmer 1.5` GPU parity (`RhtInt8Kv`) | pass | `BF16` `cos = 0.99997509` (`Greedy8 8/8`, 0 `cuBLASLt`); `t4` `cos = 0.99960271` (`8/8`); `W4A8` `cos = 0.99732650` (`8/8`); `t3` `cos = 0.99800855` (`4/8`) |
-| Host & workspace tests | pass | Linux & Windows 11 `cargo test --workspace --locked` (`171/171`, `0` warnings, incl. batched `DFlash-2` worker tests), CTest (`11/11` Linux, `9/9` Windows), Tier-2 isolation (`39/39`) |
+| Host & workspace tests | pass | Linux & Windows 11 `cargo test --workspace --locked` (`168/168`, `0` warnings, incl. batched single-pass `DFlash-2` and adaptive recovery tests), CTest (`11/11` Linux, `9/9` Windows), Tier-2 isolation (`39/39`) |
 | Quality & serving stress gate (`Qwen 3.8`) | pass | `8/8` coding/math/reasoning/Korean/JSON match, `16K`/`64K` needle JSON, `/health` max `1.31 ms`, mid-prefill cancel reclaim `614 ms`, `0` failures in 487 probes |
 
 ## Muse-Glimmer 1.5 (30B, text-only)
@@ -63,7 +63,7 @@ With `Code::t2` fastpath kernels active, pure `t2-ldlq` (`817.4 MiB`) outperform
 | `t2-ldlq` (fastpath) | 9.5 s | 10,369 MiB | 547,328 tok | 373.28 / 6.875 | 615.02 (307.5/u) / 6.412 | 601.51 (200.5/u) / 6.269 | 700.63 (175.2/u) / 6.000 |
 | `t2-ldlq-fc4` (`+52.8 MiB`) | 10.1 s | 10,422 MiB | 537,536 tok | 355.62 / 6.875 | 570.37 (285.2/u) / 6.412 | 563.82 (187.9/u) / 6.269 | 661.52 (165.4/u) / 6.000 |
 
-Live native Windows HTTP server (`hdlab-serve.exe`, `t4 + t2-ldlq`, `n_active=4`, `host_codebooks=1`): `15,168 / 16,303 MiB` VRAM (`810 MiB` free), `56,704` KV tokens, `165.4 tok/s` greedy chat, `109.6 tok/s` (`C=1`, `ITL p99 38 ms`) and `106.0 tok/s` aggregate (`C=4`, `ITL p99 77 ms`, `81.7%` KV free) on 1.7K-2.1K unique Korean prose (`temperature=0.75`).
+Live native Windows HTTP server (`hdlab-serve.exe`, `t4 + t2-ldlq`, `n_active=4`, `host_codebooks=1`, single-pass batched `DFlash-2` verify): `15,168 / 16,303 MiB` VRAM (`810 MiB` free), `56,704` KV tokens, `165.4 tok/s` greedy chat; on 1.7K-2.1K unique Korean prose (`temperature=0.75`, `0%` prefix cache): `92.7-109.6 tok/s` (`C=1`, `ITL p99 38 ms`), `71.0 tok/s/u` (`C=2`, `104.2` agg, `+68%` over NoDraft), `50.5 tok/s/u` (`C=3`, `114.0` agg, `+51%`), and `44.9 tok/s/u` (`C=4`, `136.8` agg, `+38%` over NoDraft / `+47%` over serial verify, `ITL p99 108 ms`, `81.8%` KV free).
 
 ### RTX 3060 12 GB (`t3`, Linux, `sm_86`)
 
@@ -176,14 +176,15 @@ End-to-end streaming SSE concurrency load tests using unique `1.6K-3.6K` token K
 
 | Hardware / Format | `draft_auto_max_active` | `C=1` (`User p50`) | `C=2` (`User p50`) | `C=4` (`User p50`) | `C=8` (`User p50`) | `C=16` (`User p50`) | `>= 30 tok/s/u` locked slots (KV capacity) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Ampere 80 GB (`W4A8` + `DFlash-2`) | `4` | 140.8 tok/s | 96.0 tok/s | 54.6 tok/s | 44.7 tok/s | 32.4 tok/s (`518` pure decode) | `16` slots (`9.44M` KV tok) |
+| Ampere 80 GB (`W4A8` + `DFlash-2`, adaptive) | `16` (auto) | 143.3 tok/s | 78.5 tok/s | 63.2 tok/s | 42.6 tok/s | 32.5 tok/s (`213.3` E2E agg) | `16` slots (`9.44M` KV tok) |
 | Ampere 80 GB (`FITQ t4` + `DFlash-2 t4`) | `8` | 137.0 tok/s | 82.6 tok/s | 47.8 tok/s | 34.2 tok/s (`274` pure decode) | 24.7 tok/s (`395` pure decode) | `8` slots (`9.40M` KV tok) |
-| RTX 5080 16 GB Win11 (`FITQ t4` + `DFlash-2 t2`) | `4` | 109.6 tok/s | 63.7 tok/s | 47.2 tok/s (`189` pure decode) | - | - | `4` slots (`56.7K` KV tok, `0 B` paging) |
+| RTX 5080 16 GB Win11 (`FITQ t4` + `DFlash-2 t2`) | `4` | 92.7-109.6 tok/s | 71.0 tok/s (`104.2` agg) | 44.9 tok/s (`136.8` agg, `+38%` vs NoDraft) | - | - | `4` slots (`56.7K` KV tok, `0 B` paging) |
 | Ampere 80 GB (`BF16` + `DFlash-2`) | `3-4` | 171.9 tok/s | 36.9 tok/s | 27.9 tok/s (`C=3`: 32.5) | 20.1 tok/s | 17.8 tok/s | `3` slots (`3.06M` KV tok) |
-| RTX 3060 12 GB (`FITQ t3` + `DFlash-2 t2`) | `2-3` | 42.4 tok/s | 31.1 tok/s | 20.8 tok/s (`C=3`: 25.0) | - | - | `2` slots (`100.5K` KV tok) |
+| RTX 3060 12 GB (`FITQ t3` + `DFlash-2 t2`) | `2` | 44.2 tok/s | 32.3 tok/s (`45.3` agg, `+65%`) | 20.8 tok/s (`C=3`: 25.0) | - | - | `2` slots (`100.5K` KV tok) |
 
 - Wiring Tier-1 GPU parallel sampling (`launch_sample_parallel`) into `glimmer15_driver.cu` eliminated per-row host logit copies and CPU sorting under `temperature > 0`, improving single-user stochastic throughput by `2.9x-6.5x` (`18.5 -> 106-127 tok/s` on Ampere 80 GB, `ITL p99` `686 -> 34 ms`).
-- Multi-slot batched `DFlash-2` scheduling in `hdlab-worker` (`propose_blocks` + batched verify + batched fallback) increased stochastic `C=2..4` per-user speed by `+31%` to `+72%` over pure batched decode while preserving serial `Qwen 3.8 DSpark` compatibility.
+- Single-pass batched `DFlash-2` verify (`draft_k == 0` anchor rows merged into the main verify pass) eliminates the second target forward pass when confidence filtering empties a subset of slots, improving RTX 5080 `C=4` stochastic aggregate throughput from `93.0` to `136.8 tok/s` (`+47%`) and RTX 3060 `C=2` from `28.2` to `45.3 tok/s` (`+61%`).
+- Bucketed empirical adaptive gating (`AdaptiveDraftController`, 3 ms `CHAIN` batch collection ceiling, bucket-wide suppression with direct full-cap recovery probes) automatically matches NoDraft on low-acceptance `C=16` stochastic Korean prose (`21.7 -> 32.5 tok/s/u`, `+50%`, `ITL p99` `283 -> 145 ms`, timeouts `60% -> 2%`) and immediately recovers to `1,128.5 tok/s` (`70.5 tok/s/u`, `81.7%` acceptance, `+65%` over plain decode) on the first probe when workload shifts to high-acceptance `C=16` code completion.
 
 ### Muse-Glimmer 1.5 quantization accuracy and DFlash-2 notes
 
@@ -213,9 +214,9 @@ Custom `bf16_tc` + 3-stage `cp.async` INT8 IMMA `hc_down_i8_tc_kernel` (`F_mib =
 | Metric | Previous (`cuBLASLt`, Release) | Current (`0 cuBLASLt`, `FMAD=0`) | Current (`0 cuBLASLt`, Release `FMAD=ON`) |
 |---|---:|---:|---:|
 | Cold boot to `/health/ready` | 72.62 s | 40.58 s (`-44.1%`) | 27.70 s (`-61.9%`, `2.6x` faster) |
-| `C=1` decode (128 tok, `temp=0`) | 110.73 tok/s | 113.02 tok/s (`+2.1%`) | 133.22 tok/s |
-| Long prefill (`~3.7-3.9K` tok) | 10,808-10,996 tok/s (`355-361 ms`) | 8,382-8,455 tok/s (strict path) | 10,506-10,653 tok/s (`343-348 ms`, parity) |
-| `C=32` concurrent decode | 1,124.1 tok/s (`35.1/u`) | 1,169.3 tok/s (`+4.0%`) | 1,619.1 tok/s (`50.6/u`) |
+| `C=1` decode (128 tok, `temp=0`) | 110.73 tok/s | 113.02 tok/s (`+2.1%`) | 142.0 tok/s (`+28.2%`) |
+| Long prefill (`~3.7-4.0K` tok) | 10,808-10,996 tok/s (`355-361 ms`) | 8,382-8,455 tok/s (strict path) | 11,263 tok/s (`355.1 ms`, `+2.4%`) |
+| `C=32` concurrent decode | 1,124.1 tok/s (`35.1/u`) | 1,169.3 tok/s (`+4.0%`) | 1,736.7 tok/s (`54.3/u`, `+54.5%`) |
 
 ### CUPTI GPU-only scorecard (`HC Plain8`)
 
