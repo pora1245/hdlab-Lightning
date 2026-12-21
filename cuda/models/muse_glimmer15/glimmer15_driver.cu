@@ -1318,7 +1318,7 @@ struct Driver::Impl {
         const uint32_t V = cfg.vocab_size;
         const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
         const bool fast_decode = (rows <= decode_rows || verify) && opts.exec_mode != ExecMode::Strict;
-        const bool fuse_input = fitq10_lin::fuse_opt() && !opts.trace && lctx.fitq_mode == fitq10::Mode::Fast;
+        const bool fuse_input = fitq10_lin::fuse_opt() && !(opts.trace && opts.trace->on_tensor) && lctx.fitq_mode == fitq10::Mode::Fast;
         auto residual_norm = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre,
                                  const qlinear::Weight* ws, __nv_bfloat16* const* outs,
                                  unsigned count, uint64_t src_id) -> unsigned {

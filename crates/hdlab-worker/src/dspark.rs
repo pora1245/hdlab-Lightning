@@ -124,7 +124,27 @@ pub fn build_verify_chain(
         candidates.len() <= DSPARK_MAX_K as usize,
         "invalid draft length"
     );
-    build_block_chain(slot, slot_index, root, candidates, min_confidence)
+    build_block_chain(
+        slot,
+        slot_index,
+        root,
+        candidates,
+        min_confidence.unwrap_or_default(),
+        0.0,
+    )
+}
+
+pub(crate) fn accept_confidence(
+    confidence: f32,
+    min_confidence: f32,
+    min_cumulative_confidence: f32,
+    cum: &mut f32,
+) -> bool {
+    if min_confidence > 0.0 && confidence < min_confidence {
+        return false;
+    }
+    *cum *= confidence;
+    min_cumulative_confidence == 0.0 || *cum >= min_cumulative_confidence
 }
 
 pub(crate) fn build_block_chain(
@@ -132,10 +152,19 @@ pub(crate) fn build_block_chain(
     slot_index: u32,
     root: u32,
     candidates: &[(u32, f32)],
-    min_confidence: Option<f32>,
+    min_confidence: f32,
+    min_cumulative_confidence: f32,
 ) -> Result<Option<VerifyChainPlan>> {
     ensure!(!candidates.is_empty(), "invalid draft length");
-    build_chain(slot, slot_index, root, candidates, min_confidence, false)
+    build_chain(
+        slot,
+        slot_index,
+        root,
+        candidates,
+        min_confidence,
+        min_cumulative_confidence,
+        false,
+    )
 }
 
 pub(crate) fn build_block_chain_with_anchor(
@@ -143,10 +172,19 @@ pub(crate) fn build_block_chain_with_anchor(
     slot_index: u32,
     root: u32,
     candidates: &[(u32, f32)],
-    min_confidence: Option<f32>,
+    min_confidence: f32,
+    min_cumulative_confidence: f32,
 ) -> Result<VerifyChainPlan> {
-    build_chain(slot, slot_index, root, candidates, min_confidence, true)?
-        .context("missing verification anchor")
+    build_chain(
+        slot,
+        slot_index,
+        root,
+        candidates,
+        min_confidence,
+        min_cumulative_confidence,
+        true,
+    )?
+    .context("missing verification anchor")
 }
 
 fn build_chain(
@@ -154,16 +192,17 @@ fn build_chain(
     slot_index: u32,
     root: u32,
     candidates: &[(u32, f32)],
-    min_confidence: Option<f32>,
+    min_confidence: f32,
+    min_cumulative_confidence: f32,
     keep_anchor: bool,
 ) -> Result<Option<VerifyChainPlan>> {
     ensure!(
         candidates.len() <= DFLASH2_MAX_K as usize,
         "invalid draft length"
     );
-    let threshold = min_confidence.unwrap_or(0.0);
+    let mut cum = 1.0_f32;
     ensure!(
-        (0.0..=1.0).contains(&threshold),
+        (0.0..=1.0).contains(&min_confidence) && (0.0..=1.0).contains(&min_cumulative_confidence),
         "invalid confidence threshold"
     );
     let mut ids = ChainRows::default();
@@ -173,7 +212,12 @@ fn build_chain(
             (0.0..=1.0).contains(&confidence),
             "invalid draft confidence"
         );
-        if confidence < threshold {
+        if !accept_confidence(
+            confidence,
+            min_confidence,
+            min_cumulative_confidence,
+            &mut cum,
+        ) {
             break;
         }
         ids.push(i32::try_from(token)?);
@@ -400,8 +444,21 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_confidence_limits_prefix() -> Result<()> {
+        let candidates = [(10, 0.55), (11, 0.50), (12, 0.45), (13, 0.40)];
+        let chain = |threshold| build_block_chain(slot(0), 0, 9, &candidates, 0.30, threshold);
+        assert_eq!(chain(0.0)?.unwrap().slot.draft_k, 4);
+        assert_eq!(chain(0.20)?.unwrap().ids, [9, 10, 11]);
+        assert_eq!(chain(0.275)?.unwrap().slot.draft_k, 2);
+        assert!(chain(0.60)?.is_none());
+        let anchor = build_block_chain_with_anchor(slot(0), 0, 9, &candidates, 0.30, 0.60)?;
+        assert_eq!((anchor.slot.draft_k, anchor.slot.row_count), (0, 1));
+        Ok(())
+    }
+
+    #[test]
     fn full_dflash2_chain_crosses_one_page() -> Result<()> {
-        let p = build_block_chain(slot(63), 0, 9, &[(10, 1.0); 15], None)?.unwrap();
+        let p = build_block_chain(slot(63), 0, 9, &[(10, 1.0); 15], 0.0, 0.0)?.unwrap();
         assert_eq!((p.slot.page_count, p.slot.row_count), (1, 16));
         assert_eq!(p.verify_words[15], 0xffff);
         Ok(())
@@ -412,7 +469,7 @@ mod tests {
         let build = |s, c: &[(u32, f32)], min| build_verify_chain(s, 0, 9, c, min);
         assert!(build(slot(0), &[], None).is_err());
         assert!(build(slot(0), &[(1, 0.5); 7], None).is_err());
-        assert!(build_block_chain(slot(0), 0, 9, &[(1, 0.5); 16], None).is_err());
+        assert!(build_block_chain(slot(0), 0, 9, &[(1, 0.5); 16], 0.0, 0.0).is_err());
         assert!(build(slot(0), &[(u32::MAX, 0.5)], None).is_err());
         for bad in [f32::NAN, -0.1, 1.1] {
             assert!(build(slot(0), &[(1, bad)], None).is_err());
@@ -428,7 +485,7 @@ mod tests {
     #[test]
     fn anchor_only_advances_one_row_and_one_draw() -> Result<()> {
         for pos in [63, 64] {
-            let p = build_block_chain_with_anchor(slot(pos), 2, 9, &[], Some(0.3))?;
+            let p = build_block_chain_with_anchor(slot(pos), 2, 9, &[], 0.3, 0.0)?;
             assert_eq!((p.slot.draft_k, p.slot.verify_kind), (0, 1));
             assert_eq!((p.slot.row_count, p.slot.token_count), (1, 1));
             assert_eq!(&p.ids[..], &[9]);

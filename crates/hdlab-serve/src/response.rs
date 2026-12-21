@@ -81,6 +81,7 @@ struct OutputState {
     think_buf: String,
     reasoning: String,
     in_tool_call: bool,
+    strip_leading_newlines: bool,
     tool_buf: String,
     parsed_tools: Vec<(String, String)>,
     visible_content: String,
@@ -285,6 +286,7 @@ impl OutputState {
                         .to_owned();
                     self.think_buf.clear();
                     self.in_reasoning = false;
+                    self.strip_leading_newlines = after.is_empty();
                     if !r_part.is_empty() {
                         self.reasoning.push_str(&r_part);
                         deltas.push((
@@ -324,6 +326,12 @@ impl OutputState {
             }
         } else {
             content_part.push_str(raw);
+        }
+
+        if self.strip_leading_newlines {
+            let count = content_part.len() - content_part.trim_start_matches('\n').len();
+            content_part.drain(..count);
+            self.strip_leading_newlines = content_part.is_empty();
         }
 
         if r.auto_tools {
@@ -367,7 +375,7 @@ impl OutputState {
                         }
                         break;
                     }
-                } else if let Some(end_pos) = self.tool_buf.find("</tool_call>") {
+                } else if let Some(end_pos) = find_tool_call_end(&self.tool_buf) {
                     let inner = self.tool_buf[..end_pos].to_owned();
                     self.tool_buf.drain(..end_pos + "</tool_call>".len());
                     self.in_tool_call = false;
@@ -377,6 +385,7 @@ impl OutputState {
                         if trimmed_len > 0 {
                             self.tool_buf.drain(..trimmed_len);
                         }
+                        self.strip_leading_newlines = self.tool_buf.is_empty();
                         let idx = self.parsed_tools.len();
                         self.parsed_tools.push((fname.clone(), fargs.clone()));
                         deltas.push((
@@ -523,9 +532,11 @@ impl Drop for Generation {
         }
         if !self.released {
             let worker = self.worker.clone();
+            let replica = Arc::clone(&self.gateway.0.workers[self.replica]);
             let id = self.id;
             let finish = move || {
                 let _ = worker.finish(id);
+                replica.refresh(&worker);
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(finish);
@@ -697,6 +708,7 @@ impl Generation {
     }
     fn mark_failed(&mut self) {
         self.failed = true;
+        self.gateway.0.workers[self.replica].refresh(&self.worker);
     }
     fn usage(&self) -> Value {
         json!({
@@ -1272,6 +1284,7 @@ impl Generation {
         }
         self.released = true;
         let _ = self.worker.finish(self.id);
+        self.gateway.0.workers[self.replica].refresh(&self.worker);
     }
     fn buffered_inner(&mut self) -> Result<Value> {
         while self.reason.is_none() {
@@ -1745,6 +1758,25 @@ fn schema_prefers_string(schema: &Value, vstr: &str) -> bool {
         })
 }
 
+fn find_tool_call_end(buf: &str) -> Option<usize> {
+    const END: &str = "</tool_call>";
+    if !buf.trim_start().starts_with('{') {
+        return buf.find(END);
+    }
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, byte) in buf.bytes().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b'<' if !in_string && buf[i..].starts_with(END) => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_tool_call_block(r: &Prepared, inner: &str) -> Option<(String, String)> {
     let trimmed = inner.trim();
     if trimmed.starts_with('{')
@@ -2052,6 +2084,91 @@ mod tests {
             logs["top_logprobs"][0],
             json!({"bytes:\\x80":-1.0,"bytes:\\x81":-2.0,"token_id:1:bytes:\\x80":-3.0})
         );
+    }
+
+    #[test]
+    fn json_tool_end_ignores_quoted_tags_across_chunks() {
+        let (_, r) = tool_request(Value::Null);
+        for value in [
+            "</tool_call>",
+            "\"</tool_call>\"",
+            "slash\\",
+            "\\\"</tool_call>",
+        ] {
+            let args = json!({"a":value});
+            let body = json!({"name":"f","arguments":args});
+            let prefix = format!("<tool_call>  {body}");
+            let text = format!("{prefix}</tool_call>\n\nHello");
+            for size in [1, text.len()] {
+                let mut output = OutputState::default();
+                for chunk in text.as_bytes().chunks(size) {
+                    output.process_structured_text(
+                        &r,
+                        1,
+                        std::str::from_utf8(chunk).unwrap(),
+                        false,
+                    );
+                }
+                output.process_structured_text(&r, 1, "", true);
+                assert_eq!(output.parsed_tools, [("f".to_owned(), args.to_string())]);
+                assert_eq!(output.visible_content, "Hello");
+            }
+            let mut partial = OutputState::default();
+            partial.process_structured_text(&r, 1, &prefix, false);
+            assert!(partial.in_tool_call);
+            partial.process_structured_text(&r, 1, "", true);
+            assert_eq!(partial.visible_content, prefix);
+            assert!(partial.parsed_tools.is_empty());
+        }
+    }
+
+    #[test]
+    fn thinking_newlines_are_independent_of_chunk_boundaries() {
+        let (_, mut r) = tool_request(Value::Null);
+        r.thinking_enabled = true;
+        let text = "plan</think>\n\nHello";
+        for auto_tools in [false, true] {
+            r.auto_tools = auto_tools;
+            for chunks in [
+                vec![text],
+                vec!["plan", "</think>", "\n", "\n", "Hello"],
+                (0..text.len()).map(|i| &text[i..i + 1]).collect(),
+            ] {
+                let mut output = OutputState {
+                    in_reasoning: true,
+                    ..Default::default()
+                };
+                for piece in chunks {
+                    output.process_structured_text(&r, 1, piece, false);
+                }
+                output.process_structured_text(&r, 1, "", true);
+                assert_eq!(output.reasoning, "plan");
+                assert_eq!(output.visible_content, "Hello");
+            }
+        }
+    }
+
+    #[test]
+    fn worker_write_lock_preserves_readiness_and_metrics() {
+        let (g, _) = test_gateway();
+        let before = health_payload(&g).1;
+        let _guard = g.0.workers[0].worker.write().unwrap();
+        assert!(g.available());
+        futures::executor::block_on(async {
+            let Json(body) = health(State(g.clone())).await;
+            assert_eq!(body["ready"], true);
+            assert_eq!(body["replicas"][0]["ready"], true);
+            assert_eq!(body["replicas"][0]["failure_reason"], Value::Null);
+            assert_eq!(body["replicas"], before["replicas"]);
+            assert_eq!(
+                health_ready(State(g.clone())).await.status(),
+                StatusCode::OK
+            );
+            let report = metrics(State(g.clone())).await;
+            assert!(report.contains("hdlab_kv_free_ratio{replica=\"0\"} "));
+            assert!(report.contains("hdlab_decode_steps_total{replica=\"0\"} 0\n"));
+            assert!(report.contains("hdlab_free_slots 1\n"));
+        });
     }
 
     #[test]

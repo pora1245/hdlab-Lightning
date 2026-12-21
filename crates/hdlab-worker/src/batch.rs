@@ -23,10 +23,15 @@ pub(super) struct Input {
     pub use_cached_mask: bool,
     pub depth: u32,
     pub min_confidence: f32,
+    pub min_cumulative_confidence: f32,
     pub eos: Vec<u32>,
 }
 
 impl Input {
+    fn needs_confidence(&self) -> bool {
+        self.min_confidence > 0.0 || self.min_cumulative_confidence > 0.0
+    }
+
     pub fn new(desc: SlotStepDescC) -> Self {
         Self {
             delivery: Delivery::Normal,
@@ -36,6 +41,7 @@ impl Input {
             use_cached_mask: false,
             depth: 0,
             min_confidence: 0.0,
+            min_cumulative_confidence: 0.0,
             eos: Vec::new(),
         }
     }
@@ -317,7 +323,7 @@ fn run_chain(
     // Request proposal log confidence only for filtering. Keep the target
     // sampler's logprob settings intact for verification and fallback.
     let mut proposal = d;
-    proposal.sampler.logprobs_requested = u32::from(input.min_confidence > 0.0);
+    proposal.sampler.logprobs_requested = u32::from(input.needs_confidence());
     proposal.sampler.logprobs_k = 0;
     let (_, n, k) = run(
         Step {
@@ -358,7 +364,7 @@ fn run_chain(
         }
         // Fast DSpark proposals report log confidence. A zero threshold
         // preserves the legacy path without a per-token exponential.
-        let confidence = if input.min_confidence > 0.0 {
+        let confidence = if input.needs_confidence() {
             t.logprob.exp()
         } else {
             1.0
@@ -369,8 +375,14 @@ fn run_chain(
     if count == 0 {
         return Ok(None);
     }
-    let Some(mut plan) =
-        build_block_chain(d, 0, root, &candidates[..count], Some(input.min_confidence))?
+    let Some(mut plan) = build_block_chain(
+        d,
+        0,
+        root,
+        &candidates[..count],
+        input.min_confidence,
+        input.min_cumulative_confidence,
+    )?
     else {
         return Ok(None);
     };
@@ -615,7 +627,7 @@ impl DraftBatch<'_> {
                     .committed_pos
                     .checked_sub(1)
                     .map_or(0, |n| (n % 64 + 1) as u32);
-                d.sampler.logprobs_requested = u32::from(input.min_confidence > 0.0);
+                d.sampler.logprobs_requested = u32::from(input.needs_confidence());
                 d.sampler.logprobs_k = 0;
                 slots.push(d);
                 ids.push(i32::try_from(input.ids[0])?);
@@ -665,6 +677,7 @@ impl DraftBatch<'_> {
                         && r.next_rng_offset == d.sampler.rng_offset
                 );
                 output.replies[index].1.proposed(r.token_count);
+                let mut cum = 1.0_f32;
                 let mut candidates = Vec::with_capacity(r.token_count as usize);
                 for t in &tokens[used..end] {
                     let id = t.token_id as u32;
@@ -672,13 +685,18 @@ impl DraftBatch<'_> {
                     if input.eos.contains(&id) {
                         break;
                     }
-                    let confidence = if input.min_confidence > 0.0 {
+                    let confidence = if input.needs_confidence() {
                         t.logprob.exp()
                     } else {
                         1.0
                     };
                     ensure!((0.0..=1.0).contains(&confidence));
-                    if confidence < input.min_confidence {
+                    if !crate::dspark::accept_confidence(
+                        confidence,
+                        input.min_confidence,
+                        input.min_cumulative_confidence,
+                        &mut cum,
+                    ) {
                         break;
                     }
                     candidates.push((id, confidence));
@@ -734,7 +752,8 @@ impl DraftBatch<'_> {
                 slots.len() as u32,
                 input.ids[0],
                 &proposal.candidates,
-                Some(input.min_confidence),
+                input.min_confidence,
+                input.min_cumulative_confidence,
             )?;
             plan.slot.page_start = pages.len() as u32;
             if plan.slot.page_count != 0 {
@@ -866,13 +885,15 @@ mod tests {
     #[test]
     fn batched_dflash_commits_and_fallbacks_in_request_order() -> Result<()> {
         // The second case hits the slot cap (6+6+6 would fit), then the row
-        // cap (6+16). The last case interleaves EOS and confidence fallbacks.
-        for (kept, slot_cap, expected) in [
-            ([15, 5, 5, 0], 4, vec![(4, 29)]),
-            ([5, 5, 5, 15], 2, vec![(2, 12), (1, 6), (1, 16)]),
-            ([0, 5, 5, 0], 2, vec![(2, 7), (2, 7)]),
-            ([0, 5, 5, 0], 4, vec![(4, 14)]),
-            ([0; 4], 4, vec![]),
+        // cap (6+16). Exercise mixed and all-empty prefixes under both policies.
+        for (cumulative, kept, slot_cap, expected) in [
+            (false, [15, 5, 5, 0], 4, vec![(4, 29)]),
+            (false, [5, 5, 5, 15], 2, vec![(2, 12), (1, 6), (1, 16)]),
+            (false, [0, 5, 5, 0], 2, vec![(2, 7), (2, 7)]),
+            (false, [0, 5, 5, 0], 4, vec![(4, 14)]),
+            (false, [0; 4], 4, vec![]),
+            (true, [0, 2, 2, 0], 4, vec![(4, 8)]),
+            (true, [0; 4], 4, vec![]),
         ] {
             let mut inputs: Vec<_> = (0..4)
                 .map(|i| {
@@ -890,6 +911,14 @@ mod tests {
                     input.ids.push(10 + i);
                     input.eos.push(63);
                     input.min_confidence = if i % 2 == 0 { 0.0 } else { 0.5 };
+                    if cumulative {
+                        input.min_confidence = if i == 1 { 0.30 } else { 0.0 };
+                        input.min_cumulative_confidence = if kept == [0; 4] || i == 0 || i == 3 {
+                            0.60
+                        } else {
+                            0.20
+                        };
+                    }
                     input.use_cached_mask = i == 0;
                     if i == 1 {
                         input.mask = vec![11, 12];
@@ -947,7 +976,10 @@ mod tests {
                             (1, 15, 0, 0)
                         );
                         assert_eq!(d.sampler.logprobs_k, 0);
-                        assert_eq!(d.sampler.logprobs_requested, i as u32 % 2);
+                        assert_eq!(
+                            d.sampler.logprobs_requested,
+                            u32::from(cumulative || i % 2 == 1)
+                        );
                         assert_eq!(
                             (step.rows[s].slot_index, step.rows[s].token_index),
                             (start, start)
@@ -960,7 +992,9 @@ mod tests {
                             t.source_row = start;
                             t.flags = 4;
                             t.token_id = 20 + j as i32;
-                            if j == kept[i] {
+                            if cumulative {
+                                t.logprob = [0.55_f32, 0.50, 0.45, 0.40][j as usize % 4].ln();
+                            } else if j == kept[i] {
                                 if i % 2 == 0 {
                                     t.token_id = 63;
                                 } else {
@@ -1151,20 +1185,23 @@ mod tests {
         let mut input = Input::new(SlotStepDescC::default());
         input.ids.push(9);
         input.depth = 2;
-        input.min_confidence = 0.75;
-        let mut history = crate::profile::Tail::default();
-        let result = run_chain(&input, 32, &[], &[], &mut history, |s, out| {
-            assert_eq!((s.kind, s.slots[0].draft_k), (3, 2));
-            assert_eq!(s.slots[0].sampler.logprobs_requested, 1);
-            out.slots[0].token_count = 2;
-            for t in &mut out.tokens[..2] {
-                t.flags = 4;
-                t.token_id = 10;
-                t.logprob = 0.5_f32.ln();
-            }
-            Ok((1, 2, 0))
-        })?;
-        assert!(result.is_none());
+        for (per_token, cumulative) in [(0.75, 0.0), (0.0, 0.75)] {
+            input.min_confidence = per_token;
+            input.min_cumulative_confidence = cumulative;
+            let mut history = crate::profile::Tail::default();
+            let result = run_chain(&input, 32, &[], &[], &mut history, |s, out| {
+                assert_eq!((s.kind, s.slots[0].draft_k), (3, 2));
+                assert_eq!(s.slots[0].sampler.logprobs_requested, 1);
+                out.slots[0].token_count = 2;
+                for t in &mut out.tokens[..2] {
+                    t.flags = 4;
+                    t.token_id = 10;
+                    t.logprob = 0.5_f32.ln();
+                }
+                Ok((1, 2, 0))
+            })?;
+            assert!(result.is_none());
+        }
         Ok(())
     }
 

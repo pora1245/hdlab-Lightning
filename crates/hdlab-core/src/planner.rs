@@ -457,6 +457,8 @@ pub struct Profile {
     pub draft: String,
     #[serde(default)]
     pub draft_confidence_threshold: f32,
+    #[serde(default)]
+    pub draft_cumulative_confidence_threshold: f32,
     #[serde(
         default = "default_draft_max_k",
         deserialize_with = "deserialize_draft_max_k"
@@ -509,6 +511,10 @@ impl Profile {
         ensure!(
             (0.0..=1.0).contains(&self.draft_confidence_threshold),
             "invalid draft confidence threshold"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.draft_cumulative_confidence_threshold),
+            "invalid cumulative draft confidence threshold"
         );
         if self.draft_verify_row_budget > 0 {
             ensure!(
@@ -659,6 +665,11 @@ mod draft_tests {
     fn dspark_profile_defaults_and_limits() -> Result<()> {
         let source = include_str!("../../../configs/qwen38_fitq10_tp1_c1_dspark.toml");
         let p = Profile::load(source)?;
+        assert_eq!(p.draft_cumulative_confidence_threshold, 0.0);
+        let cumulative = Profile::load(&format!(
+            "{source}\ndraft_cumulative_confidence_threshold = 0.20"
+        ))?;
+        assert_eq!(cumulative.draft_cumulative_confidence_threshold, 0.20);
         assert_eq!((p.draft_confidence_threshold, p.draft_max_k), (0.0, 6));
         assert_eq!((p.draft_auto_max_active, p.draft_min_accept_ema), (1, None));
         let tuned = Profile::load(&format!(
@@ -684,6 +695,12 @@ mod draft_tests {
             assert_eq!(p.throttle(6).unwrap().limits.depth(1, 0, false), depth);
         }
         for invalid in ["-0.1", "1.1", "nan"] {
+            assert!(
+                Profile::load(&format!(
+                    "{source}\ndraft_cumulative_confidence_threshold = {invalid}"
+                ))
+                .is_err()
+            );
             assert!(
                 Profile::load(&format!("{source}\ndraft_confidence_threshold = {invalid}"))
                     .is_err()

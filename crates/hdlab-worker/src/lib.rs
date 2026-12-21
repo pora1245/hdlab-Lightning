@@ -913,6 +913,7 @@ struct Coordinator<'a> {
     verify_row_cap: usize,
     draft_max_k: u32,
     draft_confidence_threshold: f32,
+    draft_cumulative_confidence_threshold: f32,
     decoding: HashSet<u64>,
     tails: Vec<profile::Tail>,
     slots: Vec<Option<SlotStepDescC>>,
@@ -1133,6 +1134,8 @@ impl Coordinator<'_> {
                         );
                         input.depth = input.depth.min(self.draft_max_k);
                         input.min_confidence = self.draft_confidence_threshold;
+                        input.min_cumulative_confidence =
+                            self.draft_cumulative_confidence_threshold;
                         input.eos = wire::decode(&bytes[8..8 + n * 4])?;
                         bytes = &bytes[8 + n * 4..];
                     }
@@ -1764,6 +1767,11 @@ pub fn child(args: &[String]) -> Result<()> {
         draft_confidence_threshold: launch
             .profile()
             .map_or(0.0, |p| p.draft_confidence_threshold),
+        draft_cumulative_confidence_threshold: cumulative_confidence_threshold(
+            launch
+                .profile()
+                .map_or(0.0, |p| p.draft_cumulative_confidence_threshold),
+        ),
         legacy_draft: dspark && !DraftGate::new(launch.profile().unwrap()).enabled(),
         draft: launch
             .profile()
@@ -1800,6 +1808,44 @@ pub fn child(args: &[String]) -> Result<()> {
         coordinator.serve::<true>(&mut ep)
     } else {
         coordinator.serve::<false>(&mut ep)
+    }
+}
+
+fn cumulative_confidence_threshold(profile: f32) -> f32 {
+    std::env::var("HDLAB_DRAFT_CONF_CUM")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(profile)
+}
+
+#[test]
+fn cumulative_confidence_override() {
+    if let Ok(expected) = std::env::var("HDLAB_TEST_CONF_EXPECTED") {
+        assert_eq!(
+            cumulative_confidence_threshold(0.2),
+            expected.parse::<f32>().unwrap()
+        );
+        return;
+    }
+    for (value, expected) in [
+        ("0", 0.0),
+        ("0.7", 0.7),
+        ("1", 1.0),
+        ("bad", 0.2),
+        ("NaN", 0.2),
+        ("-0.1", 0.2),
+        ("1.1", 0.2),
+    ] {
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cumulative_confidence_override"])
+                .env("HDLAB_DRAFT_CONF_CUM", value)
+                .env("HDLAB_TEST_CONF_EXPECTED", expected.to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 }
 

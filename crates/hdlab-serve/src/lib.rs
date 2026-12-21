@@ -19,7 +19,7 @@ use hdlab_core::{
     launch::Launch, planner::Profile, scheduler::ConfidenceThrottle, state::Namespace,
 };
 use hdlab_worker::{
-    Admission, Checkpoint, Worker,
+    Admission, BatchStats, Checkpoint, Worker,
     profile::{QWEN_DRAFT_K, profile_kv},
     timetable,
 };
@@ -93,10 +93,77 @@ struct DraftControl {
     throttle: ConfidenceThrottle,
     shadows: Vec<Arc<tokio::sync::Semaphore>>,
 }
+#[derive(Clone)]
+struct ReplicaSnapshot {
+    ready: bool,
+    restarting: bool,
+    generation: u64,
+    last_ok_epoch_ms: u64,
+    active: u32,
+    free_ratio: f64,
+    failure_reason: Option<String>,
+    batch_stats: BatchStats,
+}
+
+impl ReplicaSnapshot {
+    // Only atomic loads here. Exit probes and all IPC run outside the snapshot lock.
+    fn sample(worker: &Worker, restarting: bool) -> Self {
+        let ready = !restarting && worker.is_live();
+        Self {
+            ready,
+            restarting,
+            generation: worker.generation(),
+            last_ok_epoch_ms: worker.last_ok_epoch_ms(),
+            active: worker.active(),
+            free_ratio: worker.free_ratio(),
+            failure_reason: if restarting {
+                Some("restarting".into())
+            } else if !ready {
+                Some("fenced or exited".into())
+            } else {
+                None
+            },
+            batch_stats: worker.batch_stats(),
+        }
+    }
+}
+
+struct Replica {
+    worker: RwLock<Arc<Worker>>,
+    snapshot: Mutex<ReplicaSnapshot>,
+}
+
+impl Replica {
+    fn new(worker: Worker) -> Self {
+        Self {
+            snapshot: Mutex::new(ReplicaSnapshot::sample(&worker, false)),
+            worker: RwLock::new(Arc::new(worker)),
+        }
+    }
+
+    fn refresh(&self, worker: &Worker) -> ReplicaSnapshot {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        // Old streams may release their lease after a replacement was installed.
+        if snapshot.generation == worker.generation() {
+            *snapshot = ReplicaSnapshot::sample(worker, snapshot.restarting);
+        }
+        snapshot.clone()
+    }
+
+    fn observe(&self) -> ReplicaSnapshot {
+        if let Ok(worker) = self.worker.try_read() {
+            worker.is_ready(); // Probe for process exit before sampling the live flag.
+            self.refresh(&worker)
+        } else {
+            self.snapshot.lock().unwrap().clone()
+        }
+    }
+}
+
 struct Inner {
     tenants: Mutex<HashMap<Key, Tenant>>,
     // RPCs share a generation. Only supervision needs exclusive access.
-    workers: Vec<RwLock<Arc<Worker>>>,
+    workers: Vec<Arc<Replica>>,
     supervising: Mutex<()>,
     draining: AtomicBool,
     model: Model,
@@ -301,7 +368,7 @@ impl Gateway {
                 }
             }
             context = context.min(worker.context() as usize);
-            workers.push(RwLock::new(Arc::new(worker)));
+            workers.push(Arc::new(Replica::new(worker)));
         }
         Ok(Self(Arc::new(Inner {
             workers,
@@ -444,11 +511,7 @@ impl Gateway {
     }
     fn available(&self) -> bool {
         !self.0.draining.load(std::sync::atomic::Ordering::Acquire)
-            && self
-                .0
-                .workers
-                .iter()
-                .any(|w| w.try_read().is_ok_and(|worker| worker.is_ready()))
+            && self.0.workers.iter().any(|w| w.observe().ready)
     }
     pub fn begin_drain(&self) {
         self.0
@@ -466,15 +529,17 @@ impl Gateway {
             if self.0.draining.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            let worker = Arc::clone(&w.read().unwrap());
+            let worker = Arc::clone(&w.worker.read().unwrap());
             let generation = worker.generation();
             if worker.is_ready() && worker.ping().is_ok() {
+                w.refresh(&worker);
                 continue;
             }
+            w.refresh(&worker);
             let Some(next) = generation.checked_add(self.0.workers.len() as u64) else {
                 continue;
             };
-            if w.read().unwrap().generation() != generation {
+            if w.worker.read().unwrap().generation() != generation {
                 continue;
             }
             self.0.metrics.faults.fetch_add(1, Relaxed);
@@ -482,10 +547,15 @@ impl Gateway {
             if self.0.draining.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            if let Ok(replacement) = worker.replacement(next) {
-                let mut current = w.write().unwrap();
-                if current.generation() == generation {
+            *w.snapshot.lock().unwrap() = ReplicaSnapshot::sample(&worker, true);
+            match worker.replacement(next) {
+                Ok(replacement) => {
+                    let mut current = w.worker.write().unwrap();
                     *current = Arc::new(replacement);
+                    *w.snapshot.lock().unwrap() = ReplicaSnapshot::sample(&current, false);
+                }
+                Err(_) => {
+                    *w.snapshot.lock().unwrap() = ReplicaSnapshot::sample(&worker, false);
                 }
             }
         }
@@ -544,8 +614,10 @@ impl Gateway {
 
         for offset in 0..self.0.workers.len() {
             let i = index.wrapping_add(offset) % self.0.workers.len();
-            let w = Arc::clone(&self.0.workers[i].read().unwrap());
+            let replica = &self.0.workers[i];
+            let w = Arc::clone(&replica.worker.read().unwrap());
             if !w.is_ready() {
+                replica.refresh(&w);
                 continue;
             }
             let previous = {
@@ -568,7 +640,7 @@ impl Gateway {
                     })
             };
             let prefill_start = Instant::now();
-            match w.begin_request_cancellable(
+            let result = w.begin_request_cancellable(
                 id,
                 *owner.ns,
                 &r.prompt,
@@ -579,7 +651,9 @@ impl Gateway {
                 || {
                     self.evict_checkpoint(w.generation());
                 },
-            ) {
+            );
+            replica.refresh(&w);
+            match result {
                 Ok(Some(admission)) => {
                     let prefill = prefill_start.elapsed();
                     timetable::record("gw_req_recv", received, admission.leased, 0, id, 1, "");
@@ -799,12 +873,13 @@ fn health_payload(g: &Gateway) -> (bool, Value) {
         g.0.workers
             .iter()
             .map(|worker| {
-                let Ok(worker) = worker.try_read() else {
-                    return json!({"ready":false,"failure_reason":"restarting"});
-                };
-                last_ok = last_ok.max(worker.last_ok_epoch_ms());
-                let ok = worker.is_ready();
-                let active = worker.active() as usize;
+                let worker = worker.observe();
+                if worker.restarting {
+                    return json!({"ready":false,"failure_reason":worker.failure_reason});
+                }
+                last_ok = last_ok.max(worker.last_ok_epoch_ms);
+                let ok = worker.ready;
+                let active = worker.active as usize;
                 let max_slots = g.0.slots_per_worker as usize;
                 let free_slots = if ok {
                     max_slots.saturating_sub(active)
@@ -812,7 +887,7 @@ fn health_payload(g: &Gateway) -> (bool, Value) {
                     0
                 };
                 total_free += free_slots;
-                let kv_free = worker.free_ratio();
+                let kv_free = worker.free_ratio;
                 ready |= ok;
                 total_active += active;
                 if ok {
@@ -820,14 +895,14 @@ fn health_payload(g: &Gateway) -> (bool, Value) {
                     kv_cnt += 1;
                 }
                 json!({
-                    "generation": worker.generation(),
-                    "last_ok_epoch_ms": worker.last_ok_epoch_ms(),
+                    "generation": worker.generation,
+                    "last_ok_epoch_ms": worker.last_ok_epoch_ms,
                     "ready": ok,
                     "active_requests": active,
                     "free_slots": free_slots,
                     "max_slots": max_slots,
                     "kv_free_ratio": kv_free,
-                    "failure_reason": (!ok).then_some("fenced or exited")
+                    "failure_reason": worker.failure_reason
                 })
             })
             .collect();
@@ -885,16 +960,14 @@ async fn metrics(State(g): State<Gateway>) -> String {
     );
     let mut free_slots = 0usize;
     for (i, worker) in g.0.workers.iter().enumerate() {
-        let Ok(worker) = worker.try_read() else {
-            continue;
-        };
-        if worker.is_ready() {
-            free_slots += (g.0.slots_per_worker as usize).saturating_sub(worker.active() as usize);
+        let worker = worker.observe();
+        if worker.ready {
+            free_slots += (g.0.slots_per_worker as usize).saturating_sub(worker.active as usize);
         }
-        let stats = worker.batch_stats();
+        let stats = worker.batch_stats;
         result.push_str(&format!(
             "hdlab_kv_free_ratio{{replica=\"{i}\"}} {}\n",
-            worker.free_ratio()
+            worker.free_ratio
         ));
         for (name, value) in [
             ("max_prefill_slots", stats.max_prefill_slots),

@@ -25,10 +25,14 @@ write.__globals__['dst']=root
 src={}
 for name,data in [('a',b'123'),('m',bytes(range(256))*65537),('z',b'last')]:
     src[name]=(writer['record']('exact',[len(data)],dtype='U8'),{'data':data})
+src['layers.0.mlp.shared_expert_gate.weight']=(writer['record']('exact',[1,128],dtype='BF16'),{'data':bytes(256)})
 native=src.copy()
-for side,n,k in [('down',256,512),('up',512,256)]:
+for side,n,k in [('down',256,512),('up',512,256),('gate_proj',96,128),('up_proj',96,128),('down_proj',128,96)]:
     role='input_mix_weight_'+side+'.weight'
     key='layers.0.hc.'+role
+    if side.endswith('_proj'):
+        role=side+'.weight'
+        key='layers.0.mlp.shared_expert.'+role
     fields=dict(shape=[n,k],role=role,layer=0)
     scales=[1.]+[2.**(-i%8-6) for i in range(1,n)]
     codes=[0 if i==0 else 127 if j==0 else (i*13+j*17)%255-127 for i in range(n) for j in range(k)]
@@ -38,6 +42,7 @@ for side,n,k in [('down',256,512),('up',512,256)]:
                  {'i8':bytes(x%256 for x in codes),'s_row':struct.pack(f'<{n}f',*scales)})
 write('input',src)
 write('expected',native)
+write('shared_only',{key:(native[key] if '.shared_expert.' in key else src[key]) for key in src})
 def repack(name,dest,*args):
     subprocess.run([sys.argv[3],'--input',root/name,'--output',root/dest,*args],check=True)
     data=(root/dest).read_bytes()
@@ -46,7 +51,8 @@ def repack(name,dest,*args):
     assert (root/(dest+".weights_sha256")).read_text()==header["meta"]["weights_sha256"]+"\n"
     return data
 assert repack('input.fitq','copy.fitq')==(root/'input.fitq').read_bytes()
-result=repack('input.fitq','model.fitq','--hc-plain8','--threads','3')
+assert repack('input.fitq','shared.fitq','--shared-plain8')==(root/'shared_only.fitq').read_bytes()
+result=repack('input.fitq','model.fitq','--hc-plain8','--shared-plain8','--threads','3')
 assert result==(root/'expected.fitq').read_bytes()
 assert repack('model.fitq','again.fitq','--hc-plain8')==result
 # A bad untouched tensor must fail verification and leave no published output.
@@ -111,7 +117,7 @@ int main(int argc,char** argv) {
         size_t saved=0;
         for (const auto& [name,t] : src.tensors) {
             const auto& out=dst.tensors.at(name);
-            if (t.dtype=="BF16") {
+            if (t.dtype=="BF16" && !name.ends_with("shared_expert_gate.weight")) {
                 CHECK(out.format==hdlab::QuantFormatId::Plain8);
                 CHECK(out.input_rotation==1 && out.output_rotation==1);
                 CHECK(stage(t)==stage(out));

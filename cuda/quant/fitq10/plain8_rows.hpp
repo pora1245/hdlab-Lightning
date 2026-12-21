@@ -4,6 +4,14 @@
 #include <cstring>
 
 namespace hdlab::fitq10 {
+inline bool shared_projection(std::string_view name) {
+    for (std::string_view suffix : {"shared_expert.gate_proj.weight","shared_expert.up_proj.weight",
+                                    "shared_expert.down_proj.weight"})
+        if (name.ends_with(suffix) && (name.size()==suffix.size() || name[name.size()-suffix.size()-1]=='.'))
+            return true;
+    return false;
+}
+
 // Canonical resident representation: signed row-major bytes then aligned FP32 scales.
 inline uint64_t row8_size(uint64_t rows,uint64_t cols) { return rows*(cols+4); }
 

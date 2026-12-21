@@ -106,7 +106,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 Optional offline checkpoint repacking (`BF16` tensors to unrotated `Plain8` `INT8` with SHA-256 verification):
 
 ```bash
-./build/tools/fitq_repack --input src/model.fitq --output dst/model.fitq --hc-plain8 --threads 8
+./build/tools/fitq_repack --input src/model.fitq --output dst/model.fitq --hc-plain8 --shared-plain8 --threads 8
 ```
 
 ## Tested hardware and models

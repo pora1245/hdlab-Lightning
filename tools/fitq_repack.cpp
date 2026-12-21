@@ -147,7 +147,7 @@ struct Repack {
         return converted.hex();
     }
 
-    string header(const Container& input, bool hc) {
+    string header(const Container& input, bool hc,bool shared) {
         seek(src,8);
         uint64_t len;
         read_bytes(src,&len,8);
@@ -163,8 +163,9 @@ struct Repack {
         for (const auto& [name,j] : records.object) {
             const auto& t=input.tensors.at(name);
             payload=(payload+63)&~uint64_t(63);
-            if (hc && t.format==hdlab::QuantFormatId::Exact && t.dtype=="BF16" &&
-                (name.ends_with("input_mix_weight_down.weight") || name.ends_with("input_mix_weight_up.weight"))) {
+            if (t.format==hdlab::QuantFormatId::Exact && t.dtype=="BF16" &&
+                ((hc && (name.ends_with("input_mix_weight_down.weight") || name.ends_with("input_mix_weight_up.weight"))) ||
+                 (shared && hdlab::fitq10::shared_projection(name)))) {
                 const auto& sum=hashes.at(name);
                 sums.replace(sum.raw.substr(1,64),convert(t,sum.str()));
                 const auto rows=t.shape[0], count=rows*t.shape[1];
@@ -230,12 +231,12 @@ struct Repack {
     }
 };
 
-void run(const string& input,const string& output,bool hc,int threads) {
+void run(const string& input,const string& output,bool hc,bool shared,int threads) {
     auto source=Container::open(input,streamed);
     File src(fopen(input.c_str(),"rb"),fclose), scratch(scratch_file(),fclose);
     require(src && scratch,"cannot open input or scratch file");
     Repack job{src.get(),scratch.get(),threads,{}};
-    auto header=job.header(source,hc);
+    auto header=job.header(source,hc,shared);
     const auto size=source.streamed_file_size();
     source=Container{};
     const string side=output+".sha256", pin=output+".weights_sha256";
@@ -261,7 +262,7 @@ void run(const string& input,const string& output,bool hc,int threads) {
         const string value=check.weights_sha256+"\n";
         write_bytes(weights.get(),value.data(),value.size());
         require(!fclose(weights.release()),"weights checksum close failed");
-        std::cout << job.changes.size() << " HC tensors converted, " << check.streamed_file_size()
+        std::cout << job.changes.size() << " tensors converted, " << check.streamed_file_size()
                   << " bytes verified\n" << line;
     } catch (...) {
         dst.reset();
@@ -275,12 +276,13 @@ void run(const string& input,const string& output,bool hc,int threads) {
 
 int main(int argc,char** argv) try {
     string input,output;
-    bool hc=false;
+    bool hc=false, shared=false;
     int threads=8;
-    constexpr auto usage="usage: fitq_repack --input SRC --output DST [--hc-plain8] [--threads N]";
+    constexpr auto usage="usage: fitq_repack --input SRC --output DST [--hc-plain8] [--shared-plain8] [--threads N]";
     for (int i=1;i<argc;++i) {
         Text arg=argv[i];
         if (arg=="--hc-plain8") hc=true;
+        else if (arg=="--shared-plain8") shared=true;
         else if (arg=="--input" && i+1<argc) input=argv[++i];
         else if (arg=="--output" && i+1<argc) output=argv[++i];
         else if (arg=="--threads" && i+1<argc) {
@@ -291,7 +293,7 @@ int main(int argc,char** argv) try {
     }
     require(!input.empty() && !output.empty(),usage);
     const unsigned available=std::max(1u,std::thread::hardware_concurrency());
-    run(input,output,hc,std::min<unsigned>(threads,available));
+    run(input,output,hc,shared,std::min<unsigned>(threads,available));
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "fitq_repack: " << e.what() << '\n';

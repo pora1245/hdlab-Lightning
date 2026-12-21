@@ -19,6 +19,7 @@ __device__ __forceinline__ void shared_down_row(const uint4*,const float*,float*
 #include "qwen38_moe.cuh"
 #include "core/bf16_gemv.cuh"
 #include "core/int8_mma.cuh"
+#include "core/plain8_tc.cuh"
 #include "core/router_topk.cuh"
 #include "quant/rht_kv/rht_kv.cuh"
 #ifdef __CUDACC__
@@ -10634,11 +10635,14 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #else
         constexpr bool tiny_mlp = false;
 #endif
+        const bool shared_i8 = l.shared_gate.type == Dtype::I8 && l.shared_gate.raw &&
+            l.shared_up.raw && l.shared_down.raw && l.shared_router.raw && packed_bf16(l.shared_router);
         const bool packed_mlp = fast && n >= 8 && !(hidden&15) && !(shared_width&15) &&
-            bf16_eligible(l.router) && bf16_eligible(l.shared_down) &&
-            bf16_eligible(l.shared_gate) && bf16_eligible(l.shared_up) &&
-            l.shared_router.raw && can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,
-                                                               s.x,s.shared_gate,s.shared_scale);
+            bf16_eligible(l.router) && l.shared_router.raw &&
+            (shared_i8 || (bf16_eligible(l.shared_down) &&
+             bf16_eligible(l.shared_gate) && bf16_eligible(l.shared_up) &&
+             can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,
+                                           s.x,s.shared_gate,s.shared_scale)));
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
         if (packed_mlp) {
             mlp.router = l.shared_router.raw;
@@ -10711,6 +10715,33 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         auto shared_expert = [&](Workspace work) {
 #ifdef __CUDACC__
             const auto shared_st = static_cast<cudaStream_t>(work.stream);
+            if (l.shared_gate.type==Dtype::I8) {
+                if (!l.shared_gate.raw || !l.shared_up.raw || !l.shared_down.raw ||
+                    !l.shared_router.raw || !packed_bf16(l.shared_router)) return false;
+                // Dedicated shared-stream storage. Reuse up for input bytes,
+                // shared_gate for product bytes and both scales, and shared
+                // for the FP32 product until down overwrites it on this stream.
+                static_assert(hidden<=sizeof(float)*shared_width && shared_width<=hidden);
+                static_assert(shared_width+2*sizeof(float)<=sizeof(float)*shared_width && shared_width%4==0);
+                auto* x=reinterpret_cast<int8_t*>(s.up);
+                auto* y=reinterpret_cast<int8_t*>(s.shared_gate);
+                auto* xs=reinterpret_cast<float*>(y+n*shared_width);
+                auto* ys=xs+n;
+                auto rows=[](const Tensor& w) {
+                    auto* data=reinterpret_cast<const int8_t*>(w.raw);
+                    return plain8_tc::Rows{data,reinterpret_cast<const float*>(data+w.rows*w.cols)};
+                };
+                const bool quant_ok = mlp.input
+                    ? plain8_tc::launch_quantize_rows_i8(shared_st,bf16_data(mlp.input),n,hidden,x,xs)
+                    : plain8_tc::launch_quantize_rows_i8(shared_st,s.x,n,hidden,x,xs);
+                const plain8_tc::Router shared_router = packed_mlp
+                    ? plain8_tc::Router{}
+                    : plain8_tc::Router{reinterpret_cast<const __nv_bfloat16*>(l.shared_router.raw),s.x,s.shared_scale,true};
+                return quant_ok &&
+                    plain8_tc::launch_swiglu_i8(shared_st,{x,xs},rows(l.shared_gate),rows(l.shared_up),
+                        n,shared_width,hidden,nullptr,y,ys,shared_router,s.shared) &&
+                    plain8_tc::launch_gemm_i8(shared_st,{y,ys},rows(l.shared_down),n,hidden,shared_width,s.shared);
+            }
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
             if (tiny_mlp) return tiny_shared_down(shared_st,n,l.shared_down,s.shared_gate,s.shared);
 #endif
@@ -10801,7 +10832,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 packed_bf16(l.shared_up) && packed_bf16(l.shared_router);
             if (spare_work && packed)
                 shared_work = {static_cast<uint8_t*>(s.work.data)+shared_offset,s.work.bytes-shared_offset,st};
-            bool late_join = false;
+            bool late_join = shared_i8 && n <= 32 && b.input_stream_ && b.moe_aux();
 #ifndef HDLAB_QWEN38_SCALED_TEST
             if (n >= 9 && n <= 32 && used && packed && l.shared_down.raw && l.shared_router.raw &&
                 can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,
@@ -10827,7 +10858,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
             if (late_join) shared_work.stream = b.moe_aux();
 #else
-            if (late_join) shared_work.stream = b.aux_stream_;
+            if (late_join) shared_work.stream = l.shared_gate.type==Dtype::I8 ? b.moe_aux() : b.aux_stream_;
 #endif
             if (!b.fork_moe(st,parallel_input)) return false;
             if ((!tiny_mlp && !(packed_mlp ? packed_router(route) :

@@ -164,6 +164,9 @@ void Live::open(DriverOptions& o) {
     const char* env8 = std::getenv("HDLAB_HC_PLAIN8");
     const bool convert = env8 && std::string_view(env8) == "1";
     if (convert) hashes.update("HDLAB_HC_PLAIN8=1",17);
+    const char* shared8 = std::getenv("HDLAB_SHARED_PLAIN8");
+    const bool convert_shared = shared8 && std::string_view(shared8) == "1";
+    if (convert_shared) hashes.update("HDLAB_SHARED_PLAIN8=1",21);
     const auto external = o.ple_table_path.empty() ? fs::path{} : fs::canonical(o.ple_table_path);
     fs::path draft;
     if (o.manifest_draft == 8 && !o.drafter && !o.drafter_path.empty()) {
@@ -258,12 +261,14 @@ void Live::open(DriverOptions& o) {
                 dest = Destination::HostTable;
             }
             uint64_t bytes = 0;
-            const bool row8 = (name.ends_with("input_mix_weight_down.weight") ||
-                               name.ends_with("input_mix_weight_up.weight")) &&
-                ((convert && t.format == Format::Exact && t.dtype == "BF16") ||
+            const bool hc = (name.ends_with("input_mix_weight_down.weight") ||
+                               name.ends_with("input_mix_weight_up.weight"));
+            const bool shared = fitq10::shared_projection(name);
+            const bool row8 = (hc || shared) &&
+                (((hc ? convert : convert_shared) && t.format == Format::Exact && t.dtype == "BF16") ||
                  (t.format == Format::Plain8 && t.input_rotation == 1 && t.output_rotation == 1));
             if (row8) {
-                require(t.shape.size()==2 && t.shape[1]%16==0,"invalid HC width");
+                require(t.shape.size()==2 && t.shape[1]%16==0,"invalid Plain8 width");
                 bytes=fitq10::row8_size(t.shape[0],t.shape[1]);
             } else if (t.format == Format::FitqPacked || t.format == Format::Plain8)
                 bytes = file.sm80_plan(name,options_).bytes();
@@ -412,6 +417,9 @@ void Live::resolve() {
         take(l.shared_gate,m+"shared_expert.gate_proj.weight",shared_width,hidden);
         take(l.shared_up,m+"shared_expert.up_proj.weight",shared_width,hidden);
         take(l.shared_down,m+"shared_expert.down_proj.weight",hidden,shared_width);
+        require((l.shared_gate.type==Dtype::I8)==(l.shared_up.type==Dtype::I8) &&
+                (l.shared_gate.type==Dtype::I8)==(l.shared_down.type==Dtype::I8),
+                "incomplete shared Plain8 projections");
         for (unsigned e = 0; e < experts; ++e) {
             auto expert = m+"experts."+std::to_string(e)+".";
             take(l.expert[e].gate_up,expert+"gate_up",2*expert_width,hidden);

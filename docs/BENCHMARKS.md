@@ -1,17 +1,17 @@
-# Benchmarks and verification (`v0.86`)
+# Benchmarks and verification (`v0.87`)
 
 ## Verification summary
 
 | Check | Result | Notes |
 |---|---|---|
 | External GPU math libraries | pass (`0`) | `ldd libhdlab_backend.so` links `libcudart` only; `dumpbin /dependents hdlab_backend.dll` links `KERNEL32.dll` + MSVC CRT only (`0` `cuBLAS`/`cuBLASLt`) |
-| CUDA build & spill gate (`sm_80;sm_86;sm_120`) | pass | `nvcc 13.0` (`sm_80;sm_86`, 2,076 kernels) and `nvcc 13.1` (`sm_120` native Windows, incl. 40/40 `Code::t2` fastpath kernels): `0` warnings, `STACK:0 LOCAL:0`, `ODD_DESC_UR_COUNT = 0` |
+| CUDA build & spill gate (`sm_80;sm_86;sm_120`) | pass | `nvcc 13.0` (`sm_80;sm_86`, 2,106 kernels) and `nvcc 13.1` (`sm_120` native Windows, incl. 40/40 `Code::t2` fastpath kernels): `0` warnings, `STACK:0 LOCAL:0`, `ODD_DESC_UR_COUNT = 0` |
 | Custom BF16/INT8 TC parity | pass | `test_bf16_tc_gemm` + 14,208-config adversarial sweep (`sm_80` + `sm_86`, `202048x6656` `lm_head`, NaN/canary guards): `0` failures; `hc_down_i8_tc_kernel` 9-shape bit-exact INT32 parity |
 | Arena & post-seal guard | pass | `post_seal_alloc_calls = 0` across all `Qwen 3.8` (`F_mib = 78.3 MiB <= 96 MiB`) and `Muse-Glimmer 1.5` runs (`0 B` WDDM paging on Windows 11, DXGI `NonLocal` flat after init) |
 | GPU parallel sampling differential test | pass | `1,670 / 1,670` core cases + `16` full-202K-vocab cases (incl. `temperature = 1e-38`, grammar masks, logprobs, DFlash-2 verify RNG offsets) across `Qwen 3.8` and `Muse-Glimmer 1.5` |
 | `Qwen 3.8` GPU parity (`gdn32`, `prod`, `graph`) | pass | `cosine_sim = 1.000000000`, 48-layer FITQ + MTP max KL `6.3e-6` (`top-1 10/10`), CUDA Graph decode / VerifyChain / DSpark replay `0-diff` |
 | `Muse-Glimmer 1.5` GPU parity (`RhtInt8Kv`) | pass | `BF16` `cos = 0.99997509` (`Greedy8 8/8`, 0 `cuBLASLt`); `t4` `cos = 0.99960271` (`8/8`); `W4A8` `cos = 0.99732650` (`8/8`); `t3` `cos = 0.99800855` (`4/8`) |
-| Host & workspace tests | pass | Linux & Windows 11 `cargo test --workspace --locked` (`168/168`, `0` warnings, incl. batched single-pass `DFlash-2` and adaptive recovery tests), CTest (`11/11` Linux, `9/9` Windows), Tier-2 isolation (`39/39`) |
+| Host & workspace tests | pass | Linux & Windows 11 `cargo test --workspace --locked` (`173/173`, `0` warnings, incl. batched single-pass `DFlash-2` and adaptive recovery tests), CTest (`11/11` Linux, `9/9` Windows), Tier-2 isolation (`40/40`) |
 | Quality & serving stress gate (`Qwen 3.8`) | pass | `8/8` coding/math/reasoning/Korean/JSON match, `16K`/`64K` needle JSON, `/health` max `1.31 ms`, mid-prefill cancel reclaim `614 ms`, `0` failures in 487 probes |
 
 ## Muse-Glimmer 1.5 (30B, text-only)
@@ -184,6 +184,7 @@ End-to-end streaming SSE concurrency load tests using unique `1.6K-3.6K` token K
 
 - Wiring Tier-1 GPU parallel sampling (`launch_sample_parallel`) into `glimmer15_driver.cu` eliminated per-row host logit copies and CPU sorting under `temperature > 0`, improving single-user stochastic throughput by `2.9x-6.5x` (`18.5 -> 106-127 tok/s` on Ampere 80 GB, `ITL p99` `686 -> 34 ms`).
 - Single-pass batched `DFlash-2` verify (`draft_k == 0` anchor rows merged into the main verify pass) eliminates the second target forward pass when confidence filtering empties a subset of slots, improving RTX 5080 `C=4` stochastic aggregate throughput from `93.0` to `136.8 tok/s` (`+47%`) and RTX 3060 `C=2` from `28.2` to `45.3 tok/s` (`+61%`).
+- Cumulative draft confidence trimming (`draft_cumulative_confidence_threshold` / `HDLAB_DRAFT_CONF_CUM=0.15`, lossless verification) cuts low-yield verify tails, lifting RTX 5080 Korean prose (`temperature=0.75`) from `89.0 -> 95.4 tok/s` (`C=1`, `ITL p99 39 -> 35 ms`), `67.5 -> 94.2 tok/s/u` (`C=2`, `85.9 -> 121.2` agg, `+41%`, `ITL p99 56 -> 47 ms`), and `109.3 -> 126.3` agg (`C=3`, `+16%`, `ITL p99 64 -> 56 ms`), and lifting RTX 3060 `C=2` from `41.9 -> 49.7 tok/s/u` (`+19%`, `ITL p99 120 -> 116 ms`).
 - Bucketed empirical adaptive gating (`AdaptiveDraftController`, 3 ms `CHAIN` batch collection ceiling, bucket-wide suppression with direct full-cap recovery probes) automatically matches NoDraft on low-acceptance `C=16` stochastic Korean prose (`21.7 -> 32.5 tok/s/u`, `+50%`, `ITL p99` `283 -> 145 ms`, timeouts `60% -> 2%`) and immediately recovers to `1,128.5 tok/s` (`70.5 tok/s/u`, `81.7%` acceptance, `+65%` over plain decode) on the first probe when workload shifts to high-acceptance `C=16` code completion.
 
 ### Muse-Glimmer 1.5 quantization accuracy and DFlash-2 notes
@@ -245,14 +246,17 @@ Long-context multi-row decode (`c=16` at `14.5K` tokens) improves from `255.8` t
 ### Qwen 3.8 ablation notes
 
 - Hyper-Connection (`HC`) tensors (`2560x10240`, `10240x2560`, 194 tensors): unrotated `Plain8` (`INT8`, `rot_in=1`) keeps cosine similarity at `0.99990-0.99995`, cuts `602.4 MiB` of weight VRAM (`+45,056` KV tokens), and outperforms BF16 across all five E2E benchmarks (`+2.6%` to `+12.5%`). Native repacked checkpoints load directly with `HDLAB_HC_PLAIN8=0`.
-- Shared expert (`472 MB`) and QSA `K/V/idx` (`102 MB`) tensors: kept in BF16 and computed via custom `bf16_tc` fused SwiGLU and QSA norm+RoPE kernels. Converting them to rotated `Plain8` breaks fusion and regresses `c=1` by `+1.21 ms` and `c=32` by `-103 tok/s`.
+- Shared expert (`450 MiB` BF16) tensors: BF16 custom `bf16_tc` fused SwiGLU remains the default (`HDLAB_SHARED_PLAIN8=0`). Optional unrotated `Plain8` (`INT8`, `rot_in=1`) fused SwiGLU + Down kernels (`cuda/core/plain8_tc.cuh`, `HDLAB_SHARED_PLAIN8=1` or offline `fitq_repack --shared-plain8`) pass `66/66` GPU shapes + CUDA graph replay (`cos >= 0.9998`, `0` spills on `sm_80/86/120`), save `-224.3 MiB` weight VRAM (`+16,768` KV tokens, `0 B` extra `F` arena), and pass the `6/6` quality and `16K` needle JSON gate.
 - DSpark concurrency threshold: `c=1` DSpark `K=6` beats plain decode (`+40.6%`), while batched plain decode beats serialized DSpark at `c >= 2` (`+24%` to `+47%`). `HDLAB_DRAFT_MAX_ACTIVE=1` reflects this crossover.
 
 ## Runtime environment flags
 
 | Variable | Default | Effect |
 |---|---:|---|
-| `HDLAB_HC_PLAIN8` | `0` | `Qwen 3.8`: convert BF16 HC weights to `Plain8` at load time (`1`). Native repacked checkpoints use `Plain8` at `0`. |
+| `HDLAB_HC_PLAIN8` | `0` |
+| `HDLAB_SHARED_PLAIN8` | `0` | `Qwen 3.8`: convert BF16 shared expert weights to unrotated `Plain8` at load time (`1`, `-224.3 MiB` VRAM). Native repacked checkpoints (`--shared-plain8`) load directly at `0`. |
+| `HDLAB_DRAFT_CONF_CUM` | `0.0` | Cumulative draft confidence threshold (`0.0..=1.0`, overrides `draft_cumulative_confidence_threshold`) for lossless prefix tail trimming. |
+ `Qwen 3.8`: convert BF16 HC weights to `Plain8` at load time (`1`). Native repacked checkpoints use `Plain8` at `0`. |
 | `HDLAB_LONG_CTX_MULTI_GRAPH` | `1` | `Qwen 3.8`: capture multi-row long-context (`>2K`) decode graphs (`0` captures single-row long graph only). |
 | `HDLAB_PREFILL_GRAPH` | `1` | `Qwen 3.8`: capture 4,096-token sparse prefill CUDA graph. |
 | `HDLAB_DECODE_GRAPH_PAD` | `1` | `Qwen 3.8`: allow padded decode graph bucket lookup across `{1,2,4,8,16,24,32}`. |
