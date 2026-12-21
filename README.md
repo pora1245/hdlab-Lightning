@@ -13,7 +13,7 @@ Measured on Release builds:
 | Runtime install (disk) | 19.0 MiB (Win `sm_120`) / 54.8 MiB (Linux `sm_80;sm_86`) | ~6-8 GB (`pip install vllm` + PyTorch/CUDA) | ~99% smaller |
 | Non-weight/KV GPU overhead | 78-240 MiB `F` arena (`post_seal_calls = 0`; `0 B` WDDM paging on Windows) | ~1.0-4.0 GiB (CUDA context, PyTorch allocator, graph/activation buffers) | ~80-92% smaller |
 | External ML & GPU math libraries | 0 (`libcudart` only on Linux; zero external NVIDIA DLLs on Windows) | Python, PyTorch, Triton, cuBLAS/cuBLASLt, cuDNN, NCCL | 100% removed |
-| Core source code | 84.2K LOC (18.5K Rust, 65.7K CUDA/C++) | - | - |
+| Core source code | 84.3K LOC (18.5K Rust, 65.9K CUDA/C++) | - | - |
 
 ## Layout
 
@@ -28,7 +28,7 @@ Measured on Release builds:
 
 The HTTP gateway (`hdlab-serve`) runs in a separate OS process from the GPU worker (`hdlab-worker`) and communicates over a shared-memory ring (POSIX shared memory + futex on Linux; Win32 `CreateFileMappingW` + `WaitOnAddress` + Job Object lifecycle fencing on Windows 11). Per-stream bounded SSE channels isolate slow HTTP clients from the worker loop, and disconnected requests cancel at prefill chunk boundaries with slot and KV rollback.
 
-The CUDA backend pre-allocates and seals all weight, activation, and paged KV arenas during initialization (`post_seal_calls = 0`). On Windows 11, DXGI `QueryVideoMemoryInfo` budgets VRAM against the OS local budget to prevent WDDM host-memory paging. Decode and prefill paths execute via CUDA graphs with custom quantized GEMV/IMMA kernels, custom BF16/INT8 Tensor Core kernels (zero `cuBLASLt`), optional host-RAM embedding and codebook offload for 12-16 GB GPUs, rotated INT8 KV compression (`RHT_INT8`), and adaptive speculative decoding (`DFlash-2` / `DSpark`).
+The CUDA backend pre-allocates and seals all weight, activation, and paged KV arenas during initialization (`post_seal_calls = 0`). On Windows 11, DXGI `QueryVideoMemoryInfo` budgets VRAM against the OS local budget to prevent WDDM host-memory paging. Decode and prefill paths execute via CUDA graphs with custom quantized GEMV/IMMA kernels, custom BF16/INT8 Tensor Core kernels (zero `cuBLASLt`), optional host-RAM embedding and codebook offload for 12-16 GB GPUs, batched GPU-parallel exact sampling across stochastic, logprobs, and grammar-masked requests, rotated INT8 KV compression (`RHT_INT8`), and adaptive speculative decoding (`DFlash-2` / `DSpark`).
 
 ## Build
 

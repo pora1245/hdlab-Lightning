@@ -1,6 +1,6 @@
 #include "models/muse_glimmer15/glimmer15_driver.hpp"
 #include "models/muse_glimmer15/glimmer15_dflash2.cuh"
-#include "core/sampling_ops.hpp"
+#include "core/sampling_parallel.hpp"
 #include "quant/safetensors/safetensors.hpp"
 #include "quant/fitq10/fitq10_loader.hpp"
 #include <mutex>
@@ -32,12 +32,35 @@ constexpr uint32_t attention_splits(unsigned sms, uint32_t heads, uint32_t rows)
     return std::min(4u, 1u + unsigned((sms - 1u) / blocks));
 }
 
+constexpr uint32_t sampler_top = 20;
+
+uint64_t sampler_row_bytes(uint32_t rows) {
+    // Match sampling_parallel.cuh, including padding to double alignment.
+    constexpr uint64_t part_bytes = 24 + 256 * 24;  // header + Bin histogram
+    constexpr uint64_t work_bytes = 8 + 1024 * 16;  // used + Item array
+    return align_up(sampling_parts(rows) * part_bytes + work_bytes, sizeof(Candidate));
+}
+
+bool has_penalties(const SamplerC& a) {
+    return (a.repetition_penalty && a.repetition_penalty != 1.f) || a.presence_penalty || a.frequency_penalty;
+}
+
+SamplingParams sampling_params(const SamplerC& a, uint64_t offset) {
+    return {a.temperature, a.top_p, a.min_p, a.repetition_penalty ? a.repetition_penalty : 1.f,
+            a.presence_penalty, a.frequency_penalty, a.top_k, a.logprobs_k,
+            bool(a.logprobs_requested), a.rng_seed, offset};
+}
+
 struct ComputeScratch {
     uint64_t o_hid, o_nrm, o_q, o_k, o_v, o_gate, o_aout, o_pout;
     uint64_t o_mg, o_mu, o_ma, o_lgt, o_tid, o_pos;
     uint64_t o_sid, o_verify, o_go, o_gv, o_lr, bytes;
 
-    ComputeScratch(const ModelConfig& cfg, uint32_t max_chunk_rows, uint32_t max_logit_rows, bool verify) {
+    uint64_t o_s_in, o_s_buf, o_s_out, o_s_stat, o_s_top, o_s_mask, o_s_scratch;
+    uint64_t scratch_bytes{};
+
+    ComputeScratch(const ModelConfig& cfg, uint32_t max_chunk_rows, uint32_t max_logit_rows,
+                   uint32_t max_slots, bool verify) {
         const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
         const uint32_t H = cfg.hidden_size;
         const uint32_t I = cfg.intermediate_size;
@@ -74,6 +97,17 @@ struct ComputeScratch {
         o_go   = reserve_c(uint64_t(max_logit_rows) * sizeof(int32_t));
         o_gv   = reserve_c(uint64_t(max_logit_rows) * sizeof(float));
         o_lr   = reserve_c(uint64_t(max_logit_rows) * sizeof(uint32_t));
+        o_s_in = reserve_c(uint64_t(max_logit_rows) * sizeof(SampleInput));
+        o_s_buf = reserve_c(uint64_t(max_logit_rows) * sizeof(SampleBuffers));
+        o_s_out = reserve_c(uint64_t(max_logit_rows) * sizeof(SampleOutput));
+        o_s_stat = reserve_c(uint64_t(max_logit_rows) * sizeof(SampleStatus));
+        o_s_top = reserve_c(uint64_t(max_logit_rows) * sampler_top * sizeof(Logprob));
+        o_s_mask = reserve_c(uint64_t(max_slots) * ((V + 31u) / 32u) * sizeof(uint32_t));
+        // Above 256 rows sampling_parts stays at one, so only the endpoint can win.
+        scratch_bytes = max_logit_rows * sampler_row_bytes(max_logit_rows);
+        for (uint32_t r = 1; r <= std::min(256u, max_logit_rows); ++r)
+            scratch_bytes = std::max(scratch_bytes, r * sampler_row_bytes(r));
+        o_s_scratch = reserve_c(scratch_bytes);
         bytes = align_up(co, 4096);
     }
 };
@@ -240,6 +274,17 @@ struct Driver::Impl {
     std::vector<uint32_t> pos, sids, sample_rows;
     std::vector<VerifyRow> verify_rows;
     std::vector<uint8_t> seen_slots, page_access;
+    std::vector<int32_t> row_gpu_idx;
+    std::vector<const void*> mask_sources;
+    uint8_t* sampler_stage{};
+    SampleInput *h_s_in{}, *d_s_in{};
+    SampleBuffers *h_s_buf{}, *d_s_buf{};
+    SampleOutput *h_s_out{}, *d_s_out{};
+    SampleStatus *h_s_stat{}, *d_s_stat{};
+    Logprob *h_s_top{}, *d_s_top{};
+    uint32_t *h_s_mask{}, *d_s_mask{};
+    Candidate* d_s_scratch{};
+    uint64_t d_s_scratch_bytes{};
     std::vector<float> host_logits;
     std::vector<Candidate> candidates;
     std::vector<uint32_t> token_counts, token_history;
@@ -987,7 +1032,7 @@ struct Driver::Impl {
         // 3) Compute buffers C
         max_logit_rows = std::max(max_verify, ac.logits_rows ? ac.logits_rows : 32u);
         picked.resize(max_logit_rows);
-        const ComputeScratch compute(cfg, max_chunk_rows, max_logit_rows, max_verify != 0);
+        const ComputeScratch compute(cfg, max_chunk_rows, max_logit_rows, max_slots, max_verify != 0);
         c_bytes = compute.bytes;
         if (!cuda_ok(allocate(&c_buf, c_bytes))) {
             if (err) *err = "cudaMalloc C arena failed";
@@ -1015,6 +1060,28 @@ struct Driver::Impl {
         d_greedy_out = reinterpret_cast<int32_t*>(c_buf + compute.o_go);
         d_greedy_val = reinterpret_cast<float*>(c_buf + compute.o_gv);
         d_last_rows  = reinterpret_cast<uint32_t*>(c_buf + compute.o_lr);
+
+        row_gpu_idx.resize(max_logit_rows);
+        mask_sources.resize(max_slots);
+        // Mirror only the transfer region of C in pinned memory.
+        if (!cuda_ok(cudaHostAlloc(&sampler_stage, compute.o_s_scratch - compute.o_s_in, cudaHostAllocDefault))) {
+            if (err) *err = "cudaHostAlloc sampler stage failed";
+            return false;
+        }
+        d_s_in = reinterpret_cast<SampleInput*>(c_buf + compute.o_s_in);
+        d_s_buf = reinterpret_cast<SampleBuffers*>(c_buf + compute.o_s_buf);
+        d_s_out = reinterpret_cast<SampleOutput*>(c_buf + compute.o_s_out);
+        d_s_stat = reinterpret_cast<SampleStatus*>(c_buf + compute.o_s_stat);
+        d_s_top = reinterpret_cast<Logprob*>(c_buf + compute.o_s_top);
+        d_s_mask = reinterpret_cast<uint32_t*>(c_buf + compute.o_s_mask);
+        h_s_in = reinterpret_cast<SampleInput*>(sampler_stage);
+        h_s_buf = reinterpret_cast<SampleBuffers*>(sampler_stage + (compute.o_s_buf - compute.o_s_in));
+        h_s_out = reinterpret_cast<SampleOutput*>(sampler_stage + (compute.o_s_out - compute.o_s_in));
+        h_s_stat = reinterpret_cast<SampleStatus*>(sampler_stage + (compute.o_s_stat - compute.o_s_in));
+        h_s_top = reinterpret_cast<Logprob*>(sampler_stage + (compute.o_s_top - compute.o_s_in));
+        h_s_mask = reinterpret_cast<uint32_t*>(sampler_stage + (compute.o_s_mask - compute.o_s_in));
+        d_s_scratch = reinterpret_cast<Candidate*>(c_buf + compute.o_s_scratch);
+        d_s_scratch_bytes = compute.scratch_bytes;
 
         if (draft.loaded && !is_fitq) {
             draft_ctx = lctx;
@@ -1805,6 +1872,7 @@ struct Driver::Impl {
             if (r.b) cudaEventDestroy(r.b);
         }
         prof_recs.clear();
+        if (sampler_stage) { cudaFreeHost(sampler_stage); sampler_stage = nullptr; }
         if (h_embed_stage) { cudaFreeHost(h_embed_stage); h_embed_stage = nullptr; h_embed_stage_bytes = 0; }
         h_embed_vec.clear();
         h_embed_vec.shrink_to_fit();
@@ -1911,7 +1979,8 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
                                          impl_->draft_limit ? impl_->draft.cfg.hidden_size : 0u,
                                          impl_->draft_needs_f32_out()).bytes();
     const auto logits = std::max(max_verify, c.logits_rows ? c.logits_rows : 32u);
-    const uint64_t est_c = ComputeScratch(cfg, max_r, logits, max_verify != 0).bytes;
+    const uint32_t resident = std::max(1u, c.n_active + c.n_pm + c.n_transit);
+    const uint64_t est_c = ComputeScratch(cfg, max_r, logits, resident, max_verify != 0).bytes;
     const uint64_t s_slot = impl_->ring_slot_bytes(max_r);
     out.feature_bits = 8ull << 1;
     out.generation = impl_->generation;
@@ -1927,7 +1996,6 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
         r = abi::record<RankCapsC>();
         r.rank = 0;
         r.W = est_w;
-        const uint32_t resident = std::max(1u, c.n_active + c.n_pm + c.n_transit);
         const uint64_t assistant = impl_->draft_limit
             ? impl_->draft.scratch_bytes(resident, max_r, 0, impl_->verify_slots(c)) : 0;
         // Auto-sized page pools need an upper bound until free memory is known.
@@ -2238,8 +2306,70 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         return abi::status(2, "step upload failed");
     if (!b.run_forward(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error, verify ? b.d_verify_rows : nullptr))
         return abi::status(2, b.step_error.empty() ? "target forward failed" : b.step_error.c_str());
-    if ((samples && !cuda_ok(cudaMemcpyAsync(b.picked.data(), b.d_greedy_out, samples * sizeof(int32_t),
-                                              cudaMemcpyDeviceToHost, b.stream))) ||
+
+    const uint32_t mask_words = (vocab + 31u) / 32u;
+    uint32_t gpu_n = 0, num_masks = 0;
+    bool need_tops = false;
+    std::fill_n(b.row_gpu_idx.begin(), samples, -1);
+    if (samples && parallel_sampler_enabled()) {
+        uint32_t sample_index = 0;
+        for (uint32_t s = 0; s < p.num_slots; ++s) {
+            const auto& d = p.slots[s];
+            const auto& a = d.sampler;
+            const bool penalties = has_penalties(a);
+            uint64_t draws = 0;
+            for (uint32_t j = 0; j < d.row_count; ++j) {
+                const uint32_t row = d.row_start + j;
+                const auto& r = p.rows[row];
+                if (!r.sample) continue;
+                const uint32_t k = verify ? row : sample_index++;
+                const uint64_t draw = draws++;  // Includes rows that fall back to the CPU.
+                if (penalties || !(a.temperature > 0.f || a.logprobs_requested || r.grammar_index != HDLAB_NONE))
+                    continue;
+
+                TokenMask mask{};
+                if (r.grammar_index != HDLAB_NONE) {
+                    const void* src = p.grammar_masks[r.grammar_index].ptr;
+                    uint32_t m = 0;
+                    while (m < num_masks && b.mask_sources[m] != src) ++m;
+                    if (m == num_masks) {
+                        if (m == b.max_slots) continue;
+                        b.mask_sources[num_masks++] = src;
+                        std::memcpy(b.h_s_mask + size_t(m) * mask_words, src, mask_words * sizeof(uint32_t));
+                    }
+                    mask = {b.d_s_mask + size_t(m) * mask_words, mask_words};
+                }
+                const uint64_t offset = a.temperature
+                    ? (a.rng_offset <= UINT64_MAX - draw ? a.rng_offset + draw : UINT64_MAX)
+                    : a.rng_offset;
+                b.row_gpu_idx[k] = int32_t(gpu_n);
+                b.h_s_in[gpu_n++] = {b.d_logits + size_t(k) * vocab, vocab, nullptr, mask, {},
+                                     sampling_params(a, offset)};
+                need_tops |= a.logprobs_k != 0;
+            }
+        }
+    }
+
+    auto download = [&](void* dst, const void* src, size_t bytes) {
+        return cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, b.stream));
+    };
+    if (gpu_n) {
+        const uint64_t stride = b.d_s_scratch_bytes / gpu_n / sizeof(Candidate);
+        if (stride > UINT32_MAX || stride * sizeof(Candidate) < sampler_row_bytes(gpu_n))
+            return abi::status(1, "insufficient parallel sampler scratch");
+        for (uint32_t i = 0; i < gpu_n; ++i)
+            b.h_s_buf[i] = {b.d_s_scratch + size_t(i) * stride, uint32_t(stride),
+                            b.d_s_top + size_t(i) * sampler_top, sampler_top};
+        if ((num_masks && !upload(b.d_s_mask, b.h_s_mask, size_t(num_masks) * mask_words * sizeof(uint32_t))) ||
+            !upload(b.d_s_in, b.h_s_in, gpu_n * sizeof(SampleInput)) ||
+            !upload(b.d_s_buf, b.h_s_buf, gpu_n * sizeof(SampleBuffers)) ||
+            !cuda_ok(launch_sample_parallel(b.d_s_in, b.d_s_buf, b.d_s_out, b.d_s_stat, gpu_n, b.stream)) ||
+            !download(b.h_s_out, b.d_s_out, gpu_n * sizeof(SampleOutput)) ||
+            !download(b.h_s_stat, b.d_s_stat, gpu_n * sizeof(SampleStatus)) ||
+            (need_tops && !download(b.h_s_top, b.d_s_top, size_t(gpu_n) * sampler_top * sizeof(Logprob))))
+            return abi::status(2, "parallel target sampling failed");
+    }
+    if ((gpu_n < samples && !download(b.picked.data(), b.d_greedy_out, samples * sizeof(int32_t))) ||
         !cuda_ok(cudaStreamSynchronize(b.stream)))
         return abi::status(2, "target synchronization failed");
 
@@ -2250,8 +2380,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         auto& sr = out.results[s];
         sr.token_start = out.num_tokens;
         auto* history = b.token_history.data() + size_t(d.slot_id) * context;
-        const bool penalties = (a.repetition_penalty && a.repetition_penalty != 1.f) ||
-                               a.presence_penalty || a.frequency_penalty;
+        const bool penalties = has_penalties(a);
         if (penalties) {
             std::fill(b.token_counts.begin(), b.token_counts.end(), 0u);
             for (uint64_t j = 0; j < d.committed_pos; ++j) ++b.token_counts[history[j]];
@@ -2269,24 +2398,32 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             // Every verify row has logits, including rejected suffixes.
             // Only ordinary steps compact their sampled rows.
             const uint32_t k = verify ? row : sample_index++;
-            t.token_id = b.picked[k];
+            const int32_t idx = b.row_gpu_idx[k];
             TokenMask mask{};
-            if (r.grammar_index != HDLAB_NONE)
-                mask = {static_cast<const uint32_t*>(p.grammar_masks[r.grammar_index].ptr), (vocab + 31u) / 32u};
-            // The common greedy path needs only the GPU argmax. Reuse the
-            // core sampler for penalties, excluded maxima and random draws.
-            if (a.temperature || penalties || a.logprobs_requested ||
+            if (idx < 0) {
+                t.token_id = b.picked[k];
+                if (r.grammar_index != HDLAB_NONE)
+                    mask = {static_cast<const uint32_t*>(p.grammar_masks[r.grammar_index].ptr), mask_words};
+            }
+            if (idx >= 0 || a.temperature || penalties || a.logprobs_requested ||
                 !sampling_detail::allows(mask, uint32_t(t.token_id))) {
-                if (!cuda_ok(cudaMemcpy(b.host_logits.data(), b.d_logits + size_t(k) * vocab,
-                                        vocab * sizeof(float), cudaMemcpyDeviceToHost)))
-                    return abi::status(2, "logit download failed");
-                SampleInput input{b.host_logits.data(), vocab, penalties ? b.token_counts.data() : nullptr, mask, {},
-                    {a.temperature, a.top_p, a.min_p, a.repetition_penalty ? a.repetition_penalty : 1.f,
-                     a.presence_penalty, a.frequency_penalty, a.top_k, a.logprobs_k,
-                     bool(a.logprobs_requested), a.rng_seed, sr.next_rng_offset}};
-                Logprob top[20];
+                Logprob cpu_top[sampler_top];
+                Logprob* top = cpu_top;
                 SampleOutput draw{};
-                if (sample_token(input, {b.candidates.data(), vocab, top, 20}, draw) != SampleStatus::Ok ||
+                SampleStatus st;
+                if (idx >= 0) {
+                    st = b.h_s_stat[idx];
+                    if (st == SampleStatus::Ok) draw = b.h_s_out[idx];
+                    top = b.h_s_top + size_t(idx) * sampler_top;
+                } else {
+                    if (!cuda_ok(cudaMemcpy(b.host_logits.data(), b.d_logits + size_t(k) * vocab,
+                                            vocab * sizeof(float), cudaMemcpyDeviceToHost)))
+                        return abi::status(2, "logit download failed");
+                    SampleInput input{b.host_logits.data(), vocab, penalties ? b.token_counts.data() : nullptr,
+                                      mask, {}, sampling_params(a, sr.next_rng_offset)};
+                    st = sample_token(input, {b.candidates.data(), vocab, top, sampler_top}, draw);
+                }
+                if (st != SampleStatus::Ok ||
                     draw.top_count > out.topk_capacity - out.num_topk || (draw.top_count && !out.topk))
                     return abi::status(1, "invalid target sampler or output capacity");
                 t.token_id = int32_t(draw.chosen.token);

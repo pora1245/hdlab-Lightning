@@ -8,7 +8,7 @@
 | CUDA build & spill gate (`sm_80;sm_86;sm_120`) | pass | `nvcc 13.0` (`sm_80;sm_86`, 2,076 kernels) and `nvcc 13.1` (`sm_120` native Windows): `0` warnings, `STACK:0 LOCAL:0`, `ODD_DESC_UR_COUNT = 0` |
 | Custom BF16/INT8 TC parity | pass | `test_bf16_tc_gemm` + 14,208-config adversarial sweep (`sm_80` + `sm_86`, `202048x6656` `lm_head`, NaN/canary guards): `0` failures; `hc_down_i8_tc_kernel` 9-shape bit-exact INT32 parity |
 | Arena & post-seal guard | pass | `post_seal_alloc_calls = 0` across all `Qwen 3.8` (`F_mib = 78.3 MiB <= 96 MiB`) and `Muse-Glimmer 1.5` runs (`0 B` WDDM paging on Windows 11) |
-| GPU parallel sampling differential test | pass | `1,670 / 1,670` cases (incl. `temperature = 1e-38`, extreme penalties, greedy full-vocab `log_softmax`) |
+| GPU parallel sampling differential test | pass | `1,670 / 1,670` core cases + `16` full-202K-vocab cases (incl. `temperature = 1e-38`, grammar masks, logprobs, DFlash-2 verify RNG offsets) across `Qwen 3.8` and `Muse-Glimmer 1.5` |
 | `Qwen 3.8` GPU parity (`gdn32`, `prod`, `graph`) | pass | `cosine_sim = 1.000000000`, 48-layer FITQ + MTP max KL `6.3e-6` (`top-1 10/10`), CUDA Graph decode / VerifyChain / DSpark replay `0-diff` |
 | `Muse-Glimmer 1.5` GPU parity (`RhtInt8Kv`) | pass | `BF16` `cos = 0.99997509` (`Greedy8 8/8`, 0 `cuBLASLt`); `t4` `cos = 0.99960271` (`8/8`); `W4A8` `cos = 0.99732650` (`8/8`); `t3` `cos = 0.99800855` (`4/8`) |
 | Host & workspace tests | pass | Linux & Windows 11 `cargo test --workspace --locked` (`167/167`, `0` warnings), CTest (`11/11` Linux, `9/9` Windows), Tier-2 isolation (`39/39`) |
@@ -132,6 +132,18 @@ NoDraft batch sweeps on Ampere 80 GB (`post_seal_alloc_calls = 0`):
 | `B=40` (`n_active=40`) | 77.77 | 514.32 | 12.86 | WDDM host paging onset in WSL2 |
 
 `P=512` prefill TTFT: `96.88 ms` (`5,285.1 tok/s`; `BF16 KV` control: `96.38 ms`, `5,312.4 tok/s`).
+
+### Stochastic sampling (`temperature = 0.75`, `top_p = 0.95`) with GPU parallel sampler
+
+Batched GPU parallel sampling (`launch_sample_parallel`, preallocated before seal: `+2.67 MiB` at 64 logit rows / `+7.18 MiB` at 256 rows, `post_seal_alloc_calls = 0`) removes per-row host logit copies and CPU sorting for stochastic, logprobs, and grammar-masked decoding:
+
+| Hardware / OS | Format | Before (CPU fallback) | After (GPU parallel sampler) | Gain / Notes |
+|---|---|---:|---:|---|
+| Ampere 80 GB (Linux) | `W4A8` + `DFlash-2` | 19.5 tok/s | 127.0 tok/s | `6.5x` (`temp = 0.75`, 128 tok) |
+| Ampere 80 GB (Linux) | `FITQ 1.0 t4` + `DFlash-2` | 18.5 tok/s | 106.3 tok/s | `5.8x` (`temp = 0.75`, 128 tok) |
+| Ampere 80 GB (Linux) | `BF16` + `DFlash-2` | 16.4 tok/s | 47.6 tok/s | `2.9x` (`temp = 0.75`, 128 tok) |
+| RTX 5080 16 GB (Windows 11) | `FITQ 1.0 t4` + `DFlash-2 t2-ldlq` | ~18 tok/s | 109.6 tok/s (`C=1`) / 106.0 agg (`C=4`) | 1.7K-2.1K unique Korean prose (`ITL p99 38 ms` at `C=1`, `77 ms` at `C=4`, `81.7%` KV free) |
+| RTX 3060 12 GB (Linux) | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 15.8 tok/s | 43.0 tok/s (`C=1`) | 1.7K unique Korean prose (`TTFT 1.45 s`, `ITL p99 85 ms`, `97.1%` KV free) |
 
 ### Muse-Glimmer 1.5 quantization accuracy and DFlash-2 notes
 
