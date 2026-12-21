@@ -474,9 +474,604 @@ fn run_chain(
     Ok(Some((reply, next, plan.ids.len())))
 }
 
+type ChainReplies = Vec<(u64, crate::wire::ChainReply)>;
+
+impl Coordinator<'_> {
+    pub(super) fn verify_chains_batched(
+        &mut self,
+        ep: &Endpoint,
+        inputs: &mut [Input],
+        depth: u32,
+    ) -> Result<(ChainReplies, u32)> {
+        let batch = DraftBatch {
+            vocab: self.vocab,
+            slot_cap: self.verify_slot_cap,
+            row_cap: self.verify_row_cap,
+            pages: &self.pages,
+            cached_mask: &self.cached_mask,
+            slots: &mut self.slots,
+            tails: &mut self.tails,
+        };
+        let pending = batch.run_chains_batched(inputs, depth, |step, out| {
+            let verify = step.kind == 4;
+            let width = step.slots.len();
+            let rows = step.rows.len();
+            let counts = self.backend.group.run(step, out)?;
+            if verify {
+                ep.record_step(false, width, rows, false);
+            }
+            Ok(counts)
+        })?;
+        pending.finish(inputs, |fallback| self.execute(ep, 2, fallback))
+    }
+}
+
+struct DraftBatch<'a> {
+    vocab: u32,
+    slot_cap: usize,
+    row_cap: usize,
+    pages: &'a [Vec<u64>],
+    cached_mask: &'a [u32],
+    slots: &'a mut [Option<SlotStepDescC>],
+    tails: &'a mut [crate::profile::Tail],
+}
+
+struct BatchReplies {
+    replies: ChainReplies,
+    fallback: Vec<usize>,
+    accepted: u32,
+}
+
+impl BatchReplies {
+    fn finish(
+        mut self,
+        inputs: &mut [Input],
+        decode: impl FnOnce(&[Input]) -> Result<Vec<Draw>>,
+    ) -> Result<(ChainReplies, u32)> {
+        if !self.fallback.is_empty() {
+            // Dispatch consumes this pass. Move the requests without copying vocabulary masks.
+            let fallback: Vec<_> = self
+                .fallback
+                .iter()
+                .map(|&i| {
+                    let desc = inputs[i].desc;
+                    std::mem::replace(&mut inputs[i], Input::new(desc))
+                })
+                .collect();
+            let draws = decode(&fallback)?;
+            ensure!(draws.len() == fallback.len());
+            for (i, draw) in self.fallback.into_iter().zip(draws) {
+                self.replies[i].1.push(
+                    &draw,
+                    draw.top.iter().map(|&(id, score)| (id, score as f32)),
+                )?;
+            }
+        }
+        Ok((self.replies, self.accepted))
+    }
+}
+
+struct Proposal {
+    index: usize,
+    desc: SlotStepDescC,
+    candidates: Vec<(u32, f32)>,
+}
+
+impl DraftBatch<'_> {
+    fn run_chains_batched(
+        mut self,
+        inputs: &[Input],
+        depth: u32,
+        mut run: impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
+    ) -> Result<BatchReplies> {
+        use crate::dspark::{CHAIN_ROWS, DFLASH2_MAX_K};
+        ensure!(inputs.len() <= self.slots.len() && (1..=DFLASH2_MAX_K).contains(&depth));
+        ensure!(self.slot_cap > 0 && self.row_cap >= CHAIN_ROWS as usize);
+        let mut output = BatchReplies {
+            replies: inputs
+                .iter()
+                .map(|input| (input.desc.seq_id, crate::wire::ChainReply::new()))
+                .collect(),
+            fallback: Vec::new(),
+            accepted: 0,
+        };
+        let proposals = self.propose(inputs, depth, &mut output, &mut run)?;
+        let mut remaining = proposals.as_slice();
+        while !remaining.is_empty() {
+            let width = self.verify_chunk(inputs, remaining, &mut output, &mut run)?;
+            remaining = &remaining[width..];
+        }
+        Ok(output)
+    }
+
+    fn propose(
+        &self,
+        inputs: &[Input],
+        depth: u32,
+        output: &mut BatchReplies,
+        run: &mut impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
+    ) -> Result<Vec<Proposal>> {
+        let mut verify = Vec::with_capacity(inputs.len());
+        for (chunk_index, chunk) in inputs.chunks(self.row_cap).enumerate() {
+            crate::timetable::plan();
+            let width = chunk.len();
+            let mut slots = Vec::with_capacity(width);
+            let mut ids = Vec::with_capacity(width);
+            let mut rows = Vec::with_capacity(width);
+            for (s, input) in chunk.iter().enumerate() {
+                let mut d = input.desc;
+                if !input.eos.contains(&crate::profile::EOS_ID) {
+                    d.sampler.stop_flags = 0;
+                }
+                d.row_start = s as u32;
+                d.row_count = 1;
+                d.token_offset = s as u32;
+                d.token_count = 1;
+                d.page_start = 0;
+                d.page_count = 0;
+                d.draft_k = depth;
+                d.verify_kind = 0;
+                d.valid_tail_tokens = d
+                    .committed_pos
+                    .checked_sub(1)
+                    .map_or(0, |n| (n % 64 + 1) as u32);
+                d.sampler.logprobs_requested = u32::from(input.min_confidence > 0.0);
+                d.sampler.logprobs_k = 0;
+                slots.push(d);
+                ids.push(i32::try_from(input.ids[0])?);
+                rows.push(RowC {
+                    slot_index: s as u32,
+                    token_index: s as u32,
+                    position: d.committed_pos,
+                    slot_generation: d.slot_generation,
+                    cache_salt: d.cache_salt,
+                    write_mask: 1,
+                    grammar_index: HDLAB_NONE,
+                    parent_row: HDLAB_NONE,
+                    ..Default::default()
+                });
+            }
+            let mut results = vec![SlotResultC::default(); width];
+            let mut tokens = vec![TokenResultC::default(); width * depth as usize];
+            let (count, n, k) = run(
+                Step {
+                    kind: 3,
+                    draft_strategy: 8,
+                    bucket_rows: width as u32,
+                    slots: &slots,
+                    ids: &ids,
+                    rows: &rows,
+                    ..Default::default()
+                },
+                Output {
+                    slots: &mut results,
+                    tokens: &mut tokens,
+                    scores: &mut [],
+                },
+            )?;
+            ensure!(count == width && n <= tokens.len() && k == 0);
+            let mut used = 0;
+            for (s, r) in results.into_iter().enumerate() {
+                let index = chunk_index * self.row_cap + s;
+                let input = &inputs[index];
+                let mut d = slots[s];
+                let end = used + r.token_count as usize;
+                ensure!(
+                    r.slot_error == 0
+                        && r.token_count <= depth
+                        && r.token_start as usize == used
+                        && end <= n
+                        && r.new_committed_pos == d.committed_pos
+                        && r.next_rng_offset == d.sampler.rng_offset
+                );
+                output.replies[index].1.proposed(r.token_count);
+                let mut candidates = Vec::with_capacity(r.token_count as usize);
+                for t in &tokens[used..end] {
+                    let id = t.token_id as u32;
+                    ensure!(t.flags == 4 && t.source_row == d.row_start && id < self.vocab);
+                    if input.eos.contains(&id) {
+                        break;
+                    }
+                    let confidence = if input.min_confidence > 0.0 {
+                        t.logprob.exp()
+                    } else {
+                        1.0
+                    };
+                    ensure!((0.0..=1.0).contains(&confidence));
+                    if confidence < input.min_confidence {
+                        break;
+                    }
+                    candidates.push((id, confidence));
+                }
+                used = end;
+                if candidates.is_empty() {
+                    output.fallback.push(index);
+                } else {
+                    // Restore the target's logprob request before verification.
+                    d.sampler.logprobs_requested = input.desc.sampler.logprobs_requested;
+                    d.sampler.logprobs_k = input.desc.sampler.logprobs_k;
+                    verify.push(Proposal {
+                        index,
+                        desc: d,
+                        candidates,
+                    });
+                }
+            }
+            ensure!(used == n);
+        }
+
+        Ok(verify)
+    }
+
+    fn verify_chunk(
+        &mut self,
+        inputs: &[Input],
+        remaining: &[Proposal],
+        output: &mut BatchReplies,
+        run: &mut impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
+    ) -> Result<usize> {
+        use crate::dspark::{apply_chain_outcome, build_block_chain, lookahead_page};
+
+        crate::timetable::plan();
+        let mut plans = Vec::new();
+        let mut slots = Vec::new();
+        let mut rows = Vec::new();
+        let mut ids = Vec::new();
+        let mut words = Vec::new();
+        let mut pages = Vec::new();
+        let mut masks = Vec::new();
+        for proposal in remaining.iter().take(self.slot_cap) {
+            if rows.len() + 1 + proposal.candidates.len() > self.row_cap {
+                break;
+            }
+            let input = &inputs[proposal.index];
+            let mut d = proposal.desc;
+            d.row_start = rows.len() as u32;
+            d.token_offset = d.row_start;
+            let mut plan = build_block_chain(
+                d,
+                slots.len() as u32,
+                input.ids[0],
+                &proposal.candidates,
+                Some(input.min_confidence),
+            )?
+            .context("empty filtered proposal")?;
+            plan.slot.page_start = pages.len() as u32;
+            if plan.slot.page_count != 0 {
+                pages.push(
+                    lookahead_page(
+                        &self.pages[d.slot_id as usize],
+                        d.committed_pos,
+                        d.slot_generation,
+                    )
+                    .context("unreserved verification page")?,
+                );
+            }
+            let mask = if input.use_cached_mask {
+                ensure!(!self.cached_mask.is_empty(), "missing cached mask");
+                self.cached_mask
+            } else {
+                input.mask.as_slice()
+            };
+            if !mask.is_empty() {
+                for row in plan.rows.iter_mut() {
+                    row.grammar_index = masks.len() as u32;
+                }
+                masks.push(mask);
+            }
+            slots.push(plan.slot);
+            ids.extend_from_slice(&plan.ids);
+            rows.extend_from_slice(&plan.rows);
+            words.extend_from_slice(&plan.verify_words);
+            plans.push(plan);
+        }
+        let width = slots.len();
+        let mut results = vec![SlotResultC::default(); width];
+        let mut tokens = vec![TokenResultC::default(); rows.len()];
+        let mut scores = vec![LogprobC::default(); rows.len() * 20];
+        let (count, n, k) = run(
+            Step {
+                kind: 4,
+                draft_strategy: 8,
+                bucket_rows: rows.len() as u32,
+                slots: &slots,
+                ids: &ids,
+                rows: &rows,
+                masks: &masks,
+                verify_words: &words,
+                pages: &pages,
+                ..Default::default()
+            },
+            Output {
+                slots: &mut results,
+                tokens: &mut tokens,
+                scores: &mut scores,
+            },
+        )?;
+        ensure!(count == width && n <= tokens.len() && k <= scores.len());
+        // Rejections compact both output buffers, but source rows stay absolute.
+        let mut used = 0;
+        let mut used_scores = 0;
+        for (s, (plan, r)) in plans.iter().zip(results).enumerate() {
+            let index = remaining[s].index;
+            let slot = plan.slot.slot_id as usize;
+            let end = used + r.token_count as usize;
+            ensure!(
+                r.slot_error == 0
+                    && r.accepted_count <= plan.slot.draft_k
+                    && r.token_count == r.accepted_count + 1
+                    && r.token_start as usize == used
+                    && end <= n
+                    && r.pending_index as usize == end - 1
+                    && r.finish_reason <= 3
+            );
+            let mut draws = Vec::with_capacity(r.token_count as usize);
+            for (i, t) in tokens[used..end].iter().enumerate() {
+                let last = used_scores + t.topk_count as usize;
+                ensure!(
+                    t.source_row == plan.slot.row_start + i as u32
+                        && t.flags
+                            == if i + 1 == r.token_count as usize {
+                                2
+                            } else {
+                                1
+                            }
+                        && t.topk_offset as usize == used_scores
+                        && t.topk_count <= 20
+                        && last <= k
+                        && (t.token_id as u32) < self.vocab
+                );
+                let top = &scores[used_scores..last];
+                ensure!(top.iter().all(|v| (v.token_id as u32) < self.vocab));
+                let draw = Draw {
+                    token: t.token_id as u32,
+                    logprob: t.logprob.into(),
+                    next_offset: t.rng_offset,
+                    top: Vec::new(),
+                };
+                output.replies[index]
+                    .1
+                    .push(&draw, top.iter().map(|v| (v.token_id as u32, v.logprob)))?;
+                draws.push(draw);
+                used_scores = last;
+            }
+            used = end;
+            let outcome = apply_chain_outcome(plan, &self.tails[slot], r.accepted_count, &draws)?;
+            ensure!(
+                outcome.advance as usize == outcome.draws.len()
+                    && outcome.page_delta <= plan.slot.page_count
+                    && outcome.next_rng_offset == r.next_rng_offset
+                    && outcome.committed_pos == r.new_committed_pos
+                    && r.rollback_token_cursor == r.new_committed_pos
+                    && r.state_restore_cursor == r.new_committed_pos
+            );
+            self.tails[slot] = outcome.tail;
+            let mut next = inputs[index].desc;
+            next.committed_pos = r.new_committed_pos;
+            next.rollback_token_cursor = r.rollback_token_cursor;
+            next.state_restore_cursor = r.state_restore_cursor;
+            next.sampler.rng_offset = r.next_rng_offset;
+            self.slots[slot] = Some(next);
+            output.accepted += r.accepted_count;
+        }
+        ensure!(used == n && used_scores == k);
+        Ok(width)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_dflash_commits_and_fallbacks_in_request_order() -> Result<()> {
+        // The second case hits the slot cap (6+6+6 would fit), then the row
+        // cap (6+16). The last case interleaves EOS and confidence fallbacks.
+        for (kept, slot_cap, expected) in [
+            ([15, 5, 5, 0], 4, vec![(3, 28)]),
+            ([5, 5, 5, 15], 2, vec![(2, 12), (1, 6), (1, 16)]),
+            ([0, 5, 5, 0], 2, vec![(2, 12)]),
+        ] {
+            let mut inputs: Vec<_> = (0..4)
+                .map(|i| {
+                    let mut input = Input::new(SlotStepDescC {
+                        slot_id: 3 - i,
+                        seq_id: 100 + u64::from(i),
+                        slot_generation: 7,
+                        committed_pos: 60,
+                        ..Default::default()
+                    });
+                    input.desc.sampler.temperature = 1.0;
+                    input.desc.sampler.rng_offset = 30;
+                    input.desc.sampler.logprobs_requested = 1;
+                    input.desc.sampler.logprobs_k = 2;
+                    input.ids.push(10 + i);
+                    input.eos.push(63);
+                    input.min_confidence = if i % 2 == 0 { 0.0 } else { 0.5 };
+                    input.use_cached_mask = i == 0;
+                    if i == 1 {
+                        input.mask = vec![11, 12];
+                    }
+                    input
+                })
+                .collect();
+            let pages: Vec<_> = (0..4).map(|i| vec![i, i + 10]).collect();
+            let mut slots = vec![None; 4];
+            let mut tails = vec![crate::profile::Tail::default(); 4];
+            let mut chunks = Vec::new();
+            let mut proposals = 0;
+            let accepted = [kept[0], 2, 0, 0];
+            let pending = DraftBatch {
+                vocab: 64,
+                slot_cap,
+                row_cap: if slot_cap == 4 { 64 } else { 20 },
+                pages: &pages,
+                cached_mask: &[8, 9],
+                slots: &mut slots,
+                tails: &mut tails,
+            }
+            .run_chains_batched(&inputs, 15, |step, out| {
+                assert_eq!(step.draft_strategy, 8);
+                assert_eq!(step.bucket_rows as usize, step.rows.len());
+                assert_eq!(step.ids.len(), step.rows.len());
+                if step.kind == 3 {
+                    proposals += 1;
+                    assert_eq!(step.ids, &[10, 11, 12, 13]);
+                    assert_eq!(out.tokens.len(), 60);
+                    assert!(out.scores.is_empty());
+                } else {
+                    assert_eq!(step.kind, 4);
+                    chunks.push((step.slots.len(), step.rows.len()));
+                    assert_eq!(out.tokens.len(), step.rows.len());
+                    assert_eq!(out.scores.len(), step.rows.len() * 20);
+                }
+                let mut start = 0;
+                let mut n = 0;
+                let mut k = 0;
+                let mut masks = 0;
+                for (s, d) in step.slots.iter().enumerate() {
+                    let i = (d.seq_id - 100) as usize;
+                    let r = &mut out.slots[s];
+                    assert_eq!(d.row_start, start);
+                    assert_eq!(d.token_offset, start);
+                    assert_eq!(d.valid_tail_tokens, 60);
+                    assert_eq!(step.ids[start as usize], 10 + i as i32);
+                    r.token_start = n as u32;
+                    if step.kind == 3 {
+                        assert_eq!(
+                            (d.row_count, d.draft_k, d.page_count, d.verify_kind),
+                            (1, 15, 0, 0)
+                        );
+                        assert_eq!(d.sampler.logprobs_k, 0);
+                        assert_eq!(d.sampler.logprobs_requested, i as u32 % 2);
+                        assert_eq!(
+                            (step.rows[s].slot_index, step.rows[s].token_index),
+                            (start, start)
+                        );
+                        r.new_committed_pos = 60;
+                        r.next_rng_offset = 30;
+                        r.token_count = 15;
+                        for j in 0..15 {
+                            let t = &mut out.tokens[n];
+                            t.source_row = start;
+                            t.flags = 4;
+                            t.token_id = 20 + j as i32;
+                            if j == kept[i] {
+                                if i % 2 == 0 {
+                                    t.token_id = 63;
+                                } else {
+                                    t.logprob = -2.0;
+                                }
+                            }
+                            n += 1;
+                        }
+                        start += 1;
+                        continue;
+                    }
+                    assert_eq!(d.row_count, kept[i] + 1);
+                    assert_eq!(d.sampler.logprobs_k, 2);
+                    assert_eq!((d.page_start, d.page_count), (s as u32, 1));
+                    assert_eq!(step.pages[s].id, 10 + u64::from(d.slot_id));
+                    let grammar = if i < 2 {
+                        assert_eq!(step.masks[masks], if i == 0 { &[8, 9] } else { &[11, 12] });
+                        masks += 1;
+                        masks as u32 - 1
+                    } else {
+                        HDLAB_NONE
+                    };
+                    for j in 0..d.row_count {
+                        let idx = start + j;
+                        let row = step.rows[idx as usize];
+                        assert_eq!(
+                            (row.slot_index, row.token_index, row.verify_word_start),
+                            (s as u32, idx, idx)
+                        );
+                        assert_eq!(row.parent_row, if j == 0 { HDLAB_NONE } else { idx - 1 });
+                        assert_eq!(row.grammar_index, grammar);
+                        assert_eq!(step.verify_words[idx as usize], (1 << (j + 1)) - 1);
+                    }
+                    r.accepted_count = accepted[i];
+                    r.token_count = accepted[i] + 1;
+                    r.new_committed_pos = 60 + u64::from(r.token_count);
+                    r.rollback_token_cursor = r.new_committed_pos;
+                    r.state_restore_cursor = r.new_committed_pos;
+                    r.next_rng_offset = 30 + u64::from(r.token_count);
+                    for j in 0..r.token_count {
+                        let t = &mut out.tokens[n];
+                        t.source_row = start + j;
+                        t.flags = if j == accepted[i] { 2 } else { 1 };
+                        t.token_id = if t.flags == 2 {
+                            50 + i as i32
+                        } else {
+                            20 + j as i32
+                        };
+                        t.rng_offset = 31 + u64::from(j);
+                        t.topk_offset = k as u32;
+                        t.topk_count = 2;
+                        out.scores[k].token_id = t.token_id;
+                        out.scores[k + 1].logprob = -1.5;
+                        k += 2;
+                        n += 1;
+                    }
+                    r.pending_index = n as u32 - 1;
+                    start += d.row_count;
+                }
+                assert_eq!(start as usize, step.rows.len());
+                Ok((step.slots.len(), n, k))
+            })?;
+            assert_eq!(proposals, 1);
+            assert_eq!(chunks, expected);
+            let mut calls = 0;
+            let (replies, total) = pending.finish(&mut inputs, |fallback| {
+                calls += 1;
+                assert_eq!(
+                    fallback.iter().map(|f| f.desc.seq_id).collect::<Vec<_>>(),
+                    if kept[0] == 0 {
+                        vec![100, 103]
+                    } else {
+                        vec![103]
+                    }
+                );
+                Ok(fallback
+                    .iter()
+                    .map(|input| Draw {
+                        token: input.ids[0] + 40,
+                        logprob: -0.5,
+                        next_offset: 31,
+                        top: vec![(1, -1.0)],
+                    })
+                    .collect())
+            })?;
+            assert_eq!(calls, usize::from(kept[3] == 0));
+            assert_eq!(total, accepted.iter().sum::<u32>());
+            assert_eq!(replies.len(), 4);
+            for (i, (id, reply)) in replies.iter().enumerate() {
+                assert_eq!(*id, 100 + i as u64);
+                assert_eq!(reply.bytes()[0], 15);
+                let draws = crate::wire::chain_draws(reply.bytes(), 64, 15)?;
+                assert_eq!(draws.len(), accepted[i] as usize + 1);
+                let last = draws.last().unwrap();
+                assert_eq!(last.token, 50 + i as u32);
+                if kept[i] == 0 {
+                    assert_eq!(last.top, [(1, -1.0)]);
+                    continue;
+                }
+                let mut d = slots[3 - i].unwrap();
+                assert_eq!(d.committed_pos, 60 + draws.len() as u64);
+                assert_eq!(d.sampler.rng_offset, 30 + draws.len() as u64);
+                assert_eq!(last.top, [(last.token, 0.0), (0, -1.5)]);
+                assert_eq!(
+                    tails[3 - i].apply(&mut d).last(),
+                    Some(&if accepted[i] == 0 {
+                        10 + i as i32
+                    } else {
+                        19 + accepted[i] as i32
+                    })
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn interleaved_slots_reuse_only_step_local_shadow_zero() -> Result<()> {

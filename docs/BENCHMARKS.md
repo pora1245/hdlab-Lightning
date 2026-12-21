@@ -1,4 +1,4 @@
-# Benchmarks and verification (`v0.85`)
+# Benchmarks and verification (`v0.86`)
 
 ## Verification summary
 
@@ -11,7 +11,7 @@
 | GPU parallel sampling differential test | pass | `1,670 / 1,670` core cases + `16` full-202K-vocab cases (incl. `temperature = 1e-38`, grammar masks, logprobs, DFlash-2 verify RNG offsets) across `Qwen 3.8` and `Muse-Glimmer 1.5` |
 | `Qwen 3.8` GPU parity (`gdn32`, `prod`, `graph`) | pass | `cosine_sim = 1.000000000`, 48-layer FITQ + MTP max KL `6.3e-6` (`top-1 10/10`), CUDA Graph decode / VerifyChain / DSpark replay `0-diff` |
 | `Muse-Glimmer 1.5` GPU parity (`RhtInt8Kv`) | pass | `BF16` `cos = 0.99997509` (`Greedy8 8/8`, 0 `cuBLASLt`); `t4` `cos = 0.99960271` (`8/8`); `W4A8` `cos = 0.99732650` (`8/8`); `t3` `cos = 0.99800855` (`4/8`) |
-| Host & workspace tests | pass | Linux & Windows 11 `cargo test --workspace --locked` (`167/167`, `0` warnings), CTest (`11/11` Linux, `9/9` Windows), Tier-2 isolation (`39/39`) |
+| Host & workspace tests | pass | Linux & Windows 11 `cargo test --workspace --locked` (`171/171`, `0` warnings, incl. batched `DFlash-2` worker tests), CTest (`11/11` Linux, `9/9` Windows), Tier-2 isolation (`39/39`) |
 | Quality & serving stress gate (`Qwen 3.8`) | pass | `8/8` coding/math/reasoning/Korean/JSON match, `16K`/`64K` needle JSON, `/health` max `1.31 ms`, mid-prefill cancel reclaim `614 ms`, `0` failures in 487 probes |
 
 ## Muse-Glimmer 1.5 (30B, text-only)
@@ -169,6 +169,21 @@ Batched GPU parallel sampling (`launch_sample_parallel`, preallocated before sea
 | Ampere 80 GB (Linux) | `BF16` + `DFlash-2` | 16.4 tok/s | 47.6 tok/s | `2.9x` (`temp = 0.75`, 128 tok) |
 | RTX 5080 16 GB (Windows 11) | `FITQ 1.0 t4` + `DFlash-2 t2-ldlq` | ~18 tok/s | 109.6 tok/s (`C=1`) / 106.0 agg (`C=4`) | 1.7K-2.1K unique Korean prose (`ITL p99 38 ms` at `C=1`, `77 ms` at `C=4`, `81.7%` KV free) |
 | RTX 3060 12 GB (Linux) | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 15.8 tok/s | 43.0 tok/s (`C=1`) | 1.7K unique Korean prose (`TTFT 1.45 s`, `ITL p99 85 ms`, `97.1%` KV free) |
+
+### Stochastic multi-user serving load test (Korean prose, `temperature = 0.75`, `0%` prefix cache)
+
+End-to-end streaming SSE concurrency load tests using unique `1.6K-3.6K` token Korean prose prompts (`384` output tokens, `temperature = 0.75`, `top_p = 0.95`, `0%` prefix-cache hit) with GPU parallel sampling (`launch_sample_parallel`) and multi-slot batched `DFlash-2` worker scheduling:
+
+| Hardware / Format | `draft_auto_max_active` | `C=1` (`User p50`) | `C=2` (`User p50`) | `C=4` (`User p50`) | `C=8` (`User p50`) | `C=16` (`User p50`) | `>= 30 tok/s/u` locked slots (KV capacity) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Ampere 80 GB (`W4A8` + `DFlash-2`) | `4` | 140.8 tok/s | 96.0 tok/s | 54.6 tok/s | 44.7 tok/s | 32.4 tok/s (`518` pure decode) | `16` slots (`9.44M` KV tok) |
+| Ampere 80 GB (`FITQ t4` + `DFlash-2 t4`) | `8` | 137.0 tok/s | 82.6 tok/s | 47.8 tok/s | 34.2 tok/s (`274` pure decode) | 24.7 tok/s (`395` pure decode) | `8` slots (`9.40M` KV tok) |
+| RTX 5080 16 GB Win11 (`FITQ t4` + `DFlash-2 t2`) | `4` | 109.6 tok/s | 63.7 tok/s | 47.2 tok/s (`189` pure decode) | - | - | `4` slots (`56.7K` KV tok, `0 B` paging) |
+| Ampere 80 GB (`BF16` + `DFlash-2`) | `3-4` | 171.9 tok/s | 36.9 tok/s | 27.9 tok/s (`C=3`: 32.5) | 20.1 tok/s | 17.8 tok/s | `3` slots (`3.06M` KV tok) |
+| RTX 3060 12 GB (`FITQ t3` + `DFlash-2 t2`) | `2-3` | 42.4 tok/s | 31.1 tok/s | 20.8 tok/s (`C=3`: 25.0) | - | - | `2` slots (`100.5K` KV tok) |
+
+- Wiring Tier-1 GPU parallel sampling (`launch_sample_parallel`) into `glimmer15_driver.cu` eliminated per-row host logit copies and CPU sorting under `temperature > 0`, improving single-user stochastic throughput by `2.9x-6.5x` (`18.5 -> 106-127 tok/s` on Ampere 80 GB, `ITL p99` `686 -> 34 ms`).
+- Multi-slot batched `DFlash-2` scheduling in `hdlab-worker` (`propose_blocks` + batched verify + batched fallback) increased stochastic `C=2..4` per-user speed by `+31%` to `+72%` over pure batched decode while preserving serial `Qwen 3.8 DSpark` compatibility.
 
 ### Muse-Glimmer 1.5 quantization accuracy and DFlash-2 notes
 

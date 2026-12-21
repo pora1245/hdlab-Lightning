@@ -869,8 +869,8 @@ fn prefill_budget(rows: u32, active_decodes: usize) -> u32 {
 // intact wide decode batch from a delayed peer up to the existing 1 ms
 // ceiling. A partial pass restores the normal window. All ready streams
 // always dispatch immediately, regardless of the ceiling.
-fn collection_window_us(occupied: usize, last_decode_width: usize, opcode: u64) -> u64 {
-    if matches!(opcode, TOKEN | PIPE | CHAIN) && occupied >= 16 && last_decode_width == occupied {
+fn collection_window_us(occupied: usize, _last_decode_width: usize, opcode: u64) -> u64 {
+    if matches!(opcode, TOKEN | PIPE | CHAIN) && occupied >= 2 {
         1000
     } else {
         (100 + 32 * occupied as u64).min(1000)
@@ -906,6 +906,9 @@ struct Coordinator<'a> {
     live: bool,
     draft: Option<AdaptiveDraftController>,
     legacy_draft: bool,
+    batched_draft: bool,
+    verify_slot_cap: usize,
+    verify_row_cap: usize,
     draft_max_k: u32,
     draft_confidence_threshold: f32,
     decoding: HashSet<u64>,
@@ -1290,16 +1293,20 @@ impl Coordinator<'_> {
                 .context("missing draft controller")?
                 .depth(active, cap, width == active as usize);
             if depth > 0 {
-                // Each backend call has tx=0 and one persistent slot_id.
-                // Finish commit and poll the device prefix before reusing
-                // shadow zero. Publish together so the next round coalesces.
-                let mut chains = Vec::with_capacity(width);
-                let mut accepted = 0;
-                for input in &mut inputs {
-                    input.depth = depth;
-                    let mut proposed = 0;
-                    let reply =
-                        if let Some((reply, n)) = self.verify_chain(ep, input, &mut proposed)? {
+                let (chains, accepted) = if self.batched_draft && inputs.len() > 1 {
+                    self.verify_chains_batched(ep, &mut inputs, depth)?
+                } else {
+                    // Each backend call has tx=0 and one persistent slot_id.
+                    // Finish commit and poll the device prefix before reusing
+                    // shadow zero. Publish together so the next round coalesces.
+                    let mut chains = Vec::with_capacity(width);
+                    let mut accepted = 0;
+                    for input in &mut inputs {
+                        input.depth = depth;
+                        let mut proposed = 0;
+                        let reply = if let Some((reply, n)) =
+                            self.verify_chain(ep, input, &mut proposed)?
+                        {
                             accepted += n;
                             reply
                         } else {
@@ -1315,8 +1322,10 @@ impl Coordinator<'_> {
                             )?;
                             reply
                         };
-                    chains.push((input.desc.seq_id, reply));
-                }
+                        chains.push((input.desc.seq_id, reply));
+                    }
+                    (chains, accepted)
+                };
                 self.draft.as_mut().unwrap().observe(
                     active,
                     depth,
@@ -1731,6 +1740,18 @@ pub fn child(args: &[String]) -> Result<()> {
         cached_mask: Vec::new(),
         clock: Instant::now(),
         prefill_rows,
+        batched_draft: launch.profile().is_some_and(|p| p.draft == "dflash2"),
+        verify_slot_cap: launch.profile().map_or(1, |p| {
+            if p.draft == "dflash2" && p.n_verify_cap > 0 {
+                p.n_verify_cap as usize
+            } else {
+                slots
+            }
+        }),
+        verify_row_cap: launch
+            .profile()
+            .map_or(prefill_rows as usize, |p| p.chunk_tokens as usize)
+            .max(dspark::CHAIN_ROWS as usize),
         ordinary: capacity as usize,
         vocab: caps.vocab,
         live: launch.live(),
@@ -1928,11 +1949,9 @@ mod chunk_tests {
             let normal = (100 + width as u64 * 32).min(1000);
             assert_eq!(collection_window_us(width, width, PREFILL), normal);
             for op in [TOKEN, CHAIN] {
-                assert_eq!(collection_window_us(width, width - 1, op), normal);
-                assert_eq!(
-                    collection_window_us(width, width, op),
-                    if width >= 16 { 1000 } else { normal }
-                );
+                let expected = if width >= 2 { 1000 } else { normal };
+                assert_eq!(collection_window_us(width, width - 1, op), expected);
+                assert_eq!(collection_window_us(width, width, op), expected);
             }
         }
     }
