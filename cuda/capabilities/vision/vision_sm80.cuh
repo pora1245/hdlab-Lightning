@@ -1,5 +1,6 @@
 #pragma once
 #include "vision_encoder.hpp"
+#include <bit>
 #include <cmath>
 
 namespace hdlab::vision {
@@ -7,14 +8,14 @@ HDLAB_HD float unpack_bf16(uint16_t v) {
 #ifdef __CUDA_ARCH__
     return __uint_as_float(uint32_t(v)<<16);
 #else
-    return __builtin_bit_cast(float,uint32_t(v)<<16);
+    return std::bit_cast<float>(uint32_t(v)<<16);
 #endif
 }
 HDLAB_HD uint16_t pack_bf16(float v) {
 #ifdef __CUDA_ARCH__
     const uint32_t bits = __float_as_uint(v);
 #else
-    const uint32_t bits = __builtin_bit_cast(uint32_t,v);
+    const uint32_t bits = std::bit_cast<uint32_t>(v);
 #endif
     return uint16_t((bits+0x7fff+((bits>>16)&1))>>16);
 }

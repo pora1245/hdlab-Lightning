@@ -13,6 +13,32 @@
 
 namespace hdlab::fq4 {
 
+// A pair of warps owns one 32-column stripe. Transpose the stripe
+// sequence across CTAs so even aligned projections share the same A tile.
+struct Stripe { unsigned segment, base; };
+
+template<class Batch>
+HDLAB_HD constexpr Stripe projection_stripe(const Batch& b, unsigned tile, unsigned tiles, unsigned pair) {
+    unsigned stripe = tile + tiles * pair;
+    for (unsigned i = 0; i < b.count; ++i) {
+        const unsigned count = 1 + (b.segs[i].N - 1) / 32;
+        if (stripe < count) return {i, stripe * 32};
+        stripe -= count;
+    }
+    return {b.count, 0};
+}
+
+[[maybe_unused]] constexpr bool fills_imma_wave(unsigned rows, unsigned tiles, unsigned sms) {
+    return rows && sms && uint64_t(1 + (rows - 1) / 64) * tiles >= sms;
+}
+
+template<bool SwiGLU, bool Multi>
+HDLAB_HD constexpr unsigned tile_column(unsigned j) {
+    if constexpr (SwiGLU) return (j / 32) * 16 + j % 16;
+    if constexpr (Multi) return j % 32;
+    return j;
+}
+
 #ifdef __CUDACC__
 
 struct MultiSeg {
@@ -749,7 +775,7 @@ __device__ __forceinline__ void fq4_store_pair(OutT* out, uint32_t N, uint32_t r
 // Original synchronous prefill baseline (HDLAB_FQ4_IMMA_V2=0).
 // Tile: BM=32 tokens x BN=64 output rows, 8 warps (2x4 -> each warp computes 16x16 = 2 m16n8 tiles).
 // Exact per-256-group accumulation: 8 k=32 steps -> flush int32 dot + offset*x_sum into FP32 acc.
-template<class OutT>
+template<class OutT, bool ByteLoads = false>
 static __global__ __launch_bounds__(256, 3)
 void fq4_w4a8_imma_kernel(const uint8_t* __restrict__ packed,
                           const uint16_t* __restrict__ scale,
@@ -818,8 +844,11 @@ void fq4_w4a8_imma_kernel(const uint8_t* __restrict__ packed,
                 const uint32_t gn = n_base + b_row;
                 uint32_t q0 = 0, q1 = 0;
                 if (gn < N) {
-                    const uint32_t pk4 = *reinterpret_cast<const uint32_t*>(
-                        packed + size_t(gn) * stride_pk + (k_off >> 1) + b_seg * 4u);
+                    const auto* p = packed + size_t(gn) * stride_pk + (k_off >> 1) + b_seg * 4u;
+                    uint32_t pk4;
+                    if constexpr (ByteLoads)
+                        pk4 = p[0] | (unsigned(p[1]) << 8) | (unsigned(p[2]) << 16) | (unsigned(p[3]) << 24);
+                    else pk4 = *reinterpret_cast<const uint32_t*>(p);
                     unpack_nibbles_u32(pk4, q0, q1);
                 }
                 *reinterpret_cast<uint32_t*>(&sm_b[b_row][b_seg * 8u]) = q0;
@@ -871,20 +900,32 @@ void fq4_w4a8_imma_kernel(const uint8_t* __restrict__ packed,
     }
 }
 
+// Preserve the BF16 projection boundaries of the separate SwiGLU launch.
+__device__ __forceinline__ __nv_bfloat16 fq4_swiglu(float gate, float up, float scale) {
+    const float g = __bfloat162float(__float2bfloat16_rn(gate * scale));
+    const float u = __bfloat162float(__float2bfloat16_rn(up * scale));
+    return __float2bfloat16_rn((g / (1.f + __expf(-g))) * u);
+}
+
 // Two 2x2 warp groups side by side. A warp owns 32x32 outputs, so both
 // the running FP32 sum and the current group's S32 tile fit in registers.
-// Three async A/packed-B stages and two expanded B tiles use 40 KiB.
-template<class OutT>
-static __global__ __launch_bounds__(256, 2)
-void fq4_w4a8_imma128_2x2_kernel(const uint8_t* __restrict__ packed,
+// Each async stage is 8 KiB. Fused tiles use four stages (48 KiB total
+// including the two expanded B tiles) to keep three copies in flight
+// and make every stage index constant in the unrolled K256 group.
+// For SwiGLU, each warp computes 16 gate and 16 up columns together.
+// Both projections consume the same A fragments and never leave registers.
+template<class OutT, bool SwiGLU, unsigned STAGES, bool Multi = false>
+__device__ __forceinline__ void imma128_tile(const uint8_t* __restrict__ packed,
                                 const uint16_t* __restrict__ scale,
                                 const uint16_t* __restrict__ offset,
                                 const int8_t* __restrict__ x_q,
                                 const float* __restrict__ a_scale,
                                 const int32_t* __restrict__ x_gsum,
                                 OutT* __restrict__ out,
-                                uint32_t M, uint32_t N, uint32_t K) {
-    constexpr uint32_t BM = 64, BN = 128, BK = 64, STAGES = 3;
+                                uint32_t M, uint32_t N, uint32_t K,
+                                WeightView up, unsigned n_base) {
+    constexpr uint32_t BM = 64, BN = 128, BK = 64;
+    static_assert(STAGES == 3 || STAGES == 4);
     static_assert(GROUP_SIZE == 4 * BK);
     struct Stage {
         uint4 a[BM * 4], packed_b[BN * 2];
@@ -894,14 +935,16 @@ void fq4_w4a8_imma128_2x2_kernel(const uint8_t* __restrict__ packed,
 
     const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const uint32_t wm = (warp % 2) * 32, wn = (warp / 2) * 32;
-    const uint32_t tile = blockIdx.y + blockIdx.z * gridDim.y;
-    if (tile > (N - 1) / BN) return;
-    const uint32_t m_base = blockIdx.x * BM, n_base = tile * BN;
+    const uint32_t m_base = blockIdx.x * BM;
     const uint32_t groups = K / GROUP_SIZE;
     // Duplicate a valid row in partial tiles. Only the stores need masks.
     const uint32_t ar = tid / 4, br = tid / 2;
     const auto* src_a = x_q + size_t(min(m_base + ar, M - 1)) * K + (tid % 4) * 16;
-    const auto* src_b = packed + size_t(min(n_base + br, N - 1)) * (K / 2) + (tid % 2) * 16;
+    auto column = [&](unsigned j) {
+        return min(n_base + tile_column<SwiGLU, Multi>(j), N - 1);
+    };
+    const auto* weights = SwiGLU && (br & 16) ? up.packed : packed;
+    const auto* src_b = weights + size_t(column(br)) * (K / 2) + (tid % 2) * 16;
     auto issue = [&](uint32_t s, uint32_t k) {
         cp_async_16(pipe[s].a + ar * 4 + swz64(ar, tid % 4), src_a + k * BK);
         cp_async_16(pipe[s].packed_b + tid, src_b + k * (BK / 2));
@@ -931,18 +974,25 @@ void fq4_w4a8_imma128_2x2_kernel(const uint8_t* __restrict__ packed,
         ldmatrix_x4(f.x, f.y, f.z, f.w, ptr);
         return f;
     };
-    issue(0, 0);
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    issue(1, 1);
-    asm volatile("cp.async.commit_group;" ::: "memory");
-
-    asm volatile("cp.async.wait_group 1;" ::: "memory");
+    #pragma unroll
+    for (unsigned s = 0; s < STAGES - 1; ++s) {
+        issue(s, s);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+    auto wait_oldest = [] {
+        asm volatile("cp.async.wait_group %0;" :: "n"(STAGES - 2) : "memory");
+    };
+    wait_oldest();
     unpack(0, 0);
 
     float4 sum[2][4]{};
     uint32_t cur = 0;
     const size_t meta_m = size_t(min(m_base + wm + lane, M - 1)) * groups;
-    const size_t meta_n = size_t(min(n_base + wn + lane, N - 1)) * groups;
+    const size_t meta_n = size_t(column(wn + lane)) * groups;
+    if (SwiGLU && lane >= 16) {
+        scale = up.scale;
+        offset = up.offset;
+    }
     for (uint32_t g = 0; g < groups; ++g) {
         // One scale/offset and one activation sum per lane. Fetch before
         // the four stages, then broadcast within the warp at the flush.
@@ -953,9 +1003,10 @@ void fq4_w4a8_imma128_2x2_kernel(const uint8_t* __restrict__ packed,
         #pragma unroll
         for (uint32_t sk = 0; sk < 4; ++sk) {
             __syncthreads();
-            const uint32_t ahead = g * 4 + sk + 2;
+            if constexpr (STAGES == 4) cur = sk;
+            const uint32_t ahead = g * 4 + sk + STAGES - 1;
             if (ahead < groups * 4) issue(cur ? cur - 1 : STAGES - 1, ahead);
-            // Empty commits keep wait_group 1 valid during drain.
+            // Empty commits preserve the wait distance during drain.
             asm volatile("cp.async.commit_group;" ::: "memory");
 
             const uint32_t next = cur + 1 == STAGES ? 0 : cur + 1;
@@ -973,7 +1024,7 @@ void fq4_w4a8_imma128_2x2_kernel(const uint8_t* __restrict__ packed,
                 // All high-half fragments are resident before the next
                 // packed tile is expanded. Overlap its unpack with MMA.
                 if (h == 1 && (sk < 3 || g + 1 < groups)) {
-                    asm volatile("cp.async.wait_group 1;" ::: "memory");
+                    wait_oldest();
                     unpack(next, 1 - sk % 2);
                 }
                 #pragma unroll
@@ -1007,18 +1058,53 @@ void fq4_w4a8_imma128_2x2_kernel(const uint8_t* __restrict__ packed,
         }
     }
 
+    // Padding pairs participate in all barriers and stage a valid B stripe.
+    if constexpr (Multi) {
+        if (!out) return;
+    }
     #pragma unroll
     for (uint32_t i = 0; i < 4; ++i) {
         const uint32_t r = m_base + wm + i * 8 + lane / 4;
         if (r >= M) continue;
         const float as = __ldg(a_scale + r);
         #pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-            const uint32_t c = n_base + wn + j * 8 + (lane % 4) * 2;
+        for (uint32_t j = 0; j < (SwiGLU ? 2u : 4u); ++j) {
+            const uint32_t c = n_base + tile_column<SwiGLU, Multi>(wn + j * 8 + (lane % 4) * 2);
             const float4 f = sum[i / 2][j];
-            fq4_store_pair(out, N, r, c, i % 2 ? f.z : f.x, i % 2 ? f.w : f.y, as);
+            const float x = i % 2 ? f.z : f.x, y = i % 2 ? f.w : f.y;
+            if constexpr (SwiGLU) {
+                const float4 u = sum[i / 2][j + 2];
+                if (c < N) out[size_t(r) * N + c] = fq4_swiglu(x, i % 2 ? u.z : u.x, as);
+                if (c + 1 < N) out[size_t(r) * N + c + 1] = fq4_swiglu(y, i % 2 ? u.w : u.y, as);
+            } else {
+                fq4_store_pair(out, N, r, c, x, y, as);
+            }
         }
     }
+}
+
+template<class OutT, bool SwiGLU = false, unsigned Stages = 4>
+static __global__ __launch_bounds__(256, 2)
+void fq4_w4a8_imma128_2x2_kernel(const uint8_t* packed, const uint16_t* scale, const uint16_t* offset,
+                                const int8_t* x_q, const float* a_scale, const int32_t* x_gsum,
+                                OutT* out, unsigned M, unsigned N, unsigned K, WeightView up = {}) {
+    const unsigned tile = blockIdx.y + blockIdx.z * gridDim.y;
+    constexpr unsigned columns = SwiGLU ? 64 : 128;
+    if (tile > (N - 1) / columns) return;
+    imma128_tile<OutT, SwiGLU, Stages>(packed, scale, offset, x_q, a_scale, x_gsum, out,
+                                      M, N, K, up, tile * columns);
+}
+
+static __global__ __launch_bounds__(256, 2)
+void fq4_w4a8_imma128_multi_kernel(const __grid_constant__ MultiBatch b, ActQ8View act, unsigned tiles) {
+    const unsigned tile = blockIdx.y + blockIdx.z * gridDim.y;
+    if (tile >= tiles) return;
+    // Both the packed copy (tid/2) and the output (warp/2) map to this pair.
+    const auto stripe = projection_stripe(b, tile, tiles, threadIdx.x / 64);
+    const bool valid = stripe.segment < b.count;
+    const auto& s = b.segs[valid ? stripe.segment : 0];
+    imma128_tile<__nv_bfloat16, false, 4, true>(s.packed, s.scale, s.offset, act.q, act.scale,
+        act.gsum, valid ? s.out : nullptr, act.M, s.N, act.K, {}, stripe.base);
 }
 
 static __global__ __launch_bounds__(256, 4)
@@ -1653,13 +1739,8 @@ void fq4_w4a8_stream32_kernel(const __grid_constant__ StreamBatch<OutT> batch,
         if (r >= M) return;
         const float as = __ldg(scale + r);
         if constexpr (SwiGLU) {
-            auto activate = [&](float gv, float uv) {
-                const float g = __bfloat162float(__float2bfloat16_rn(gv * as));
-                const float u = __bfloat162float(__float2bfloat16_rn(uv * as));
-                return __float2bfloat16_rn((g / (1.0f + __expf(-g))) * u);
-            };
-            if (c < w.N) w.out[size_t(r) * w.N + c] = activate(v0, u0);
-            if (c + 1 < w.N) w.out[size_t(r) * w.N + c + 1] = activate(v1, u1);
+            if (c < w.N) w.out[size_t(r) * w.N + c] = fq4_swiglu(v0, u0, as);
+            if (c + 1 < w.N) w.out[size_t(r) * w.N + c + 1] = fq4_swiglu(v1, u1, as);
         } else {
             fq4_store_pair(w.out, w.N, r, c, v0, v1, as);
         }
@@ -1693,6 +1774,35 @@ inline bool use_stream_v2() {
     return enabled;
 }
 
+inline bool fuse_opt() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HDLAB_FQ4_FUSE_OPT");
+        return !value || value[0] != '0';
+    }();
+    return enabled;
+}
+
+inline bool use_imma_swiglu(unsigned rows) {
+    if (rows < (fuse_opt() ? 48u : 128u)) return false;
+    static const bool enabled = [] {
+        const char* value = std::getenv("HDLAB_FQ4_IMMA_OPT");
+        return !value || value[0] != '0';
+    }();
+    return enabled && use_imma_v2();
+}
+
+inline unsigned live_sms(unsigned sms) {
+    if (sms > 1) return sms;
+    static thread_local int cached = -1, count = 0;
+    int device;
+    if (cudaGetDevice(&device) != cudaSuccess) return 0;
+    if (cached != device) {
+        if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) return 0;
+        cached = device;
+    }
+    return unsigned(count);
+}
+
 inline bool use_stream32(uint32_t M) {
     return M > 16 && M <= 128 && use_stream_v2() && use_imma_v2();
 }
@@ -1711,6 +1821,8 @@ inline void launch_stream_tile(cudaStream_t st, uint32_t grid, const StreamBatch
 
 template<bool SwiGLU, class OutT>
 inline bool launch_stream_v2(cudaStream_t st, const StreamBatch<OutT>& batch, const ActQ8View& act, unsigned sms) {
+    sms = live_sms(sms);
+    if (!sms) return false;
     auto tiles = [&](unsigned width) {
         uint32_t count = 0;
         for (uint32_t i = 0; i < (SwiGLU ? 1u : batch.count); ++i)
@@ -1732,19 +1844,21 @@ inline bool launch_stream_v2(cudaStream_t st, const StreamBatch<OutT>& batch, co
         return cudaGetLastError() == cudaSuccess;
     }
 
-    // Preserve E1's measured CTA thresholds as fractions of a wave.
-    const uint64_t scaled_grid = uint64_t(grid) * 126u;
+    // Split K only on short grids with enough independent groups.
     const uint32_t groups = act.K / GROUP_SIZE;
-    if (scaled_grid <= 160ull * sms && groups >= 4) launch_stream_tile<4, SwiGLU>(st, grid, batch, act);
-    else if (scaled_grid < 384ull * sms && groups >= 2) launch_stream_tile<2, SwiGLU>(st, grid, batch, act);
+    if (10ull * grid <= 13ull * sms && groups >= 4) launch_stream_tile<4, SwiGLU>(st, grid, batch, act);
+    else if (grid < 3ull * sms && groups >= 2) launch_stream_tile<2, SwiGLU>(st, grid, batch, act);
     else launch_stream_tile<1, SwiGLU>(st, grid, batch, act);
     return cudaGetLastError() == cudaSuccess;
 }
 
 template<class OutT>
-inline bool launch_w4a8(cudaStream_t st, const WeightView& w, const ActQ8View& act, OutT* out, unsigned sms = 1) {
+inline bool launch_w4a8(cudaStream_t st, const WeightView& w, const ActQ8View& act, OutT* out,
+                        unsigned sms = 1, [[maybe_unused]] bool prefer_stream32 = false) {
     if (!act.M || !w.valid() || !aligned16(w.packed) || !valid_act(act, w.K) || !out) return false;
     if (act.M == 1u) {
+        sms = live_sms(sms);
+        if (!sms) return false;
         if (w.N >= sms * 16ull) {
             const uint32_t grid = (w.N + 7u) / 8u;
             fq4_w4a8_gemv_kernel<1, 2, OutT, 4><<<grid, 128, 0, st>>>(
@@ -1771,7 +1885,7 @@ inline bool launch_w4a8(cudaStream_t st, const WeightView& w, const ActQ8View& a
     } else if (act.M > 128u && use_imma_v2()) {
         // Three 8 KiB async stages plus two 8 KiB unpacked s8 tiles.
         const dim3 grid = prefill_grid(1u + (act.M - 1u) / 64u, 1u + (w.N - 1u) / 128u);
-        fq4_w4a8_imma128_2x2_kernel<OutT><<<grid, 256, 0, st>>>(
+        fq4_w4a8_imma128_2x2_kernel<OutT, false, 3><<<grid, 256, 0, st>>>(
             w.packed, w.scale, w.offset, act.q, act.scale, act.gsum, out, act.M, w.N, w.K);
     } else if (act.M >= 128u) {
         const dim3 grid = prefill_grid(1u + (w.N - 1u) / 64u, 1u + (act.M - 1u) / 32u);
@@ -1790,13 +1904,18 @@ inline bool launch_w4a8(cudaStream_t st, const WeightView& w, const ActQ8View& a
     return cudaGetLastError() == cudaSuccess;
 }
 
-inline bool launch_w4a8_multi(cudaStream_t st, const MultiBatch& b, const ActQ8View& act, unsigned sms = 1) {
+inline bool launch_w4a8_multi(cudaStream_t st, const MultiBatch& b, const ActQ8View& act,
+                              unsigned sms = 1, bool prefer_stream32 = false) {
     if (act.M == 0 || b.count == 0 || b.total_rows == 0) return false;
     if (b.count > MultiBatch::max_segs || !valid_act(act, b.K)) return false;
     uint64_t total = 0;
+    unsigned stripes = 0;
+    bool aligned = true;
     for (uint32_t i = 0; i < b.count; ++i) {
         const auto& seg = b.segs[i];
-        if (!seg.N || !aligned16(seg.packed) || !seg.scale || !seg.offset || !seg.out) return false;
+        if (!seg.N || !seg.packed || !seg.scale || !seg.offset || !seg.out) return false;
+        aligned &= aligned16(seg.packed);
+        stripes += 1 + (seg.N - 1) / 32;
         // A warp cannot straddle two independent output strides. Let the
         // caller dispatch separate tail-masked projections in this case.
         if (act.M > 1 && act.M <= 16 && !use_stream_v2() && i + 1 < b.count && (seg.N & 7u))
@@ -1804,12 +1923,24 @@ inline bool launch_w4a8_multi(cudaStream_t st, const MultiBatch& b, const ActQ8V
         total += seg.N;
     }
     if (total != b.total_rows) return false;
-    if (act.M > 16 && !use_stream32(act.M)) {
+    const unsigned tiles = (stripes + 3) / 4;
+    const bool fuse = act.M >= 48 && fuse_opt() && use_imma_v2();
+    if (!aligned && !fuse) return false;
+    if (act.M > 128u && fuse && aligned) {
+        fq4_w4a8_imma128_multi_kernel<<<prefill_grid(1 + (act.M - 1) / 64, tiles), 256, 0, st>>>(b, act, tiles);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (!aligned || (act.M > 16 && !use_stream32(act.M))) {
         // Every prefill projection consumes the same prequantized activation.
         for (uint32_t i = 0; i < b.count; ++i) {
             const auto& s = b.segs[i];
             const WeightView w{s.packed, s.scale, s.offset, s.N, b.K};
-            if (!launch_w4a8(st, w, act, s.out, sms)) return false;
+            if (!aligned16(s.packed)) {
+                const dim3 grid = prefill_grid(1 + (s.N - 1) / 64, 1 + (act.M - 1) / 32);
+                fq4_w4a8_imma_kernel<__nv_bfloat16, true><<<grid, 256, 0, st>>>(
+                    s.packed, s.scale, s.offset, act.q, act.scale, act.gsum, s.out, act.M, s.N, b.K);
+                if (cudaGetLastError() != cudaSuccess) return false;
+            } else if (!launch_w4a8(st, w, act, s.out, sms, prefer_stream32)) return false;
         }
         return true;
     }
@@ -1836,10 +1967,20 @@ inline bool launch_w4a8_multi(cudaStream_t st, const MultiBatch& b, const ActQ8V
 }
 
 inline bool launch_w4a8_swiglu(cudaStream_t st, const WeightView& gate, const WeightView& up,
-                               const ActQ8View& act, __nv_bfloat16* out, unsigned sms) {
-    if (!act.M || (act.M > 16 && !use_stream32(act.M)) || gate.N != up.N || gate.K != up.K) return false;
+                               const ActQ8View& act, __nv_bfloat16* out, unsigned sms,
+                               bool prefer_stream32 = false) {
+    const bool stream32 = use_stream32(act.M);
+    const bool imma = !(prefer_stream32 && stream32) && use_imma_swiglu(act.M);
+    if (!act.M || (act.M > 16 && !stream32 && !imma) ||
+        gate.N != up.N || gate.K != up.K) return false;
     if (!gate.valid() || !up.valid() || !aligned16(gate.packed) || !aligned16(up.packed) ||
         !valid_act(act, gate.K) || !out) return false;
+    if (imma) {
+        const dim3 grid = prefill_grid(1u + (act.M - 1u) / 64u, 1u + (gate.N - 1u) / 64u);
+        fq4_w4a8_imma128_2x2_kernel<__nv_bfloat16, true><<<grid, 256, 0, st>>>(
+            gate.packed, gate.scale, gate.offset, act.q, act.scale, act.gsum, out, act.M, gate.N, gate.K, up);
+        return cudaGetLastError() == cudaSuccess;
+    }
     if (act.M > 1 && use_stream_v2()) {
         StreamBatch<__nv_bfloat16> batch{};
         batch.count = 2;

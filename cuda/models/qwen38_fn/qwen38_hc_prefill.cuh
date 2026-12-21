@@ -89,7 +89,8 @@ __device__ __forceinline__ void hc_prefill_tiles(
             if (k+32 < end) stage_w(next,k+32);
         } else {
             if (k+64 < end) stage_w(cur ? cur-1 : 2,k+64);
-            else asm volatile("cp.async.commit_group;" ::: "memory");
+            // Empty groups drain the last two stages with the same wait depth.
+        else asm volatile("cp.async.commit_group;" ::: "memory");
             if constexpr (Tokens != 48) { if (k+32 < end) load_x(k+32); }
         }
         #pragma unroll
@@ -278,7 +279,7 @@ __global__ void hc_activate_fast_kernel(float4* low,uint2* packed,uint64_t vecto
     if (i >= vectors) return;
     const float4 v = low[i];
     const float4 a{hc_activate(v.x),hc_activate(v.y),hc_activate(v.z),hc_activate(v.w)};
-    if constexpr (PackLow) packed[i] = lt_pack4(a);
+    if constexpr (PackLow) packed[i] = bf16_pack4(a);
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
     // Only thread i reads low[i]. MUP consumes packed from a separate
     // allocation, then atomically accumulates into low on this same stream.
@@ -362,7 +363,7 @@ __global__ void hc_sigmoid_mix_bf16_vec_kernel(const uint4* up,const uint4* norm
     for (unsigned j = 0; j < 2; ++j)
         __stcs(x+uint64_t(r)*(width/4)+2*c+j,sum[j]);
     if constexpr (WriteBf16) {
-        const uint2 a = lt_pack4(sum[0]), b = lt_pack4(sum[1]);
+        const uint2 a = bf16_pack4(sum[0]), b = bf16_pack4(sum[1]);
         __stcs(packed+uint64_t(r)*(width/8)+c,make_uint4(a.x,a.y,b.x,b.y));
     }
 }
@@ -377,7 +378,7 @@ __global__ void hc_sigmoid_mix_pack_mlp_kernel(const uint4* up,const uint4* norm
     const uint64_t i = uint64_t(r)*threads+c;
     float4 v[2]{};
     hc_mix8(up,normalized,r,c,hidden,v);
-    const uint2 lo = lt_pack4(v[0]), hi = lt_pack4(v[1]);
+    const uint2 lo = bf16_pack4(v[0]), hi = bf16_pack4(v[1]);
     __stcs(packed+i,make_uint4(lo.x,lo.y,hi.x,hi.y));
     if constexpr (WriteF32) {
         __stcs(x+2*i,v[0]);
@@ -452,6 +453,100 @@ __global__ __launch_bounds__(512,2) void hc_up_mix_prefill_kernel(
     }
 }
 
+#if HDLAB_FAST_FMAD || defined(HDLAB_QWEN38_PROD_PARITY)
+// Each warp owns BM/4 rows by 32 columns. The XOR maps the eight
+// 16-byte vectors of each ldmatrix matrix to distinct bank groups.
+template<unsigned BM>
+__global__ __launch_bounds__(256, BM == 128 ? 3 : 4)
+void hc_down_i8_tc_kernel(const int8_t* w,const int8_t* x,int* out,unsigned n) {
+    constexpr unsigned K = H4, N = hc_rank, F = BM/64;
+    static_assert(K == 10240 && N == 320);
+    static_assert(BM == 64 || BM == 128);
+    struct Tile { uint4 a[BM][4], b[64][4]; };
+    __shared__ Tile pipe[3];
+    const unsigned tid = threadIdx.x, lane = tid%32, warp = tid/32;
+    const unsigned m0 = blockIdx.y*BM, n0 = blockIdx.x*64;
+    const unsigned r = tid/4, c = tid%4, sw = c^((r/2)%4);
+    const auto* wp = w+(n0+r)*K+16*c;
+    const auto* xp = x+min(m0+r,n-1)*K+16*c;
+    const auto* xp1 = x+min(m0+r+64,n-1)*K+16*c;
+    auto stage = [&](unsigned slot,unsigned k) {
+        exact_copy16(&pipe[slot].a[r][sw],xp+k);
+        if constexpr (BM == 128) exact_copy16(&pipe[slot].a[r+64][sw],xp1+k);
+        exact_copy16(&pipe[slot].b[r][sw],wp+k);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    const unsigned mr = (warp/2)*(BM/4), nr = (warp%2)*32;
+    int acc[F][4][4]{};
+    auto step = [&](unsigned slot,unsigned k) {
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads();
+        if (k+128 < K) stage((slot+2)%3,k+128);
+        // Empty groups drain the last two stages with the same wait depth.
+        else asm volatile("cp.async.commit_group;" ::: "memory");
+        unsigned a[2][F][4], b[2][2][4];
+        #pragma unroll
+        for (unsigned p=0;p<2;++p) {
+            const unsigned col = (2*p+lane/16)^((lane/2)%4);
+            #pragma unroll
+            for (unsigned i=0;i<F;++i) {
+                auto& v = a[p][i];
+                exact_ldmatrix_x4(v[0],v[1],v[2],v[3],&pipe[slot].a[mr+16*i+lane%16][col]);
+            }
+            #pragma unroll
+            for (unsigned j=0;j<2;++j) {
+                auto& v = b[p][j];
+                exact_ldmatrix_x4(v[0],v[1],v[2],v[3],&pipe[slot].b[nr+16*j+lane%16][col]);
+            }
+        }
+        #pragma unroll
+        for (unsigned p=0;p<2;++p)
+            #pragma unroll
+            for (unsigned i=0;i<F;++i)
+                #pragma unroll
+                for (unsigned j=0;j<4;++j) {
+                    auto& u = a[p][i];
+                    auto& v = b[p][j/2];
+                    row8::mma_m16n8k32_s8(acc[i][j],u[0],u[1],u[2],u[3],v[j%2],v[j%2+2]);
+                }
+    };
+    stage(0,0);
+    stage(1,64);
+    #pragma unroll 1
+    for (unsigned k=0;k<K-64;k+=192) {
+        step(0,k);
+        step(1,k+64);
+        step(2,k+128);
+    }
+    step(0,K-64);
+    #pragma unroll
+    for (unsigned i=0;i<F;++i)
+        #pragma unroll
+        for (unsigned h=0;h<2;++h) {
+            const unsigned row = m0+mr+16*i+8*h+lane/4;
+            if (row >= n) continue;
+            #pragma unroll
+            for (unsigned j=0;j<4;++j) {
+                int* dst = out+row*N+n0+nr+8*j+2*(lane%4);
+                const int2 v = {acc[i][j][2*h],acc[i][j][2*h+1]};
+                if (!(uintptr_t(out)&7)) *reinterpret_cast<int2*>(dst) = v;
+                else { dst[0] = v.x; dst[1] = v.y; }
+            }
+        }
+}
+
+bool launch_hc_down_i8(cudaStream_t st,unsigned n,const void* w,const void* x,int* out) {
+    auto launch = [&]<unsigned BM>() {
+        hc_down_i8_tc_kernel<BM><<<dim3(hc_rank/64,ceil_div(n,BM)),256,0,st>>>(
+            static_cast<const int8_t*>(w),static_cast<const int8_t*>(x),out,n);
+    };
+    if (n >= 256) launch.template operator()<128>();
+    else launch.template operator()<64>();
+    return cudaGetLastError() == cudaSuccess;
+}
+
+#endif
+
 #if HDLAB_FAST_FMAD
 static bool hc_i8tc() {
     static const bool enabled=[] {
@@ -472,7 +567,9 @@ __global__ void hc_activate_fast_i8_kernel(const int* raw,const float* ws,const 
     for (unsigned j=0; j<3; ++j) {
         const unsigned c=j*32+lane;
         if (c>=hc_rank/4) continue;
-        const int4 a=reinterpret_cast<const int4*>(raw)[t*(hc_rank/4)+c];
+        const int* src = raw+t*hc_rank+4*c;
+        const int4 a = !(uintptr_t(raw)&15) ? *reinterpret_cast<const int4*>(src)
+                                            : make_int4(src[0],src[1],src[2],src[3]);
         const float4 w=reinterpret_cast<const float4*>(ws)[c];
         const float x=xs[t];
         v[j]={hc_activate(float(a.x)*w.x*x),hc_activate(float(a.y)*w.y*x),

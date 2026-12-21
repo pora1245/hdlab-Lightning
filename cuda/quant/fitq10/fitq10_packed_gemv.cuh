@@ -1,12 +1,12 @@
 #pragma once
 
 // Included inside hdlab::fitq10::sm80 after fitq10_plain8_gemv.cuh.
-// Shared 3-stage cp.async DP4A GEMV for dense Code::t5 and Code::t6 projections at n <= 4
+// Shared 3-stage cp.async DP4A GEMV for dense t4, t5 and t6 projections at n <= 4
 // (non-SwiGLU, rot_out <= 128, full 128-row chunks). Accelerates Qwen3.8-FN t6 attention,
 // GLM-5.3-Flash t5/t6 attention (~88% of layers), DeepSeek-V4.1-Flash, DSpark t5, and TP shards.
 template<Code C, unsigned N>
 struct alignas(16) PackedBank {
-    static_assert(C == Code::t5 || C == Code::t6);
+    static_assert(C == Code::t4 || C == Code::t5 || C == Code::t6);
     static_assert(N == 1 || N == 4 || N == 8);
     uint32_t tile[32][stride_u32(tile_words(C))];
     uint32_t x[N][16];
@@ -51,7 +51,9 @@ __device__ __forceinline__ uint32_t packed_t6_word(unsigned prev, unsigned cur, 
 template<Code C>
 __device__ __forceinline__ Frag packed_weights(const uint32_t* tile, unsigned row) {
     const unsigned prev = tile[(row + 15u) & 15u], cur = tile[row];
-    if constexpr (C == Code::t5) {
+    if constexpr (C == Code::t4) {
+        return packed_t4_weights(tile, row);
+    } else if constexpr (C == Code::t5) {
         const auto* f = tile + 16u + 3u * (row >> 1);
         const unsigned a = f[0], b = f[1], c = f[2];
         const unsigned tail = ((a >> 6) & 0x03030303u) | ((b >> 4) & 0x0c0c0c0cu) |

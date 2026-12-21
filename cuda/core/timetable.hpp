@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-#include <ctime>
+#include "platform_os.hpp"
 
 // Installed once by the worker before opening the driver or starting loader
 // threads. All names and details must be string literals (deferred formatting).
@@ -8,9 +8,7 @@ namespace timetable {
 using Sink = void (*)(const char*,uint64_t,uint64_t,uint64_t,uint32_t,const char*);
 inline Sink sink{};
 inline uint64_t now() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC_RAW,&ts);
-    return uint64_t(ts.tv_sec)*1000000000ULL + ts.tv_nsec;
+    return hdlab::platform::monotonic_ns();
 }
 struct Context {
     uint64_t step;

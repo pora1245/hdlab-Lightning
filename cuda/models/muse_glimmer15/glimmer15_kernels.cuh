@@ -1,6 +1,7 @@
 #pragma once
 
 #include "quant/fractional_q4/fractional_q4.cuh"
+#include "quant/fitq10/fitq10_rht.cuh"
 #include "models/muse_glimmer15/glimmer15_kv.hpp"
 #include "quant/rht_kv/rht_kv.cuh"
 #include <cstdint>
@@ -626,6 +627,22 @@ __device__ __forceinline__ unsigned rht_splits(unsigned length, unsigned limit) 
     return min(limit, 1u + (length - 1u) / 32u);
 }
 
+// Packed query rows include one anchor per block. The selector omits
+// anchors, so block s starts at row_start - s in its output.
+struct DraftBlock {
+    uint32_t slot, pos0, row_start, length;
+    int32_t anchor;
+};
+
+struct DraftBatch {
+    const DraftBlock* blocks;
+    const uint32_t* row_slots; // index into blocks, including anchor rows
+
+    __device__ __forceinline__ const DraftBlock& at(uint32_t row) const {
+        return blocks[row_slots[row]];
+    }
+};
+
 // Each group works on one token. The drafter's temporary bidirectional
 // block stays BF16 in memory and joins the context in rotated FP32 space.
 struct RhtAttention {
@@ -660,17 +677,26 @@ __device__ __forceinline__ void finish_rht(RhtVector& acc, float mass, const __n
     }
 }
 
-template<bool Split, bool Masked, class Out, bool Draft = false>
+template<bool Split, bool Masked, class Out, bool Draft = false, bool Batched = false>
 __global__ __launch_bounds__(128, Draft ? 3 : 6)
-void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
+void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, DraftBatch batch = {}) {
+    static_assert(!Batched || Draft);
     constexpr unsigned groups = 16;
     const unsigned row = blockIdx.y, h = blockIdx.x;
     const unsigned kvh = h / (a.heads / a.kv_heads);
     const size_t head = size_t(row) * a.heads + h;
-    const unsigned pos = Draft ? a.pos0 + row : a.positions[row];
+    unsigned first = 0, length = gridDim.y;
+    if constexpr (Batched) {
+        const auto& b = batch.at(row);
+        first = b.row_start;
+        length = b.length;
+        a.pos0 = b.pos0;
+        a.slot = b.slot;
+    }
+    const unsigned pos = Draft ? a.pos0 + (row - first) : a.positions[row];
     const unsigned slot = Draft ? a.slot : a.slots[row];
     const unsigned start = a.window && pos + 1 > a.window ? pos + 1 - a.window : 0;
-    const unsigned end = Draft ? a.pos0 + gridDim.y : pos + 1;
+    const unsigned end = Draft ? a.pos0 + length : pos + 1;
     const unsigned root = Masked ? a.positions[a.verify[row].base] : end;
     const unsigned word = Masked ? a.verify[row].word : 0;
     const unsigned splits = Split ? rht_splits(end - start, gridDim.z) : 1;
@@ -701,7 +727,7 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials) 
         float sk = 1.f;
         if constexpr (Draft) {
             if (t >= a.pos0) {
-                const size_t off = (size_t(t - a.pos0) * a.kv_heads + kvh) * 128;
+                const size_t off = (size_t(first + (t - a.pos0)) * a.kv_heads + kvh) * 128;
                 k = rotate_bf16(a.block_k + off);
                 v = rotate_bf16(a.block_v + off);
             } else {
@@ -764,6 +790,210 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials) 
             for (unsigned j = 0; j < 16; ++j) acc.values[j] = numer[0][8 * j + lane];
             finish_rht(acc, total, Draft ? nullptr : a.gate, out, head);
         }
+    }
+}
+
+// Target pages are already rotated. Keep their scales separate until after
+// the dot and softmax, including Codes::unpack's extreme-scale handling.
+template<unsigned Streams>
+struct RhtTile {
+    float k[Streams][136], v[Streams][136], sk[Streams], sv[Streams];
+
+    __device__ __forceinline__ void load(const RhtAttention& a, unsigned slot, unsigned t,
+                                         unsigned kvh, unsigned stream) {
+        const auto addr = target_address(slot, t, kvh, a.kv_heads, a.capacity, a.stride, a.tables);
+        const auto* base = a.pool + addr.offset;
+        const auto key = RhtVector::load_codes(*reinterpret_cast<const TargetPage*>(base), addr.row);
+        const auto value = RhtVector::load_codes(*reinterpret_cast<const TargetPage*>(base + a.v_stride), addr.row);
+        RhtVector x, y;
+        const float sx = key.unpack(x), sy = value.unpack(y);
+        const unsigned lane = RhtVector::lane();
+        if (!lane) { sk[stream] = sx; sv[stream] = sy; }
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) {
+            k[stream][8 * j + lane] = x.values[j];
+            v[stream][8 * j + lane] = y.values[j];
+        }
+    }
+};
+
+struct RhtSum {
+    RhtVector acc{};
+    float m = -1e30f, mass = 0.f;
+
+    template<unsigned Streams>
+    __device__ __forceinline__ void update(const RhtVector& q, const RhtTile<Streams>& tile,
+                                          unsigned stream, float scale) {
+        const unsigned lane = RhtVector::lane(), mask = 0xffu << (threadIdx.x & 24);
+        float dot = 0.f;
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j)
+            dot = __fmaf_rn(q.values[j], tile.k[stream][8 * j + lane], dot);
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) dot += __shfl_xor_sync(mask, dot, d, 8);
+        dot *= tile.sk[stream];
+        dot *= scale;
+        const float next = fmaxf(m, dot);
+        const float alpha = __expf(m - next), p = __expf(dot - next);
+        mass = mass * alpha + p;
+        const float pv = p * tile.sv[stream];
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j)
+            acc.values[j] = __fmaf_rn(pv, tile.v[stream][8 * j + lane], acc.values[j] * alpha);
+        m = next;
+    }
+};
+
+// Each four-warp team handles two heads. Keep the original 16 independent
+// token streams per head so verify, decode and the per-head fallback round
+// identically. Recycle the K/V tile for two passes of four reductions.
+template<bool Split, bool Masked, class Out>
+__global__ __launch_bounds__(512, 1)
+void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
+    const unsigned row = blockIdx.y, h0 = blockIdx.x * 8;
+    const unsigned end = a.positions[row] + 1, slot = a.slots[row];
+    const unsigned start = a.window && end > a.window ? end - a.window : 0;
+    const unsigned splits = Split ? rht_splits(end - start, gridDim.z) : 1;
+    if (blockIdx.z >= splits) return;
+    const unsigned root = Masked ? a.positions[a.verify[row].base] : end;
+    const unsigned word = Masked ? a.verify[row].word : 0;
+    const unsigned tid = threadIdx.x, team = tid / 128, i = tid % 128;
+    const unsigned stream = i / 8, lane = i % 8;
+    const size_t first = size_t(row) * a.heads + h0;
+    __shared__ union {
+        float query[8][128];
+        RhtTile<16> kv;
+        struct {
+            float numer[4][16][136], maxima[4][16], masses[4][16], weights[4][16];
+        } reduce;
+    } sm;
+    if (tid < 64) {
+        const auto q = rotate_bf16(a.q + (first + tid / 8) * 128);
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) sm.query[tid / 8][8 * j + lane] = q.values[j];
+    }
+    __syncthreads();
+    RhtVector q[2];
+    RhtSum sums[2]{};
+    #pragma unroll
+    for (unsigned b = 0; b < 2; ++b)
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) q[b].values[j] = sm.query[team + b * 4][8 * j + lane];
+
+    for (unsigned base = start + blockIdx.z * 16; base < end; base += 16 * splits) {
+        const unsigned t = base + stream;
+        const bool valid = t < end && (!Masked || t < root || (word & (1u << (t - root))));
+        __syncthreads();
+        if (!team && valid) sm.kv.load(a, slot, t, h0 / 16, stream);
+        __syncthreads();
+        if (valid) {
+            #pragma unroll
+            for (unsigned b = 0; b < 2; ++b) sums[b].update(q[b], sm.kv, stream, a.scale);
+        }
+    }
+    auto& r = sm.reduce;
+    #pragma unroll
+    for (unsigned b = 0; b < 2; ++b) {
+        const unsigned h = h0 + team + b * 4;
+        auto& s = sums[b];
+        __syncthreads();
+        if (!lane) { r.maxima[team][stream] = s.m; r.masses[team][stream] = s.mass; }
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) r.numer[team][stream][8 * j + lane] = s.acc.values[j];
+        __syncthreads();
+        float gm = r.maxima[team][i % 16];
+        #pragma unroll
+        for (int d = 8; d; d >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, d));
+        if (i < 16) r.weights[team][i] = r.masses[team][i] > 0.f ? __expf(r.maxima[team][i] - gm) : 0.f;
+        __syncthreads();
+        float sum = 0.f, total = 0.f;
+        #pragma unroll
+        for (unsigned w = 0; w < 16; ++w) {
+            sum = __fmaf_rn(r.weights[team][w], r.numer[team][w][i], sum);
+            total += r.weights[team][w] * r.masses[team][w];
+        }
+        if constexpr (Split) {
+            auto& part = partials[(size_t(row) * gridDim.z + blockIdx.z) * a.heads + h];
+            reinterpret_cast<float*>(part.out)[i] = sum;
+            if (!i) { part.max_logit = gm; part.mass = total; }
+        } else {
+            r.numer[team][0][i] = sum;
+            __syncthreads();
+            if (!stream) {
+                #pragma unroll
+                for (unsigned j = 0; j < 16; ++j) s.acc.values[j] = r.numer[team][0][8 * j + lane];
+                finish_rht(s.acc, total, a.gate, out, first + team + b * 4);
+            }
+        }
+    }
+}
+
+// A single row can borrow all 16 decode rows of the partials lease. Spread
+// each split's 16 token streams across CTAs without repartitioning tokens.
+__global__ __launch_bounds__(64)
+void rht_single_kernel(RhtAttention a, AttentionPartial* partials) {
+    const unsigned end = a.positions[0] + 1, slot = a.slots[0];
+    const unsigned start = a.window && end > a.window ? end - a.window : 0;
+    const unsigned splits = rht_splits(end - start, gridDim.z);
+    if (blockIdx.z >= splits) return;
+    const unsigned h = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
+    const auto q = rotate_bf16(a.q + h * 128);
+    __shared__ RhtTile<1> tile;
+    RhtSum s{};
+    for (unsigned t = start + blockIdx.z * 16 + blockIdx.y; t < end; t += 16 * splits) {
+        __syncthreads();
+        if (threadIdx.x < 8) tile.load(a, slot, t, h / 16, 0);
+        __syncthreads();
+        s.update(q, tile, 0, a.scale);
+    }
+    auto& part = partials[(blockIdx.z * 16 + blockIdx.y) * a.heads + h];
+    const unsigned lane = RhtVector::lane();
+    #pragma unroll
+    for (unsigned j = 0; j < 16; ++j)
+        reinterpret_cast<float*>(part.out)[8 * j + lane] = s.acc.values[j];
+    if (!lane) { part.max_logit = s.m; part.mass = s.mass; }
+}
+
+// First reproduce the ordered 16-way reduction, then merge splits in
+// exactly the same order as merge_rht_kernel. No intermediate launch.
+template<class Out>
+__global__ __launch_bounds__(128)
+void merge_rht_single_kernel(const AttentionPartial* partials, RhtAttention a, Out* out, unsigned limit) {
+    const unsigned h = blockIdx.x, tid = threadIdx.x, length = a.positions[0] + 1;
+    const unsigned splits = rht_splits(a.window ? min(a.window, length) : length, limit);
+    __shared__ float weights[16], masses[16], result[128];
+    float m = -1e30f, mass = 0.f, acc = 0.f;
+    for (unsigned s = 0; s < splits; ++s) {
+        const auto* base = partials + s * 16 * a.heads + h;
+        const auto& stream = base[(tid % 16) * a.heads];
+        float gm = stream.max_logit;
+        #pragma unroll
+        for (int d = 8; d; d >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, d));
+        if (tid < 16) {
+            masses[tid] = stream.mass;
+            weights[tid] = stream.mass > 0.f ? __expf(stream.max_logit - gm) : 0.f;
+        }
+        __syncthreads();
+        float sum = 0.f, total = 0.f;
+        #pragma unroll
+        for (unsigned w = 0; w < 16; ++w) {
+            sum = __fmaf_rn(weights[w], reinterpret_cast<const float*>(base[w * a.heads].out)[tid], sum);
+            total += weights[w] * masses[w];
+        }
+        const float next = fmaxf(m, gm);
+        const float alpha = __expf(m - next), p = __expf(gm - next);
+        mass = mass * alpha + p * total;
+        acc = __fmaf_rn(p, sum, acc * alpha);
+        m = next;
+        __syncthreads();
+    }
+    result[tid] = acc;
+    __syncthreads();
+    if (tid < 8) {
+        RhtVector v;
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) v.values[j] = result[j * 8 + tid];
+        finish_rht(v, mass, a.gate, out, h);
     }
 }
 
@@ -1705,13 +1935,17 @@ void rmsnorm_standard_kernel(OutT* __restrict__ out,
 }
 
 
+template<bool Rht = false>
 __global__ __launch_bounds__(norm_threads)
 void decode_res_prenorm_kernel(float* __restrict__ norm_out,
                                __nv_bfloat16* __restrict__ hidden,
                                const __nv_bfloat16* __restrict__ proj,
                                const __nv_bfloat16* __restrict__ post_w,
                                const __nv_bfloat16* __restrict__ pre_w,
-                               uint32_t dim, float post_eps, float pre_eps) {
+                               uint32_t dim, float post_eps, float pre_eps,
+                               fitq10::sm80::PrequantPlan plan = {}, unsigned rot = 1,
+                               const uint8_t* signs = nullptr) {
+    extern __shared__ float4 centered[];
     __shared__ float stripes[norm_threads], post[8], pre[8];
     const uint32_t t = threadIdx.x;
     const bool valid = t < dim / 8u;
@@ -1731,14 +1965,18 @@ void decode_res_prenorm_kernel(float* __restrict__ norm_out,
         auto pair = [=](uint32_t a, uint32_t b) {
             const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
             const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
-            return make_float2(v.x * inv2 * (1.f + g.x), v.y * inv2 * (1.f + g.y));
+            return make_float2(fitq10::sm80::centered_value(v.x, inv2, g.x),
+                               fitq10::sm80::centered_value(v.y, inv2, g.y));
         };
-        auto* dst = reinterpret_cast<float2*>(norm_out) + idx * 4;
+        auto* dst = Rht ? reinterpret_cast<float2*>(centered) + t * 4
+                        : reinterpret_cast<float2*>(norm_out) + idx * 4;
         dst[0] = pair(res.x, next.x);
         dst[1] = pair(res.y, next.y);
         dst[2] = pair(res.z, next.z);
         dst[3] = pair(res.w, next.w);
     }
+    if constexpr (Rht)
+        fitq10::sm80::rht_prenorm_row<norm_threads>(centered, dim, rot, signs, plan);
 }
 
 __global__ __launch_bounds__(512, 2)

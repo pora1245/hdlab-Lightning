@@ -38,10 +38,6 @@
 #include <unistd.h>
 #include <vector>
 
-extern "C" void hdlab_timetable_install(timetable::Sink callback) {
-    timetable::sink = callback;
-}
-
 namespace hdlab::qwen38 {
 #if defined(__CUDACC__) || defined(HDLAB_HAS_CUDA)
 // Static archives need a strong reference. Older standalone GPU test
@@ -574,7 +570,7 @@ struct Driver::Impl {
 
 bool model_name(std::string_view name) {
     return name == "qwen38-fn" || name == "qwen38_fn" || name == "Qwen3.8-FN" ||
-           name == "Qwen3.8-Flash-Next" || name.starts_with("qwen38-fn-") ||
+           name == "Qwen3.8-Flash-Next" || name == "qwen38-fn-uncensored-4.50bpw" ||
            name == "qwen4_exp";
 }
 

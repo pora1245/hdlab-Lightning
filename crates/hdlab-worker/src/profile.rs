@@ -91,7 +91,11 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
         } else {
             mode.max_k
         },
-        logits_rows: decode_rows,
+        logits_rows: if p.draft == "dflash2" && p.draft_verify_row_budget > 0 {
+            decode_rows.max(p.draft_verify_row_budget)
+        } else {
+            decode_rows
+        },
         logprobs_k: 20,
         vision: p.vision.into(),
         max_vision_pixels: p.max_vision_pixels,
@@ -202,6 +206,81 @@ mod glimmer_tests {
             13312
         );
         p
+    }
+
+    #[test]
+    fn glimmer_a100_profiles() {
+        for (text, quant, active, verify, auto, budget, confidence) in [
+            (
+                include_str!("../../../configs/glimmer15_fitq10_dflash2_tp1_a100.toml"),
+                "fitq10",
+                64,
+                64,
+                64,
+                256,
+                0.30,
+            ),
+            (
+                include_str!("../../../configs/glimmer15_int4_dflash2_tp1_a100.toml"),
+                "fractional_q4",
+                32,
+                32,
+                16,
+                128,
+                0.30,
+            ),
+            (
+                include_str!("../../../configs/glimmer15_fitq10_tp1_a100.toml"),
+                "fitq10",
+                128,
+                0,
+                1,
+                0,
+                0.0,
+            ),
+        ] {
+            let p = check_formats(text);
+            assert_eq!(p.quant, quant);
+            assert_eq!(p.chunk_tokens, 1024);
+            assert_eq!(p.n_active, active);
+            assert_eq!(p.n_verify_cap, verify);
+            assert_eq!(p.draft_auto_max_active, auto);
+            assert_eq!(p.draft_verify_row_budget, budget);
+            assert_eq!(p.draft_confidence_threshold, confidence);
+            if verify > 0 {
+                assert_eq!(p.draft, "dflash2");
+                assert_eq!(p.draft_max_k, 15);
+            } else {
+                assert_eq!(p.draft, "off");
+            }
+            let kv = profile_kv(&p).unwrap();
+            assert_eq!((kv.draft, kv.separate_draft), (0, 0));
+        }
+    }
+
+    #[test]
+    fn invalid_verify_row_budgets() {
+        let mut p = Profile::load(include_str!(
+            "../../../configs/glimmer15_fitq10_dflash2_tp1_a100.toml"
+        ))
+        .unwrap();
+        p.draft_verify_row_budget = p.chunk_tokens;
+        p.validate().unwrap();
+        p.draft_verify_row_budget += 1;
+        assert_eq!(
+            p.validate().unwrap_err().to_string(),
+            "invalid draft verify row budget"
+        );
+
+        let mut off = Profile::load(include_str!(
+            "../../../configs/glimmer15_fitq10_tp1_a100.toml"
+        ))
+        .unwrap();
+        off.draft_verify_row_budget = 1;
+        assert_eq!(
+            off.validate().unwrap_err().to_string(),
+            "invalid draft verify row budget"
+        );
     }
 
     #[test]

@@ -1,0 +1,13 @@
+EXPORTS
+    hdlab_abi_version
+    hdlab_backend_probe
+    hdlab_query_model_caps
+    hdlab_arena_init
+    hdlab_arena_seal
+    hdlab_arena_stats
+    hdlab_run_step
+    hdlab_offload_enqueue
+    hdlab_offload_poll
+    hdlab_offload_cancel
+    hdlab_backend_shutdown
+    hdlab_timetable_install

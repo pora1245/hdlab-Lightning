@@ -1,3 +1,4 @@
+#include "core/platform_os.hpp"
 #include "core/timetable.hpp"
 #include "quant/fitq10/fitq10_loader.hpp"
 #include "quant/common/views.hpp"
@@ -14,14 +15,13 @@
 #include <cstring>
 #include <deque>
 #include <exception>
-#include <fcntl.h>
 #include <mutex>
 #include <thread>
+#ifndef _WIN32
 #include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#endif
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__)
+#if (defined(_M_X64) || (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))) && !defined(__CUDA_ARCH__)
 #define HDLAB_X86_LOADER_SIMD 1
 #include <immintrin.h>
 #else
@@ -48,16 +48,15 @@ alignas(16) constexpr uint32_t k_sha256[64]{
 
 #if HDLAB_X86_LOADER_SIMD
 bool has_sha_ni() {
-    static const bool supported = [] {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("sha") &&
-               __builtin_cpu_supports("sse4.1") &&
-               __builtin_cpu_supports("ssse3");
-    }();
+    static const bool supported = platform::has_sha_ni();
     return supported;
 }
 
+#if !defined(_MSC_VER)
 __attribute__((target("sha,sse4.1,ssse3")))
+#else
+__declspec(noinline)
+#endif
 void compress_blocks_shani(uint32_t state[8], const uint8_t* p, size_t blocks) {
     // Pack state[0..7] = {A, B, C, D, E, F, G, H} into:
     //   state0 = [A, B, E, F], state1 = [C, D, G, H] (MSB lane 3 down to LSB lane 0).
@@ -629,43 +628,38 @@ void parse_into(Container& out, Bytes bytes, ReadOptions options, size_t max_wor
 // The last owner releases the private view after staging. Keep the verified
 // inode open and exclude every page shared with a PLE shard, even if pageable.
 struct FileMapping {
-    int fd{-1};
-    void* addr{MAP_FAILED};
-    size_t size{};
+    platform::OsFile fd;
+    platform::OsMapping view;
+    uint64_t size{};
+#ifndef _WIN32
     std::vector<std::pair<size_t, size_t>> keep;
     bool verified{};
 
     ~FileMapping() {
-        if (addr != MAP_FAILED) {
-            munmap(addr, size);
-            if (verified) {
-                size_t cursor = 0;
-                for (auto [begin, end] : keep) {
-                    if (cursor < begin)
-                        (void)posix_fadvise(fd, cursor, begin - cursor, POSIX_FADV_DONTNEED);
-                    cursor = std::max(cursor, end);
-                }
-                if (cursor < size)
-                    (void)posix_fadvise(fd, cursor, size - cursor, POSIX_FADV_DONTNEED);
-            }
+        view.close();
+        if (!verified) return;
+        size_t cursor = 0;
+        for (auto [begin, end] : keep) {
+            if (cursor < begin) fd.discard(cursor, begin - cursor);
+            cursor = std::max(cursor, end);
         }
-        if (fd >= 0) close(fd);
+        if (cursor < size) fd.discard(cursor, size - cursor);
     }
+#endif
 };
 
-void pread_all(int fd, void* dst, size_t len, uint64_t off) {
-    auto* p = static_cast<uint8_t*>(dst);
-    while (len) {
-        const ssize_t got = ::pread(fd, p, len, static_cast<off_t>(off));
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            require(false, "FITQ read failed");
-        }
-        require(got > 0, "truncated FITQ read");
-        p += static_cast<size_t>(got);
-        off += static_cast<uint64_t>(got);
-        len -= static_cast<size_t>(got);
-    }
+void pread_all(const platform::OsFile& fd, void* dst, size_t len, uint64_t off) {
+    const auto result = fd.pread_all(dst, len, off);
+    require(result != platform::ReadResult::Truncated, "truncated FITQ read");
+    require(result == platform::ReadResult::Ok, "FITQ read failed");
+}
+
+bool pread_direct(const platform::OsFile& fd, void* dst, size_t len, uint64_t off) {
+    const auto result = fd.pread_direct(dst, len, off);
+    if (result == platform::ReadResult::RetryBuffered) return false;
+    require(result != platform::ReadResult::Truncated, "truncated FITQ direct read");
+    require(result == platform::ReadResult::Ok, "FITQ direct read failed");
+    return true;
 }
 
 class IoSemaphore {
@@ -698,7 +692,7 @@ struct IoPermit {
     }
 };
 
-const uint8_t* pread_span(int buffered_fd, int direct_fd, uint64_t file_size,
+const uint8_t* pread_span(const platform::OsFile& buffered_fd, const platform::OsFile& direct_fd, uint64_t file_size,
                           bool use_direct, IoSemaphore* sem,
                           Container::StreamScratch& scratch,
                           uint64_t req_off, uint64_t req_len) {
@@ -707,7 +701,7 @@ const uint8_t* pread_span(int buffered_fd, int direct_fd, uint64_t file_size,
     require(fits(req_off, req_len, file_size), "FITQ read out of range");
     constexpr uint64_t kAlign = 4096;
     const uint64_t req_end = req_off + req_len;
-    if (use_direct && direct_fd >= 0) {
+    if (use_direct && direct_fd) {
         const uint64_t aligned_lo = req_off & ~(kAlign - 1);
         const uint64_t aligned_hi = (req_end + kAlign - 1) & ~(kAlign - 1);
         const uint64_t direct_end = std::min(aligned_hi, file_size & ~(kAlign - 1));
@@ -715,21 +709,7 @@ const uint8_t* pread_span(int buffered_fd, int direct_fd, uint64_t file_size,
         bool ok = true;
         if (direct_end > aligned_lo) {
             IoPermit permit(sem);
-            uint8_t* p = buf;
-            uint64_t cur = aligned_lo;
-            size_t rem = static_cast<size_t>(direct_end - aligned_lo);
-            while (rem) {
-                const ssize_t got = ::pread(direct_fd, p, rem, static_cast<off_t>(cur));
-                if (got < 0) {
-                    if (errno == EINTR) continue;
-                    if (errno == EINVAL) { ok = false; break; }
-                    require(false, "FITQ direct read failed");
-                }
-                require(got > 0, "truncated FITQ direct read");
-                p += static_cast<size_t>(got);
-                cur += static_cast<uint64_t>(got);
-                rem -= static_cast<size_t>(got);
-            }
+            ok = pread_direct(direct_fd, buf, direct_end - aligned_lo, aligned_lo);
         }
         if (ok) {
             const uint64_t tail_start = std::max(aligned_lo, direct_end);
@@ -915,8 +895,7 @@ gpu_loader::GpuVerifyErr gpu_loader::detail::verify_gaps_and_sha256_one(
 }
 
 struct Container::StreamState {
-    int fd{-1};
-    int direct_fd{-1};
+    platform::OsFile fd, direct_fd;
     uint64_t file_size{};
     uint64_t payload_start{};
     std::vector<uint8_t> header_buf;
@@ -928,11 +907,6 @@ struct Container::StreamState {
     std::atomic<uint32_t> verified_count{0};
     std::array<uint8_t, 256> warm_samples{};
     bool warm_probed{};
-
-    ~StreamState() {
-        if (direct_fd >= 0) ::close(direct_fd);
-        if (fd >= 0) ::close(fd);
-    }
 
     void mark_verified(uint32_t idx) {
         if (verified_flags[idx].exchange(1, std::memory_order_acq_rel) == 0)
@@ -964,17 +938,15 @@ struct Container::StreamSession {
 };
 
 Container::StreamScratch::~StreamScratch() {
-    std::free(io_buf);
+    platform::aligned_io_free(io_buf, 4096);
 }
 
 uint8_t* Container::StreamScratch::ensure_io(size_t bytes) {
     if (bytes <= io_cap && io_buf) return static_cast<uint8_t*>(io_buf);
     constexpr size_t kAlign = 4096;
     const size_t alloc_bytes = (std::max<size_t>(bytes, kAlign) + kAlign - 1) & ~(kAlign - 1);
-    void* p = nullptr;
-    require(::posix_memalign(&p, kAlign, alloc_bytes) == 0 && p != nullptr,
-            "FITQ aligned staging allocation failed");
-    std::free(io_buf);
+    void* p = platform::aligned_io_alloc(alloc_bytes, kAlign);
+    platform::aligned_io_free(io_buf, 4096);
     io_buf = p;
     io_cap = alloc_bytes;
     return static_cast<uint8_t*>(io_buf);
@@ -1220,28 +1192,14 @@ size_t Container::pread_raw_into(void* dst_aligned, size_t dst_cap, uint64_t req
     constexpr uint64_t kAlign = 4096;
     const uint64_t req_end = req_off + req_len;
     auto* buf = static_cast<uint8_t*>(dst_aligned);
-    if (!warm && stream_->direct_fd >= 0 && ((uintptr_t(buf) & (kAlign - 1)) == 0)) {
+    if (!warm && stream_->direct_fd && ((uintptr_t(buf) & (kAlign - 1)) == 0)) {
         const uint64_t aligned_lo = req_off & ~(kAlign - 1);
         const uint64_t aligned_hi = (req_end + kAlign - 1) & ~(kAlign - 1);
         const uint64_t direct_end = std::min(aligned_hi, stream_->file_size & ~(kAlign - 1));
         if (aligned_hi - aligned_lo <= dst_cap) {
             bool ok = true;
             if (direct_end > aligned_lo) {
-                uint8_t* p = buf;
-                uint64_t cur = aligned_lo;
-                size_t rem = static_cast<size_t>(direct_end - aligned_lo);
-                while (rem) {
-                    const ssize_t got = ::pread(stream_->direct_fd, p, rem, static_cast<off_t>(cur));
-                    if (got < 0) {
-                        if (errno == EINTR) continue;
-                        if (errno == EINVAL) { ok = false; break; }
-                        require(false, "FITQ direct read failed");
-                    }
-                    require(got > 0, "truncated FITQ direct read");
-                    p += static_cast<size_t>(got);
-                    cur += static_cast<uint64_t>(got);
-                    rem -= static_cast<size_t>(got);
-                }
+                ok = pread_direct(stream_->direct_fd, buf, direct_end - aligned_lo, aligned_lo);
             }
             if (ok) {
                 const uint64_t tail_start = std::max(aligned_lo, direct_end);
@@ -1695,12 +1653,10 @@ Container Container::open(const std::string& path, ReadOptions options) {
 
     if (options.verify == VerifyMode::Streamed) {
         auto st_state = std::make_shared<StreamState>();
-        st_state->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        detail::require(st_state->fd >= 0, "cannot open FITQ");
-        struct stat st{};
-        detail::require(!fstat(st_state->fd, &st) && st.st_size >= 16, "cannot size FITQ");
-        st_state->file_size = static_cast<uint64_t>(st.st_size);
-        st_state->direct_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        detail::require(st_state->fd.open(path), "cannot open FITQ");
+        detail::require(st_state->fd.size(st_state->file_size) && st_state->file_size >= 16,
+                        "cannot size FITQ");
+        st_state->direct_fd.open(path, true);
 
         uint8_t prefix[16];
         pread_all(st_state->fd, prefix, 16, 0);
@@ -1712,24 +1668,25 @@ Container Container::open(const std::string& path, ReadOptions options) {
         st_state->header_buf.resize(static_cast<size_t>(h));
         pread_all(st_state->fd, st_state->header_buf.data(), st_state->header_buf.size(), 16);
 
+#ifndef _WIN32
         // Probe OS page-cache residency across 256 sample pages without faulting any pages (<0.05 ms).
-        const long probe_page = sysconf(_SC_PAGESIZE);
+        const size_t probe_page = platform::page_size();
         if (probe_page > 0 && st_state->file_size >= static_cast<uint64_t>(probe_page) * 256) {
-            void* probe_map = mmap(nullptr, st_state->file_size, PROT_READ, MAP_PRIVATE, st_state->fd, 0);
-            if (probe_map != MAP_FAILED) {
+            platform::OsMapping probe_map;
+            if (probe_map.open(st_state->fd, st_state->file_size)) {
                 const uint64_t pages = st_state->file_size / static_cast<uint64_t>(probe_page);
                 for (size_t s = 0; s < 256; ++s) {
                     const uint64_t pg = (s * pages) / 256;
                     unsigned char vec = 0;
                     st_state->warm_samples[s] =
-                        (mincore(static_cast<uint8_t*>(probe_map) + pg * static_cast<uint64_t>(probe_page),
+                        (mincore(const_cast<uint8_t*>(probe_map.data()) + pg * static_cast<uint64_t>(probe_page),
                                  static_cast<size_t>(probe_page), &vec) == 0 && (vec & 1u)) ? 1u : 0u;
                 }
-                munmap(probe_map, st_state->file_size);
                 st_state->warm_probed = true;
             }
         }
 
+#endif
         Container out;
         out.stream_ = st_state;
         const auto root = detail::Parser(
@@ -1880,19 +1837,17 @@ Container Container::open(const std::string& path, ReadOptions options) {
 
     // VerifyMode::Immediate (default): mmap + full immediate SHA-256 verification.
     auto file = std::make_shared<FileMapping>();
-    file->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    detail::require(file->fd >= 0, "cannot open FITQ");
-    struct stat st{};
-    detail::require(!fstat(file->fd, &st) && st.st_size >= 16, "cannot size FITQ");
-    file->size = st.st_size;
-    file->addr = mmap(nullptr, file->size, PROT_READ, MAP_PRIVATE, file->fd, 0);
-    detail::require(file->addr != MAP_FAILED, "cannot map FITQ");
-    (void)madvise(file->addr, file->size, MADV_SEQUENTIAL);
+    detail::require(file->fd.open(path), "cannot open FITQ");
+    detail::require(file->fd.size(file->size) && file->size >= 16, "cannot size FITQ");
+    detail::require(file->view.open(file->fd, file->size, true), "cannot map FITQ");
+#ifdef _WIN32
+    constexpr size_t max_workers = 24;
+#else
     // Probe page-cache residency on 64 evenly-spaced sample pages (<0.05 ms).
     // Warm RAM scales to 96 threads (>43 GB/s); cold storage caps at 24 threads
     // to avoid kernel mmap/page-cache lock contention on synchronous NVMe faults.
     size_t max_workers = 96;
-    const long probe_page = sysconf(_SC_PAGESIZE);
+    const size_t probe_page = platform::page_size();
     if (probe_page > 0 && file->size >= size_t(probe_page) * 256) {
         constexpr size_t samples = 64;
         const size_t pages = file->size / size_t(probe_page);
@@ -1900,18 +1855,20 @@ Container Container::open(const std::string& path, ReadOptions options) {
         for (size_t s = 0; s < samples; ++s) {
             const size_t pg = (s * pages) / samples;
             unsigned char vec = 0;
-            if (mincore(static_cast<uint8_t*>(file->addr) + pg * size_t(probe_page),
+            if (mincore(const_cast<uint8_t*>(file->view.data()) + pg * size_t(probe_page),
                         size_t(probe_page), &vec) == 0 && (vec & 1u))
                 ++resident;
         }
         if (resident * 100 < samples * 85) max_workers = 24;
     }
+#endif
     Container out;
-    out.mapping = {file, static_cast<const uint8_t*>(file->addr)};
+    out.mapping = {file, file->view.data()};
     parse_into(out, {out.mapping.get(), file->size}, options, max_workers);
     out.verified = true;
     out.header_valid_ = true;
-    const long page = sysconf(_SC_PAGESIZE);
+#ifndef _WIN32
+    const size_t page = platform::page_size();
     if (page > 0) {
         for (const auto& [name, t] : out.tensors) {
             if (name.find("ngram_embedding.shard_") == name.npos) continue;
@@ -1923,6 +1880,7 @@ Container Container::open(const std::string& path, ReadOptions options) {
         std::sort(file->keep.begin(), file->keep.end());
         file->verified = true;
     }
+#endif
     return out;
 }
 

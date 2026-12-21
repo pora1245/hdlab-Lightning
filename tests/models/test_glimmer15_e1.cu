@@ -1,3 +1,4 @@
+#include "core/platform_os.hpp"
 #include "models/muse_glimmer15/glimmer15_driver.hpp"
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <cuda_runtime.h>
 #include <fstream>
 #include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -147,6 +149,7 @@ static double max_abs_diff(const std::vector<float>& a, const std::vector<float>
     return m;
 }
 
+#ifndef _MSC_VER
 extern "C" void hdlab_alloc_guard_arm() __attribute__((weak));
 extern "C" void hdlab_alloc_guard_disarm() __attribute__((weak));
 extern "C" unsigned long long hdlab_alloc_guard_calls() __attribute__((weak));
@@ -169,6 +172,45 @@ struct AllocationCheck {
     }
     ~AllocationCheck() { finish(); }
 };
+#else
+struct AllocationCheck {
+    void arm() {}
+    uint64_t finish() { return 0; }
+};
+#endif
+
+static bool log_memory(const char* stage, [[maybe_unused]] uint64_t guard, size_t& free_bytes) {
+    size_t total{};
+    const auto result = cudaMemGetInfo(&free_bytes, &total);
+    if (result != cudaSuccess) {
+        std::fprintf(stderr, "cudaMemGetInfo stage=%s failed: %s\n", stage, cudaGetErrorString(result));
+        return false;
+    }
+    std::printf("cudaMemGetInfo stage=%s free_bytes=%zu total_bytes=%zu\n", stage, free_bytes, total);
+#ifdef _WIN32
+    int device{};
+    cudaDeviceProp props{};
+    uint64_t budget{}, usage{};
+    const bool have_device = cudaGetDevice(&device) == cudaSuccess &&
+                             cudaGetDeviceProperties(&props, device) == cudaSuccess;
+    const auto* luid = reinterpret_cast<const uint8_t*>(props.luid);
+    if (have_device && platform::query_dxgi_local_vram(luid, budget, usage)) {
+        std::printf("DXGI Local stage=%s Budget=%llu CurrentUsage=%llu guard_bytes=%llu within_guard=%d\n",
+                    stage, static_cast<unsigned long long>(budget), static_cast<unsigned long long>(usage),
+                    static_cast<unsigned long long>(guard), usage <= budget && guard <= budget - usage);
+    } else {
+        std::printf("DXGI Local stage=%s unavailable\n", stage);
+    }
+    if (have_device && platform::query_dxgi_nonlocal_vram(luid, budget, usage)) {
+        std::printf("DXGI NonLocal stage=%s Budget=%llu CurrentUsage=%llu\n",
+                    stage, static_cast<unsigned long long>(budget), static_cast<unsigned long long>(usage));
+    } else {
+        std::printf("DXGI NonLocal stage=%s unavailable\n", stage);
+    }
+#endif
+    std::fflush(stdout);
+    return true;
+}
 
 static bool prefill(glimmer15::Driver& driver, const std::vector<int32_t>& prompt, uint32_t chunk,
                     int32_t* greedy, float* logits, std::string& err) {
@@ -386,13 +428,50 @@ static bool test_chain(glimmer15::Driver& driver, const GroupC& group, uint64_t 
     return true;
 }
 
+// Cycle through natural prefixes. Slots have independent KV rings.
+static std::vector<int32_t> concurrent_prefix(const std::vector<int32_t>& prompt, uint32_t s) {
+    const size_t cycle = std::min<size_t>(12, prompt.size() > 4 ? prompt.size() - 4 : 1);
+    return std::vector<int32_t>(prompt.begin(), prompt.end() - (s % cycle));
+}
+
 static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group, uint64_t layout_id,
                                   const std::vector<int32_t>& prompt, uint32_t C, uint32_t page_stride,
                                   uint32_t max_slots, uint32_t max_chunk, uint32_t max_logits,
                                   uint32_t n_verify_cap) {
     constexpr uint32_t length = 64, depth = 15;
     if (prompt.empty()) return false;
-    const uint64_t verify_rows = uint64_t(C) * (depth + 1);
+    uint32_t max_k = depth, budget = 0, ema_flag = 0, ema_margin = 2;
+    float conf_min = 0.f, conf_cum = 0.f;
+    auto env_conf = [](const char* name, float& value) {
+        const char* str = std::getenv(name);
+        if (!str) return true;
+        const char* end = str + std::strlen(str);
+        const auto result = std::from_chars(str, end, value);
+        if (result.ec == std::errc{} && result.ptr == end && value >= 0.f && value < 1.f) return true;
+        std::fprintf(stderr, "Expected a probability in [0, 1) for %s, got '%s'\n", name, str);
+        return false;
+    };
+    if (!env_u32("HDLAB_DRAFT_MAX_K", max_k) ||
+        !env_u32("HDLAB_DRAFT_ADAPTIVE_BUDGET", budget) ||
+        !env_conf("HDLAB_DRAFT_CONF_MIN", conf_min) ||
+        !env_conf("HDLAB_DRAFT_CONF_CUM", conf_cum) ||
+        !env_u32("HDLAB_DRAFT_EMA", ema_flag) ||
+        !env_u32("HDLAB_DRAFT_EMA_MARGIN", ema_margin)) return false;
+    if (max_k > depth || ema_flag > 1) {
+        std::fprintf(stderr, "HDLAB_DRAFT_MAX_K must be 0..15 and HDLAB_DRAFT_EMA must be 0 or 1\n");
+        return false;
+    }
+    const bool use_ema = ema_flag != 0;
+    ema_margin = std::min(ema_margin, depth); // Larger margins saturate the cap. Avoid uint32 overflow.
+    const bool trim_confidence = conf_min > 0.f || conf_cum > 0.f;
+    const bool adaptive_active = (max_k != depth) || budget > 0 || conf_min > 0.f || conf_cum > 0.f || use_ema;
+    auto draft_cap = [&](uint32_t count) {
+        if (!budget || !count) return max_k;
+        const uint32_t rows = budget / count;
+        return std::min(max_k, rows ? rows - 1 : 0u);
+    };
+    const uint32_t effective_max_k = draft_cap(C);
+    const uint64_t verify_rows = uint64_t(C) * (effective_max_k + 1);
     if (!C || C > max_slots || C > n_verify_cap || verify_rows > max_chunk ||
         verify_rows > max_logits ||
         uint64_t(page_stride) * 64 < prompt.size() + length) {
@@ -403,10 +482,13 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
     }
     struct User {
         uint32_t slot{}, pos{}, generated{};
+        uint32_t proposed_k{}, verify_k{};
+        float ema{};
         std::vector<int32_t> prefix;
         std::array<int32_t, length> reference{};
         std::array<int32_t, depth + 1> chain{};
         std::array<int32_t, depth> isolated{};
+        std::array<uint32_t, depth> isolated_confidence{};
     };
     std::vector<User> users(C);
     const uint32_t zero = 0;
@@ -415,8 +497,14 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
         auto& u = users[s];
         // Reverse slot order so neither slot_index nor row_start identifies the KV ring.
         u.slot = max_slots - 1 - s;
-        u.prefix.assign(prompt.begin(), prompt.end() - std::min<size_t>(s, prompt.size() - 1));
-        if (s >= prompt.size()) u.prefix.back() = (uint32_t(u.prefix.back()) + s) % driver.config().vocab_size;
+        u.prefix = concurrent_prefix(prompt, s);
+        if (u.prefix.empty() || uint64_t(page_stride) * 64 < u.prefix.size() + length) return false;
+        // The number of removed tokens is s % cycle. Reuse the first such user's greedy output.
+        const size_t first = prompt.size() - u.prefix.size();
+        if (first != s) {
+            u.reference = users[first].reference;
+            continue;
+        }
         const uint32_t n = uint32_t(u.prefix.size());
         if (!prefill(driver, u.prefix, max_chunk, u.reference.data(), nullptr, err)) return false;
         for (uint32_t j = 1; j < length; ++j) {
@@ -426,7 +514,7 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
         }
     }
 
-    const uint32_t capacity = std::max(uint32_t(prompt.size()), uint32_t(verify_rows));
+    const uint32_t capacity = max_chunk;
     std::vector<SlotStepDescC> slots(C);
     std::vector<SlotResultC> results(C);
     std::vector<RowC> rows(capacity);
@@ -434,8 +522,9 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
     std::vector<uint32_t> words(capacity);
     std::vector<PageRefC> pages(capacity);
     std::vector<TokenResultC> tokens(capacity);
-    std::vector<uint32_t> active;
-    active.reserve(C);
+    std::vector<uint32_t> indices;
+    indices.reserve(C);
+    std::span<const uint32_t> active;
     auto plan = abi::record<StepPlanC>();
     plan.generation = group.generation;
     plan.group_epoch = 1;
@@ -449,7 +538,13 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
     out.capacity = C;
     out.tokens = tokens.data();
     out.token_capacity = capacity;
+    const char* draft_profile = std::getenv("HDLAB_DRAFT_PROFILE");
+    const bool profile = draft_profile && std::strcmp(draft_profile, "0") != 0;
     uint64_t accepted = 0, steps = 0;
+    uint64_t total_prop_k = 0, total_ver_k = 0, total_ver_rows = 0;
+    uint64_t prop_slot_steps = 0, verify_slot_steps = 0;
+    unsigned bypass_steps = 0;
+    uint32_t cap_k = effective_max_k;
     auto run = [&](uint32_t kind, bool isolated = false) {
         const bool propose = kind == 3, verify = kind == 4;
         ++plan.step_epoch;
@@ -458,7 +553,7 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
         plan.num_slots = uint32_t(active.size());
         plan.num_rows = plan.flat_page_ids_len = 0;
         for (uint32_t s = 0; s < plan.num_slots; ++s) {
-            const auto& u = users[active[s]];
+            auto& u = users[active[s]];
             auto& d = slots[s];
             d = abi::record<SlotStepDescC>();
             d.slot_id = d.state_slot_id = u.slot;
@@ -466,11 +561,27 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
             d.sampler = abi::record<SamplerC>();
             d.sampler.repetition_penalty = d.sampler.top_p = 1;
             d.sampler.rng_offset = 19 + u.slot;
+            d.sampler.logprobs_requested = propose && u.generated == 1 && active[s] % 2 == 0;
+            if (propose && trim_confidence) d.sampler.logprobs_requested = 1;
             d.sampler.remaining_tokens = length - u.generated;
             d.committed_pos = u.pos;
             d.row_start = d.token_offset = plan.num_rows;
             d.verify_kind = verify;
-            d.draft_k = propose || verify ? std::min(depth, length - u.generated - 1) : 0;
+            if (propose) {
+                if (!u.generated || u.chain[0] != u.reference[u.generated - 1]) return false;
+                uint32_t propose_k = cap_k;
+                if (use_ema) {
+                    if (!u.proposed_k) u.ema = std::min(8.f, float(cap_k));
+                    propose_k = std::clamp<uint32_t>(uint32_t(std::ceil(u.ema)) + ema_margin, 1u, cap_k);
+                }
+                d.draft_k = std::min(propose_k, length - u.generated - 1);
+                u.proposed_k = u.verify_k = d.draft_k;
+            } else if (verify) {
+                if (!u.verify_k || u.verify_k > u.proposed_k) return false;
+                d.draft_k = u.verify_k;
+            } else {
+                d.draft_k = 0;
+            }
             d.row_count = d.token_count = kind == 1
                 ? std::min(max_chunk, uint32_t(u.prefix.size()) - u.pos) : 1 + (verify ? d.draft_k : 0);
             d.page_start = plan.flat_page_ids_len;
@@ -526,25 +637,55 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
                 u.pos += advance;
                 continue;
             }
+            float log_cum = 0.f;
             for (uint32_t j = 0; j < sr.token_count; ++j) {
                 const auto& t = tokens[sr.token_start + j];
                 const uint32_t source = d.row_start + (kind == 1 ? d.row_count - 1 : (verify ? j : 0));
                 if (t.source_row != source || t.rng_offset != d.sampler.rng_offset) return false;
                 if (propose) {
                     if (t.flags != 4) return false;
-                    if (isolated) u.isolated[j] = t.token_id;
-                    else if (u.generated == 1 && t.token_id != u.isolated[j]) return false;
+                    const auto confidence = std::bit_cast<uint32_t>(t.logprob);
+                    if (!d.sampler.logprobs_requested && confidence) return false;
+                    if (isolated) {
+                        u.isolated[j] = t.token_id;
+                        u.isolated_confidence[j] = confidence;
+                    } else if (!adaptive_active && u.generated == 1 &&
+                               (t.token_id != u.isolated[j] || confidence != u.isolated_confidence[j])) {
+                        std::fprintf(stderr, "C=%u slot=%u draft mismatch at %u\n", C, u.slot, j);
+                        return false;
+                    }
                     u.chain[j + 1] = t.token_id;
+                    if (trim_confidence && j < u.verify_k) {
+                        if (!(t.logprob <= 0.f)) return false;
+                        log_cum += t.logprob;
+                        if (j >= 1 && (std::exp(t.logprob) < conf_min || std::exp(log_cum) < conf_cum))
+                            u.verify_k = j;
+                    }
                     continue;
                 }
-                const bool match = verify && j < d.draft_k && t.token_id == u.chain[j + 1];
-                if (match != (j < sr.accepted_count) || t.flags != (match ? 1u : 2u)) return false;
+                if (kind != 2) {
+                    const bool match = verify && j < d.draft_k && t.token_id == u.chain[j + 1];
+                    if (match != (j < sr.accepted_count) || t.flags != (match ? 1u : 2u)) return false;
+                }
                 if (t.token_id != u.reference[u.generated]) {
                     std::fprintf(stderr, "C=%u slot=%u greedy mismatch at %u: expected %d got %d\n",
                                  C, u.slot, u.generated, u.reference[u.generated], t.token_id);
                     return false;
                 }
                 ++u.generated;
+            }
+            if (verify && use_ema) u.ema = 0.5f * u.ema + 0.5f * float(sr.accepted_count);
+            if (adaptive_active && profile) {
+                if (propose) {
+                    total_prop_k += d.draft_k;
+                    ++prop_slot_steps;
+                } else if (verify) {
+                    total_ver_k += d.draft_k;
+                    total_ver_rows += d.row_count;
+                    ++verify_slot_steps;
+                } else if (kind == 2) {
+                    ++bypass_steps;
+                }
             }
             if (!propose) {
                 u.pos += advance;
@@ -563,22 +704,48 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
     // Compare proposals made immediately after each prefill with those made
     // after all other rings are populated. Target correction can hide bad drafts.
     for (uint32_t s = 0; s < C; ++s) {
-        active.assign(1, s);
+        active = {&s, 1};
         while (users[s].pos < users[s].prefix.size())
             if (!run(1)) return false;
-        if (!run(3, true)) return false;
+        if (!adaptive_active && !run(3, true)) return false;
     }
+    double propose_ms = 0, verify_ms = 0;
+    unsigned propose_steps = 0, verify_steps = 0;
+    auto timed_run = [&](unsigned kind, double& ms, unsigned& count) {
+        if (!profile) return run(kind);
+        const auto begin = std::chrono::steady_clock::now();
+        const bool ok = run(kind);
+        ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        ++count;
+        return ok;
+    };
     const auto start = std::chrono::steady_clock::now();
     for (;;) {
-        active.clear();
+        indices.clear();
         for (uint32_t s = 0; s < C; ++s)
-            if (users[s].generated + 1 < length) active.push_back(s);
+            if (users[s].generated + 1 < length) indices.push_back(s);
+        active = indices;
         if (active.empty()) break;
-        if (!run(3) || !run(4)) return false;
+        cap_k = draft_cap(uint32_t(active.size()));
+        if (!cap_k) {
+            if (!run(2)) return false;
+            continue;
+        }
+        // Rounding can leave more budget usable as slots finish. Split oversized batches
+        // without recalculating the draft depth for the smaller groups.
+        const uint32_t batch_slots = std::min(max_chunk, max_logits) / (cap_k + 1);
+        if (!batch_slots) return false;
+        auto remaining = active;
+        while (!remaining.empty()) {
+            active = remaining.first(std::min<size_t>(batch_slots, remaining.size()));
+            if (!timed_run(3, propose_ms, propose_steps) || !timed_run(4, verify_ms, verify_steps)) return false;
+            remaining = remaining.subspan(active.size());
+        }
     }
     // With one token left there is no room for both a draft and a bonus.
     for (uint32_t s = 0; s < C; ++s)
-        if (users[s].generated < length) active.push_back(s);
+        if (users[s].generated < length) indices.push_back(s);
+    active = indices;
     if (!active.empty() && !run(2)) return false;
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     for (const auto& u : users) if (u.generated != length) return false;
@@ -587,7 +754,22 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
     std::printf("[DFlash-2 C=%u] greedy=%llu/%llu total=%.2f tok/s per_user=%.2f tok/s "
                 "mean_accepted=%.3f tokens/step=%.3f wall=%.3f s\n",
                 C, total, total, timed / seconds, timed / seconds / C,
-                double(accepted) / steps, double(timed) / steps, seconds);
+                steps ? double(accepted) / steps : 0.0, steps ? double(timed) / steps : 1.0, seconds);
+    if (profile) {
+        const double ms = propose_ms + verify_ms;
+        const double pct = ms > 0 ? 100.0 / ms : 0.0;
+        // Decode bypasses both timed calls, so only draft pairs contribute here.
+        if (propose_steps != verify_steps) return false;
+        std::printf("  [DFlash-2 PROF C=%u] propose=%.2fms (%.1f%%) verify=%.2fms (%.1f%%) steps=%u\n",
+                    C, propose_ms, propose_ms * pct, verify_ms, verify_ms * pct, propose_steps);
+        if (adaptive_active) {
+            const double ver_eff = total_ver_rows
+                ? 100.0 * double(accepted + verify_slot_steps) / double(total_ver_rows) : 100.0;
+            std::printf("  [DFlash-2 ADAPT C=%u] avg_prop_k=%.2f avg_ver_k=%.2f ver_eff=%.1f%% bypass_steps=%u\n",
+                        C, prop_slot_steps ? double(total_prop_k) / prop_slot_steps : 0.0,
+                        verify_slot_steps ? double(total_ver_k) / verify_slot_steps : 0.0, ver_eff, bypass_steps);
+        }
+    }
     return driver.post_seal_alloc_calls() == 0;
 }
 
@@ -669,6 +851,15 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     };
 
+#ifdef _WIN32
+    opts.on_arena_ready = [](const char* stage, uint64_t guard) {
+        size_t available{};
+        log_memory(stage, guard, available);
+    };
+    const char* loading = std::getenv("CUDA_MODULE_LOADING");
+    std::printf("CUDA_MODULE_LOADING=%s (verify Prefer No Sysmem Fallback in driver settings)\n",
+                loading ? loading : "default");
+#endif
     glimmer15::Driver drv(opts);
     auto open = abi::record<OpenC>();
     open.generation = 1;
@@ -681,8 +872,11 @@ int main(int argc, char** argv) {
     probe.devices = &dev_info;
     auto g = abi::record<GroupC>();
 
+    size_t available{}, sealed_free{}, bench_free{};
+    if (cudaSetDevice(dev_id) != cudaSuccess || !log_memory("before_probe", 0, available)) return 1;
     auto st = drv.probe(open, g, probe);
     if (st.code) { std::fprintf(stderr, "probe failed: %s\n", st.message); return 1; }
+    if (!log_memory("after_probe", 0, available)) return 1;
     if (bf16 && drv.config().quant_kind != qlinear::QuantKind::Bf16) {
         std::fprintf(stderr, "bf16 requires a BF16 checkpoint\n");
         return 1;
@@ -710,21 +904,25 @@ int main(int argc, char** argv) {
     ac.n_transit = 1;
     ac.chunk_tokens = small_vram ? 512 : 1024;
     ac.logits_rows = opts.draft_enabled ? 128 : small_vram ? 8 : fitq ? 16 : 64;
-    ac.guard_bytes = 512ull << 20;
+    uint32_t guard_mib = 512;
     if (fitq && run_draft && small_vram) {
         const bool compact = dev_info.total_bytes <= (12ull << 30);
         ac.n_active = compact ? 2 : 4;
         ac.n_verify_cap = ac.n_active;
         ac.logits_rows = ac.n_active * 16;
         ac.chunk_tokens = compact ? 128 : 256;
-        if (compact) ac.guard_bytes = 256ull << 20;
+        if (compact) guard_mib = 256;
     }
     if (!env_u32("HDLAB_TEST_N_ACTIVE", ac.n_active) ||
+        !env_u32("HDLAB_TEST_N_PM", ac.n_pm) ||
+        !env_u32("HDLAB_TEST_N_TRANSIT", ac.n_transit) ||
+        !env_u32("HDLAB_TEST_GUARD_MIB", guard_mib) ||
         !env_u32("HDLAB_TEST_CHUNK", ac.chunk_tokens) ||
         !env_u32("HDLAB_TEST_LOGITS_ROWS", ac.logits_rows) ||
         (opts.draft_enabled && !env_u32("HDLAB_TEST_N_VERIFY_CAP", ac.n_verify_cap))) return 2;
-    if (ac.n_active > UINT32_MAX - ac.n_pm - ac.n_transit) {
-        std::fprintf(stderr, "HDLAB_TEST_N_ACTIVE overflows the resident slot count\n");
+    ac.guard_bytes = uint64_t(guard_mib) << 20;
+    if (uint64_t(ac.n_active) + ac.n_pm + ac.n_transit > UINT32_MAX) {
+        std::fprintf(stderr, "Resident slot count overflows uint32\n");
         return 2;
     }
     const uint32_t max_slots = ac.n_active + ac.n_pm + ac.n_transit;
@@ -767,6 +965,7 @@ int main(int argc, char** argv) {
     }
     st = drv.seal(g);
     if (st.code) { std::fprintf(stderr, "seal failed: %s\n", st.message); return 1; }
+    if (!log_memory("after_init_seal", ac.guard_bytes, sealed_free)) return 1;
     AllocationCheck guard;
     guard.arm();
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
@@ -942,6 +1141,9 @@ int main(int argc, char** argv) {
         if (!bench_ok) std::fprintf(stderr, "benchmark forward failed: %s\n", err.c_str());
     }
     const auto calls = std::max(guard.finish(), drv.post_seal_alloc_calls());
+    if (!log_memory("after_bench", ac.guard_bytes, bench_free)) return 1;
+    std::printf("post_seal delta_bytes=%lld (positive means less free memory)\n",
+                static_cast<long long>(sealed_free) - static_cast<long long>(bench_free));
     std::printf("post_seal_alloc_calls=%llu\n", static_cast<unsigned long long>(calls));
     drv.shutdown(g);
     return !calls && bench_ok && (skip_parity || (matches == 8 && lcos >= 0.997)) ? 0 : 1;

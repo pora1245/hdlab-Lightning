@@ -10,6 +10,8 @@ pub mod dspark;
 mod guard;
 pub mod profile;
 mod ring;
+#[cfg(windows)]
+mod win32;
 mod wire;
 use anyhow::{Context, Result, bail, ensure};
 use batch::{Delivery, Input};
@@ -21,17 +23,16 @@ use hdlab_core::{
     scheduler::{KvAdmission, KvWatermarks, Lane, Scheduler, Work},
     state::{BundleHeader, Execution, Identity, Namespace},
 };
+use hdlab_sys::files::{self, FileExt};
 use hdlab_sys::{
     Backend, ChaosMockBackend, HDLAB_NO_POS, OffloadC, PageRefC, SamplerC, SlotStepDescC,
 };
 pub use ring::BatchStats;
 use ring::{Endpoint, MAX_BYTES, Message};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::{HashMap, HashSet},
-    fs::File,
-    os::fd::{AsFd, FromRawFd},
-    os::unix::fs::FileExt,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -39,6 +40,14 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
+    fs::File,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::process::CommandExt,
+    },
 };
 
 const READY: u64 = 1;
@@ -155,6 +164,11 @@ impl<F: FnOnce()> Drop for Rollback<F> {
         }
     }
 }
+fn reap_failed(process: &mut Child) {
+    let _ = process.kill();
+    let _ = process.wait();
+}
+
 pub struct Worker {
     connection: Connection,
     path: PathBuf,
@@ -211,15 +225,28 @@ impl Worker {
         watermarks: KvWatermarks,
     ) -> Result<Self> {
         launch.validate(tp.try_into()?, capacity)?;
+        #[cfg(windows)]
+        ensure!(
+            !needs_device_ring(&launch),
+            "qwen38 DeviceRing (non-dflash2) is unsupported on Windows"
+        );
         ensure!(
             !launch.live() || hdlab_sys::NATIVE_BACKEND,
             "live serving requires a build linked with HDLAB_BACKEND_LIB_DIR"
         );
         let execution = launch.execution();
         watermarks.validate()?;
+        #[cfg(windows)]
+        win32::join_job()?;
         let (mut endpoint, file) = Endpoint::fresh(generation)?;
-        let mut process = Command::new(path)
-            .process_group(0)
+        let mut command = Command::new(path);
+        #[cfg(unix)]
+        command.process_group(0).stdin(Stdio::from(file));
+        #[cfg(windows)]
+        command
+            .creation_flags(win32::CREATE_NEW_PROCESS_GROUP)
+            .stdin(Stdio::piped());
+        let mut process = command
             .arg(CHILD_FLAG)
             .arg(std::process::id().to_string())
             .arg(generation.to_string())
@@ -227,8 +254,11 @@ impl Worker {
             .arg(capacity.to_string())
             .arg(launch.encode()?)
             .env_remove("HDLAB_API_KEY")
-            .stdin(Stdio::from(file))
             .spawn()?;
+        #[cfg(windows)]
+        win32::verify_in_job(&process)
+            .and_then(|()| win32::bootstrap(&mut process, &file))
+            .inspect_err(|_| reap_failed(&mut process))?;
         let timeout = Duration::from_secs(if launch.live() {
             std::env::var("HDLAB_BOOT_TIMEOUT_SECS")
                 .ok()
@@ -260,16 +290,14 @@ impl Worker {
                 context,
             ))
         });
-        let (header, admission, vocab, context) = handshake.inspect_err(|_| {
-            let _ = process.kill();
-            let _ = process.wait();
-        })?;
+        let (header, admission, vocab, context) =
+            handshake.inspect_err(|_| reap_failed(&mut process))?;
         Ok(Self {
             connection: Connection::new(
                 endpoint,
                 process,
                 if launch.live() { LIVE_TIMEOUT } else { TIMEOUT },
-            ),
+            )?,
             path: path.into(),
             generation,
             tp,
@@ -1563,8 +1591,18 @@ impl Coordinator<'_> {
         }
     }
 }
+fn needs_device_ring(launch: &Launch) -> bool {
+    launch.live()
+        && launch
+            .profile()
+            .is_some_and(|p| p.dspark() && p.draft != "dflash2")
+}
+
 /// Invoked on the worker's main OS thread, before constructing an async runtime.
 pub fn child(args: &[String]) -> Result<()> {
+    #[cfg(windows)]
+    let file = win32::receive()?;
+    #[cfg(unix)]
     // systemd can signal every process in the cgroup directly. Drain via
     // the parent’s SHUTDOWN message. Parent death still delivers SIGKILL.
     // SAFETY: single-threaded worker startup, no user signal callbacks.
@@ -1575,7 +1613,9 @@ pub fn child(args: &[String]) -> Result<()> {
     }
     let trace = timetable::init(true)?;
     ensure!(args.len() == 5);
+    #[cfg(unix)]
     let parent = args[0].parse::<i32>()?;
+    #[cfg(unix)]
     // Arm before opening the rings, then close the fork-to-prctl race.
     ensure!(
         unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == 0
@@ -1588,45 +1628,29 @@ pub fn child(args: &[String]) -> Result<()> {
     launch.validate(u32::try_from(tp)?, capacity)?;
     let execution = launch.execution();
     let json = launch.manifest()?;
-    let manifest_fd = unsafe {
-        libc::memfd_create(
-            c"hdlab-manifest".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if manifest_fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let manifest = unsafe { File::from_raw_fd(manifest_fd) };
+    let manifest = files::temporary(c"hdlab-manifest")?;
     manifest.write_all_at(&json, 0)?;
+    #[cfg(unix)]
     ensure!(
         unsafe {
             libc::fcntl(
-                manifest_fd,
+                manifest.as_raw_fd(),
                 libc::F_ADD_SEALS,
                 libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
             )
         } == 0
     );
+    #[cfg(unix)]
     let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     let mut ep = Endpoint::attach(&file, generation)?;
-    let fd = unsafe {
-        libc::memfd_create(
-            c"hdlab-checkpoints".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let bundles = unsafe { File::from_raw_fd(fd) };
+    let bundles = files::temporary(c"hdlab-checkpoints")?;
     let budget = if launch.live() {
         bundles::mapping_budget(launch.profile().context("missing live profile")?, capacity)?
     } else {
         u64::from(capacity) * (32 << 20)
     };
     let dspark = launch.live() && launch.profile().is_some_and(|p| p.dspark());
-    let device_ring = dspark && launch.profile().is_some_and(|p| p.draft != "dflash2");
+    let device_ring = needs_device_ring(&launch);
     // Only the checkpoint extent is advertised to the offload API.
     bundles.set_len(
         budget
@@ -1637,10 +1661,11 @@ pub fn child(args: &[String]) -> Result<()> {
             })
             .context("checkpoint trailer overflow")?,
     )?;
+    #[cfg(unix)]
     ensure!(
         unsafe {
             libc::fcntl(
-                fd,
+                bundles.as_raw_fd(),
                 libc::F_ADD_SEALS,
                 libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
             )
@@ -1649,8 +1674,8 @@ pub fn child(args: &[String]) -> Result<()> {
     let stream = device_ring
         .then(|| ring::DeviceRing::attach(&bundles, budget, generation))
         .transpose()?;
-    let manifest_fd = (manifest.as_fd(), json.len() as u64);
-    let bundle_fd = (bundles.as_fd(), budget);
+    let manifest_fd = (files::borrow(&manifest), json.len() as u64);
+    let bundle_fd = (files::borrow(&bundles), budget);
     let pm = launch.profile().map_or(1, |p| p.n_pm);
     let opening = timetable::now();
     timetable::record("cb_worker_init", trace.start, opening, 0, 0, 0, "");
@@ -1756,16 +1781,32 @@ pub fn child(args: &[String]) -> Result<()> {
 }
 
 #[cfg(test)]
+fn fixture_child(sleep: bool) -> std::io::Result<Child> {
+    Command::new(std::env::current_exe()?)
+        .args(["--exact", "fixture_process"])
+        .env("HDLAB_FIXTURE_SLEEP", if sleep { "1" } else { "0" })
+        .stdout(Stdio::null())
+        .spawn()
+}
+
+#[test]
+fn fixture_process() {
+    if std::env::var("HDLAB_FIXTURE_SLEEP").as_deref() == Ok("1") {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
 mod chunk_tests {
     use super::*;
 
     fn test_worker() -> Result<(Worker, Endpoint)> {
         let (endpoint, file) = Endpoint::fresh(1)?;
         let peer = Endpoint::attach(&file, 1)?;
-        let child = Command::new("sleep").arg("30").spawn()?;
+        let child = fixture_child(true)?;
         let header = BundleHeader::new(1, 1, 1, Execution::default());
         let worker = Worker {
-            connection: Connection::new(endpoint, child, Duration::from_secs(2)),
+            connection: Connection::new(endpoint, child, Duration::from_secs(2))?,
             path: Default::default(),
             generation: 1,
             tp: 1,

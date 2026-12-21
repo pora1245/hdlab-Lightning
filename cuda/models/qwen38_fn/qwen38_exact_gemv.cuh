@@ -244,9 +244,14 @@ __global__ __launch_bounds__(N_CAP == 32 ? 256 : 128, N_CAP == 32 ? 4 : 8) void 
     const auto* r_u32 = reinterpret_cast<const uint32_t*>(router);
 
     const uint8_t* group_row = group ? up_row : gate_row;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
+    (void)stream_fraction;
+#else
     uint64_t policy = 0;
     if constexpr (groups == 2)
         asm("createpolicy.fractional.L2::evict_first.b64 %0, %1;" : "=l"(policy) : "f"(stream_fraction));
+#endif
     auto stage = [&](unsigned slot,unsigned k) {
         const unsigned col = k+c_cp*8;
         const bool valid = col < k_end;
@@ -254,8 +259,14 @@ __global__ __launch_bounds__(N_CAP == 32 ? 256 : 128, N_CAP == 32 ? 4 : 8) void 
         const uint64_t off = valid ? uint64_t(col)*2 : 0;
         if constexpr (groups == 2) {
             const auto dst = __cvta_generic_to_shared(&sm.w[slot][group][r_cp][4*c_cp_swz]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                         :: "r"(unsigned(dst)), "l"(group_row+2u*col) : "memory");
+#else
             asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                          :: "r"(unsigned(dst)), "l"(group_row+2u*col), "l"(policy) : "memory");
+#endif
         } else {
             exact_copy16(&sm.w[slot][0][r_cp][4*c_cp_swz],gate_row+off,bytes);
             exact_copy16(&sm.w[slot][1][r_cp][4*c_cp_swz],up_row+off,bytes);
@@ -690,285 +701,69 @@ __global__ __launch_bounds__(Rows*4,2) void exact_prefill_full_kernel(
     }
 }
 
-// Layouts and algorithms are immutable after Live::bind. A shape owns a
-// descriptor for each decode size and each multiple of eight thereafter.
-// Odd prefills use an aligned prefix and an 8..15 row tail, without padding.
-struct LtProjections {
-    size_t pack_offset() const { return (budget+255)&~size_t(255); }
-    bool run_ab(cudaStream_t,unsigned,const Tensor&,const Tensor&,const float*,float*,float*,void*,const void*) const;
-    struct Plan {
-        cublasLtMatrixLayout_t input{}, output{};
-        cublasLtMatmulAlgo_t algo{};
-        ~Plan() {
-            if (output) cublasLtMatrixLayoutDestroy(output);
-            if (input) cublasLtMatrixLayoutDestroy(input);
-        }
-    };
-    struct Shape {
-        cublasLtMatrixLayout_t weight{};
-        std::map<unsigned,Plan> plans;
-        ~Shape() { if (weight) cublasLtMatrixLayoutDestroy(weight); }
-    };
-    using Key = std::tuple<unsigned,unsigned,bool>;
-    std::map<Key,Shape> shapes;
-    cublasLtHandle_t handle{};
-    cublasLtMatmulDesc_t op{};
-    cublasLtMatmulPreference_t pref{};
-    size_t budget{};
-    bool hc_up_lt{};
+bool bf16_eligible(const Tensor& w) {
+    return w.raw && packed_bf16(w) && !(uintptr_t(w.raw)&15) && w.cols && !(w.cols&15);
+}
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-    Shape hc_i8;
-    cublasLtMatmulDesc_t op_i8{};
+bool hc_bf16_eligible(const Mixer& m) {
+    const unsigned rank = m.down.rows;
+    return bf16_eligible(m.down) && bf16_eligible(m.up) && rank <= hc_rank && !(rank%32) &&
+           m.down.cols == H4 && m.up.rows == H4 && m.up.cols == rank;
+}
 
-    cublasStatus_t down_i8(const Plan& plan,const Tensor& w,Scratch& s,unsigned n,cudaStream_t stream) const {
-        const int alpha=1, beta=0;
-        const void* x=s.normalized+uint64_t(n)*H4/2;
-        // Keep the first n floats free for router sums. All plans have n%4==0.
-        static_assert(hc_rank+1<=hidden);
-        auto* raw=s.low+n;
-        return cublasLtMatmul(handle,op_i8,&alpha,w.raw,hc_i8.weight,x,plan.input,&beta,
-                              raw,plan.output,raw,plan.output,&plan.algo,s.work.data,budget,stream);
-    }
-    void add_i8(const Tensor& w,Scratch& s,cudaStream_t stream) {
-        if (op_i8 || s.capacity<64 || !w.raw || w.rows!=hc_rank || w.cols!=H4) return;
-        check(cublasLtMatmulDescCreate(&op_i8,CUBLAS_COMPUTE_32I,CUDA_R_32I));
-        const cublasOperation_t t=CUBLAS_OP_T, normal=CUBLAS_OP_N;
-        check(cublasLtMatmulDescSetAttribute(op_i8,CUBLASLT_MATMUL_DESC_TRANSA,&t,sizeof(t)));
-        check(cublasLtMatmulDescSetAttribute(op_i8,CUBLASLT_MATMUL_DESC_TRANSB,&normal,sizeof(normal)));
-        check(cublasLtMatrixLayoutCreate(&hc_i8.weight,CUDA_R_8I,H4,hc_rank,H4));
-        Timer::check_event(cudaMemsetAsync(s.normalized,0,3ull*s.capacity*H4,stream));
-        // Only publish plans exercised on the actual scratch addresses before seal.
-        for (unsigned n=64; n<=s.capacity; n+=4) {
-            auto& plan=hc_i8.plans[n];
-            check(cublasLtMatrixLayoutCreate(&plan.input,CUDA_R_8I,H4,n,H4));
-            check(cublasLtMatrixLayoutCreate(&plan.output,CUDA_R_32I,hc_rank,n,hc_rank));
-            cublasLtMatmulHeuristicResult_t candidates[8]{};
-            int count=0;
-            auto status=cublasLtMatmulAlgoGetHeuristic(handle,op_i8,hc_i8.weight,plan.input,
-                plan.output,plan.output,pref,8,candidates,&count);
-            if (status!=CUBLAS_STATUS_NOT_SUPPORTED) check(status);
-            bool ready=false;
-            for (int i=0; i<count; ++i) {
-                const auto& h=candidates[i];
-                if (h.state!=CUBLAS_STATUS_SUCCESS || h.workspaceSize>budget) continue;
-                plan.algo=h.algo;
-                status=down_i8(plan,w,s,n,stream);
-                if (status==CUBLAS_STATUS_NOT_SUPPORTED) continue;
-                check(status);
-                ready=true;
-                break;
-            }
-            if (!ready) hc_i8.plans.erase(n);
-        }
-    }
-#endif
-    ~LtProjections() {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-        if (op_i8) cublasLtMatmulDescDestroy(op_i8);
-#endif
-        shapes.clear();
-        if (pref) cublasLtMatmulPreferenceDestroy(pref);
-        if (op) cublasLtMatmulDescDestroy(op);
-        if (handle) cublasLtDestroy(handle);
-    }
-    static void check(cublasStatus_t status) {
-        if (status != CUBLAS_STATUS_SUCCESS)
-            throw std::runtime_error("cuBLASLt initialization failed: "+std::to_string(int(status)));
-    }
-    static bool eligible(const Tensor& w) {
-        return w.raw && packed_bf16(w) && w.rows >= (lt_fast_enabled() ? 32u : 64u) && !(w.rows&7) && w.cols && !(w.cols&7);
-    }
-    static bool adjacent(const Layer& l) {
-        return l.shared_up.raw == l.shared_gate.raw+2ull*l.shared_gate.rows*l.shared_gate.cols;
-    }
-    void init(Scratch& s,cudaStream_t stream) {
-        if (s.capacity < 8) return;
-        check(cublasLtCreate(&handle));
-        check(cublasLtMatmulDescCreate(&op,CUBLAS_COMPUTE_32F,CUDA_R_32F));
-        // Row-major X W^T is column-major W X^T with transposed stored W.
-        const cublasOperation_t trans = CUBLAS_OP_T;
-        check(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSA,&trans,sizeof(trans)));
-        check(cublasLtMatmulPreferenceCreate(&pref));
-        budget = std::min<size_t>(s.lt_lane_bytes,s.work.bytes/2);
-        check(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                  &budget,sizeof(budget)));
-        const uint32_t alignment = 16;
-        for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
-                          CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES})
-            check(cublasLtMatmulPreferenceSetAttribute(pref,attr,&alignment,sizeof(alignment)));
-        if (cudaMemsetAsync(s.work.data,0,s.work.bytes,stream) != cudaSuccess)
-            throw std::runtime_error("BF16 warmup scratch");
-    }
-    static bool hc_eligible(const Mixer& m) {
-        const unsigned rank = m.down.rows;
-        return eligible(m.down) && eligible(m.up) && rank <= hc_rank && !(rank%32) &&
-               m.down.cols == H4 && m.up.rows == H4 && m.up.cols == rank;
-    }
-    // BF16 normalized occupies the first half of its FP32 allocation.
-    // The second half fits packed low. The up result owns the separate mix
-    // plane. Use routed work for Lt since lt_space can overlap mix or low.
-    static uint2* hc_packed_low(const Scratch& s) {
-        static_assert(H4%8 == 0);
-        return reinterpret_cast<uint2*>(s.normalized)+uint64_t(s.capacity)*(H4/4);
-    }
-    struct Timer {
-        cudaEvent_t begin{}, end{};
-        ~Timer() {
-            if (end) cudaEventDestroy(end);
-            if (begin) cudaEventDestroy(begin);
-        }
-        static void check_event(cudaError_t status) {
-            if (status != cudaSuccess) throw std::runtime_error("BF16 cuBLASLt timing failed");
-        }
-    };
-    bool has(const Tensor& w,bool bf16 = false,unsigned copies = 1) const {
-        return eligible(w) && shapes.contains({w.rows*copies,w.cols,bf16});
-    }
-    void add(const Tensor& w,Scratch& s,cudaStream_t stream,bool bf16 = false,unsigned copies = 1,
-             bool hc = false) {
-        if (!handle || !eligible(w)) return;
-        const unsigned n = w.rows*copies, k = w.cols;
-        const unsigned last = s.capacity <= 32 ? s.capacity : s.capacity/8*8;
-        // Every registered plan must fit a real eager launch, including D.
-        if (!hc && last*(2ull*k+(bf16 ? 2ull : 4ull)*n) > s.work.bytes) return;
-        auto [it,inserted] = shapes.try_emplace(Key{n,k,bf16});
-        if (!inserted) return;
-        auto& shape = it->second;
-        check(cublasLtMatrixLayoutCreate(&shape.weight,CUDA_R_16BF,k,n,k));
-        // HC uses its live buffers. The Lt lanes may alias low or mix.
-        auto* scratch = static_cast<uint8_t*>(s.work.data);
-        void* x = hc ? (bf16 ? static_cast<void*>(hc_packed_low(s)) : s.normalized) : s.work.data;
-        void* workspace = hc ? s.work.data : s.lt_space;
-        if (hc) Timer::check_event(cudaMemsetAsync(x,0,2ull*last*k,stream));
-        Timer timer;
-        Timer::check_event(cudaEventCreate(&timer.begin));
-        Timer::check_event(cudaEventCreate(&timer.end));
-        auto prepare = [&](unsigned m,const Plan* anchor) -> const Plan* {
-            auto& p = shape.plans[m];
-            check(cublasLtMatrixLayoutCreate(&p.input,CUDA_R_16BF,k,m,k));
-            check(cublasLtMatrixLayoutCreate(&p.output,bf16 ? CUDA_R_16BF : CUDA_R_32F,n,m,n));
-            void* y = hc ? static_cast<void*>(bf16 ? s.mix : s.low) : scratch+2ull*m*k;
-            auto warm = [&] {
-                auto status = launch(shape,p,w.raw,x,y,workspace,stream);
-                if (status == CUBLAS_STATUS_NOT_SUPPORTED) return false;
-                check(status);
-                return true;
-            };
-            if (anchor) {
-                cublasLtMatmulHeuristicResult_t h{};
-                p.algo = anchor->algo;
-                if (cublasLtMatmulAlgoCheck(handle,op,shape.weight,p.input,p.output,p.output,&p.algo,&h)
-                        == CUBLAS_STATUS_SUCCESS && h.state == CUBLAS_STATUS_SUCCESS &&
-                    h.workspaceSize <= budget && warm()) return &p;
-            }
-            cublasLtMatmulHeuristicResult_t candidates[32]{};
-            int count = 0;
-            check(cublasLtMatmulAlgoGetHeuristic(handle,op,shape.weight,p.input,p.output,p.output,
-                                                 pref,lt_fast_enabled() ? 32 : 16,candidates,&count));
-            int best = -1;
-            float fastest = 0.f;
-            for (int i = 0; i < count; ++i) {
-                const auto& h = candidates[i];
-                if (h.state != CUBLAS_STATUS_SUCCESS || h.workspaceSize > budget) continue;
-                p.algo = h.algo;
-                if (!warm()) continue;
-                if (anchor || count == 1) return &p; // first usable fallback
-                Timer::check_event(cudaEventRecord(timer.begin,stream));
-                const unsigned repeats = hc && bf16 ? 5 : 2;
-                for (unsigned j = 0; j < repeats; ++j)
-                    check(launch(shape,p,w.raw,x,y,workspace,stream));
-                Timer::check_event(cudaEventRecord(timer.end,stream));
-                Timer::check_event(cudaEventSynchronize(timer.end));
-                float ms;
-                Timer::check_event(cudaEventElapsedTime(&ms,timer.begin,timer.end));
-                if (best < 0 || ms < fastest) {
-                    fastest = ms;
-                    best = i;
-                }
-            }
-            if (best < 0) throw std::runtime_error("no cuBLASLt BF16 algorithm for projection");
-            p.algo = candidates[best].algo;
-            return &p;
-        };
+uint2* hc_packed_low(const Scratch& s,unsigned rows) {
+    return reinterpret_cast<uint2*>(s.normalized)+uint64_t(rows)*(H4/4);
+}
 
-        // Include a high, odd multiple of eight for partially filled tiles.
-        std::map<unsigned,const Plan*> anchors;
-        const unsigned tail = last > 32 ? ((last-last/16-8)/16)*16+8 : last;
-        for (unsigned m : {16u,32u,256u,1024u,2048u,4096u,tail,last})
-            if (m <= last && !anchors.contains(m)) anchors[m] = prepare(m,nullptr);
-        for (unsigned m = 8; m <= last; m += m < 32 ? 1 : 8) {
-            auto nearest = anchors.lower_bound(m); // last is always present
-            if (nearest->first == m) continue;
-            if (nearest != anchors.begin() && m-std::prev(nearest)->first < nearest->first-m) --nearest;
-            prepare(m,nearest->second);
-        }
-    }
-    cublasStatus_t launch(const Shape& shape,const Plan& p,const void* w,const void* x,void* y,
-                          void* workspace,cudaStream_t stream) const {
-        const float alpha = 1.f, beta = 0.f;
-        return cublasLtMatmul(handle,op,&alpha,w,shape.weight,x,p.input,&beta,y,p.output,y,p.output,
-                              &p.algo,workspace,budget,stream);
-    }
-    bool run(cudaStream_t stream,unsigned m,const Tensor& w,const void* x,void* y,void* workspace,
-             bool bf16 = false,unsigned copies = 1) const {
-        const unsigned n = w.rows*copies;
-        auto it = shapes.find(Key{n,w.cols,bf16});
-        if (it == shapes.end()) return false;
-        const auto& shape = it->second;
-        const unsigned tail = m > 32 && m%8 ? 8+m%8 : 0;
-        auto part = [&](unsigned start,unsigned rows) {
-            const auto plan = shape.plans.find(rows);
-            return plan != shape.plans.end() &&
-                launch(shape,plan->second,w.raw,static_cast<const uint8_t*>(x)+2ull*start*w.cols,
-                       static_cast<uint8_t*>(y)+(bf16 ? 2ull : 4ull)*start*n,workspace,stream) == CUBLAS_STATUS_SUCCESS;
-        };
-        return part(0,m-tail) && (!tail || part(m-tail,tail));
-    }
-};
+const __nv_bfloat16* bf16_data(const void* p) {
+    return static_cast<const __nv_bfloat16*>(p);
+}
 
-__device__ __forceinline__ uint2 lt_pack4(float4 v) {
+template<class T>
+bool run_bf16(cudaStream_t st,unsigned sms,unsigned n,const Tensor& w,const void* x,T* y) {
+    return bf16_tc::launch_gemm<T>(st,sms,bf16_data(w.raw),bf16_data(x),n,w.rows,w.cols,y);
+}
+
+__device__ __forceinline__ uint2 bf16_pack4(float4 v) {
     const __nv_bfloat162_raw a = __floats2bfloat162_rn(v.x,v.y);
     const __nv_bfloat162_raw b = __floats2bfloat162_rn(v.z,v.w);
     return {unsigned(a.x)|(unsigned(a.y)<<16),unsigned(b.x)|(unsigned(b.y)<<16)};
 }
 
-__global__ void lt_pack_kernel(const float4* x,uint2* out,unsigned vectors) {
+__global__ void bf16_pack_kernel(const float4* x,uint2* out,unsigned vectors) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (i < vectors) out[i] = lt_pack4(x[i]);
+    if (i < vectors) out[i] = bf16_pack4(x[i]);
 }
 
 #if HDLAB_FAST_FMAD
-__global__ void lt_pack8_kernel(const float4* x,uint4* out,unsigned vectors) {
+__global__ void bf16_pack8_kernel(const float4* x,uint4* out,unsigned vectors) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= vectors) return;
-    const uint2 a = lt_pack4(x[2*i]), b = lt_pack4(x[2*i+1]);
+    const uint2 a = bf16_pack4(x[2*i]), b = bf16_pack4(x[2*i+1]);
     __stcs(out+i,make_uint4(a.x,a.y,b.x,b.y));
 }
 #endif
 
-// All Lt inputs have a multiple of eight columns and 16-byte alignment.
-void lt_pack(cudaStream_t st,const float* x,void* out,unsigned elements) {
+void bf16_pack(cudaStream_t st,const float* x,void* out,unsigned elements) {
     auto* src = reinterpret_cast<const float4*>(x);
 #if HDLAB_FAST_FMAD
-    if (lt_fast_enabled()) {
-        lt_pack8_kernel<<<ceil_div(elements/8,256u),256,0,st>>>(src,static_cast<uint4*>(out),elements/8);
+    if (!(elements&7)) {
+        bf16_pack8_kernel<<<ceil_div(elements/8,256u),256,0,st>>>(src,static_cast<uint4*>(out),elements/8);
         return;
     }
 #endif
-    lt_pack_kernel<<<ceil_div(elements/4,256u),256,0,st>>>(src,static_cast<uint2*>(out),elements/4);
+    bf16_pack_kernel<<<ceil_div(elements/4,256u),256,0,st>>>(src,static_cast<uint2*>(out),elements/4);
 }
 
-bool LtProjections::run_ab(cudaStream_t st,unsigned n,const Tensor& a,const Tensor& b,
-                           const float* x,float* ya,float* yb,void* work,const void* packed) const {
+bool run_bf16_ab(cudaStream_t st,unsigned sms,unsigned n,const Tensor& a,const Tensor& b,
+                 const float* x,float* ya,float* yb,void* work,size_t bytes,const void* packed) {
     if (!packed) {
-        auto* dst = static_cast<uint8_t*>(work)+pack_offset();
-        lt_pack(st,x,dst,n*a.cols);
+        if (!work || 2ull*n*a.cols > bytes) return false;
+        bf16_pack(st,x,work,n*a.cols);
         if (cudaGetLastError() != cudaSuccess) return false;
-        packed = dst;
+        packed = work;
     }
-    return run(st,n,a,packed,ya,work) &&
-           run(st,n,b,packed,yb,work);
+    return run_bf16(st,sms,n,a,packed,ya) && run_bf16(st,sms,n,b,packed,yb);
 }
 
 // One warp per token packs X once for both streams and computes the shared
@@ -982,26 +777,12 @@ __global__ void exact_pack_mlp_kernel(const float4* x,const uint2* router,uint2*
         const unsigned i = row*width+j;
         const float4 v = x[i];
         const uint2 w = router[j];
-        out[i] = lt_pack4(v);
+        out[i] = bf16_pack4(v);
         sum = exact_fma4(sum,exact_unpack(w.x,w.y),v);
     }
 #pragma unroll
     for (int off = 16; off; off >>= 1) sum += __shfl_down_sync(0xffffffffu,sum,off);
     if (!lane) scale[row] = sum;
-}
-
-__global__ void lt_swiglu_kernel(const uint4* gu,uint4* out,unsigned width,unsigned rows,bool joined) {
-    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (i >= rows*width) return;
-    const unsigned j = joined ? i+i/width*width : i;
-    const uint4 g = gu[j], u = gu[j+(joined ? width : rows*width)];
-    auto swiglu = [](float4 a,float4 b) {
-        auto activate = [](float gate,float up) { return gate*up/(1.f+__expf(-gate)); };
-        return lt_pack4({activate(a.x,b.x),activate(a.y,b.y),activate(a.z,b.z),activate(a.w,b.w)});
-    };
-    const uint2 lo = swiglu(exact_unpack(g.x,g.y),exact_unpack(u.x,u.y));
-    const uint2 hi = swiglu(exact_unpack(g.z,g.w),exact_unpack(u.z,u.w));
-    out[i] = {lo.x,lo.y,hi.x,hi.y};
 }
 
 // Four warps, each owning 64 weight rows and 32 or 64 activation

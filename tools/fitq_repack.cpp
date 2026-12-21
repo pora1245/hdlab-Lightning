@@ -15,6 +15,10 @@
 #include <filesystem>
 #include <iostream>
 #include <thread>
+#ifdef _WIN32
+#include <cerrno>
+#include <process.h>
+#endif
 
 namespace {
 using namespace hdlab::fitq10;
@@ -62,7 +66,28 @@ string hash(std::initializer_list<Text> pieces) {
     return digest.hex();
 }
 
-void seek(FILE* f, uint64_t off) { require(!fseeko(f,off,SEEK_SET), "seek failed"); }
+void seek(FILE* f, uint64_t off) {
+#ifdef _WIN32
+    require(off <= INT64_MAX && !_fseeki64(f, static_cast<int64_t>(off), SEEK_SET), "seek failed");
+#else
+    require(!fseeko(f,off,SEEK_SET), "seek failed");
+#endif
+}
+
+FILE* scratch_file() {
+#ifdef _WIN32
+    // The MS CRT tmpfile() may require write access to the drive root.
+    const auto dir = std::filesystem::temp_directory_path();
+    for (int i = 0; i < 64; ++i) {
+        auto path = dir / ("fitq-" + to_string(_getpid()) + "-" + to_string(i) + ".tmp");
+        if (auto* file = _wfopen(path.c_str(), L"w+bxD")) return file;
+        if (errno != EEXIST) break;
+    }
+    return nullptr;
+#else
+    return tmpfile();
+#endif
+}
 void read_bytes(FILE* f, void* p, size_t n) { require(fread(p,1,n,f)==n, "short read"); }
 void write_bytes(FILE* f, const void* p, size_t n) { require(fwrite(p,1,n,f)==n, "short write"); }
 
@@ -111,7 +136,7 @@ struct Repack {
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(threads) if(n*cols >= 65536)
 #endif
-            for (size_t i=0;i<n;++i)
+            for (int64_t i=0;i<static_cast<int64_t>(n);++i)
                 scales[r+i]=quantize_row8(buf+2*i*cols,cols,codes.data()+i*cols);
             converted.update(codes.data(),n*cols);
             write_bytes(scratch,codes.data(),n*cols);
@@ -207,7 +232,7 @@ struct Repack {
 
 void run(const string& input,const string& output,bool hc,int threads) {
     auto source=Container::open(input,streamed);
-    File src(fopen(input.c_str(),"rb"),fclose), scratch(tmpfile(),fclose);
+    File src(fopen(input.c_str(),"rb"),fclose), scratch(scratch_file(),fclose);
     require(src && scratch,"cannot open input or scratch file");
     Repack job{src.get(),scratch.get(),threads,{}};
     auto header=job.header(source,hc);
@@ -239,6 +264,7 @@ void run(const string& input,const string& output,bool hc,int threads) {
         std::cout << job.changes.size() << " HC tensors converted, " << check.streamed_file_size()
                   << " bytes verified\n" << line;
     } catch (...) {
+        dst.reset();
         if (pinned) std::remove(pin.c_str());
         if (created) std::remove(side.c_str());
         std::remove(output.c_str());
@@ -259,8 +285,8 @@ int main(int argc,char** argv) try {
         else if (arg=="--output" && i+1<argc) output=argv[++i];
         else if (arg=="--threads" && i+1<argc) {
             Text value=argv[++i];
-            auto [end,ec]=std::from_chars(value.begin(),value.end(),threads);
-            require(ec==std::errc{} && end==value.end() && threads>0,"invalid thread count");
+            auto [end,ec]=std::from_chars(value.data(),value.data()+value.size(),threads);
+            require(ec==std::errc{} && end==value.data()+value.size() && threads>0,"invalid thread count");
         } else throw std::runtime_error(usage);
     }
     require(!input.empty() && !output.empty(),usage);

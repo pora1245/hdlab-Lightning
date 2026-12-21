@@ -12,6 +12,7 @@
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -42,8 +43,19 @@ struct DFlash2Fitq {
     fitq10::RepackOptions options;
     std::map<std::string, Slot, std::less<>> slots;
     uint64_t bytes{};
+    uint64_t host_bytes{};
+    bool host_codebooks{};
+    bool needs_f32_out{};
 
-    DFlash2Fitq(const std::string& path, fitq10::Mode mode) : options{mode} {
+    static bool env_host_codebooks() {
+        if (const char* v = std::getenv("HDLAB_DFLASH2_HOST_CODEBOOK"))
+            return std::string(v) != "0";
+        if (const char* e = std::getenv("HDLAB_GLIMMER_HOST_EMBED"))
+            return std::string(e) == "1";
+        return false;
+    }
+
+    DFlash2Fitq(const std::string& path, fitq10::Mode mode) : options{mode}, host_codebooks{env_host_codebooks()} {
         fitq10::ReadOptions ro{};
         ro.verify = fitq10::VerifyMode::Streamed;
         ro.allow_unpinned = true;
@@ -52,8 +64,8 @@ struct DFlash2Fitq {
 
     void plan(const DFlash2Config& cfg);
 
-    template<class Write>
-    void upload(Write write) {
+    template<class Write, class WriteHost>
+    void upload(Write write, WriteHost write_host) {
         for (auto& entry : slots) entry.second.written = 0;
         auto session = file.prepare_stream([&](std::string_view name, const fitq10::Tensor& t) {
             Container::StreamPlan sp{};
@@ -70,7 +82,9 @@ struct DFlash2Fitq {
         file.run_stream_worker(*session, scratch, [&](void* user, uint64_t offset, fitq10::Bytes src) {
             auto& slot = *static_cast<Slot*>(user);
             auto copy = [&](uint64_t rel, fitq10::Bytes b) {
-                if (rel > slot.bytes || b.size() > slot.bytes - rel || !write(slot.offset + rel, b))
+                const bool to_host = slot.codebook && host_codebooks;
+                if (rel > slot.bytes || b.size() > slot.bytes - rel ||
+                    !(to_host ? write_host(slot.offset + rel, b) : write(slot.offset + rel, b)))
                     throw std::runtime_error("FITQ drafter upload failed");
                 slot.written += b.size();
             };
@@ -262,8 +276,12 @@ inline void DFlash2Fitq::plan(const DFlash2Config& cfg) {
         } else {
             if (format == F::FitqPacked) {
                 // The container validates each sign reference and its block geometry.
-                if (t.code != fitq10::Code::t4 || t.sign_in.empty() || t.output_rotation != 1)
-                    throw std::runtime_error("invalid T4 projection " + name);
+                const bool ok_code = t.code == fitq10::Code::t2 || t.code == fitq10::Code::t2p5 ||
+                                     t.code == fitq10::Code::t3 || t.code == fitq10::Code::t4;
+                if (!ok_code || t.sign_in.empty() || t.output_rotation != 1)
+                    throw std::runtime_error("invalid FITQ drafter projection " + name);
+                if (t.code == fitq10::Code::t2p5)
+                    needs_f32_out = true;
                 signs.insert(t.sign_in);
             } else if (t.input_rotation != 1 || t.output_rotation != 1 ||
                        !t.weight || t.weight->data.dtype != Dtype::U8 || t.weight->scales.dtype != Dtype::F16) {
@@ -276,8 +294,13 @@ inline void DFlash2Fitq::plan(const DFlash2Config& cfg) {
                 slot.bytes = slot.matrix.bytes();
             }
         }
-        slot.offset = (bytes + 255) & ~255ull;
-        bytes = slot.offset + slot.bytes;
+        if (book && host_codebooks) {
+            slot.offset = (host_bytes + 255) & ~255ull;
+            host_bytes = slot.offset + slot.bytes;
+        } else {
+            slot.offset = (bytes + 255) & ~255ull;
+            bytes = slot.offset + slot.bytes;
+        }
     };
     add("fc.weight", {h, h * cfg.num_taps()}, F::FitqPacked);
     add("hidden_norm.weight", {h}, F::Exact);

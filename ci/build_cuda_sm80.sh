@@ -80,18 +80,23 @@ for dir in "$cuda_root/lib64/stubs" "$cuda_root/targets/x86_64-linux/lib/stubs";
 done
 lib="$work/libhdlab_backend.so"
 # Leave the runtime calls interposable by the post-seal LD_PRELOAD guard.
-"$nvcc" "${flags[@]}" -shared -cudart shared "${objects[@]}" "$work/registry_compat.a" "${link[@]}" -lcuda -lcublasLt \
+"$nvcc" "${flags[@]}" -shared -cudart shared "${objects[@]}" "$work/registry_compat.a" "${link[@]}" -lcuda \
     -Xlinker -z -Xlinker defs -o "$lib" 2>&1 | tee "$work/link.log"
 nm -D --undefined-only "$lib" | awk '$1 == "U" {sub(/@.*/, "", $2); print $2}' > "$work/imports"
-for api in cudaMalloc cudaFree cudaMallocManaged cudaHostAlloc cublasLtMatmul; do
+for api in cudaMalloc cudaFree cudaMallocManaged cudaHostAlloc; do
     grep -Fxq "$api" "$work/imports" || { echo "Missing dynamic import: $api" >&2; exit 1; }
 done
+if grep -iq cublas "$work/imports"; then echo "Unexpected cuBLAS import" >&2; exit 1; fi
+if grep -Ei 'warning[: ]|[1-9][0-9]* bytes (stack frame|spill stores|spill loads|gmem)' "$work"/*.log; then
+    echo "Unexpected compiler diagnostics" >&2
+    exit 1
+fi
 "$dump" --dump-resource-usage "$lib" > "$work/resources"
 "$dump" --dump-elf-symbols "$lib" > "$work/device.symbols"
 "$dump" --dump-elf "$lib" > "$work/device.elf"
 nm -C --defined-only "$lib" > "$work/host.symbols"
-sed -nE 's/^(StatusC|uint32_t) (hdlab_[a-z_]+)\(.*/\2/p' include/hdlab_backend_abi.h \
-    | sort > "$work/abi.expected"
+{ sed -nE 's/^(StatusC|uint32_t) (hdlab_[a-z_]+)\(.*/\2/p' include/hdlab_backend_abi.h
+  echo hdlab_timetable_install; } | sort > "$work/abi.expected"
 nm -D --defined-only "$lib" | awk '$3 ~ /^hdlab_/ {print $3}' | sort > "$work/abi.exported"
 diff -u "$work/abi.expected" "$work/abi.exported"
 python3 ci/check_spill_and_regs.py --build-only "${logs[@]}" --log="$work/link.log" \

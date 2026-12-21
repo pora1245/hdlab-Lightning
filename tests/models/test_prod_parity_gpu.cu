@@ -93,15 +93,16 @@ bool test_hc_mix_pack(unsigned,const uint16_t*,const uint16_t*,const uint16_t*,f
 #endif
 bool test_hc_packed(unsigned,float*,float*,float*,float*,float*,Tensor,const uint8_t*,
                     float*,const uint16_t*,float*,bool);
-bool test_lt_scratch(const ArenaConfigC&,const Descriptor&);
+bool test_hc_down_i8(unsigned,const int8_t*,const int8_t*,int*);
+bool test_bf16_scratch(const ArenaConfigC&,const Descriptor&);
 bool test_attn_mix(unsigned,const uint16_t*,const uint16_t*,float*,float*,uint16_t*);
-bool test_attn_lt(unsigned,Tensor,Tensor,const Tensor*,const float*,const uint16_t*,float*,float*,
-                  float*,float*,float*,float*,float*,Workspace,uint8_t*);
+bool test_attn_bf16(unsigned,Tensor,Tensor,const Tensor*,const float*,const uint16_t*,float*,float*,
+                  float*,float*,float*,float*,float*,Workspace);
 #if HDLAB_FAST_FMAD
-bool test_mup_reference(unsigned,Tensor,const uint16_t*,float*,float*,float*,Workspace);
+bool test_mup_reference(unsigned,Tensor,const uint16_t*,float*,float*,float*);
 bool test_mup(unsigned,Tensor,float*,float*,uint16_t*,const uint16_t*,float*,bool);
 #endif
-bool test_hc_lt(unsigned,Tensor,Tensor,const float*,float*,float*,float*,float*,Workspace);
+bool test_hc_bf16(unsigned,Tensor,Tensor,const float*,float*,float*,float*,float*);
 bool test_hc_down(Tensor,const float*,float*,float*,unsigned,Workspace);
 bool test_routed_decode32(float*,float*,const fitq10::ExpertDesc*,const Route*,Workspace,Workspace,bool);
 #if HDLAB_FAST_FMAD
@@ -349,6 +350,37 @@ Tensor vector_weight(Buffer<float>& weight) {
     return {{},reinterpret_cast<uint8_t*>(weight.p),Dtype::F32,1,unsigned(weight.size)};
 }
 
+void hc_down_i8_tc_parity() {
+    constexpr unsigned M = 4096, N = 320, K = 10240;
+    Buffer<int8_t> w(N*K), x(M*K);
+    Buffer<int> out(M*(N+1)+1);
+    std::mt19937 rng(0x3818);
+    for (auto* b : {&w,&x})
+        for (size_t i=0;i<b->size;++i) (*b)[i] = int(rng()&255)-128;
+    std::fill_n(w.p,K,-128);
+    std::fill_n(x.p,K,-128);
+
+    // All cases use prefixes of the same matrix. Compute each CPU dot once.
+    std::vector<int> ref(M*N);
+    for (unsigned i=0;i<M;++i)
+        for (unsigned j=0;j<N;++j) {
+            int sum = 0;
+            for (unsigned k=0;k<K;++k) sum += int(x[i*K+k])*int(w[j*K+k]);
+            ref[i*N+j] = sum;
+        }
+    for (unsigned n : {64u,65u,128u,129u,256u,300u,1024u,3752u,M}) {
+        std::printf("HC INT8 down n=%u\n",n);
+        // Match the live router prefix, including its odd alignment.
+        constexpr int guard = 0x55555555;
+        std::fill_n(out.p,out.size,guard);
+        CHECK(test_hc_down_i8(n,w.p,x.p,out.p+n));
+        gpu(cudaDeviceSynchronize());
+        CHECK(std::equal(ref.begin(),ref.begin()+n*N,out.p+n));
+        for (unsigned i=0;i<n;++i) CHECK(out[i] == guard);
+        for (size_t i=n*(N+1);i<out.size;++i) CHECK(out[i] == guard);
+    }
+}
+
 void prefill_tile_parity() {
     constexpr unsigned n = 79, width = 4*hidden, rank = 320;
     Buffer<uint16_t> weights(width*rank);
@@ -379,9 +411,7 @@ void prefill_tile_parity() {
         // Reinterpret the same random weights as [rank,width] for down.
         Tensor down{{},up.raw,Dtype::Bf16,rank,width};
         Buffer<float> normalized(norm.size), expected(low.size);
-        Buffer<uint8_t> workspace(2*mib);
-        CHECK(test_hc_lt(n,down,up,norm.p,low.p,got.p,normalized.p,mix.p,
-                         {workspace.p,workspace.size,nullptr}));
+        CHECK(test_hc_bf16(n,down,up,norm.p,low.p,got.p,normalized.p,mix.p));
         auto bf16 = [](float x) { return quant::from_bf16(quant::to_bf16(x)); };
         for (unsigned t = 0; t < n; ++t) {
             for (unsigned j = 0; j < rank; ++j) {
@@ -402,8 +432,8 @@ void prefill_tile_parity() {
                 ref[t*hidden+c] = .25f*sum;
             }
         }
-        CHECK(serving_test::compare("cpu_fp32 vs hc_down_lt_activate",expected.p,low.p,low.size));
-        CHECK(serving_test::compare("cpu_fp32 vs hc_up_lt_mix",ref.p,got.p,n*hidden));
+        CHECK(serving_test::compare("cpu_fp32 vs hc_down_bf16_activate",expected.p,low.p,low.size));
+        CHECK(serving_test::compare("cpu_fp32 vs hc_up_bf16_mix",ref.p,got.p,n*hidden));
         return;
     }
     for (unsigned count : {16u,17u,24u,31u,32u}) {
@@ -1208,7 +1238,7 @@ void scratch_budget() {
         c.chunk_tokens = n;
         Weights weights;
         CHECK(d.build(c,1,80*gib,weights));
-        CHECK(test_lt_scratch(c,d));
+        CHECK(test_bf16_scratch(c,d));
         weights.live_scratch = Live::scratch_bytes(c,d);
         CHECK(d.build(c,1,80*gib,weights));
         std::printf("Scratch(n=%u)=%llu bytes (%.3f MiB), nominal KV pages=%llu\n",n,
@@ -1246,16 +1276,15 @@ void mup_parity() {
         Buffer<float> normalized(n*width), mix(n*width), ref(n*hidden), x(ref.size);
         Buffer<uint16_t> low(n*rank), packed(ref.size+8);
         Buffer<float> scale(n+1), expected(n), unpacked(ref.size);
-        Buffer<uint8_t> work(2*mib);
         auto* norm = reinterpret_cast<uint16_t*>(normalized.p);
         for (unsigned i = 0; i < n*width; ++i) norm[i] = quant::to_bf16(value(rng));
         // Signed dyadic products give broad logits exactly representable in
-        // Lt's BF16 intermediate. Also exercise non-exact dots at small scale.
+        // the BF16 intermediate. Also exercise non-exact dots at small scale.
         for (size_t i = 0; i < low.size; ++i) {
             const float v = value(rng);
             low[i] = quant::to_bf16(n == 65 || n == 256 ? .01f*v : (v < 0 ? -.5f : .5f));
         }
-        CHECK(test_mup_reference(n,up,low.p,normalized.p,mix.p,ref.p,{work.p,work.size,nullptr}));
+        CHECK(test_mup_reference(n,up,low.p,normalized.p,mix.p,ref.p));
         for (unsigned t = 0; t < n; ++t) {
             double dot = 0;
             for (unsigned c = 0; c < hidden; ++c)
@@ -1329,8 +1358,6 @@ void mup_parity() {
 
 void attn_pack_parity() {
 #if HDLAB_FAST_FMAD
-    const char* enabled = std::getenv("HDLAB_LT_FAST");
-    if (enabled && !std::strcmp(enabled,"0")) return;
     constexpr unsigned rows = 48, cap = 256;
     static_assert(hidden == 2560);
     constexpr unsigned kv = kv_heads*head_dim, idx = 5*index_dim;
@@ -1339,7 +1366,7 @@ void attn_pack_parity() {
     Buffer<float> baseline(cap*hidden), ref(cap*(2*kv+idx)), got(ref.size);
     Buffer<float> x(cap*hidden), ref_a(cap*rows), ref_b(cap*rows);
     Buffer<float> a(cap*rows), b(cap*rows), joined(cap*2*rows);
-    Buffer<uint8_t> work(16*mib), tuning(8*mib);
+    Buffer<uint8_t> work(16*mib);
     std::mt19937 rng(0xaba);
     std::uniform_real_distribution<float> value(-1.f,1.f);
     for (size_t i = 0; i < up.size; ++i) {
@@ -1354,16 +1381,31 @@ void attn_pack_parity() {
         qsa[i] = Tensor{{},reinterpret_cast<uint8_t*>(weights.p+(2*rows+i*kv)*hidden),
                         Dtype::Bf16,i == 2 ? idx : kv,hidden};
     for (unsigned n : {64u,232u,247u,cap}) {
-        std::printf("HC dual output, GDN a/b and QSA k/v/index BF16 Lt n=%u\n",n);
+        std::printf("HC dual output, GDN a/b and QSA k/v/index BF16 TC n=%u\n",n);
         std::fill_n(packed.p,packed.size,0xffff);
         CHECK(test_attn_mix(n,up.p,norm.p,baseline.p,x.p,packed.p));
         CHECK(!std::memcmp(baseline.p,x.p,n*hidden*sizeof(float)));
         for (size_t i=0; i<packed.size; ++i)
             CHECK(packed[i] == (i < n*hidden ? quant::to_bf16(x[i]) : 0xffff));
-        CHECK(test_attn_lt(n,wa,wb,qsa,x.p,packed.p,ref.p,got.p,ref_a.p,ref_b.p,a.p,b.p,joined.p,
-                           {work.p,work.size,nullptr},tuning.p));
+        CHECK(test_attn_bf16(n,wa,wb,qsa,x.p,packed.p,ref.p,got.p,ref_a.p,ref_b.p,a.p,b.p,joined.p,
+                           {work.p,work.size,nullptr}));
+        // Check boundary rows against independent FP32 dots as well as
+        // comparing the packed and standalone GPU paths over the full batch.
+        auto check_dots = [&](const Tensor& w,const float* y) {
+            const auto* weight = reinterpret_cast<const uint16_t*>(w.raw);
+            for (unsigned i : {0u,n-1})
+                for (unsigned j=0;j<w.rows;++j) {
+                    float dot = 0;
+                    for (unsigned k=0;k<hidden;++k)
+                        dot += quant::from_bf16(packed[i*hidden+k])*quant::from_bf16(weight[j*hidden+k]);
+                    CHECK(std::abs(dot-y[i*w.rows+j]) <= .0001f*(1.f+std::abs(dot)));
+                }
+        };
+        check_dots(wa,a.p);
+        check_dots(wb,b.p);
         unsigned offset = 0;
         for (const auto& w : qsa) {
+            check_dots(w,got.p+offset);
             CHECK(Error(ref.p+offset,got.p+offset,n*w.rows).cosine_sim >= .99999);
             offset += n*w.rows;
         }
@@ -2990,6 +3032,7 @@ void moe_parity(unsigned n) {
 int main() {
 #ifndef HDLAB_QWEN38_TEST_GDN32
     scratch_budget();
+    hc_down_i8_tc_parity();
 #endif
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_TEST_GDN32)
     CHECK(setenv("HDLAB_PREFILL_TAIL_DOWN_DIRECT","1",0) == 0);

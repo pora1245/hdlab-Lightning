@@ -74,6 +74,7 @@ pub(crate) struct AdaptiveDraftController {
     explicit: Option<f64>,
     empirical: bool,
     override_k: Option<u32>,
+    row_budget: u32,
     caps: BTreeMap<u32, u32>,
     loads: BTreeMap<u32, Load>,
 }
@@ -93,6 +94,8 @@ impl AdaptiveDraftController {
             explicit: p.draft_min_accept_ema.map(f64::from),
             empirical: std::env::var("HDLAB_DRAFT_EMPIRICAL_COST").as_deref() != Ok("0"),
             override_k: setting::<u32>("HDLAB_DRAFT_K_OVERRIDE").map(|k| k.clamp(1, p.draft_max_k)),
+            row_budget: setting::<u32>("HDLAB_DRAFT_VERIFY_ROW_BUDGET")
+                .unwrap_or(p.draft_verify_row_budget),
             // Optional deployment table indexed by concurrency, starting at c=1.
             caps: std::env::var("HDLAB_DRAFT_K_BY_ACTIVE")
                 .unwrap_or_default()
@@ -130,7 +133,15 @@ impl AdaptiveDraftController {
             return 0;
         }
         let requested = self.override_k.or_else(|| self.caps.get(&active).copied());
-        let cap = cap.min(requested.unwrap_or(cap));
+        let mut cap = cap.min(requested.unwrap_or(cap));
+        if self.override_k.is_none() && self.row_budget > 0 && active > 0 {
+            // Each request needs one verification row in addition to its K proposals.
+            let budget_k = (self.row_budget / active).saturating_sub(1);
+            if budget_k == 0 {
+                return 0;
+            }
+            cap = cap.min(budget_k);
+        }
         if !self.gate.enabled() {
             return cap;
         }
@@ -283,6 +294,86 @@ mod tests {
             "../../../configs/qwen38_fitq10_tp1_c1_dspark.toml"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn verify_row_budget_limits_depth() {
+        let p = Profile::load(include_str!(
+            "../../../configs/glimmer15_fitq10_dflash2_tp1_a100.toml"
+        ))
+        .unwrap();
+        let mut c = AdaptiveDraftController::new(&p);
+        assert_eq!(c.row_budget, 256);
+        for (active, expected) in [
+            (0, 15),
+            (1, 15),
+            (16, 15),
+            (32, 7),
+            (64, 3),
+            (128, 0),
+            (256, 0),
+        ] {
+            assert_eq!(
+                c.depth(active, p.draft_max_k, true),
+                expected,
+                "active={active}"
+            );
+        }
+
+        // Isolate the row limit from the profile's 64-request gate.
+        c.gate.limit = None;
+        assert_eq!(c.depth(128, 15, true), 1);
+        assert_eq!(c.depth(129, 15, true), 0);
+        assert_eq!(c.depth(256, 15, true), 0);
+        assert_eq!(c.depth(257, 15, true), 0);
+        c.caps.insert(32, 10);
+        assert_eq!(c.depth(32, 15, false), 7);
+        c.caps.insert(32, 4);
+        assert_eq!(c.depth(32, 15, false), 4);
+        c.override_k = Some(12);
+        assert_eq!(c.depth(32, 15, false), 12);
+        assert_eq!(c.depth(32, 5, false), 5);
+    }
+
+    #[test]
+    fn zero_verify_row_budget_preserves_legacy_depth() {
+        let p = Profile::load(include_str!(
+            "../../../configs/glimmer15_int4_dflash2_tp1_e1.toml"
+        ))
+        .unwrap();
+        let mut c = AdaptiveDraftController::new(&p);
+        assert_eq!(c.row_budget, 0);
+        assert_eq!(c.depth(2, 15, true), 0);
+        c.gate.limit = None;
+        assert_eq!(c.depth(256, 15, true), 15);
+        c.caps.insert(256, 8);
+        assert_eq!(c.depth(256, 15, true), 8);
+    }
+
+    #[test]
+    fn verify_row_budget_environment() {
+        const VAR: &str = "HDLAB_DRAFT_VERIFY_ROW_BUDGET";
+        if let Some(expected) = setting::<u32>("HDLAB_TEST_EXPECTED_BUDGET") {
+            let mut p = profile();
+            p.draft_verify_row_budget = 256;
+            assert_eq!(AdaptiveDraftController::new(&p).row_budget, expected);
+            return;
+        }
+        for (value, expected) in [
+            ("invalid", 256),
+            ("-1", 256),
+            ("4294967296", 256),
+            ("0", 0),
+            ("128", 128),
+        ] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "adaptive::tests::verify_row_budget_environment"])
+                .env(VAR, value)
+                .env("HDLAB_TEST_EXPECTED_BUDGET", expected.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{VAR}={value}");
+        }
     }
 
     #[test]

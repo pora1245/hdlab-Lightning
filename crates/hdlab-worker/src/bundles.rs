@@ -7,8 +7,9 @@ use hdlab_core::{
     planner::{bind_layout, bundle_extent},
     state::{BundleHeader, Execution, PageLayout},
 };
+use hdlab_sys::files::FileExt;
 use hdlab_sys::{ModelCapsC, OffloadC};
-use std::{fs::File, os::unix::fs::FileExt};
+use std::fs::File;
 
 /// OpenC maps and seals the sparse backing before the backend can report
 /// page counts or padded strides. Use a conservative catalog for that
@@ -201,10 +202,19 @@ fn bf16_checkpoint_stride_uses_physical_pages() -> Result<()> {
     ))?;
     profile.execution.kv_format = execution.kv_format;
     assert!(mapping_budget(&profile, 1)? >= size);
-    let path = std::env::temp_dir().join(format!("hdlab-bf16-{}", std::process::id()));
-    let file = File::create_new(&path)?;
-    std::fs::remove_file(path)?;
+    let file = hdlab_sys::files::temporary(c"hdlab-bf16")?;
     file.set_len(size)?;
+    file.write_all_at(b"head", 0)?;
+    file.write_all_at(b"tail", size - 4)?;
+    let mut word = [0; 4];
+    file.read_exact_at(&mut word, 0)?;
+    assert_eq!(&word, b"head");
+    file.read_exact_at(&mut word, size - 4)?;
+    assert_eq!(&word, b"tail");
+    assert_eq!(
+        file.read_exact_at(&mut word, size - 1).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
     let bundles = Bundles::new(file, caps, execution, 1, pages, size)?;
     assert_eq!(bundles.stride * 2, size);
     Ok(())

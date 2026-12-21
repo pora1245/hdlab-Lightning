@@ -28,6 +28,10 @@ struct DriverOptions {
     std::string draft_dir{};
     bool draft_enabled{};
     TraceHooks* draft_trace{};
+#ifdef _WIN32
+    // Optional host telemetry for the standalone WDDM benchmark.
+    void (*on_arena_ready)(const char*, uint64_t guard_bytes){};
+#endif
     KvFormat kv_format{KvFormat::RhtInt8Kv};
     KvFormat draft_kv_format{KvFormat::RhtInt8Kv};
 };

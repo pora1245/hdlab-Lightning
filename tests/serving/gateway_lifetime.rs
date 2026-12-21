@@ -5,8 +5,11 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+#[cfg(windows)]
+mod windows_process;
 
 #[test]
 fn parent_death_discards_rings() {
@@ -30,6 +33,7 @@ fn parent_death_discards_rings() {
         panic!("watchdog failed to terminate test gateway")
     }
     // This test has its own process. Adopt and reap only its own grandchild.
+    #[cfg(unix)]
     assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
     let mut parent = Command::new(std::env::current_exe().unwrap())
         .env("HDLAB_TEST_GATEWAY_CHILD", "1")
@@ -37,7 +41,7 @@ fn parent_death_discards_rings() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let pid: i32 = BufReader::new(parent.stdout.take().unwrap())
+    let pid: u32 = BufReader::new(parent.stdout.take().unwrap())
         .lines()
         .find_map(|l| {
             l.unwrap()
@@ -45,21 +49,29 @@ fn parent_death_discards_rings() {
                 .and_then(|(_, v)| v.parse().ok())
         })
         .expect("mock ready");
+    #[cfg(windows)]
+    let worker = windows_process::observe(pid);
     parent.kill().unwrap();
     parent.wait().unwrap();
-    let start = Instant::now();
-    let mut status = 0;
-    loop {
-        let n = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if n == pid {
-            break;
+    #[cfg(windows)]
+    windows_process::assert_exited(&worker, 1000);
+    #[cfg(unix)]
+    {
+        let pid = pid as i32;
+        let start = std::time::Instant::now();
+        let mut status = 0;
+        loop {
+            let n = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if n == pid {
+                break;
+            }
+            assert!(n == 0 && start.elapsed() < Duration::from_secs(1));
+            std::thread::yield_now();
         }
-        assert!(n == 0 && start.elapsed() < Duration::from_secs(1));
-        std::thread::yield_now();
+        assert!(libc::WIFSIGNALED(status));
+        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
     }
-    assert!(libc::WIFSIGNALED(status));
-    assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
     let fresh = Worker::spawn(exe, 801, 2, 1).unwrap();
-    assert_ne!(fresh.pid(), pid as u32);
+    assert_ne!(fresh.pid(), pid);
     fresh.ping().unwrap();
 }

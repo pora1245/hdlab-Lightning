@@ -115,32 +115,9 @@ __device__ __forceinline__ float4 load_input4(const MatrixView& input, const flo
     return signs ? apply_signs4(v, signs, q) : v;
 }
 
-template<bool Full512, bool Stream = false>
-__device__ __forceinline__ void rht_warp512_load(const MatrixView& input, const Sm80Weight& w,
-                                                 unsigned row, unsigned base4, unsigned lane,
-                                                 float4& v0, float4& v1, float4& v2, float4& v3) {
-    const bool aligned_f32 = input.dtype == Dtype::F32 &&
-                             !(uintptr_t(input.data) & 15u) && !(input.stride_bytes & 15u);
-    const auto* src4 = aligned_f32
-        ? reinterpret_cast<const float4*>(static_cast<const uint8_t*>(input.data) +
-                                          size_t(row) * input.stride_bytes)
-        : nullptr;
-    const uint8_t* signs = (Full512 || w.rot_in > 1u) ? w.data + w.in_offset() : nullptr;
-    if constexpr (Stream) {
-        // Dispatch guarantees aligned FP32. Stream activations, retain the reused signs.
-        const auto* data = reinterpret_cast<const float4*>(static_cast<const uint8_t*>(input.data) +
-                                                           size_t(row) * input.stride_bytes);
-        const unsigned q = base4 + lane;
-        v0 = apply_signs4(__ldcs(data + q), signs, q);
-        v1 = apply_signs4(__ldcs(data + q + 32), signs, q + 32);
-        v2 = apply_signs4(__ldcs(data + q + 64), signs, q + 64);
-        v3 = apply_signs4(__ldcs(data + q + 96), signs, q + 96);
-    } else {
-        v0 = load_input4(input, src4, row, base4 + lane, signs);
-        v1 = load_input4(input, src4, row, base4 + 32u + lane, signs);
-        v2 = load_input4(input, src4, row, base4 + 64u + lane, signs);
-        v3 = load_input4(input, src4, row, base4 + 96u + lane, signs);
-    }
+template<bool Full512>
+__device__ __forceinline__ void rht_transform512(const Sm80Weight& w,
+        float4& v0, float4& v1, float4& v2, float4& v3) {
     if constexpr (Full512) {
         v0 = warp_hadamard_128_full(v0);
         v1 = warp_hadamard_128_full(v1);
@@ -173,6 +150,61 @@ __device__ __forceinline__ void rht_warp512_load(const MatrixView& input, const 
             v0 = t0; v1 = t1; v2 = t2; v3 = t3;
         }
     }
+}
+
+template<bool Full512, bool Stream = false>
+__device__ __forceinline__ void rht_warp512_load(const MatrixView& input, const Sm80Weight& w,
+                                                 unsigned row, unsigned base4, unsigned lane,
+                                                 float4& v0, float4& v1, float4& v2, float4& v3) {
+    const bool aligned_f32 = input.dtype == Dtype::F32 &&
+                             !(uintptr_t(input.data) & 15u) && !(input.stride_bytes & 15u);
+    const auto* src4 = aligned_f32
+        ? reinterpret_cast<const float4*>(static_cast<const uint8_t*>(input.data) +
+                                          size_t(row) * input.stride_bytes)
+        : nullptr;
+    const uint8_t* signs = (Full512 || w.rot_in > 1u) ? w.data + w.in_offset() : nullptr;
+    if constexpr (Stream) {
+        // Dispatch guarantees aligned FP32. Stream activations, retain the reused signs.
+        const auto* data = reinterpret_cast<const float4*>(static_cast<const uint8_t*>(input.data) +
+                                                           size_t(row) * input.stride_bytes);
+        const unsigned q = base4 + lane;
+        v0 = apply_signs4(__ldcs(data + q), signs, q);
+        v1 = apply_signs4(__ldcs(data + q + 32), signs, q + 32);
+        v2 = apply_signs4(__ldcs(data + q + 64), signs, q + 64);
+        v3 = apply_signs4(__ldcs(data + q + 96), signs, q + 96);
+    } else {
+        v0 = load_input4(input, src4, row, base4 + lane, signs);
+        v1 = load_input4(input, src4, row, base4 + 32u + lane, signs);
+        v2 = load_input4(input, src4, row, base4 + 64u + lane, signs);
+        v3 = load_input4(input, src4, row, base4 + 96u + lane, signs);
+    }
+    rht_transform512<Full512>(w, v0, v1, v2, v3);
+}
+
+// Two independently rounded BF16 projections. Keep division and multiplication
+// in the same order as the standalone activation, then apply the down signs.
+struct SwigluInput {
+    const __nv_bfloat16* gate;
+    const __nv_bfloat16* up;
+    unsigned columns;
+};
+
+template<bool Full512>
+__device__ __forceinline__ void rht_warp512_load(SwigluInput input, const Sm80Weight& w,
+        unsigned row, unsigned base4, unsigned lane, float4& v0, float4& v1, float4& v2, float4& v3) {
+    auto load = [&](unsigned q) {
+        const size_t i = size_t(row) * (input.columns / 4) + q;
+        const uint2 g = __ldg(reinterpret_cast<const uint2*>(input.gate) + i);
+        const uint2 u = __ldg(reinterpret_cast<const uint2*>(input.up) + i);
+        const float4 y{rht_swiglu_value(g.x, u.x), rht_swiglu_value(g.x >> 16, u.x >> 16),
+                       rht_swiglu_value(g.y, u.y), rht_swiglu_value(g.y >> 16, u.y >> 16)};
+        return w.rot_in > 1 ? apply_signs4(y, w.data + w.in_offset(), q) : y;
+    };
+    v0 = load(base4 + lane);
+    v1 = load(base4 + lane + 32);
+    v2 = load(base4 + lane + 64);
+    v3 = load(base4 + lane + 96);
+    rht_transform512<Full512>(w, v0, v1, v2, v3);
 }
 
 __device__ __forceinline__ float rht_block_max(float m, unsigned warp, unsigned lane,
@@ -414,9 +446,9 @@ void rht_reg512_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
 
 // Register-resident RHT + INT8 quant for 8192 < K <= 24576, K % 512 == 0, rot_in <= 512 (all N).
 // Wide decode distributes up to 48 blocks over 32 warps (at most two per warp).
-template<unsigned Warps>
+template<unsigned Warps, class Input = MatrixView>
 __global__ __launch_bounds__(Warps * 32, 1)
-void rht_reg512_wide_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
+void rht_reg512_wide_kernel(Input input, const __grid_constant__ Sm80Weight w,
                             RhtRows x, uint32_t* counters, uint64_t count, const uint32_t* skip) {
     if (skip && *skip) return;
     __shared__ float maxima[Warps];

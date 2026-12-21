@@ -1,11 +1,10 @@
 #pragma once
 
 #include "abi_shim.hpp"
-#include <cerrno>
+#include "platform_handle.hpp"
 #include <charconv>
 #include <set>
 #include <string_view>
-#include <unistd.h>
 
 namespace hdlab::abi::detail {
 
@@ -203,19 +202,15 @@ public:
 
 inline StatusC read_manifest(const OpenC& o, ManifestSpec& spec) {
     constexpr uint64_t limit = 1u << 20;
-    if (o.manifest_fd < 0 || !o.manifest_bytes || o.manifest_bytes > limit)
+    if (!handles::valid(o.manifest_fd) || !o.manifest_bytes || o.manifest_bytes > limit)
         return status(1, "invalid manifest fd or byte count");
     auto& raw = spec.raw_manifest;
     raw.resize(o.manifest_bytes);
-    for (size_t pos = 0; pos < raw.size();) {
-        auto n = pread(o.manifest_fd, raw.data() + pos, raw.size() - pos, pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            auto s = status(7, n ? "manifest read failed" : "short manifest");
-            if (n < 0) s.native_code = errno;
-            return s;
-        }
-        pos += size_t(n);
+    int32_t error{};
+    if (!handles::read_manifest_bytes(o.manifest_fd, raw.data(), raw.size(), error)) {
+        auto s = status(7, error ? "manifest read failed" : "short manifest");
+        s.native_code = error;
+        return s;
     }
     if (!ManifestReader(spec).parse()) return status(1, "invalid deployment manifest");
     return spec.validate_sm80();

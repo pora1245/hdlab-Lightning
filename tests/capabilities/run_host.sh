@@ -15,6 +15,6 @@ flags+=(-std=c++20 -Wall -Wextra -Werror -ffp-contract=off -Iinclude -Icuda -DHD
 "${CXX:-g++}" "${flags[@]}" \
     tests/capabilities/test_adapters.cpp cuda/capabilities/vision/vision_encoder.cpp \
     cuda/capabilities/drafter/drafter_suite.cpp cuda/core/tap_vision_hooks.cpp \
-    cuda/core/verify_rollback.cpp cuda/quant/fitq10/fitq10_decode.cpp "$work/loader.o" -o "$work/adapters"
+    cuda/core/platform_os.cpp cuda/core/verify_rollback.cpp cuda/quant/fitq10/fitq10_decode.cpp "$work/loader.o" -o "$work/adapters"
 "$work/adapters" "$work/good.fitq" "$(cat "$work/digest")"
 python3 -B ci/check_tier2_isolation.py . -I include -I cuda

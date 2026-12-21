@@ -23,10 +23,8 @@ __device__ __forceinline__ void shared_down_row(const uint4*,const float*,float*
 #include "quant/rht_kv/rht_kv.cuh"
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
-#include <cublasLt.h>
+#include "core/bf16_tc_gemm.cuh"
 #include <iterator>
-#include <map>
-#include <tuple>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -998,26 +996,9 @@ struct ExactSplit {
     }
 #endif
 };
-#ifdef __CUDACC__
-bool lt_fast_enabled() {
-#if HDLAB_FAST_FMAD
-    static const bool enabled = [] {
-        const char* value = std::getenv("HDLAB_LT_FAST");
-        return !value || std::strcmp(value,"0") != 0;
-    }();
-    return enabled;
-#else
-    return false;
-#endif
-}
-#endif
 struct Scratch {
     ExactSplit split, router_split{};
     Workspace router_work{};
-#ifdef __CUDACC__
-    uint8_t* lt_space{};
-    size_t lt_lane_bytes = mib;
-#endif
     BatchRow* meta;
     uint8_t **pages, *branches, *draft_state;
     DSparkScratch draft{};
@@ -1035,8 +1016,7 @@ struct Scratch {
     Workspace work, queues;
     unsigned capacity, verifying, logits_cap, score_capacity, group_limit;
     uint64_t bytes;
-    Scratch(uint8_t* base,const ArenaConfigC& c,const Descriptor& d,void* stream,
-            [[maybe_unused]] bool expand_lt = true) {
+    Scratch(uint8_t* base,const ArenaConfigC& c,const Descriptor& d,void* stream) {
         Layout a{base};
         capacity = std::max(c.bucket_rows,c.chunk_tokens);
         logits_cap = c.logits_rows ? c.logits_rows : capacity;
@@ -1127,18 +1107,6 @@ struct Scratch {
         // the serial split limit (at most 16x16 floats per counter).
         if (d.exec_mode == ExecMode::Fast) {
             const auto bytes = std::min<uint64_t>(work.bytes,exact_counters*256*sizeof(float));
-#ifdef __CUDACC__
-            // Disjoint from live MLP outputs and routed work. The old split
-            // router and Lt never run together. Reuse retired attention space.
-            auto overlay = a;
-            auto* space = overlay.take<uint8_t>(2*mib+255);
-            if (space) lt_space = reinterpret_cast<uint8_t*>((uintptr_t(space)+255)&~uintptr_t(255));
-            max_end = std::max(max_end,overlay.bytes);
-            // Keep the original high-water mark even for decode-only arenas.
-            // Allow for alignment of the first lane and round both strides down.
-            if (expand_lt && lt_fast_enabled())
-                lt_lane_bytes = std::min<uint64_t>(8*mib,((max_end-a.bytes-255)/2)&~uint64_t(255));
-#endif
             router_work = {a.take<uint8_t>(bytes),bytes,stream};
         }
         max_end = std::max(max_end,a.bytes);
@@ -3297,10 +3265,23 @@ __device__ __forceinline__ uint64_t hc_l2_evict_first() {
     return policy;
 }
 
+// CUDA 13.1 ptxas can encode an invalid LDGSTS descriptor on sm_120.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
+__device__ __forceinline__ uint64_t hc_copy_policy() { return 0; }
+
+__device__ __forceinline__ void hc_copy16_evict(void* dst, const void* src, uint64_t) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src) : "memory");
+}
+#else
+__device__ __forceinline__ uint64_t hc_copy_policy() { return hc_l2_evict_first(); }
+
 __device__ __forceinline__ void hc_copy16_evict(void* dst, const void* src, uint64_t policy) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  :: "r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src), "l"(policy) : "memory");
 }
+#endif
 
 // A split owns ten K64 steps. Keep the four K16 accumulators in the
 // same order as exact_bf16_tc_kernel<16,true>. Tile zero also consumes
@@ -3321,7 +3302,7 @@ __global__ __launch_bounds__(8*N_CAP,N_CAP == 16 ? 5 : 4) void hc_down_inject_ac
     const unsigned tile = blockIdx.x, split = blockIdx.y;
     const unsigned base = split*span;
     const bool extra = !tile && inject;
-    const auto policy = hc_l2_evict_first();
+    const auto policy = hc_copy_policy();
     // Interleave K64 stripes across groups. Both consume the same staged rows.
     #pragma unroll
     for (unsigned i = 0; i < 10/Groups; ++i) {
@@ -3444,7 +3425,7 @@ __device__ __forceinline__ void hc_up_body(const uint8_t* up,const float* low,
     if constexpr (Pack) {
         if (!threadIdx.x) router_tile = __ldg(reinterpret_cast<const uint4*>(router+c0));
     }
-    const auto policy = hc_l2_evict_first();
+    const auto policy = hc_copy_policy();
     auto stage_w = [&](unsigned stage,unsigned k) {
         const unsigned row = tid/4;
         #pragma unroll
@@ -3571,7 +3552,7 @@ uint16_t* decode_pack(cudaStream_t st,const Scratch& s,unsigned n,
     // half fits both hidden BF16 values and hidden/8 FP32 partials.
     static_assert(hidden*2 + hidden/8*4 <= H4*2);
     if (!router || 2ull*n > s.capacity) return nullptr;
-    auto* dst = reinterpret_cast<uint16_t*>(LtProjections::hc_packed_low(s));
+    auto* dst = reinterpret_cast<uint16_t*>(hc_packed_low(s,s.capacity));
     auto* w = reinterpret_cast<const uint16_t*>(router);
     if (w8 && n==1) hc_up_mix_gemv_n1_i8_kernel<<<hidden/8,128,0,st>>>(up,s.low,s.normalized,s.x,dst,w);
     else if (w8 && n<=16) hc_up_pack<16,true,true><<<hidden/8,128,0,st>>>(up,s.low,s.normalized,s.x,n,dst,w);
@@ -5931,7 +5912,6 @@ template<class... Ops> bool configure_forward() {
 #endif
 #if HDLAB_FAST_FMAD
     (void)fitq10::qsa_norm_rope_fuse();
-    (void)lt_fast_enabled();
     (void)gdn_decode_fuse();
     (void)decode_fast();
     (void)tiny_decode_fast();
@@ -6067,6 +6047,8 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(hc_down_gemv_n1_kernel),
         reinterpret_cast<const void*>(hc_down_gemv_n1_i8_kernel),
         reinterpret_cast<const void*>(hc_up_mix_gemv_n1_i8_kernel),
+        reinterpret_cast<const void*>(hc_down_i8_tc_kernel<64>),
+        reinterpret_cast<const void*>(hc_down_i8_tc_kernel<128>),
         reinterpret_cast<const void*>(hc_down_64x32_bf16_kernel<16,4,true>),
         reinterpret_cast<const void*>(hc_down_64x32_bf16_kernel<20,4,true>),
         reinterpret_cast<const void*>(hc_down_finish_vec_i8_kernel<20>),
@@ -6659,7 +6641,7 @@ bool test_decode_fast(const DecodeFixture& f,cudaStream_t st,bool candidate,bool
     const Decay decay{{f.qkv,f.a,f.b},f.decay,f.bias};
     const auto* up = reinterpret_cast<const uint8_t*>(f.up);
     if (candidate) {
-        // Force the epilogue even below the live Lt threshold. A tight
+        // Force the epilogue even below the live projection threshold. A tight
         // arena must decline before launching or touching the input.
         const auto* router = reinterpret_cast<const uint8_t*>(f.router);
         s.capacity = 2*n-1;
@@ -6889,10 +6871,14 @@ bool test_hc_packed(unsigned n,float* hyper,float* block,float* shared,float* sc
                   reinterpret_cast<const uint2*>(normalized),reinterpret_cast<float4*>(x),fast);
     return cudaGetLastError() == cudaSuccess;
 }
-bool test_lt_scratch(const ArenaConfigC& c,const Descriptor& d) {
-    const Scratch original(nullptr,c,d,nullptr,false), current(nullptr,c,d,nullptr);
-    return original.bytes == current.bytes &&
-           current.lt_lane_bytes == (lt_fast_enabled() ? 8 : 1)*mib;
+bool test_bf16_scratch(const ArenaConfigC& c,const Descriptor& d) {
+    const Scratch s(nullptr,c,d,nullptr);
+    return s.capacity == std::max(c.bucket_rows,c.chunk_tokens) &&
+           s.bytes >= s.work.bytes && s.router_work.bytes <= s.work.bytes;
+}
+
+bool test_hc_down_i8(unsigned n,const int8_t* w,const int8_t* x,int* out) {
+    return launch_hc_down_i8(nullptr,n,w,x,out);
 }
 
 bool test_attn_mix(unsigned n,const uint16_t* up,const uint16_t* normalized,float* ref,float* x,
@@ -6907,66 +6893,39 @@ bool test_attn_mix(unsigned n,const uint16_t* up,const uint16_t* normalized,floa
     return cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
 
-bool test_attn_lt(unsigned n,Tensor a,Tensor b,const Tensor* qsa,const float* x,const uint16_t* packed,
-                  float* ref,float* got,float* ref_a,float* ref_b,
-                    float* ya,float* yb,float* joined,Workspace work,uint8_t* tuning) {
-    ArenaConfigC config{};
-    config.chunk_tokens = n;
-    config.logits_rows = 1;
-    Descriptor d;
-    d.exec_mode = ExecMode::Fast;
-    Scratch s(nullptr,config,d,nullptr);
-    s.work = work;
-    s.lt_space = tuning;
-    LtProjections lt;
-    lt.init(s,nullptr);
-    lt.add(a,s,nullptr);
-    lt.add(b,s,nullptr);
-    // The fixture also supplies contiguous weights for a 96-column layout check.
-    lt.add(a,s,nullptr,false,2);
-    for (unsigned i=0; i<3; ++i) lt.add(qsa[i],s,nullptr);
-    if (lt.pack_offset()+2ull*n*hidden > work.bytes) return false;
-    auto* standalone = static_cast<uint8_t*>(work.data)+lt.pack_offset();
+bool test_attn_bf16(unsigned n,Tensor a,Tensor b,const Tensor* qsa,const float* x,const uint16_t* packed,
+                    float* ref,float* got,float* ref_a,float* ref_b,
+                    float* ya,float* yb,float* joined,Workspace work) {
+    if (2ull*n*hidden > work.bytes) return false;
+    auto* standalone = work.data;
+    bf16_pack(nullptr,x,standalone,n*hidden);
     for (unsigned i=0; i<3; ++i) {
         const auto& w = qsa[i];
-        lt_pack(nullptr,x,standalone,n*hidden);
         if (cudaGetLastError() != cudaSuccess ||
-            !lt.run(nullptr,n,w,standalone,ref,work.data) ||
-            !lt.run(nullptr,n,w,packed,got,work.data)) return false;
+            !run_bf16(nullptr,80,n,w,standalone,ref) ||
+            !run_bf16(nullptr,80,n,w,packed,got)) return false;
         ref += n*w.rows;
         got += n*w.rows;
     }
-    // The reference requires padded rows. Only Lt sees the unpadded length.
+    // Only the reference requires padded rows.
     exact_prefill_full_kernel<48,32,true><<<dim3(1,ceil_div(n,32u)),192>>>(
         a.raw,b.raw,nullptr,x,ref_a,ref_b);
-    return cudaGetLastError() == cudaSuccess && lt.has(a) && lt.has(b) &&
-        lt.run_ab(nullptr,n,a,b,x,ya,yb,work.data,packed) &&
-        lt.run(nullptr,n,a,standalone,joined,work.data,false,2) &&
+    Tensor both = a;
+    both.rows += b.rows;
+    return cudaGetLastError() == cudaSuccess &&
+        run_bf16_ab(nullptr,80,n,a,b,x,ya,yb,work.data,work.bytes,packed) &&
+        run_bf16(nullptr,80,n,both,standalone,joined) &&
         cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
 
-// Exercise the production HC layouts and the odd-row Lt tail without a checkpoint.
 #if HDLAB_FAST_FMAD
 bool test_mup_reference(unsigned n,Tensor up,const uint16_t* low,float* normalized,float* mix,
-                        float* ref,Workspace work) {
+                        float* ref) {
     if (!configure_mup()) return false;
-    ArenaConfigC config{};
-    config.chunk_tokens = n;
-    config.logits_rows = 1;
-    Descriptor d;
-    d.exec_mode = ExecMode::Fast;
-    Scratch s(nullptr,config,d,nullptr);
-    s.work = work;
-    s.normalized = normalized;
-    s.mix = mix;
-    LtProjections lt;
-    lt.init(s,nullptr);
-    lt.add(up,s,nullptr,true,1,true);
-    auto* packed = lt.hc_packed_low(s);
+    auto* packed = reinterpret_cast<uint2*>(normalized)+uint64_t(n)*(H4/4);
     auto* gates = reinterpret_cast<uint2*>(mix);
-    // Lt plan selection writes packed low, so restore the fixture afterwards.
     if (cudaMemcpyAsync(packed,low,2ull*n*hc_rank,cudaMemcpyDefault) != cudaSuccess ||
-        !lt.run(nullptr,n,up,packed,gates,work.data,true)) return false;
+        !run_bf16(nullptr,80,n,up,packed,reinterpret_cast<__nv_bfloat16*>(gates))) return false;
     launch_hc_mix(nullptr,n,hidden,gates,reinterpret_cast<const uint2*>(normalized),
                   reinterpret_cast<float4*>(ref),true);
     return cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(nullptr) == cudaSuccess;
@@ -6990,30 +6949,17 @@ bool test_mup(unsigned n,Tensor up,float* normalized,float* x,uint16_t* pack,
     return ok && cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
 #endif
-bool test_hc_lt(unsigned n,Tensor down,Tensor up,const float* norm,float* low,float* x,
-                float* normalized,float* mix,Workspace work) {
-    ArenaConfigC config{};
-    config.chunk_tokens = n;
-    config.logits_rows = 1;
-    Descriptor d;
-    d.exec_mode = ExecMode::Fast;
-    Scratch s(nullptr,config,d,nullptr);
-    s.work = work;
-    s.normalized = normalized;
-    s.low = low;
-    s.mix = mix;
-    LtProjections lt;
-    lt.init(s,nullptr);
-    lt.add(down,s,nullptr,false,1,true);
-    lt.add(up,s,nullptr,true,1,true);
+bool test_hc_bf16(unsigned n,Tensor down,Tensor up,const float* norm,float* low,float* x,
+                float* normalized,float* mix) {
     auto* input = reinterpret_cast<uint2*>(normalized);
-    auto* packed = lt.hc_packed_low(s);
+    auto* packed = reinterpret_cast<uint2*>(normalized)+uint64_t(n)*(H4/4);
     auto* gates = reinterpret_cast<uint2*>(mix);
-    lt_pack(nullptr,norm,input,n*H4);
-    if (cudaGetLastError() != cudaSuccess || !lt.run(nullptr,n,down,input,low,work.data)) return false;
+    bf16_pack(nullptr,norm,input,n*H4);
+    if (cudaGetLastError() != cudaSuccess || !run_bf16(nullptr,80,n,down,input,low)) return false;
     const unsigned count = n*(down.rows/4);
     hc_activate_fast_kernel<true><<<ceil_div(count,256u),256>>>(reinterpret_cast<float4*>(low),packed,count);
-    if (cudaGetLastError() != cudaSuccess || !lt.run(nullptr,n,up,packed,gates,work.data,true)) return false;
+    if (cudaGetLastError() != cudaSuccess ||
+        !run_bf16(nullptr,80,n,up,packed,reinterpret_cast<__nv_bfloat16*>(gates))) return false;
     launch_hc_mix(nullptr,n,hidden,gates,input,reinterpret_cast<float4*>(x),hc_prefill_fast());
     return cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
@@ -7345,7 +7291,7 @@ struct LiveBatch {
     };
     Scratch s;
 #ifdef __CUDACC__
-    LtProjections lt;
+    bool hc_up_tc = true;
     // Live owns this batch through graph teardown, including partial bind failures.
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
     fitq10::prefill::BucketSync moe_bkt_{};
@@ -8519,52 +8465,9 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
     }
     if (window_mb)
         (void)fitq10::bind_l2_window({b.s.work.data,std::min<size_t>(prefix,window_mb*mib),stream});
-    // Use existing scratch and an unused KV page before either is populated.
     const auto st = static_cast<cudaStream_t>(stream_);
-    if (d.exec_mode == ExecMode::Fast) {
-        auto& lt = b.lt;
-        lt.init(b.s,st);
-        auto add = [&](const Tensor& w) { lt.add(w,b.s,st); };
-#ifndef HDLAB_QWEN38_SCALED_TEST
-        const char* up_env = std::getenv("HDLAB_HC_UP_LT");
-        lt.hc_up_lt = !up_env || std::strcmp(up_env,"0") != 0;
-        // Register before generic projections can claim the same shape.
-        auto add_hc = [&](const Mixer& m) {
-#if HDLAB_FAST_FMAD
-            if (m.down.type==Dtype::I8 && m.up.type==Dtype::I8 && hc_i8tc())
-                lt.add_i8(m.down,b.s,st);
-#endif
-            if (b.s.capacity <= 32 || !lt.hc_eligible(m)) return;
-            lt.add(m.down,b.s,st,false,1,true);
-            if (lt.hc_up_lt) lt.add(m.up,b.s,st,true,1,true);
-        };
-        for (unsigned i = 0; i < layers+d.loader.mtp; ++i) {
-            add_hc(layers_[i].attn);
-            add_hc(layers_[i].mlp);
-        }
-        add_hc(final_);
-        add_hc(mtp_final_);
-        // HC used routed scratch as Lt workspace. Generic tuning reads it as input.
-        if (b.s.capacity > 32)
-            LtProjections::Timer::check_event(cudaMemsetAsync(b.s.work.data,0,b.s.work.bytes,st));
-#endif
-        for (unsigned i = 0; i < layers+d.loader.mtp; ++i) {
-            const auto& l = layers_[i];
-            for (auto* w : {&l.router,&l.shared_down,&l.qkv,&l.z,&l.q,&l.k,&l.v,&l.index,&l.out,
-                            &l.attn.down,&l.attn.up,&l.mlp.down,&l.mlp.up}) add(*w);
-            if (lt_fast_enabled() && b.s.capacity >= 64) {
-                add(l.a);
-                add(l.b);
-            }
-            if (lt.eligible(l.shared_gate) && lt.eligible(l.shared_up)) {
-                const bool joined = lt.adjacent(l);
-                lt.add(l.shared_gate,b.s,st,true,joined ? 2 : 1);
-                if (!joined) lt.add(l.shared_up,b.s,st,true);
-            }
-        }
-        for (auto* w : {&ple_key_,&ple_value_,&head_,&mtp_e_,&mtp_h_,&mtp_final_.down,&mtp_final_.up})
-            add(*w);
-    }
+    const char* up_env = std::getenv("HDLAB_HC_UP_LT");
+    b.hc_up_tc = !up_env || std::strcmp(up_env,"0") != 0;
     bool overlap = options_.mode == fitq10::Mode::Fast && !prof_;
 #ifdef PROD_PARITY_GRAPH_TEST
     // Keep the eager reference serial to detect overlap-induced differences.
@@ -9545,8 +9448,8 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         bool kvi_tc = false;
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
         // Keep K/V/index together through table construction. Prefer a single
-        // workspace-free TC batch, retaining the original Lt path as fallback.
-        bool defer_lt = false;
+        // workspace-free TC batch when possible.
+        bool defer_bf16 = false;
         if (fast && count == n && n >= 8 && n <= 32 && n <= s.capacity &&
             x == s.x && !lease.data && b.aux_stream_ && !pending_weights &&
             list.size() == 4 && rht_bf16_overlap_n32()) {
@@ -9571,11 +9474,9 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 uintptr_t(s.v+uint64_t(n)*K) <= uintptr_t(s.index) &&
                 uintptr_t(s.index+uint64_t(n)*5*index_dim) <= uintptr_t(s.qg);
             // Scratch allocates work before the phase overlay. Pack once in
-            // idle Q. Lt may overwrite future QG, but must start past K/V/index.
-            defer_lt = qsa && b.lt.has(items[1].w) && b.lt.has(items[2].w) &&
-                b.lt.has(items[3].w) && !(uintptr_t(s.q)&15) && 2ull*hidden <= sizeof(float)*Q &&
-                s.lt_space && b.lt.budget <= s.lt_lane_bytes &&
-                uintptr_t(s.lt_space) >= uintptr_t(s.index+uint64_t(n)*5*index_dim);
+            // idle Q while the other stream computes QG.
+            defer_bf16 = qsa && batchable(1) && batchable(2) && batchable(3) &&
+                !(uintptr_t(s.q)&15) && 2ull*hidden <= sizeof(float)*Q;
         }
 #endif
 #endif
@@ -9584,28 +9485,22 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (w.raw) {
 #ifdef __CUDACC__
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-                if (defer_lt && !kvi_tc) continue;
+                if (defer_bf16 && !kvi_tc) continue;
 #endif
-                // Outside the MoE fork, the routed lease is idle. Its prefix
-                // holds the aligned workspace, followed by converted activations.
-                if (!kvi_tc && fast && count >= 8 && (w.rows >= 64 || count >= 64) && !lease.data && b.lt.has(w) &&
-                    !((uintptr_t(x)|uintptr_t(y))&15)) {
+                if (!kvi_tc && fast && count >= 8 && (w.rows >= 64 || count >= 64) &&
+                    !lease.data && !precise && bf16_eligible(w) && !((uintptr_t(x)|uintptr_t(y))&15)) {
                     if (!flush_exact() || !flush()) return false;
-                    const uintptr_t base = uintptr_t(work.data);
-                    const size_t padding = -base & 255u;
-                    if (packed_x && w.cols == hidden && work.data && padding+b.lt.budget <= work.bytes) {
-                        if (!b.lt.run(st,count,w,packed_x,y,reinterpret_cast<void*>(base+padding))) return false;
-                        continue;
+                    const void* input = w.cols == hidden ? packed_x : nullptr;
+                    if (!input) {
+                        if (!work.data || 2ull*count*w.cols > work.bytes) {
+                            if (!run_exact(work.stream,count,{w,x,y,precise},work,fast,s.split)) return false;
+                            continue;
+                        }
+                        bf16_pack(st,x,work.data,count*w.cols);
+                        if (cudaGetLastError() != cudaSuccess) return false;
+                        input = work.data;
                     }
-                    const size_t offset = padding+b.lt.pack_offset();
-                    if (!work.data || offset+2ull*count*w.cols > work.bytes) {
-                        if (!run_exact(work.stream,count,{w,x,y,precise},work,fast,s.split)) return false;
-                        continue;
-                    }
-                    auto* ws = reinterpret_cast<uint8_t*>(base+padding);
-                    auto* packed = reinterpret_cast<uint8_t*>(base+offset);
-                    lt_pack(st,x,packed,count*w.cols);
-                    if (cudaGetLastError() != cudaSuccess || !b.lt.run(st,count,w,packed,y,ws)) return false;
+                    if (!run_bf16(st,s.split.sms,count,w,input,y)) return false;
                     continue;
                 }
                 const bool batchable = fast && count <= 32u && !precise && packed_bf16(w) && !(uintptr_t(w.raw) & 15u) &&
@@ -9640,12 +9535,12 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #ifdef __CUDACC__
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
         if (kvi_tc && exact_batch.count != 3) kvi_tc = false;
-        if (kvi_tc) defer_lt = false;
-        if (kvi_tc || defer_lt || (rht_bf16_overlap() && fast && count == n && n <= 32 && x == s.x && !lease.data &&
+        if (kvi_tc) defer_bf16 = false;
+        if (kvi_tc || defer_bf16 || (rht_bf16_overlap() && fast && count == n && n <= 32 && x == s.x && !lease.data &&
             b.aux_stream_ && !pending_weights && exact_batch.count >= 2 && table.count)) {
             const bool gdn = table.count == 2 && table.segments[1].output.data == s.z;
             const bool qsa = table.count == 1 && table.segments[0].output.data == s.qg;
-            if ((defer_lt || kvi_tc) && !qsa) return false;
+            if ((defer_bf16 || kvi_tc) && !qsa) return false;
             if (gdn || qsa) {
                 // Scratch places work before both attention overlays and the
                 // verification journal. GDN split GEMV borrows idle recur,
@@ -9686,14 +9581,14 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 } else if (ok && overlap_ab) {
                     gemv_work.stream = b.aux_stream_;
                     ok = run_exact_batch(b.aux_stream_,n,exact_batch,gemv_work,s.router_split);
-                } else if (ok && defer_lt) {
+                } else if (ok && defer_bf16) {
                     if (!packed_x) {
-                        lt_pack(st,x,reinterpret_cast<uint8_t*>(s.q),n*hidden);
+                        bf16_pack(st,x,reinterpret_cast<uint8_t*>(s.q),n*hidden);
                         ok = cudaGetLastError() == cudaSuccess;
                         packed_x = s.q;
                     }
                     for (auto it = list.begin()+1; ok && it != list.end(); ++it)
-                        ok = b.lt.run(st,n,it->w,packed_x,it->y,s.lt_space);
+                        ok = run_bf16(st,s.split.sms,n,it->w,packed_x,it->y);
                 } else if (ok) {
                     ok = run_exact_batch(st,n,exact_batch,gemv_work,s.split);
                 }
@@ -9735,8 +9630,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
     auto packed_hc = [&](const Mixer& m) {
         if (row_prefill(m)) return true;
-        return fast && n > 32 && b.lt.hc_eligible(m) && m.norm.raw &&
-            b.lt.has(m.down) && (!b.lt.hc_up_lt || b.lt.has(m.up,true)) &&
+        return fast && n > 32 && hc_bf16_eligible(m) && m.norm.raw &&
             ((m.norm.type == Dtype::F32 && !(uintptr_t(m.norm.raw)&15u)) ||
              (m.norm.type == Dtype::Bf16 && !(uintptr_t(m.norm.raw)&7u))) &&
             (!m.inject.raw || (m.inject.rows == 4 && m.inject.cols == H4 && packed_bf16(m.inject))) &&
@@ -9978,10 +9872,9 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 };
                 if (!measure(&ProfAccum::hc_e,[&] {
                     if (tc) {
-                        const auto& plans=b.lt.hc_i8.plans;
-                        auto it=plans.find(n);
-                        if (it==plans.end()) return launch.template operator()<false,true,true>(nullptr,nullptr);
-                        if (b.lt.down_i8(it->second,m.down,s,n,st)!=CUBLAS_STATUS_SUCCESS) return false;
+                        static_assert(hc_rank+1 <= hidden);
+                        if (!launch_hc_down_i8(st,n,m.down.raw,s.normalized+uint64_t(n)*H4/2,
+                                               reinterpret_cast<int*>(s.low+n))) return false;
                         hc_activate_fast_i8_kernel<<<ceil_div(n,4u),128,0,st>>>(
                             reinterpret_cast<const int*>(s.low+n),reinterpret_cast<const float*>(m.down.raw+H4*hc_rank),
                             s.normalized+uint64_t(n)*H4*3/4,reinterpret_cast<char4*>(s.mix),s.low,n);
@@ -9995,7 +9888,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                     uint16_t* dst=nullptr;
                     const uint16_t* router=nullptr;
                     if (!norm.raw && mlp && mlp->router && hc_mix_fuse()) {
-                        dst=reinterpret_cast<uint16_t*>(mup::mlp_dst(b.lt.hc_packed_low(s),n));
+                        dst=reinterpret_cast<uint16_t*>(mup::mlp_dst(hc_packed_low(s,n),n));
                         router=reinterpret_cast<const uint16_t*>(mlp->router);
                         mlp->input=dst;
                         mlp->bf16=mlp->bf16 && mlp_bf16_x();
@@ -10020,12 +9913,11 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 });
             }
 #endif
-            auto& lt = b.lt;
             auto* low = reinterpret_cast<float4*>(s.low);
-            auto* packed = lt.hc_packed_low(s);
+            auto* packed = hc_packed_low(s,n);
             auto* up = reinterpret_cast<uint2*>(s.mix);
 #if HDLAB_FAST_FMAD
-            const bool use_mup = lt.hc_up_lt && hc_mup_fused_h4() && n >= 64 && hidden == 2560 && hc_rank == 320 &&
+            const bool use_mup = b.hc_up_tc && hc_mup_fused_h4() && n >= 64 && hidden == 2560 && hc_rank == 320 &&
                         m.up.rows == H4 && m.up.cols == hc_rank && packed_bf16(m.up) &&
                         !((uintptr_t(packed)|uintptr_t(s.normalized)|uintptr_t(s.x))&15u);
             const bool use_router = use_mup && !norm.raw && mlp && mlp->router && hc_mix_fuse();
@@ -10034,21 +9926,21 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             const bool zero_scale = use_router && prefill_mup_zero_fuse();
 #endif
             if (!measure(&ProfAccum::hc_e,[&] {
-                if (!lt.run(st,n,m.down,s.normalized,s.low,s.work.data)) return false;
+                if (!run_bf16(st,s.split.sms,n,m.down,s.normalized,s.low)) return false;
                 const unsigned vectors = n*(m.down.rows/4);
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
                 if (zero_scale)
                     hc_activate_fast_kernel<true,true><<<ceil_div(vectors,256u),256,0,st>>>(low,packed,vectors,n);
                 else
 #endif
-                if (lt.hc_up_lt)
+                if (b.hc_up_tc)
                     hc_activate_fast_kernel<true><<<ceil_div(vectors,256u),256,0,st>>>(low,packed,vectors);
                 else
                     hc_activate_fast_kernel<false><<<ceil_div(vectors,256u),256,0,st>>>(low,nullptr,vectors);
                 return cudaGetLastError() == cudaSuccess;
             })) return false;
             return measure(&ProfAccum::hc_m,[&] {
-                if (lt.hc_up_lt) {
+                if (b.hc_up_tc) {
 #if HDLAB_FAST_FMAD
                     if (use_mup) {
                         if (use_router) {
@@ -10077,11 +9969,10 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                         return !norm.raw || run_norm(stream_,n,1,Norm{s.x,s.x,hidden,hidden,norm});
                     }
 #endif
-                    if (!lt.run(st,n,m.up,packed,up,s.work.data,true)) return false;
+                    if (!run_bf16(st,s.split.sms,n,m.up,packed,reinterpret_cast<__nv_bfloat16*>(up))) return false;
 #if HDLAB_FAST_FMAD
                     if (!norm.raw && mlp && mlp->router && hc_mix_fuse()) {
-                        // Lt has consumed low. Reuse the upper half of normalized
-                        // for packed X. Both halves end before scores/lt_space.
+                        // The up projection has consumed low. Reuse its space for packed X.
                         static_assert(hidden <= H4);
                         auto* dst = reinterpret_cast<uint4*>(packed);
                         auto* gates = reinterpret_cast<const uint4*>(up);
@@ -10151,7 +10042,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #if defined(__CUDACC__) && !defined(HDLAB_QWEN38_SCALED_TEST)
         if (fused_up_prefill) {
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-            // Non-Lt down and inject have retired. Fused up uses no routed scratch.
+            // Unpacked down and inject have retired. Fused up uses no routed scratch.
             if (attn_pack && overlap_unpack && !unpack_input(0)) return false;
 #endif
             return measure(&ProfAccum::hc_m,[&] {
@@ -10264,11 +10155,10 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         }
         const void* packed_x = nullptr;
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-        // Packed HC uses only [0,budget) for Lt. Low, normalized, mix,
-        // fused up outputs and lt_space are separate arena allocations.
+        // Packed HC leaves routed scratch free for input unpacking.
         attention_layer = i;
         if (overlap_unpack && packed_hc(l.attn) && (!normalized || inject_ready) &&
-            !unpack_input(b.lt.budget)) return false;
+            !unpack_input(0)) return false;
 #endif
         if (!mix(l.attn,l.input_norm,tick,normalized,inject_ready,nullptr,&packed_x)) return false;
         if (tap_mode_ == TapMode::Attention) {
@@ -10315,7 +10205,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (!tick(&ProfAccum::gdn_f,[&] {
 #ifdef __CUDACC__
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-                // FITQ owns s.work and lt_space can alias QKV. Borrow only the
+                // FITQ owns s.work. Borrow only the
                 // idle recurrent output plane, bounded by ordinary.qkv. Packed
                 // X lives in s.block, outside the entire attention overlay.
                 static const bool overlap_ab = [] {
@@ -10324,14 +10214,14 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 }();
                 const auto ab_work = (uintptr_t(s.recur)+255u)&~uintptr_t(255);
                 if (overlap_ab && fast && !verify && !proposing && n >= 128 && b.aux_stream_ &&
-                    !l.qkv.raw && !l.z.raw && l.a.raw && l.b.raw && lt_fast_enabled() &&
-                    b.lt.has(l.a) && b.lt.has(l.b) && l.a.cols == hidden && l.b.cols == hidden &&
+                    !l.qkv.raw && !l.z.raw && l.a.raw && l.b.raw &&
+                    bf16_eligible(l.a) && bf16_eligible(l.b) && l.a.cols == hidden && l.b.cols == hidden &&
                     !((uintptr_t(s.x)|uintptr_t(v.a)|uintptr_t(v.b))&15) &&
-                    ab_work+b.lt.pack_offset()+(packed_x ? 0 : 2ull*n*hidden) <= uintptr_t(v.qkv)) {
+                    ab_work+(packed_x ? 0 : 2ull*n*hidden) <= uintptr_t(v.qkv)) {
                     if (cudaEventRecord(b.ev_moe_fork_,st) != cudaSuccess ||
                         cudaStreamWaitEvent(b.aux_stream_,b.ev_moe_fork_,0) != cudaSuccess) return false;
-                    const bool ok = b.lt.run_ab(b.aux_stream_,n,l.a,l.b,s.x,v.a,v.b,
-                                                reinterpret_cast<void*>(ab_work),packed_x) &&
+                    const bool ok = run_bf16_ab(b.aux_stream_,s.split.sms,n,l.a,l.b,s.x,v.a,v.b,
+                                                reinterpret_cast<void*>(ab_work),uintptr_t(v.qkv)-ab_work,packed_x) &&
                         (packed_gdn ? project_packed(s.x,packed_in) : project(s.x,{{l.qkv,v.qkv},{l.z,s.z}}));
                     // Close the capture branch even if either projection failed.
                     return cudaEventRecord(b.ev_moe_join_,b.aux_stream_) == cudaSuccess &&
@@ -10339,22 +10229,21 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 }
                 if (packed_gdn) {
                     if (!project_packed(s.x,packed_in)) return false;
-                    if (lt_fast_enabled() && b.lt.has(l.a) && b.lt.has(l.b) &&
+                    if (bf16_eligible(l.a) && bf16_eligible(l.b) &&
                         l.a.cols == hidden && l.b.cols == hidden &&
                         !((uintptr_t(s.x)|uintptr_t(v.a)|uintptr_t(v.b))&15) && !(uintptr_t(s.work.data)&255) &&
-                        (packed_x || b.lt.pack_offset()+2ull*n*hidden <= s.work.bytes))
-                        return b.lt.run_ab(st,n,l.a,l.b,s.x,v.a,v.b,s.work.data,packed_x);
+                        (packed_x || 2ull*n*hidden <= s.work.bytes))
+                        return run_bf16_ab(st,s.split.sms,n,l.a,l.b,s.x,v.a,v.b,s.work.data,s.work.bytes,packed_x);
                     return project(s.x,{{l.a,v.a},{l.b,v.b}});
                 }
 #endif
                 // QKV/Z retire routed scratch before a and b share its packed input.
-                // lt_space itself may alias the live GDN outputs.
-                if (fast && n >= 64 && lt_fast_enabled() && b.lt.has(l.a) && b.lt.has(l.b) &&
+                if (fast && n >= 64 && bf16_eligible(l.a) && bf16_eligible(l.b) &&
                     l.a.cols == hidden && l.b.cols == hidden &&
                     !((uintptr_t(s.x)|uintptr_t(v.a)|uintptr_t(v.b))&15) && !(uintptr_t(s.work.data)&255) &&
-                    (packed_x || b.lt.pack_offset()+2ull*n*hidden <= s.work.bytes)) {
+                    (packed_x || 2ull*n*hidden <= s.work.bytes)) {
                     return project(s.x,{{l.qkv,v.qkv},{l.z,s.z}}) &&
-                        b.lt.run_ab(st,n,l.a,l.b,s.x,v.a,v.b,s.work.data,packed_x);
+                        run_bf16_ab(st,s.split.sms,n,l.a,l.b,s.x,v.a,v.b,s.work.data,s.work.bytes,packed_x);
                 }
                 if (fast && n >= 64 && !(n%32) && n/32 >= s.split.sms &&
                     l.a.raw && l.b.raw && packed_bf16(l.a) && packed_bf16(l.b) &&
@@ -10734,7 +10623,6 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         const BatchRow* decode_meta = in_graph && !verify && n == b.seqs && n > 1 && n <= 32 ? s.meta : nullptr;
         const bool overlap = b.aux_stream_ && l.router.raw;
         const bool fuse_post = false;
-        const auto& lt = b.lt;
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
         auto bf16 = [](const Tensor& w,unsigned rows,unsigned cols) {
             return w.raw && packed_bf16(w) && w.rows == rows && w.cols == cols;
@@ -10746,16 +10634,13 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #else
         constexpr bool tiny_mlp = false;
 #endif
-        const bool packed_mlp = fast && n >= 8 && lt.has(l.router) && lt.has(l.shared_down) &&
-            lt.eligible(l.shared_gate) && lt.eligible(l.shared_up) &&
-            lt.has(l.shared_gate,true,lt.adjacent(l) ? 2 : 1) &&
-            (lt.adjacent(l) || lt.has(l.shared_up,true)) &&
+        const bool packed_mlp = fast && n >= 8 && !(hidden&15) && !(shared_width&15) &&
+            bf16_eligible(l.router) && bf16_eligible(l.shared_down) &&
+            bf16_eligible(l.shared_gate) && bf16_eligible(l.shared_up) &&
             l.shared_router.raw && can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,
                                                                s.x,s.shared_gate,s.shared_scale);
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-        // shared_scale aliases live BF16 up. Use retired low through Inject,
-        // provided both Lt workspaces end before it (including small arenas).
-        if (packed_mlp && (fast_decode || uintptr_t(s.low) >= uintptr_t(s.lt_space)+2*s.lt_lane_bytes)) {
+        if (packed_mlp) {
             mlp.router = l.shared_router.raw;
             mlp.bf16 = overlap && !fuse_post && !verify && !proposing && i < layers &&
                        hidden%fitq10::sm80::M_CTA == 0 && expert_width%fitq10::sm80::M_CTA == 0;
@@ -10820,7 +10705,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 return bf16_gemv::launch_packed<false>(stream,m,n,experts,hidden,mlp.input,
                                                        l.router.raw,nullptr,s.scores);
 #endif
-            return lt.run(stream,n,l.router,mlp.input,s.scores,s.lt_space);
+            return run_bf16(stream,s.split.sms,n,l.router,mlp.input,s.scores);
         };
 #endif
         auto shared_expert = [&](Workspace work) {
@@ -10830,7 +10715,6 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (tiny_mlp) return tiny_shared_down(shared_st,n,l.shared_down,s.shared_gate,s.shared);
 #endif
             if (packed_mlp) {
-                auto* ws = s.lt_space+s.lt_lane_bytes;
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
                 const unsigned gate_m = decode_tile(tc.shared,l.shared_gate,shared_width,hidden,
                                                     mlp.input,s.shared_gate);
@@ -10841,24 +10725,16 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 } else
 #endif
                 {
-                    // The FP32 up plane fits both BF16 projections. Sharded
-                    // checkpoints may store the two weights non-contiguously.
-                    static_assert(shared_width % 8 == 0);
-                    auto* gu = reinterpret_cast<uint4*>(s.up);
-                    const unsigned vectors = n*(shared_width/8);
-                    const bool joined = lt.adjacent(l);
-                    if (!lt.run(shared_st,n,l.shared_gate,mlp.input,gu,ws,true,joined ? 2 : 1) ||
-                        (!joined && !lt.run(shared_st,n,l.shared_up,mlp.input,gu+vectors,ws,true))) return false;
-                    lt_swiglu_kernel<<<ceil_div(vectors,256u),256,0,shared_st>>>(
-                        gu,reinterpret_cast<uint4*>(s.shared_gate),shared_width/8,n,joined);
-                    if (cudaGetLastError() != cudaSuccess) return false;
+                    if (!bf16_tc::launch_swiglu_bf16(shared_st,s.split.sms,bf16_data(l.shared_gate.raw),
+                            bf16_data(l.shared_up.raw),bf16_data(mlp.input),n,shared_width,hidden,
+                            reinterpret_cast<__nv_bfloat16*>(s.shared_gate))) return false;
                 }
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
                 if (unsigned m = decode_tile(tc.down,l.shared_down,hidden,shared_width,s.shared_gate,s.shared))
                     return bf16_gemv::launch_packed<false>(shared_st,m,n,hidden,shared_width,
                                                            s.shared_gate,l.shared_down.raw,nullptr,s.shared);
 #endif
-                return lt.run(shared_st,n,l.shared_down,s.shared_gate,s.shared,ws);
+                return run_bf16(shared_st,s.split.sms,n,l.shared_down,s.shared_gate,s.shared);
             }
             if (fast && n <= 2 && !(hidden&7) && !(uintptr_t(s.x)&15) &&
                 packed_bf16(l.shared_gate) && packed_bf16(l.shared_up) && packed_bf16(l.shared_router)) {
@@ -10930,8 +10806,8 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (n >= 9 && n <= 32 && used && packed && l.shared_down.raw && l.shared_router.raw &&
                 can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,
                                               s.x,s.shared_gate,s.shared_scale)) {
-                // Lt has independent workspace. For the legacy M8 path in a
-                // tight arena reuse the retired HC input until the next norm,
+                // In tight arenas the legacy M8 path can reuse the retired
+                // HC input until the next norm,
                 // only if the gate's original split reductions are unchanged.
                 Workspace retired{s.normalized,uint64_t(s.capacity)*H4*sizeof(float),b.aux_stream_};
                 late_join = packed_mlp || spare_work ||
@@ -10941,7 +10817,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             }
 #endif
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-            // Packed shared projections use the second Lt lane and no routed scratch.
+            // Packed shared projections need no routed scratch.
             if (!late_join && n >= 128 && packed_mlp && retain && b.input_stream_ &&
                 b.moe_aux() && prefill_shared_late_join()) late_join = true;
 #endif

@@ -85,6 +85,20 @@ HDLAB_HD float epi_fitq_rne(int acc, int xsum, float xamax, const Sm80Weight& w,
 #endif
 }
 
+HDLAB_HD float rht_swiglu_value(uint16_t gate, uint16_t up) {
+    const float g = quant::from_bf16(gate);
+#ifdef __CUDA_ARCH__
+    const float e = __expf(-g);
+#else
+    const float e = std::exp(-g);
+#endif
+    return (g / (1.f + e)) * quant::from_bf16(up);
+}
+
+HDLAB_HD float centered_value(float x, float inv, float weight) {
+    return x * inv * (1.f + weight);
+}
+
 HDLAB_HD int quantize_rne(float y, float amax) {
     if (!amax) return 0;
 #ifdef __CUDA_ARCH__
@@ -173,6 +187,28 @@ HDLAB_HD T3Pair t3_pair(const uint32_t* tile, unsigned j) {
     return {tile[(i + 23u) % 24u], tile[i], tile[i + 1], tile[i + 2]};
 }
 
+// A t2 row pair advances eight 8-bit symbols in a circular 16-word lane
+// (same two-word coarse packet layout as t4, without a fine plane).
+struct T2Pair {
+    uint32_t prev, even, odd;
+
+    HDLAB_HD void fragments(Frag& lo, Frag& hi) const {
+        lo = {T3Pair::step<0>((prev << 8) | (even >> 24)),
+              T3Pair::step<0>((even << 8) | (odd >> 24)),
+              T3Pair::step<1>((prev << 16) | (even >> 16)),
+              T3Pair::step<1>((even << 16) | (odd >> 16))};
+        hi = {T3Pair::step<2>((prev << 24) | (even >> 8)),
+              T3Pair::step<2>((even << 24) | (odd >> 8)),
+              T3Pair::step<3>(even),
+              T3Pair::step<3>(odd)};
+    }
+};
+
+HDLAB_HD T2Pair t2_pair(const uint32_t* tile, unsigned j) {
+    const unsigned i = 2u * j;
+    return {tile[(i + 15u) & 15u], tile[i], tile[i + 1]};
+}
+
 #ifdef __CUDACC__
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
@@ -206,8 +242,16 @@ __device__ __forceinline__ uint64_t l2_evict_first_policy() {
 
 __device__ __forceinline__ void stream16_policy(void* dst, const void* src, uint64_t policy) {
     const uint32_t addr = __cvta_generic_to_shared(dst);
+    // CUDA 13.1 ptxas can encode an invalid LDGSTS descriptor on sm_120.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
+    (void)policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(addr), "l"(src) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  :: "r"(addr), "l"(src), "l"(policy) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void stream16(void* dst, const void* src) {

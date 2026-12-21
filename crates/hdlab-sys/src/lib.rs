@@ -1,20 +1,54 @@
 #![deny(warnings)]
-//! LP64 ABI and synchronous, thread-affine group ownership.
+//! 64-bit ABI and synchronous, thread-affine group ownership.
 #[cfg(not(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "windows"),
     target_pointer_width = "64",
     target_endian = "little"
 )))]
-compile_error!("v1 requires little-endian LP64 Linux");
+compile_error!("v1 requires little-endian 64-bit Linux or Windows");
 mod bindings;
+pub mod files;
 pub mod timetable;
 pub use bindings::*;
-use std::{
-    marker::PhantomData,
-    os::fd::{AsRawFd, BorrowedFd},
-    ptr,
-    rc::Rc,
-};
+#[cfg(unix)]
+pub use std::os::fd::BorrowedFd as BorrowedOsHandle;
+#[cfg(windows)]
+pub use std::os::windows::io::BorrowedHandle as BorrowedOsHandle;
+use std::{marker::PhantomData, ptr, rc::Rc};
+
+// The backend reconstructs HANDLEs by sign-extending the frozen int32_t.
+#[cfg(any(windows, test))]
+fn checked_handle(h: isize) -> Result<i32> {
+    if matches!(h, 0 | -1) || h != h as i32 as isize {
+        return Err(invalid(1));
+    }
+    Ok(h as i32)
+}
+
+#[test]
+fn win64_handles_must_round_trip_through_the_frozen_abi() {
+    assert_eq!(abi_file(None).unwrap(), (-1, 0));
+    for value in [1, i32::MAX, i32::MIN, -2] {
+        assert_eq!(checked_handle(value as isize).unwrap(), value);
+    }
+    for value in [0, -1, u32::MAX as isize, 1 << 32, i32::MIN as isize - 1] {
+        assert!(checked_handle(value).is_err());
+    }
+}
+
+fn abi_file(file: Option<(BorrowedOsHandle<'_>, u64)>) -> Result<(i32, u64)> {
+    let Some((handle, bytes)) = file else {
+        return Ok((-1, 0));
+    };
+    #[cfg(unix)]
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&handle);
+    #[cfg(windows)]
+    let fd = {
+        use std::os::windows::io::AsRawHandle;
+        checked_handle(handle.as_raw_handle() as isize)?
+    };
+    Ok((fd, bytes))
+}
 
 #[derive(Debug)]
 pub struct Error(pub Box<StatusC>);
@@ -134,8 +168,8 @@ impl GroupHandle {
         generation: u64,
         ids: &[i32],
         features: u64,
-        manifest: Option<(BorrowedFd<'_>, u64)>,
-        bundle: Option<(BorrowedFd<'_>, u64)>,
+        manifest: Option<(BorrowedOsHandle<'_>, u64)>,
+        bundle: Option<(BorrowedOsHandle<'_>, u64)>,
     ) -> Result<Self> {
         Self::probe(generation, ids, features, manifest, bundle)
     }
@@ -143,17 +177,16 @@ impl GroupHandle {
         generation: u64,
         ids: &[i32],
         features: u64,
-        manifest: Option<(BorrowedFd<'_>, u64)>,
-        bundle: Option<(BorrowedFd<'_>, u64)>,
+        manifest: Option<(BorrowedOsHandle<'_>, u64)>,
+        bundle: Option<(BorrowedOsHandle<'_>, u64)>,
     ) -> Result<Self> {
         // SAFETY: all calls in this module use initialized ABI records. Pointers come
         // from live borrows, and probe duplicates descriptors before returning.
         if unsafe { hdlab_abi_version() } != HDLAB_ABI_VERSION || !matches!(ids.len(), 1 | 2 | 4) {
             return Err(invalid(1));
         }
-        let fd = |v: Option<(BorrowedFd<'_>, u64)>| v.map_or((-1, 0), |(f, b)| (f.as_raw_fd(), b));
-        let (manifest_fd, manifest_bytes) = fd(manifest);
-        let (bundle_fd, bundle_bytes) = fd(bundle);
+        let (manifest_fd, manifest_bytes) = abi_file(manifest)?;
+        let (bundle_fd, bundle_bytes) = abi_file(bundle)?;
         let o = OpenC {
             generation,
             required_features: features,
@@ -504,8 +537,8 @@ impl Backend {
     pub fn with_manifest(
         generation: u64,
         tp: usize,
-        manifest: (BorrowedFd<'_>, u64),
-        bundle: (BorrowedFd<'_>, u64),
+        manifest: (BorrowedOsHandle<'_>, u64),
+        bundle: (BorrowedOsHandle<'_>, u64),
     ) -> Result<Self> {
         if !NATIVE_BACKEND || manifest.1 == 0 {
             return Err(invalid(2));
@@ -535,7 +568,7 @@ impl ChaosMockBackend {
         generation: u64,
         tp: usize,
         n: u32,
-        bundle: Option<(BorrowedFd<'_>, u64)>,
+        bundle: Option<(BorrowedOsHandle<'_>, u64)>,
     ) -> Result<(Self, ModelCapsC)> {
         Self::with_manifest(generation, tp, n, None, bundle, 1)
     }
@@ -543,8 +576,8 @@ impl ChaosMockBackend {
         generation: u64,
         tp: usize,
         n: u32,
-        manifest: Option<(BorrowedFd<'_>, u64)>,
-        bundle: Option<(BorrowedFd<'_>, u64)>,
+        manifest: Option<(BorrowedOsHandle<'_>, u64)>,
+        bundle: Option<(BorrowedOsHandle<'_>, u64)>,
         degree: u8,
     ) -> Result<(Self, ModelCapsC)> {
         Self::with_slots(generation, tp, n, 1, manifest, bundle, degree)
@@ -554,8 +587,8 @@ impl ChaosMockBackend {
         tp: usize,
         n: u32,
         n_pm: u32,
-        manifest: Option<(BorrowedFd<'_>, u64)>,
-        bundle: Option<(BorrowedFd<'_>, u64)>,
+        manifest: Option<(BorrowedOsHandle<'_>, u64)>,
+        bundle: Option<(BorrowedOsHandle<'_>, u64)>,
         degree: u8,
     ) -> Result<(Self, ModelCapsC)> {
         let ids = [0, 1, 2, 3];

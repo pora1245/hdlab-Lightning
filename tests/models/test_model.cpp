@@ -561,7 +561,7 @@ static void manifest() {
         CHECK(!abi::create_driver_from_manifest(bad));
     }
     for (auto model : {"qwen38-fn","qwen38_fn","Qwen3.8-FN","Qwen3.8-Flash-Next",
-                       "qwen38-fn-4.50bpw","qwen4_exp"}) {
+                       "qwen38-fn-uncensored-4.50bpw","qwen4_exp"}) {
         spec.model = model;
         CHECK(abi::create_driver_from_manifest(spec));
     }

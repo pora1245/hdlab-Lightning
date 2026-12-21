@@ -1,13 +1,10 @@
 #pragma once
 #include "abi_shim.hpp"
+#include "platform_handle.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/mman.h>
-#include <unistd.h>
 #include <vector>
 
 namespace hdlab::abi {
@@ -31,25 +28,23 @@ class MockDriver : public IBackendDriver {
         uint64_t length{};
         bool open(int fd, uint64_t n) {
             if (!n) return true;
-            auto* base = mmap(nullptr,n,PROT_READ | PROT_WRITE,MAP_SHARED,fd,0);
-            if (base == MAP_FAILED) return false;
+            auto* base = handles::map_shared(fd, n);
+            if (!base) return false;
             data = static_cast<std::byte*>(base); length = n;
             return true;
         }
-        void clear() { if (data) munmap(data,length); data = nullptr; length = 0; }
+        void clear() { if (data) handles::unmap(data,length); data = nullptr; length = 0; }
         ~Mapping() { clear(); }
     };
     struct Fd {
         int fd = -1;
         bool take(int source, uint64_t bytes) {
             if (source == -1 && !bytes) return true;
-            struct stat st{};
-            if (!bytes || fstat(source, &st) || st.st_size < 0 ||
-                bytes > uint64_t(st.st_size)) return false;
-            fd = fcntl(source, F_DUPFD_CLOEXEC, 0);
-            return fd >= 0;
+            if (!bytes || !handles::valid(source)) return false;
+            fd = handles::duplicate(source, bytes);
+            return handles::valid(fd);
         }
-        void clear() { if (fd >= 0) close(fd); fd = -1; }
+        void clear() { if (handles::valid(fd)) handles::close_file(fd); fd = -1; }
         ~Fd() { clear(); }
     } manifest, bundle;
     uint64_t last_generation{}, group_id{}, layout{}, seq{}, submitted{}, next_op{}, extent{};
@@ -125,12 +120,12 @@ class MockDriver : public IBackendDriver {
     bool owns(const GroupC& g) const {
         return ranks && g.id == group_id && g.generation == last_generation;
     }
-    template<class T> static bool array(const T* ptr, uint32_t count, uint32_t max = limit) {
+    template<class T> static bool array(const T* ptr, uint32_t count, size_t max = limit) {
         auto base = reinterpret_cast<uintptr_t>(ptr);
         return count ? base && count <= max && base % alignof(T) == 0 &&
             count <= (UINTPTR_MAX - base) / sizeof(T) : !ptr;
     }
-    template<class T> static bool records(const T* ptr, uint32_t n, uint32_t max = limit) {
+    template<class T> static bool records(const T* ptr, uint32_t n, size_t max = limit) {
         if (!array(ptr, n, max)) return false;
         for (uint32_t i = 0; i < n; ++i) if (!header(ptr + i)) return false;
         return true;
@@ -460,7 +455,7 @@ inline StatusC MockDriver::step(const GroupC& g, const StepPlanC& p, StepResultC
             const auto& r = p.rows[d.row_start+j];
             if (!r.write_mask) continue;
             if (l.position % 64 == 0)
-                assign(p.flat_page_ids[next_page++],d.slot_id,l.position/64);
+                assign(p.flat_page_ids[next_page++],d.slot_id,static_cast<uint32_t>(l.position/64));
             const int32_t token = p.input_token_ids[r.token_index];
             pool[l.last_page].tokens[l.position % 64] = token;
             ++l.counts[token];

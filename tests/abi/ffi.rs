@@ -1,10 +1,8 @@
 #![deny(warnings)]
+use hdlab_sys::files::{FileExt, borrow};
 use hdlab_sys::*;
-use std::os::fd::{AsFd, FromRawFd};
-fn memfd(bytes: u64) -> std::fs::File {
-    let fd = unsafe { libc::memfd_create(c"mock-bundle".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(fd >= 0);
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+fn bundle_file(bytes: u64) -> std::fs::File {
+    let file = files::temporary(c"mock-bundle").unwrap();
     file.set_len(bytes).unwrap();
     file
 }
@@ -152,8 +150,8 @@ fn rejects_before_publication_and_fences_fatal() {
 }
 #[test]
 fn transfer_lifetime_and_generation() {
-    let file = memfd(1024);
-    let mut g = GroupHandle::open(12, &[0, 1], 0, None, Some((file.as_fd(), 1024))).unwrap();
+    let file = bundle_file(1024);
+    let mut g = GroupHandle::open(12, &[0, 1], 0, None, Some((borrow(&file), 1024))).unwrap();
     drop(file);
     let config = ArenaConfigC {
         n_active: 1,
@@ -221,14 +219,13 @@ fn transfer(g: &mut GroupHandle, o: OffloadC, pages: &[PageRefC]) -> CompletionC
 
 #[test]
 fn staging_control_and_decode() {
-    use std::os::unix::fs::FileExt;
     use std::time::{Duration, Instant};
     const N: usize = 32;
     let mut control = Vec::new();
     for t in [64u64, 32768] {
-        let file = memfd(128 + t * 4);
+        let file = bundle_file(128 + t * 4);
         let mut g =
-            GroupHandle::open(100 + t, &[0], 0, None, Some((file.as_fd(), 128 + t * 4))).unwrap();
+            GroupHandle::open(100 + t, &[0], 0, None, Some((borrow(&file), 128 + t * 4))).unwrap();
         let cfg = ArenaConfigC {
             n_active: N as u32,
             n_transit: 1,

@@ -4,6 +4,8 @@ if(HDLAB_WITH_CUDA)
 endif()
 
 set(core_sources
+  core/platform_os.cpp
+  core/timetable.cpp
   core/static_arena.cpp
   core/staging_ring.cpp
   core/verify_rollback.cpp
@@ -29,7 +31,9 @@ function(hdlab_subdir path)
 endfunction()
 if(HDLAB_WITH_CUDA)
   hdlab_subdir(dma)
-  hdlab_subdir(table_store)
+  if(NOT WIN32 OR HDLAB_ENABLE_MODEL_QWEN38)
+    hdlab_subdir(table_store)
+  endif()
   hdlab_subdir(comm)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/quant/CMakeLists.txt")
     hdlab_subdir(quant)
@@ -65,6 +69,8 @@ if(HDLAB_WITH_CUDA)
     hdlab_subdir(models/deepseek_v41_flash)
   endif()
   if(HDLAB_ENABLE_MODEL_MUSE_GLIMMER15)
+    add_library(hdlab_abi_shim STATIC abi/abi_shim.cpp)
+    target_link_libraries(hdlab_abi_shim PRIVATE hdlab::headers)
     hdlab_subdir(models/muse_glimmer15)
   endif()
   if(HDLAB_ENABLE_VISION)
@@ -92,16 +98,29 @@ if(HDLAB_WITH_CUDA)
     target_compile_definitions(hdlab_backend PRIVATE HDLAB_LINK_REGISTRY=1)
     # Keep even unreferenced kernel families in the audited shared object.
     # CMake 3.21 predates the LINK_LIBRARY:WHOLE_ARCHIVE expression.
-    set(backend_modules hdlab_core hdlab_comm hdlab_dma hdlab_table_store hdlab_registry)
+    set(backend_modules hdlab_core hdlab_comm hdlab_dma)
+    if(NOT WIN32 OR HDLAB_ENABLE_MODEL_QWEN38)
+      list(APPEND backend_modules hdlab_table_store)
+    endif()
+    list(APPEND backend_modules hdlab_registry)
     foreach(module quant_fitq10 gguf_codecs quant_gguf qwen38 glm53 deepseek_v41 glimmer15 vision drafter)
       if(TARGET hdlab_${module})
         list(APPEND backend_modules hdlab_${module})
       endif()
     endforeach()
     set_target_properties(hdlab_backend PROPERTIES LINKER_LANGUAGE CXX)
-    target_link_options(hdlab_backend PRIVATE "LINKER:-z,defs")
-    target_link_libraries(hdlab_backend PRIVATE hdlab::headers
-      -Wl,--whole-archive ${backend_modules} -Wl,--no-whole-archive
-      hdlab_registry_compat Threads::Threads CUDA::cudart CUDA::cuda_driver)
+    if(MSVC)
+      target_sources(hdlab_backend PRIVATE abi/hdlab_backend.def)
+      foreach(module IN LISTS backend_modules)
+        target_link_options(hdlab_backend PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:${module}>")
+      endforeach()
+      target_link_libraries(hdlab_backend PRIVATE hdlab::headers ${backend_modules}
+        hdlab_registry_compat Threads::Threads CUDA::cudart CUDA::cuda_driver)
+    else()
+      target_link_options(hdlab_backend PRIVATE "LINKER:-z,defs")
+      target_link_libraries(hdlab_backend PRIVATE hdlab::headers
+        -Wl,--whole-archive ${backend_modules} -Wl,--no-whole-archive
+        hdlab_registry_compat Threads::Threads CUDA::cudart CUDA::cuda_driver)
+    endif()
   endif()
 endif()

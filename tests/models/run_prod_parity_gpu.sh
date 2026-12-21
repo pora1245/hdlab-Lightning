@@ -29,7 +29,7 @@ compile() {
     fi
 }
 mkdir "$work"/{common,prod,graph,gdn32}
-for src in cuda/core/{static_arena,staging_ring,sampling_ops,verify_rollback,tap_vision_hooks}.cpp \
+for src in cuda/core/{platform_os,timetable,static_arena,staging_ring,sampling_ops,verify_rollback,tap_vision_hooks}.cpp \
            cuda/table_store/{tiered_table_store,io_uring_reader}.cpp \
            cuda/quant/fitq10/fitq10_{loader.cpp,decode.cpp,kernels.cu} \
            cuda/capabilities/{vision/vision_encoder,drafter/drafter_suite}.cpp; do
@@ -44,7 +44,7 @@ for mode in prod graph; do
                "$model"/qwen38_{descriptor,driver,ops,weights}.cpp "$model"/qwen38_{kernels,forward}.cu "$test_src"; do
         compile "$mode" "$src" "${defs[@]}"
     done
-    "$nvcc" "${flags[@]}" -cudart shared "$work/common/"*.o "$work/$mode/"*.o -o "$work/$mode.bin" -ldl -lcublasLt
+    "$nvcc" "${flags[@]}" -cudart shared "$work/common/"*.o "$work/$mode/"*.o -o "$work/$mode.bin" -ldl
 done
 # The shipped model uses 48 value heads. Also qualify the requested 32-head
 # geometry in isolation, keeping all objects within each binary consistent.

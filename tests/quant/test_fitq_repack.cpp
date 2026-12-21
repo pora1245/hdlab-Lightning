@@ -2,8 +2,13 @@
 #include "quant/fitq10/plain8_rows.hpp"
 #include <filesystem>
 #include <fstream>
+#include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 using namespace hdlab::fitq10;
 namespace fs = std::filesystem;
@@ -69,6 +74,18 @@ std::vector<uint8_t> stage(const Tensor& t) {
 }
 
 int main(int argc,char** argv) {
+#ifdef _WIN32
+    CHECK(argc==4);
+    const auto dir = fs::temp_directory_path() / ("fitq-repack-" + std::to_string(_getpid()));
+    CHECK(fs::create_directory(dir));
+    const auto script = dir / "fixture.py";
+    CHECK(std::ofstream(script, std::ios::binary) << fixture);
+    // The CRT joins spawn arguments with spaces. Quote each path separately.
+    auto quote = [](const fs::path& p) { return L"\"" + p.wstring() + L"\""; };
+    CHECK(_wspawnl(_P_WAIT, fs::path(argv[3]).c_str(), quote(argv[3]).c_str(), L"-B",
+                   quote(script).c_str(), quote(dir).c_str(), quote(argv[2]).c_str(),
+                   quote(argv[1]).c_str(), nullptr) == 0);
+#else
     CHECK(argc==3);
     char path[]="/tmp/fitq-repack-XXXXXX";
     CHECK(mkdtemp(path));
@@ -81,7 +98,8 @@ int main(int argc,char** argv) {
     }
     int status;
     CHECK(waitpid(pid,&status,0)==pid && status==0);
-    auto src=Container::open(dir/"input.fitq",{.allow_unpinned=true});
+#endif
+    auto src=Container::open((dir/"input.fitq").string(),{.allow_unpinned=true});
     const auto model=dir/"model.fitq";
     std::vector<uint8_t> data(fs::file_size(model));
     CHECK(std::ifstream(model,std::ios::binary).read(reinterpret_cast<char*>(data.data()),data.size()));
@@ -105,9 +123,29 @@ int main(int argc,char** argv) {
         auto start=[](const Container& c){ return c.tensors.at("a").parts.at("data").offset; };
         CHECK(original-start(src)==data.size()-start(dst)+saved);
     }
-    auto streamed=Container::open(model,{.verify=VerifyMode::Streamed,.allow_unpinned=true});
+    auto streamed=Container::open(model.string(),{.verify=VerifyMode::Streamed,.allow_unpinned=true});
     CHECK(streamed.is_streamed());
+    // Share both file handles, including a read across the final direct-I/O
+    // boundary. Compare with the independently read binary image.
+    {
+        std::vector<std::jthread> readers;
+        for (size_t i=0; i<24; ++i) readers.emplace_back([&,i] {
+            Container::StreamScratch scratch;
+            constexpr size_t len=8193;
+            auto* buffer=scratch.ensure_io(len+8192);
+            CHECK(reinterpret_cast<uintptr_t>(buffer)%4096==0);
+            for (const auto offset : {i*4097, data.size()-len-i}) {
+                for (bool warm : {true,false}) {
+                    const auto delta=streamed.pread_raw_into(buffer,scratch.io_cap,offset,len,warm);
+                    CHECK(delta+len<=scratch.io_cap);
+                    CHECK(!std::memcmp(buffer+delta,data.data()+offset,len));
+                }
+            }
+        });
+    }
     streamed.finalize_stream(3);
+    streamed = Container{};
+    src = Container{};
     fs::remove_all(dir);
     std::cout << "FITQ repack checks passed\n";
 }

@@ -4,6 +4,17 @@ use std::ffi::CStr;
 type CallsFn = unsafe extern "C" fn() -> u64;
 type Hook = unsafe extern "C" fn();
 
+#[cfg(windows)]
+fn hook(_: &CStr) -> Option<Hook> {
+    None
+}
+
+#[cfg(windows)]
+fn counter() -> Option<CallsFn> {
+    None
+}
+
+#[cfg(unix)]
 fn hook(name: &CStr) -> Option<Hook> {
     // SAFETY: the name is NUL terminated. A preloaded hook remains loaded
     // for the lifetime of the worker and implements the guard's C interface.
@@ -11,6 +22,7 @@ fn hook(name: &CStr) -> Option<Hook> {
     (!addr.is_null()).then(|| unsafe { std::mem::transmute::<*mut libc::c_void, Hook>(addr) })
 }
 
+#[cfg(unix)]
 fn counter() -> Option<CallsFn> {
     // SAFETY: the optional preload exports this counter for the process lifetime.
     let addr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"hdlab_alloc_guard_calls".as_ptr()) };

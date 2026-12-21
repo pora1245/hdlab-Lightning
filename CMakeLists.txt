@@ -27,6 +27,15 @@ option(HDLAB_ENABLE_VISION "Build capability_vision" ON)
 option(HDLAB_ENABLE_DRAFTER "Build capability_drafter" ON)
 include(cmake/Features.cmake)
 
+if(WIN32)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+  if(MSVC)
+    set(hdlab_exe_manifest "${PROJECT_SOURCE_DIR}/cmake/utf8.manifest")
+  endif()
+endif()
+
 option(HDLAB_WITH_CUDA "Compile GPU kernels with nvcc" OFF)
 if(HDLAB_WITH_CUDA)
   enable_language(CUDA)
@@ -36,10 +45,16 @@ if(HDLAB_WITH_CUDA)
 endif()
 option(HDLAB_FAST_FMAD "Enable fast kernels with explicit fused operations" OFF)
 add_compile_definitions(HDLAB_FAST_FMAD=$<BOOL:${HDLAB_FAST_FMAD}>)
-add_compile_options(
-  "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror>"
-  "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror;-ffp-contract=off>"
-  "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--ftz=false;--ptxas-options=-v>")
+if(MSVC)
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:C,CXX>:/W4;/fp:precise;/bigobj;/utf-8>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/bigobj,/fp:precise,/MD;--fmad=false;--ftz=false;--ptxas-options=-v>")
+else()
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Werror>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror;-ffp-contract=off>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--ftz=false;--ptxas-options=-v>")
+endif()
 add_library(hdlab_headers INTERFACE)
 add_library(hdlab::headers ALIAS hdlab_headers)
 target_include_directories(hdlab_headers INTERFACE
@@ -51,7 +66,7 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING AND HDLAB_ENABLE_MODEL_MUSE_GLIMMER15)
-  add_executable(test_glimmer15_kv tests/models/test_glimmer15_kv.cpp)
+  add_executable(test_glimmer15_kv tests/models/test_glimmer15_kv.cpp ${hdlab_exe_manifest})
   target_link_libraries(test_glimmer15_kv PRIVATE hdlab::headers)
   add_test(NAME glimmer15.kv COMMAND test_glimmer15_kv)
 endif()
@@ -75,15 +90,16 @@ if(HDLAB_ENABLE_QUANT_FITQ10)
   find_package(OpenMP QUIET COMPONENTS CXX)
   find_package(OpenSSL QUIET COMPONENTS Crypto)
   add_library(fitq_host STATIC EXCLUDE_FROM_ALL
+    cuda/core/platform_os.cpp cuda/core/timetable.cpp
     cuda/quant/fitq10/fitq10_loader.cpp cuda/quant/fitq10/fitq10_decode.cpp)
   target_compile_definitions(fitq_host PUBLIC HDLAB_ENABLE_QUANT_FITQ10=1)
   target_link_libraries(fitq_host PUBLIC hdlab::headers Threads::Threads)
   if(BUILD_TESTING AND HDLAB_ENABLE_MODEL_MUSE_GLIMMER15)
-    add_executable(test_glimmer15_fitq tests/models/test_glimmer15_fitq.cpp)
+    add_executable(test_glimmer15_fitq tests/models/test_glimmer15_fitq.cpp ${hdlab_exe_manifest})
     target_link_libraries(test_glimmer15_fitq PRIVATE fitq_host)
     add_test(NAME glimmer15.fitq COMMAND test_glimmer15_fitq)
   endif()
-  add_executable(fitq_repack tools/fitq_repack.cpp)
+  add_executable(fitq_repack tools/fitq_repack.cpp ${hdlab_exe_manifest})
   target_link_libraries(fitq_repack PRIVATE fitq_host)
   set_target_properties(fitq_repack PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
   if(OpenSSL_FOUND)

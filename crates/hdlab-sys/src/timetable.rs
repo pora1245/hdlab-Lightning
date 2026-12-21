@@ -138,6 +138,67 @@ pub fn now() -> u64 {
     }
     raw()
 }
+#[cfg(windows)]
+use win32::raw;
+
+#[cfg(windows)]
+mod win32 {
+    use super::*;
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(counter: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    pub(super) fn raw() -> u64 {
+        static FREQUENCY: OnceLock<i64> = OnceLock::new();
+        let f = *FREQUENCY.get_or_init(|| {
+            let mut frequency = 0;
+            // SAFETY: the output is a writable LARGE_INTEGER.
+            assert_ne!(unsafe { QueryPerformanceFrequency(&mut frequency) }, 0);
+            frequency
+        });
+        let mut q = 0;
+        // SAFETY: same clock and units as the native backend.
+        assert_ne!(unsafe { QueryPerformanceCounter(&mut q) }, 0);
+        ((q as u128 * 1_000_000_000) / f as u128) as u64
+    }
+
+    pub(super) fn installer() -> *mut c_void {
+        let dll: Vec<_> = "hdlab_backend.dll\0".encode_utf16().collect();
+        // SAFETY: both names are terminated and the linked DLL stays loaded.
+        unsafe {
+            let module = GetModuleHandleW(dll.as_ptr());
+            if module.is_null() {
+                return std::ptr::null_mut();
+            }
+            GetProcAddress(module, c"hdlab_timetable_install".as_ptr())
+        }
+    }
+
+    extern "system" fn stop(event: u32) -> i32 {
+        if matches!(event, 0 | 1 | 2 | 6) {
+            SIGNAL.store(true, Relaxed);
+            return 1;
+        }
+        0
+    }
+
+    pub(super) fn install_stop() -> io::Result<()> {
+        // SAFETY: process-lifetime callback touches only the atomic stop flag.
+        if unsafe { SetConsoleCtrlHandler(Some(stop), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 fn raw() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -205,12 +266,12 @@ pub fn step() -> u64 {
 // The backend passes only NUL-terminated string literals from the linked
 // library. The library remains loaded for the lifetime of the recorder.
 unsafe extern "C" fn native(
-    name: *const libc::c_char,
+    name: *const std::ffi::c_char,
     start: u64,
     end: u64,
     step: u64,
     rows: u32,
-    detail: *const libc::c_char,
+    detail: *const std::ffi::c_char,
 ) {
     let name = unsafe { CStr::from_ptr(name) }
         .to_str()
@@ -218,6 +279,7 @@ unsafe extern "C" fn native(
     let detail = unsafe { CStr::from_ptr(detail) }.to_str().unwrap_or("");
     record(name, start, end, step, 0, rows, detail);
 }
+#[cfg(unix)]
 extern "C" fn stop(_: libc::c_int) {
     SIGNAL.store(true, Relaxed);
 }
@@ -241,8 +303,14 @@ impl Drop for Session {
 }
 pub fn init(worker: bool) -> io::Result<Session> {
     // SAFETY: called during startup, after setting the worker environment.
+    #[cfg(unix)]
     let env = unsafe { libc::getenv(c"HDLAB_TIMETABLE".as_ptr()) };
-    if env.is_null() || unsafe { CStr::from_ptr(env) } != c"1" {
+    #[cfg(unix)]
+    let disabled = env.is_null() || unsafe { CStr::from_ptr(env) } != c"1";
+    #[cfg(windows)]
+    let disabled =
+        std::env::var_os("HDLAB_TIMETABLE").as_deref() != Some(std::ffi::OsStr::new("1"));
+    if disabled {
         return Ok(Session {
             start: 0,
             writer: None,
@@ -254,15 +322,21 @@ pub fn init(worker: bool) -> io::Result<Session> {
         return Err(io::Error::other("timetable already initialized"));
     }
     let start = raw();
+    #[cfg(unix)]
+    let temp = PathBuf::from("/ram/tmp");
+    #[cfg(windows)]
+    let temp = std::env::temp_dir();
+    let dump = temp.join("timetable_dump_now");
     let dir = std::env::var_os("HDLAB_TIMETABLE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| "/ram/tmp/tt_run".into());
+        .unwrap_or_else(|| temp.join("tt_run"));
     std::fs::create_dir_all(&dir)?;
     let open = |name| {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(name))
+        let mut options = OpenOptions::new();
+        // LockFileEx needs read or write access in addition to append.
+        #[cfg(windows)]
+        options.read(true);
+        options.create(true).append(true).open(dir.join(name))
     };
     let mut files = if worker {
         vec![(open("worker.tsv")?, false), (open("driver.tsv")?, true)]
@@ -283,25 +357,33 @@ pub fn init(worker: bool) -> io::Result<Session> {
     if worker {
         // SAFETY: only the native backend exports this optional sink installer.
         unsafe {
+            #[cfg(windows)]
+            let ptr = win32::installer();
+            #[cfg(unix)]
             let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"hdlab_timetable_install".as_ptr());
             if ptr.is_null() && crate::NATIVE_BACKEND {
                 return Err(io::Error::other("backend missing timetable installer"));
             }
             if !ptr.is_null() {
                 type Sink = unsafe extern "C" fn(
-                    *const libc::c_char,
+                    *const std::ffi::c_char,
                     u64,
                     u64,
                     u64,
                     u32,
-                    *const libc::c_char,
+                    *const std::ffi::c_char,
                 );
-                std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(Sink)>(ptr)(native);
+                std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn(Sink)>(ptr)(
+                    native,
+                );
             }
         }
     }
     // Workers must retain SIG_IGN during a process-group drain.
     if !worker {
+        #[cfg(windows)]
+        win32::install_stop()?;
+        #[cfg(unix)]
         // SAFETY: the gateway installs an atomic-only handler before serving.
         unsafe {
             for sig in [libc::SIGTERM, libc::SIGINT] {
@@ -319,7 +401,7 @@ pub fn init(worker: bool) -> io::Result<Session> {
                 if done
                     || stopping()
                     || log.tail.load(Relaxed) - log.head.load(Relaxed) >= CAP / 4
-                    || std::path::Path::new("/ram/tmp/timetable_dump_now").exists()
+                    || dump.exists()
                 {
                     log.drain(&mut files)?;
                 }

@@ -5,6 +5,27 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+mod windows_process;
+
+#[cfg(windows)]
+fn kill_worker(pid: u32) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+        fn TerminateProcess(process: RawHandle, code: u32) -> i32;
+    }
+    const PROCESS_TERMINATE: u32 = 1;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    // SAFETY: this PID is the live worker just created by this test.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+    assert!(!handle.is_null());
+    let worker = unsafe { OwnedHandle::from_raw_handle(handle) };
+    assert_ne!(unsafe { TerminateProcess(worker.as_raw_handle(), 1) }, 0);
+    windows_process::assert_exited(&worker, 1000);
+}
+
 fn replica(g: u64) -> Worker {
     Worker::spawn(Path::new(env!("CARGO_BIN_EXE_hdlab-worker")), g, 2, 1).unwrap()
 }
@@ -38,6 +59,9 @@ fn isolation_epoch_fencing_and_clean_shutdown() {
     assert!(!a.begin(9, NS, &b"full".map(u32::from)).unwrap());
     let pid = a.pid();
     // Only the freshly spawned, owned mock worker is killed.
+    #[cfg(windows)]
+    kill_worker(pid);
+    #[cfg(unix)]
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     assert!(a.ping().is_err());
     assert_eq!(b.token(8, 45).unwrap(), 45);
@@ -53,8 +77,14 @@ fn isolation_epoch_fencing_and_clean_shutdown() {
     assert_eq!(b.token(8, 46).unwrap(), 46);
     assert_eq!(b.masked_token(8, 46, &[2, 0, 0, 0, 0, 0, 0, 0]).unwrap(), 1);
     b.finish(8).unwrap();
+    #[cfg(windows)]
+    let old = windows_process::observe(b.pid());
+    #[cfg(unix)]
     let old = b.pid();
     drop(b);
+    #[cfg(windows)]
+    windows_process::assert_exited(&old, 0);
+    #[cfg(unix)]
     assert!(!Path::new(&format!("/proc/{old}")).exists());
 }
 
@@ -169,6 +199,7 @@ fn split_checkpoints_restore_under_new_sequence_and_slot() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn preload_guard_spans_the_sealed_worker_lifetime() {
     use std::{fs, process::Command};

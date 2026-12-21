@@ -4,6 +4,7 @@
 #include "quant/fitq10/fitq10_prequant.cuh"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 #ifdef __CUDACC__
@@ -24,7 +25,7 @@ struct WeightView {
     }
 };
 
-// Fill one wave, keeping at least twelve K tiles per partial reduction.
+// Fallback for projections outside the dense stream.
 constexpr unsigned packed_splits(unsigned sms, uint64_t blocks, unsigned kt) {
     if (!blocks || blocks >= sms) return 1u;
     return std::max(1u, std::min({8u, kt / 12u, 1u + unsigned((sms - 1u) / blocks)}));
@@ -70,6 +71,12 @@ void f32_to_bf16_vec_kernel(const float* __restrict__ src,
 inline uint32_t choose_splits(const fitq10::SegTab& tab, uint32_t M,
                               uint64_t ws_bytes, unsigned sms,
                               fitq10::Mode mode) {
+    if (M <= 32u && mode == fitq10::Mode::Fast && tab.count) {
+        const auto code = tab.segments[0].weight.layout.code;
+        if (code == fitq10::Code::t3 || code == fitq10::Code::t4) {
+            if (const auto n = fitq10::sm80::packed_stream_splits(tab, sms, ws_bytes)) return n;
+        }
+    }
     if (M > 8u || tab.count == 0u || sms == 0u) return 1u;
     uint64_t total_chunks = 0;
     for (uint32_t i = 0; i < tab.count; ++i)
@@ -107,11 +114,15 @@ inline bool can_direct_bf16(fitq10::Mode mode, const WeightView* ws,
                             __nv_bfloat16* const* outs, uint32_t count, uint32_t M) {
     if (mode != fitq10::Mode::Fast || count == 0u || M == 0u) return false;
     const auto c0 = ws[0].w.layout.code;
-    if (c0 != fitq10::Code::plain8 && c0 != fitq10::Code::t3 && c0 != fitq10::Code::t4 &&
-        c0 != fitq10::Code::t5 && c0 != fitq10::Code::t6) return false;
-    // Only single-segment stream tiles can write a compact tail directly.
+    if (c0 != fitq10::Code::plain8 && c0 != fitq10::Code::t2 && c0 != fitq10::Code::t3 &&
+        c0 != fitq10::Code::t4 && c0 != fitq10::Code::t5 && c0 != fitq10::Code::t6) return false;
+    // Compact packets are supported only for single-segment projections.
+    bool compact = fitq10::sm80::token_tile(M) <= 32;
+#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+    compact |= c0 == fitq10::Code::t2 || c0 == fitq10::Code::t3 || c0 == fitq10::Code::t4;
+#endif
     constexpr unsigned chunk = fitq10::sm80::M_CTA;
-    const unsigned multiple = count == 1 && fitq10::sm80::token_tile(M) <= 32 ? chunk / 2 : chunk;
+    const unsigned multiple = count == 1 && compact ? chunk / 2 : chunk;
     for (uint32_t i = 0; i < count; ++i) {
         if (ws[i].w.layout.code != c0) return false;
         if (ws[i].N() % multiple) return false;
@@ -120,6 +131,16 @@ inline bool can_direct_bf16(fitq10::Mode mode, const WeightView* ws,
     return true;
 }
 
+inline bool fuse_opt() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HDLAB_FITQ_FUSE_OPT");
+        return !value || value[0] != '0';
+    }();
+    return enabled;
+}
+
+// A plan-only call validates the same segment table and split selection as
+// its consumer, without submitting any CUDA work or touching the workspace.
 template<class OutT>
 inline bool launch_group(cudaStream_t st,
                          fitq10::Mode mode,
@@ -136,7 +157,9 @@ inline bool launch_group(cudaStream_t st,
                          uint64_t f32_out_elems,
                          void* fitq_ws,
                          uint64_t fitq_ws_bytes,
-                         const ProfEvents* prof = nullptr) {
+                         const ProfEvents* prof = nullptr,
+                         unsigned prequantized_splits = 0,
+                         fitq10::sm80::PrequantPlan* plan_only = nullptr) {
     static_assert(std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16>);
     if (M == 0u || count == 0u) return true;
     if (count > 8u || !ws || !outs || !f32_in || !fitq_ws) return false;
@@ -154,6 +177,10 @@ inline bool launch_group(cudaStream_t st,
 #endif
     }
 
+    if (plan_only || prequantized_splits) {
+        if (need_in_conv || mode != fitq10::Mode::Fast) return false;
+        if (plan_only && (prof || prequantized_splits)) return false;
+    }
     if (prof && prof->ev_a) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_a), st);
     if (need_in_conv) {
         const uint64_t vec_threads = (in_elems + 3ull) / 4ull;
@@ -179,6 +206,7 @@ inline bool launch_group(cudaStream_t st,
             const uint64_t est_rht = align256(uint64_t(M) * kt * 64ull + uint64_t(M) * 8ull);
             const uint64_t need_all = sum_chunks * 128ull * kt * 64ull;
             if (est_rht + need_all > fitq_ws_bytes) {
+                if (plan_only || prequantized_splits) return false;
                 did_split_prequant = true;
                 fitq10::sm80::PrequantPlan pq{};
                 for (uint32_t i = 0; i < count; ++i) {
@@ -232,10 +260,16 @@ inline bool launch_group(cudaStream_t st,
                 if (tab.append(spec, {ws[i].w, out_v, false}) != DispatchStatus::Ok) return false;
             }
         }
-        const uint32_t splits = choose_splits(tab, M, fitq_ws_bytes, sms, mode);
+        if (!sms) sms = fitq10::sm80::decode_sms();
         fitq10::LaunchOptions lopt{};
         lopt.mode = mode;
-        lopt.splits = splits;
+        lopt.prequantized = prequantized_splits != 0;
+        lopt.splits = prequantized_splits ? prequantized_splits : choose_splits(tab, M, fitq_ws_bytes, sms, mode);
+        if (M > 32u) lopt.linear_sms = sms;
+        if (plan_only) {
+            *plan_only = fitq10::sm80::prequant_plan(tab, scratch, lopt);
+            return plan_only->ok;
+        }
         if (fitq10::integer_mma(in_v, tab, scratch, lopt) != DispatchStatus::Ok) return false;
     }
     if (prof && prof->ev_c) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_c), st);

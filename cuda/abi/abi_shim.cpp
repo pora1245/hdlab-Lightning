@@ -46,8 +46,14 @@ StatusC protect(F call, const Args*... args) noexcept {
 
 #ifndef HDLAB_MOCK_DRIVER
 #ifndef HDLAB_LINK_REGISTRY
+#if !defined(_MSC_VER)
 // Standalone TLS-only consumers can link the shim without a model registry.
 std::unique_ptr<IBackendDriver> create_driver_from_manifest(const ManifestSpec&) __attribute__((weak));
+#else
+inline std::unique_ptr<IBackendDriver> create_driver_from_manifest(const ManifestSpec&) {
+    return nullptr;
+}
+#endif
 #endif
 
 namespace {
@@ -73,7 +79,7 @@ struct DriverCall {
 };
 
 StatusC open_group(const OpenC& o, GroupC& g, ProbeC& p) {
-#ifndef HDLAB_LINK_REGISTRY
+#if !defined(HDLAB_LINK_REGISTRY) && !defined(_MSC_VER)
     if (!create_driver_from_manifest) return status(2, "no manifest registry linked");
 #endif
     std::unique_lock lock(groups_mutex);

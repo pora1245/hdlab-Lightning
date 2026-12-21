@@ -51,6 +51,7 @@ compile -DHDLAB_ENABLE_QUANT_GGUF=1 "$test/test_gguf.cpp" \
     "$quant/gguf/gguf_codecs.cpp" "$quant/gguf/gguf_loader.cpp" -o "$work/gguf"
 "$work/gguf"
 
+compile -c cuda/core/platform_os.cpp -o "$work/platform_os.o"
 for src in fitq10_loader.cpp fitq10_decode.cpp fitq10_kernels.cu; do
     compile "${fitq[@]}" -x c++ -c "$quant/fitq10/$src" -o "$work/$src.o"
 done

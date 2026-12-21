@@ -86,6 +86,9 @@ struct StreamPack<Code::t6> {
 };
 
 template<>
+struct StreamPack<Code::t2> : T2Pair {};
+
+template<>
 struct StreamPack<Code::t3> : T3Pair {};
 
 template<>
@@ -133,7 +136,7 @@ template<unsigned T, Code C, unsigned WK, bool Split, bool Independent, bool Mix
          unsigned Lanes = 32, bool Compact = false>
 __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0, unsigned idx0,
                                                RhtRows x, SplitK split, Acc (&d)[T / 8u]) {
-    static_assert(C == Code::plain8 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6);
+    static_assert(C == Code::plain8 || C == Code::t2 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6);
     constexpr bool reuse_x = Compact && T == 8;
     constexpr unsigned W = tile_words(C);
     static_assert(Lanes == 32 || Lanes == 16);
@@ -178,7 +181,7 @@ __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0,
             uint64_t(begin + wk) * TileBytes +
             (lane % Lanes) * 16u;
         if constexpr (C == Code::plain8) w_load += (2u * wn) * Packet;
-        else if constexpr (C == Code::t4) {
+        else if constexpr (C == Code::t4 || C == Code::t2) {
             const unsigned pkt_c = wn >> 1;
             const bool odd_j = (wn & 1u) != 0u;
             w_load += pkt_c * Packet + (odd_j ? 8u : 0u);
@@ -203,6 +206,17 @@ __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0,
     auto load_w = [&](const uint8_t* p) -> StreamPack<C> {
         if constexpr (C == Code::plain8) {
             return {stream_private_v4(p), stream_private_v4(p + Packet)};
+        } else if constexpr (C == Code::t2) {
+            uint32_t prev, ev, od;
+            if (wn & 1u) {
+                const uint4 c = stream_ld_nc_v4(p - 8u);
+                prev = c.y; ev = c.z; od = c.w;
+            } else {
+                const uint2 c = stream_ld_nc_v2(p);
+                prev = stream_ld_nc_u32(p + d_prev_t4);
+                ev = c.x; od = c.y;
+            }
+            return {{prev, ev, od}};
         } else if constexpr (C == Code::t3) {
             auto word = [&](unsigned i) {
                 return stream_ld_nc_u32(p + (i >> 2) * Packet + (i & 3u) * 4u);
@@ -273,7 +287,7 @@ __device__ __forceinline__ void stream_product(const Segment& seg0, unsigned c0,
         if constexpr (C == Code::plain8) {
             lo = {wp.even.x, wp.odd.x, wp.even.y, wp.odd.y};
             hi = {wp.even.z, wp.odd.z, wp.even.w, wp.odd.w};
-        } else if constexpr (C == Code::t3) {
+        } else if constexpr (C == Code::t2 || C == Code::t3) {
             wp.fragments(lo, hi);
         } else if constexpr (C == Code::t6) {
             lo = {t6_step<0>(wp.prev, wp.even, wp.fine.x), t6_step<0>(wp.even, wp.odd, wp.fine.z),

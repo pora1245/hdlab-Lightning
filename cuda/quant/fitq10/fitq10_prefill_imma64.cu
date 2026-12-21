@@ -1296,32 +1296,36 @@ bool configure_max_smem(const void* fn, size_t bytes) {
 
 template<Code C>
 bool configure_code() {
+    using LinearFn = void (*)(Segment, RhtRows);
+    using GroupedFn = void (*)(const ExpertDesc*, Bucket, RhtRows, MatrixView);
+    auto lp = [](LinearFn f) -> const void* { return reinterpret_cast<const void*>(f); };
+    auto gp = [](GroupedFn f) -> const void* { return reinterpret_cast<const void*>(f); };
     const bool down_ok =
-        configure_sm80_kernel_attrs(reinterpret_cast<const void*>(linear<C, false>), sizeof(DownTile<C>)) == cudaSuccess &&
-        configure_sm80_kernel_attrs(reinterpret_cast<const void*>(grouped<C, false>), sizeof(DownTile<C>)) == cudaSuccess;
+        configure_sm80_kernel_attrs(lp(&linear<C, false>), sizeof(DownTile<C>)) == cudaSuccess &&
+        configure_sm80_kernel_attrs(gp(&grouped<C, false>), sizeof(DownTile<C>)) == cudaSuccess;
     const bool gate_ok = (C == Code::t4 || C == Code::t5 || sizeof(GateTile<C>) > 48u * 1024u)
-        ? (configure_max_smem(reinterpret_cast<const void*>(linear<C, true>), sizeof(GateTile<C>)) &&
-           configure_max_smem(reinterpret_cast<const void*>(grouped<C, true>), sizeof(GateTile<C>)))
-        : (configure_sm80_kernel_attrs(reinterpret_cast<const void*>(linear<C, true>), sizeof(GateTile<C>)) == cudaSuccess &&
-           configure_sm80_kernel_attrs(reinterpret_cast<const void*>(grouped<C, true>), sizeof(GateTile<C>)) == cudaSuccess);
+        ? (configure_max_smem(lp(&linear<C, true>), sizeof(GateTile<C>)) &&
+           configure_max_smem(gp(&grouped<C, true>), sizeof(GateTile<C>)))
+        : (configure_sm80_kernel_attrs(lp(&linear<C, true>), sizeof(GateTile<C>)) == cudaSuccess &&
+           configure_sm80_kernel_attrs(gp(&grouped<C, true>), sizeof(GateTile<C>)) == cudaSuccess);
     return down_ok && gate_ok &&
 #if HDLAB_FAST_FMAD
-        configure_max_smem(reinterpret_cast<const void*>(grouped_gate128<Code::t4, true, true, true>), sizeof(GateTile<Code::t4, 128, true>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped_gate128<Code::t4, true, false, true>), sizeof(GateTile<Code::t4, 128, true>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped_gate128<Code::t4, false, true, true>), sizeof(GateTile<Code::t4, 128, true>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped_gate128<Code::t4, false, false, true>), sizeof(GateTile<Code::t4, 128, true>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped_gate128<C, false, true>), sizeof(GateTile<C, 128, true>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped_gate128<C, true, true>), sizeof(GateTile<C, 128, true>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped<C, true, 128, false, true>), sizeof(GateTile<C, 128>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped<C, true, 128, true, true>), sizeof(GateTile<C, 128>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped_gate128<C, true>), sizeof(GateTile<C, 128, true>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped_down128_4x1<C>), sizeof(DownTile128<C>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped<C, false, 128, true>), sizeof(DownTile<C, 128>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped<C, true, 128, true>), sizeof(GateTile<C, 128>)) &&
+        configure_max_smem(gp(&grouped_gate128<Code::t4, true, true, true>), sizeof(GateTile<Code::t4, 128, true>)) &&
+        configure_max_smem(gp(&grouped_gate128<Code::t4, true, false, true>), sizeof(GateTile<Code::t4, 128, true>)) &&
+        configure_max_smem(gp(&grouped_gate128<Code::t4, false, true, true>), sizeof(GateTile<Code::t4, 128, true>)) &&
+        configure_max_smem(gp(&grouped_gate128<Code::t4, false, false, true>), sizeof(GateTile<Code::t4, 128, true>)) &&
+        configure_max_smem(gp(&grouped_gate128<C, false, true>), sizeof(GateTile<C, 128, true>)) &&
+        configure_max_smem(gp(&grouped_gate128<C, true, true>), sizeof(GateTile<C, 128, true>)) &&
+        configure_max_smem(gp(&grouped<C, true, 128, false, true>), sizeof(GateTile<C, 128>)) &&
+        configure_max_smem(gp(&grouped<C, true, 128, true, true>), sizeof(GateTile<C, 128>)) &&
+        configure_max_smem(gp(&grouped_gate128<C, true>), sizeof(GateTile<C, 128, true>)) &&
+        configure_max_smem(gp(&grouped_down128_4x1<C>), sizeof(DownTile128<C>)) &&
+        configure_max_smem(gp(&grouped<C, false, 128, true>), sizeof(DownTile<C, 128>)) &&
+        configure_max_smem(gp(&grouped<C, true, 128, true>), sizeof(GateTile<C, 128>)) &&
 #endif
-        configure_max_smem(reinterpret_cast<const void*>(grouped_gate128<C>), sizeof(GateTile<C, 128, true>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped<C, false, 128>), sizeof(DownTile<C, 128>)) &&
-        configure_max_smem(reinterpret_cast<const void*>(grouped<C, true, 128>), sizeof(GateTile<C, 128>));
+        configure_max_smem(gp(&grouped_gate128<C>), sizeof(GateTile<C, 128, true>)) &&
+        configure_max_smem(gp(&grouped<C, false, 128>), sizeof(DownTile<C, 128>)) &&
+        configure_max_smem(gp(&grouped<C, true, 128>), sizeof(GateTile<C, 128>));
 }
 } // namespace
 

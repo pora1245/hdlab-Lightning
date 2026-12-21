@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 #ifndef __CUDACC__
-#include <sys/mman.h>
+#include "core/platform_os.hpp"
 #endif
 
 namespace hdlab {
@@ -310,11 +310,10 @@ struct BounceDma::Impl {
         if (!ok) return false;
 #else
         for (auto& b : banks) {
-            void* p = mmap(nullptr, cfg.staging_bytes, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) return false;
+            void* p = platform::virtual_alloc_rw(cfg.staging_bytes);
+            if (!p) return false;
             b.data = static_cast<std::byte*>(p);
-            if (mlock(p, cfg.staging_bytes)) return false;
+            if (!platform::virtual_lock(p, cfg.staging_bytes)) return false;
         }
 #endif
         return true;
@@ -326,7 +325,7 @@ struct BounceDma::Impl {
             if (b.done) cudaEventDestroy(b.done);
             if (b.data) cudaFreeHost(b.data);
 #else
-            if (b.data) munmap(b.data, cfg.staging_bytes);
+            if (b.data) platform::virtual_free(b.data, cfg.staging_bytes);
 #endif
         }
 #ifdef __CUDACC__

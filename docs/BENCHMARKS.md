@@ -1,27 +1,59 @@
-# Benchmarks and verification (`v0.84`)
+# Benchmarks and verification (`v0.85`)
 
 ## Verification summary
 
 | Check | Result | Notes |
 |---|---|---|
-| CUDA build & spill gate (`sm_80;sm_86;sm_120`) | pass | `nvcc 13.0`: `0` warnings, `STACK:0 LOCAL:0` on all `sm_80`/`sm_86` kernels and all `muse_glimmer15`/`fitq10`/`fractional_q4`/`rht_kv` kernels on `sm_120` |
-| Arena & post-seal guard | pass | `post_seal_alloc_calls = 0` across all `Qwen 3.8` (`F_mib = 78.3 MiB <= 96 MiB`) and `Muse-Glimmer 1.5` runs |
+| External GPU math libraries | pass (`0`) | `ldd libhdlab_backend.so` links `libcudart` only; `dumpbin /dependents hdlab_backend.dll` links `KERNEL32.dll` + MSVC CRT only (`0` `cuBLAS`/`cuBLASLt`) |
+| CUDA build & spill gate (`sm_80;sm_86;sm_120`) | pass | `nvcc 13.0` (`sm_80;sm_86`, 2,076 kernels) and `nvcc 13.1` (`sm_120` native Windows): `0` warnings, `STACK:0 LOCAL:0`, `ODD_DESC_UR_COUNT = 0` |
+| Custom BF16/INT8 TC parity | pass | `test_bf16_tc_gemm` + 14,208-config adversarial sweep (`sm_80` + `sm_86`, `202048x6656` `lm_head`, NaN/canary guards): `0` failures; `hc_down_i8_tc_kernel` 9-shape bit-exact INT32 parity |
+| Arena & post-seal guard | pass | `post_seal_alloc_calls = 0` across all `Qwen 3.8` (`F_mib = 78.3 MiB <= 96 MiB`) and `Muse-Glimmer 1.5` runs (`0 B` WDDM paging on Windows 11) |
 | GPU parallel sampling differential test | pass | `1,670 / 1,670` cases (incl. `temperature = 1e-38`, extreme penalties, greedy full-vocab `log_softmax`) |
-| `Qwen 3.8` GPU parity (`gdn32`, `prod`, `graph`) | pass | `cosine_sim = 1.000000000`, CUDA Graph decode / VerifyChain / DSpark replay `0-diff` |
-| `Muse-Glimmer 1.5` GPU parity (`RhtInt8Kv`) | pass | `t4` `final_logits cos = 0.99960271` (`Greedy8 8/8`); `t3` `final_logits cos = 0.99800855` (`Greedy8 4/8`) |
-| Host & workspace tests | pass | Rust workspace `cargo test --workspace` (`0` warnings), CTest `11/11`, C++ host suites `5/5`, Tier-2 isolation `35/35` |
+| `Qwen 3.8` GPU parity (`gdn32`, `prod`, `graph`) | pass | `cosine_sim = 1.000000000`, 48-layer FITQ + MTP max KL `6.3e-6` (`top-1 10/10`), CUDA Graph decode / VerifyChain / DSpark replay `0-diff` |
+| `Muse-Glimmer 1.5` GPU parity (`RhtInt8Kv`) | pass | `BF16` `cos = 0.99997509` (`Greedy8 8/8`, 0 `cuBLASLt`); `t4` `cos = 0.99960271` (`8/8`); `W4A8` `cos = 0.99732650` (`8/8`); `t3` `cos = 0.99800855` (`4/8`) |
+| Host & workspace tests | pass | Linux & Windows 11 `cargo test --workspace --locked` (`167/167`, `0` warnings), CTest (`11/11` Linux, `9/9` Windows), Tier-2 isolation (`39/39`) |
 | Quality & serving stress gate (`Qwen 3.8`) | pass | `8/8` coding/math/reasoning/Korean/JSON match, `16K`/`64K` needle JSON, `/health` max `1.31 ms`, mid-prefill cancel reclaim `614 ms`, `0` failures in 487 probes |
 
-## Muse-Glimmer 1.5 (30B, text-only, `FITQ 1.0`)
+## Muse-Glimmer 1.5 (30B, text-only)
 
 Hardware and setup:
+- RTX 5080 16 GB (Windows 11 native, `sm_120`, 84 SMs, `15.92 GiB` VRAM, `960 GB/s` GDDR7, DXGI budget guard, `0 B` WDDM paging; WSL2 WDDM results also included below for comparison).
 - RTX 3060 12 GB (Linux, `sm_86`, 28 SMs, `11.68 GiB` reported VRAM, `360 GB/s` GDDR6, `100 KB` shared mem/SM).
-- RTX 5080 16 GB (Windows WSL2 WDDM Docker, `sm_120`, 84 SMs, `15.92 GiB` total / `13.60-14.60 GiB` CUDA-visible VRAM, `960 GB/s` GDDR7, `100 KB` shared mem/SM).
-- Common flags: `RhtInt8Kv` default (`S_slot = 50.27 MiB`, or `42.73-45.25 MiB` in `DFlash-2` draft mode), `HDLAB_GLIMMER_HOST_EMBED=1` (BF16 `embed_tokens` `2.505 GiB` in host RAM), `HDLAB_GLIMMER_GRAPH=1` (except `PROFILE=1` breakdown rows), `post_seal_alloc_calls = 0`.
-- Checkpoints: `t3` (`glimmer15-t3-embBF16-head4`, `3.053 bpw` active, `9.424 GiB` GPU weights, decoder `t3` + `lm_head` `t4`), `t4` (`glimmer15-t4-embBF16-head8`, `4.205 bpw` active, `12.980 GiB` GPU weights, decoder `t4` + `lm_head` `plain8`), `DFlash-2` drafter (`drafter.fitq`, `1.393 GiB`, 36 `t4` + 13 `plain8` tensors, 0 `cuBLASLt` matmuls).
-- NoDraft decode uses `P=16` prompt + steady-state decode; `P=512` prefill reports TTFT; `DFlash-2` sweeps run 64 generated tokens/user at draft depth 15 with greedy exact-match verification.
+- Ampere 80 GB (Linux, `sm_80`, 128 SMs, `79.30 GiB` HBM, `2,211.8 GB/s`).
+- Common flags: `RhtInt8Kv` default, `HDLAB_GLIMMER_HOST_EMBED=1` (auto on `<= 20 GiB` GPUs; keeps `2.505 GiB` BF16 `embed_tokens` in host RAM), `host_codebooks=1` on 12-16 GB GPUs (frees `100.2 MiB` VRAM for `DFlash-2`), `HDLAB_GLIMMER_GRAPH=1`, `post_seal_alloc_calls = 0`.
+- Checkpoints: `t3` (`3.053 bpw` active, `9.424 GiB` GPU weights), `t4` (`4.205 bpw` active, `12.980 GiB` GPU weights), `W4A8` (`fractional_q4`, `13.38 GiB` target / `15.01 GiB` with drafter), `BF16` (`57.05 GiB` with drafter), `DFlash-2 t4` (`1.393 GiB`), `DFlash-2 t2-ldlq` (`0.70 GiB` VRAM with host codebooks).
+- NoDraft decode uses `P=16` prompt + steady-state decode; `P=512`/`P=1024` prefill reports TTFT; `DFlash-2` sweeps run 64 generated tokens/user at draft depth up to 15 with greedy exact-match verification.
+
+### RTX 5080 16 GB (`t4` + `DFlash-2 t2-ldlq`, native Windows 11, `sm_120`)
+
+Native Windows 11 build (MSVC 14.44 + Ninja + NVCC 13.1, zero WSL2, zero `cuBLASLt`). `Init+Seal = 14.63 s`, `kv_pages = 1,081` (`69,184 tok`), `cos = 0.99960271` (`Greedy8 8/8`), `DXGI NonLocal = 76 MiB` (`0 B` WDDM paging), `post_seal delta = 0`:
+
+| Concurrency | Total (`tok/s`) | Per-user (`tok/s`) | `mean_accepted` | `tokens/step` | Greedy match |
+|---:|---:|---:|---:|---:|---:|
+| `C=1` | 397.44 | 397.44 | 9.500 | 10.500 | 64/64 |
+| `C=2` | 749.10 | 374.55 | - | - | 128/128 |
+| `C=4` | 982.30 | 245.58 | - | - | 256/256 |
+
+Live native Windows HTTP server (`hdlab-serve.exe`, `t4 + t2-ldlq`, `host_codebooks = 1`): `15,170 / 16,303 MiB` VRAM (`808 MiB` free), `56,704` KV tokens, `165.4 tok/s` end-to-end chat.
 
 ### RTX 3060 12 GB (`t3`, Linux, `sm_86`)
+
+`t3` + `DFlash-2 t2-ldlq` (`W = 10,369.2 MiB`, `F = 240.3 MiB`, `S_slot = 42.73 MiB`, `host_codebooks = 1`, `kv_pages = 1,684` / `107,776 tok`, `post_seal delta = 0`):
+
+| Concurrency | Total (`tok/s`) | Per-user (`tok/s`) | `mean_accepted` | `tokens/step` | Greedy match | KV capacity |
+|---:|---:|---:|---:|---:|---:|---|
+| `C=1` | 166.70 | 166.70 | 6.875 | 7.875 | 64/64 | 107,776 tok |
+| `C=2` | 222.68 | 111.34 | 6.412 | 7.412 | 128/128 | 107,776 tok |
+| `C=3` | 228.90 | 76.30 | 6.269 | 7.269 | 192/192 | 107,776 tok |
+| `C=4` | 267.63 | 66.91 | 6.000 | 7.000 | 256/256 | 107,776 tok |
+
+`t3` + `DFlash-2 t4` (`W = 11,080.0 MiB`, `S_slot = 42.73 MiB`, `512 MiB` guard):
+
+| Concurrency | Total (`tok/s`) | Per-user (`tok/s`) | `mean_accepted` | `tokens/step` | Greedy match | KV capacity |
+|---:|---:|---:|---:|---:|---:|---|
+| `C=1` | 159.89 | 159.89 | 6.875 | 7.875 | 64/64 | 13,952 tok (`F = 231.4 MiB`) |
+| `C=2` | 193.03 | 96.52 | 6.412 | 7.412 | 128/128 | 13,952 tok (`F = 231.4 MiB`) |
+| `C=3` | 195.67 | 65.22 | 6.269 | 7.269 | 192/192 | 2,368 tok (`F = 265.6 MiB`; `C=4` rejected by guard) |
 
 NoDraft sweep (`W = 9,651.3 MiB`, `F = 186.2 MiB`, `n_active = 30`, `kv_pages = 611` / `39,104 tok`; `n_active = 32` exceeds 12 GB decode graph budget):
 
@@ -37,17 +69,27 @@ NoDraft sweep (`W = 9,651.3 MiB`, `F = 186.2 MiB`, `n_active = 30`, `kv_pages = 
 
 `P=512` prefill TTFT: `370.64 ms` (`1,381.4 tok/s`).
 
-`t3` + `drafter.fitq` (`W = 11,080.0 MiB`, `S_slot = 42.73 MiB`, `512 MiB` guard):
+### Ampere 80 GB (`FITQ 1.0 t4`, `W4A8`, `BF16`, Linux, `sm_80`)
 
-| Concurrency | Total (`tok/s`) | Per-user (`tok/s`) | `mean_accepted` | `tokens/step` | Greedy match | KV capacity |
-|---:|---:|---:|---:|---:|---:|---|
-| `C=1` | 159.89 | 159.89 | 6.875 | 7.875 | 64/64 | 13,952 tok (`F = 231.4 MiB`) |
-| `C=2` | 193.03 | 96.52 | 6.412 | 7.412 | 128/128 | 13,952 tok (`F = 231.4 MiB`) |
-| `C=3` | 195.67 | 65.22 | 6.269 | 7.269 | 192/192 | 2,368 tok (`F = 265.6 MiB`; `C=4` rejected by guard) |
+Adaptive `DFlash-2` concurrency sweep (`draft_verify_row_budget = 256` for `t4`, `128` for `W4A8`; `draft_confidence_threshold = 0.30`; all runs `post_seal_alloc_calls = 0`, 100% greedy match):
 
-### RTX 5080 16 GB (`t3`, WSL2 WDDM, `sm_120`)
+| Format | `W_mib` / KV tokens | NoDraft `B=1` | `DFlash-2` `C=1` (single / adapt) | `C=4` | `C=16` | `C=32` | `C=64` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `FITQ 1.0 t4` + `DFlash-2 t4` | `17,298 MiB` / `8,583,744 tok` | 66.61 | 405.36 / 304.40 | 670.75 | 1,171.63 | 1,625.30 | 1,694.13 |
+| `W4A8` (`fractional_q4`) + `DFlash-2` | `15,369 MiB` / `9,206,784 tok` | 84.98 | 486.43 / 296.11 | 573.14 | 894.55 | - | - |
+| `BF16` + `DFlash-2` | `58,416 MiB` / `2,992,064 tok` | 33.76 | 217.23 | 460.04 | - | - | - |
 
-NoDraft sweep (`W = 9,651.3 MiB`, `KV = 157,440 tok` at `n_active=48`, `39,104 tok` at `n_active=72..80`):
+NoDraft batch sweeps on Ampere 80 GB (`post_seal_alloc_calls = 0`):
+
+| Format | `B=1` | `B=8` | `B=16` | `B=32` | `B=64` | `B=128` | `P=512` (`tok/s`) | `P=1024` (`tok/s`) | Notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `W4A8` (`fractional_q4`) | 91.31 | 555.65 | 917.47 | 1,311.15 | 1,923.96 | 2,243.34 | 3,783.9 | 3,980.4 | `Init = 3.80 s`, `KV = 8.75M tok` |
+| `BF16` (0 `cuBLASLt`, custom `bf16_tc`) | 34.74 | 226.7 | 436.7 | - | - | - | 2,698.0 | 2,885.0 | `Init = 14.34 s` (`2.5x` faster vs `36.39 s` `cuBLASLt`), `F = 230.5 MiB` (`-16 MiB`), `cos = 0.99997509` |
+| `BF16` (`DFlash-2` target sweep) | 33.76 | 226.78 | 450.32 | 796.59 | 1,482.29 | - | 4,008.9 | - | `C=8` `DFlash-2`: `573.42 tok/s` (`71.7/u`) |
+
+### RTX 5080 16 GB (`t3` and `t4`, WSL2 WDDM reference, `sm_120`)
+
+`t3` NoDraft sweep (`W = 9,651.3 MiB`, `KV = 157,440 tok` at `n_active=48`, `39,104 tok` at `n_active=72..80`):
 
 | Batch | Step (ms) | Total (`tok/s`) | Per-user (`tok/s`) | Notes |
 |---:|---:|---:|---:|---|
@@ -66,7 +108,7 @@ NoDraft sweep (`W = 9,651.3 MiB`, `KV = 157,440 tok` at `n_active=48`, `39,104 t
 
 `P=512` prefill TTFT: `98.99 ms` (`5,172.1 tok/s`).
 
-`t3` + `drafter.fitq` (`W = 11,080.0 MiB`, `F = 760.3 MiB`, `S_slot = 45.25 MiB`, `KV = 269,888 tok`):
+`t3` + `DFlash-2 t4` (`W = 11,080.0 MiB`, `F = 760.3 MiB`, `S_slot = 45.25 MiB`, `KV = 269,888 tok`):
 
 | Concurrency | Total (`tok/s`) | Per-user (`tok/s`) | `mean_accepted` | `tokens/step` | Greedy match |
 |---:|---:|---:|---:|---:|---:|
@@ -76,9 +118,7 @@ NoDraft sweep (`W = 9,651.3 MiB`, `KV = 157,440 tok` at `n_active=48`, `39,104 t
 | `C=8` | 382.49 | 47.81 | 4.362 | 5.362 | 512/512 |
 | `C=12` | 348.21 | 29.02 | 3.527 | 4.527 | 768/768 |
 
-### RTX 5080 16 GB (`t4`, NoDraft, WSL2 WDDM, `sm_120`)
-
-NoDraft sweep (`W = 13,303.8 MiB`, `F = 186.7 MiB`, `n_active = 32`, `KV = 39,104 tok`; `t4` + drafter does not fit in WSL2 CUDA-visible `14.60 GiB` with `512 MiB` guard):
+`t4` NoDraft sweep (`W = 13,303.8 MiB`, `F = 186.7 MiB`, `n_active = 32`, `KV = 39,104 tok`; WSL2 WDDM exposes `14.60 GiB`, whereas native Windows 11 fits `t4 + DFlash-2 t2-ldlq` with `69,184` KV tokens and `0 B` paging):
 
 | Batch | Step (ms) | Total (`tok/s`) | Per-user (`tok/s`) | Notes |
 |---:|---:|---:|---:|---|
@@ -89,7 +129,7 @@ NoDraft sweep (`W = 13,303.8 MiB`, `F = 186.7 MiB`, `n_active = 32`, `KV = 39,10
 | `B=16` | 19.94 | 802.25 | 50.14 | |
 | `B=24` | 22.50 | 1,066.70 | 44.45 | |
 | `B=32` | 23.35 | 1,370.67 | 42.83 | Peak clean WSL2 throughput |
-| `B=40` (`n_active=40`) | 77.77 | 514.32 | 12.86 | WDDM host paging onset (`B=16` drops to `317.2`, `B=32` to `511.2`) |
+| `B=40` (`n_active=40`) | 77.77 | 514.32 | 12.86 | WDDM host paging onset in WSL2 |
 
 `P=512` prefill TTFT: `96.88 ms` (`5,285.1 tok/s`; `BF16 KV` control: `96.38 ms`, `5,312.4 tok/s`).
 
@@ -107,12 +147,23 @@ Evaluated against original BF16 on 24 docs x 2,048 tokens (`23,893` assistant-ma
 | PPL (orig -> quant) | 3.252 -> 3.253 (+0.05%) | 3.252 -> 3.379 (+3.90%) |
 
 - `t3` per-domain ΔPPL: `agentic +0.49%` (`0` HC flips), `stem +0.78%` (`0` HC flips), `structured +1.89%`, `code +2.65%`, `chat +4.88%`, `multilingual +8.19%` (33/52 flips).
-- `DFlash-2` verification in `glimmer15_driver.cu` currently checks exact token-ID match (`t.token_id == b.toks[row + 1]`) between target draws and greedy draft proposals. Under `temperature > 0` stochastic chat, observed acceptance (`1.2-3.2 tok/step`) is lower than greedy benchmark prompts (`6.0-6.9 tok/step`).
-- `lm_head` tail-64 streaming (`N = 202,048`) reduces profiled (`GRAPH=0`) `lm_head` time on RTX 3060 `t3` from `4.427 ms` to `2.040 ms` (`2.17x`), and on RTX 5080 `t4` (`plain8`) from `1.811 ms` to `1.495 ms` (`-17.4%`). Restoring `if constexpr` in `t4` `cp_async16` prefill cuts RTX 5080 `t4` `P=512` TTFT from `102.80 ms` to `96.88 ms`.
+- `DFlash-2` verification checks exact token-ID match (`t.token_id == b.toks[row + 1]`) between target draws and greedy draft proposals. Adaptive `draft_verify_row_budget` and `draft_confidence_threshold` cap verify overhead under high concurrency (`C=16..64`).
+- `lm_head` tail-64 streaming (`N = 202,048`) reduces profiled (`GRAPH=0`) `lm_head` time on RTX 3060 `t3` from `4.427 ms` to `2.040 ms` (`2.17x`), and on RTX 5080 `t4` (`plain8`) from `1.811 ms` to `1.495 ms` (`-17.4%`).
 
 ## Qwen 3.8 Flash-Next (`FITQ 1.0 4.50 bpw`, native `HC Plain8`)
 
 Measurements were collected on a single Ampere 80 GB GPU (`sm_80`, 126 SMs @ 975 MHz, 2,211.8 GB/s HBM, 40 MiB L2, 251.6 TFLOPS BF16, 503.2 TOPS INT8).
+
+### Zero-`cuBLASLt` live serving verification (`HDLAB_FAST_FMAD=ON`)
+
+Custom `bf16_tc` + 3-stage `cp.async` INT8 IMMA `hc_down_i8_tc_kernel` (`F_mib = 78.3 MiB`, `kv_tokens = 553,984`, `0` `cuBLASLt` imports):
+
+| Metric | Previous (`cuBLASLt`, Release) | Current (`0 cuBLASLt`, `FMAD=0`) | Current (`0 cuBLASLt`, Release `FMAD=ON`) |
+|---|---:|---:|---:|
+| Cold boot to `/health/ready` | 72.62 s | 40.58 s (`-44.1%`) | 27.70 s (`-61.9%`, `2.6x` faster) |
+| `C=1` decode (128 tok, `temp=0`) | 110.73 tok/s | 113.02 tok/s (`+2.1%`) | 133.22 tok/s |
+| Long prefill (`~3.7-3.9K` tok) | 10,808-10,996 tok/s (`355-361 ms`) | 8,382-8,455 tok/s (strict path) | 10,506-10,653 tok/s (`343-348 ms`, parity) |
+| `C=32` concurrent decode | 1,124.1 tok/s (`35.1/u`) | 1,169.3 tok/s (`+4.0%`) | 1,619.1 tok/s (`50.6/u`) |
 
 ### CUPTI GPU-only scorecard (`HC Plain8`)
 
@@ -141,7 +192,7 @@ Long-context multi-row decode (`c=16` at `14.5K` tokens) improves from `255.8` t
 ### Qwen 3.8 ablation notes
 
 - Hyper-Connection (`HC`) tensors (`2560x10240`, `10240x2560`, 194 tensors): unrotated `Plain8` (`INT8`, `rot_in=1`) keeps cosine similarity at `0.99990-0.99995`, cuts `602.4 MiB` of weight VRAM (`+45,056` KV tokens), and outperforms BF16 across all five E2E benchmarks (`+2.6%` to `+12.5%`). Native repacked checkpoints load directly with `HDLAB_HC_PLAIN8=0`.
-- Shared expert (`472 MB`) and QSA `K/V/idx` (`102 MB`) tensors: kept in BF16. Converting them to rotated `Plain8` disables fused BF16 SwiGLU and QSA norm+RoPE kernels, regressing `c=1` by `+1.21 ms` and `c=32` by `-103 tok/s`.
+- Shared expert (`472 MB`) and QSA `K/V/idx` (`102 MB`) tensors: kept in BF16 and computed via custom `bf16_tc` fused SwiGLU and QSA norm+RoPE kernels. Converting them to rotated `Plain8` breaks fusion and regresses `c=1` by `+1.21 ms` and `c=32` by `-103 tok/s`.
 - DSpark concurrency threshold: `c=1` DSpark `K=6` beats plain decode (`+40.6%`), while batched plain decode beats serialized DSpark at `c >= 2` (`+24%` to `+47%`). `HDLAB_DRAFT_MAX_ACTIVE=1` reflects this crossover.
 
 ## Runtime environment flags
@@ -153,8 +204,8 @@ Long-context multi-row decode (`c=16` at `14.5K` tokens) improves from `255.8` t
 | `HDLAB_PREFILL_GRAPH` | `1` | `Qwen 3.8`: capture 4,096-token sparse prefill CUDA graph. |
 | `HDLAB_DECODE_GRAPH_PAD` | `1` | `Qwen 3.8`: allow padded decode graph bucket lookup across `{1,2,4,8,16,24,32}`. |
 | `HDLAB_DRAFT_AUTO_GATE` | `1` | Enable empirical break-even speculative decoding gate. |
-| `HDLAB_DRAFT_MAX_ACTIVE` | `1` | Max concurrent active slots eligible for speculative proposals. |
-| `HDLAB_DECODE_ROUTER_BF16TC_SK` | `0` | `Qwen 3.8`: Split-K decode router (`0` uses `cuBLASLt`, which is faster). |
+| `HDLAB_DRAFT_MAX_ACTIVE` | `1` | Max concurrent active slots eligible for speculative proposals (overridden by profile `draft_auto_max_active`). |
+| `HDLAB_T4_PREFILL_DIRECT` | `1` | `FITQ 1.0 t4`: enable direct fused prefill fast path (`0` disables). |
 | `HDLAB_GLIMMER_HOST_EMBED` | auto | `Muse-Glimmer 1.5`: keep BF16 `embed_tokens` (`2.505 GiB`) in host RAM (`1` by default when GPU VRAM `<= 20 GiB`, `0` otherwise). |
 | `HDLAB_GLIMMER_GRAPH` | `1` | `Muse-Glimmer 1.5`: capture decode CUDA graphs (`0` disables). |
 | `HDLAB_GLIMMER_KV_BF16` | `0` | `Muse-Glimmer 1.5`: force BF16 KV cache instead of default `RhtInt8Kv` (`1`). |

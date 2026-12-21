@@ -211,7 +211,7 @@ struct Run {
     KvFormat format{KvFormat::RhtInt8Kv};
     StatusC probe(std::string path,std::string sidecar = {},bool compact = false) {
         abi::ManifestSpec spec;
-        spec.model = "qwen38-fn-4.50bpw";
+        spec.model = "qwen38-fn-uncensored-4.50bpw";
         if (fast_fmad) spec.exec_mode = "fast";
         spec.checkpoint_dir = path;
         spec.ple_table = "int8row";

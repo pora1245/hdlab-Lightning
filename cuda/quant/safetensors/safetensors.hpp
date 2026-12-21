@@ -1,18 +1,14 @@
 #pragma once
 
+#include "core/platform_os.hpp"
 #include "quant/fitq10/canonical_json.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
 #include <functional>
 #include <string>
 #include <string_view>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -182,75 +178,38 @@ public:
 };
 
 inline bool read_file_bytes(const std::string& path, std::string& out) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<uint64_t>(st.st_size) > (64ull << 20)) {
-        ::close(fd);
-        return false;
-    }
-    out.resize(static_cast<size_t>(st.st_size));
-    size_t pos = 0;
-    while (pos < out.size()) {
-        ssize_t n = ::read(fd, out.data() + pos, out.size() - pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ::close(fd); return false; }
-        pos += static_cast<size_t>(n);
-    }
-    ::close(fd);
-    return true;
+    platform::OsFile file;
+    uint64_t bytes{};
+    if (!file.open(path) || !file.size(bytes) || bytes > (64ull << 20)) return false;
+    out.resize(static_cast<size_t>(bytes));
+    return file.pread_all(out.data(), out.size(), 0) == platform::ReadResult::Ok;
 }
 } // namespace detail
 
 class MappedShard {
-    int fd_{-1};
-    const uint8_t* base_{};
-    uint64_t file_size_{};
-    uint64_t data_offset_{};
+    platform::OsMapping mapping_;
 public:
-    MappedShard() = default;
-    MappedShard(const MappedShard&) = delete;
-    MappedShard& operator=(const MappedShard&) = delete;
-    MappedShard(MappedShard&& o) noexcept
-        : fd_(o.fd_), base_(o.base_), file_size_(o.file_size_), data_offset_(o.data_offset_) {
-        o.fd_ = -1; o.base_ = nullptr; o.file_size_ = 0; o.data_offset_ = 0;
-    }
-    MappedShard& operator=(MappedShard&& o) noexcept {
-        if (this != &o) {
-            close();
-            fd_ = o.fd_; base_ = o.base_; file_size_ = o.file_size_; data_offset_ = o.data_offset_;
-            o.fd_ = -1; o.base_ = nullptr; o.file_size_ = 0; o.data_offset_ = 0;
-        }
-        return *this;
-    }
-    ~MappedShard() { close(); }
-
-    void close() {
-        if (base_ && file_size_) ::munmap(const_cast<uint8_t*>(base_), file_size_);
-        if (fd_ >= 0) ::close(fd_);
-        base_ = nullptr; file_size_ = 0; data_offset_ = 0; fd_ = -1;
-    }
+    void close() { mapping_.close(); }
 
     bool open(const std::string& path,
               std::unordered_map<std::string, TensorView>& out_tensors,
               const std::function<bool(std::string_view)>& keep_filter,
               std::string* err = nullptr) {
         auto fail = [&](const char* msg) { if (err) *err = msg; close(); return false; };
-        fd_ = ::open(path.c_str(), O_RDONLY);
-        if (fd_ < 0) return fail("cannot open safetensors shard");
-        struct stat st{};
-        if (::fstat(fd_, &st) != 0 || st.st_size < 8) return fail("invalid safetensors shard size");
-        file_size_ = static_cast<uint64_t>(st.st_size);
-        void* m = ::mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-        if (m == MAP_FAILED) return fail("mmap failed");
-        base_ = static_cast<const uint8_t*>(m);
+        close();
+        platform::OsFile file;
+        uint64_t file_size{};
+        if (!file.open(path)) return fail("cannot open safetensors shard");
+        if (!file.size(file_size) || file_size < 8) return fail("invalid safetensors shard size");
+        if (!mapping_.open(file, file_size)) return fail("mmap failed");
+        const auto* base = mapping_.data();
         uint64_t hlen = 0;
-        std::memcpy(&hlen, base_, 8);
-        if (hlen > file_size_ - 8 || hlen > (256ull << 20)) return fail("corrupt safetensors header length");
-        data_offset_ = 8 + hlen;
-        const uint64_t payload_bytes = file_size_ - data_offset_;
+        std::memcpy(&hlen, base, 8);
+        if (hlen > file_size - 8 || hlen > (256ull << 20)) return fail("corrupt safetensors header length");
+        const uint64_t data_offset = 8 + hlen;
+        const uint64_t payload_bytes = file_size - data_offset;
 
-        detail::JsonCursor cur(std::string_view(reinterpret_cast<const char*>(base_ + 8), hlen));
+        detail::JsonCursor cur(std::string_view(reinterpret_cast<const char*>(base + 8), hlen));
         if (!cur.eat('{')) return fail("safetensors header not JSON object");
         cur.skip_ws();
         if (cur.eat('}')) return true;
@@ -307,7 +266,7 @@ public:
             tv.nbytes = d1 - d0;
             const uint64_t expect = tv.numel() * dtype_bytes(tv.dtype);
             if (expect != tv.nbytes) return fail("tensor byte size mismatch");
-            tv.data = base_ + data_offset_ + d0;
+            tv.data = base + data_offset + d0;
             out_tensors.emplace(tv.name, std::move(tv));
         } while (cur.eat(','));
         if (!cur.eat('}')) return fail("unclosed safetensors header");

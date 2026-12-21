@@ -89,10 +89,10 @@ field of `p0_verify/host_budget.py`'s Sample in bytes, with the effective cgroup
 limit and usage and disjoint outstanding claims. The launcher resamples RAM
 and mount free space. The live pressure probe touches a temporary tmpfs file
 and checks both warmed readers. Reserve sufficient additional space for GPU
-staging buffers. CUDA 13, nvcc, cuBLASLt and nvidia-smi are required.
+staging buffers. CUDA 13, nvcc and nvidia-smi are required.
 
 The launcher uses the pre-context free memory sample on physical device 3
-(MiB resolution), selects the UUID, creates a context, cuBLASLt handle and
+(MiB resolution), selects the UUID, creates a CUDA context and
 32 MiB workspace, and reports the measured delta F. It validates verbose
 ptxas evidence for both kernels. The 30,720 KV segments exclude the final
 state copy. Each trial checks the entire transferred buffer. Device event

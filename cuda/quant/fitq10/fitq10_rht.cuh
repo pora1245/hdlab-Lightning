@@ -7,6 +7,59 @@
 namespace hdlab::fitq10::sm80 {
 #include "quant/fitq10/fitq10_rht_warp.inl"
 
+// Consume a centered FP32 row in shared memory. A warp transforms each
+// 128-element packet, then the CTA exchanges only the larger butterflies.
+// The producer owns one CTA per row and at most eight elements per thread.
+template<unsigned Threads>
+__device__ __forceinline__ void rht_prenorm_row(float4* stage, unsigned K, unsigned rot,
+        const uint8_t* signs, const PrequantPlan& plan) {
+    constexpr unsigned warps = Threads / 32;
+    __shared__ float maxima[warps];
+    __shared__ int sums[warps];
+    const unsigned t = threadIdx.x, lane = t % 32, row = blockIdx.x;
+    if (!row)
+        for (uint64_t i = t; i < plan.num_cnt; i += Threads) plan.split_cnt[i] = 0;
+    __syncthreads();
+    for (unsigned i = t; i < K / 4; i += Threads) {
+        float4 v = stage[i];
+        if (rot > 1) {
+            const unsigned bits = signs[i / 2] >> ((i % 2) * 4);
+            v.x = __uint_as_float(__float_as_uint(v.x) ^ (bits << 31));
+            v.y = __uint_as_float(__float_as_uint(v.y) ^ ((bits & 2) << 30));
+            v.z = __uint_as_float(__float_as_uint(v.z) ^ ((bits & 4) << 29));
+            v.w = __uint_as_float(__float_as_uint(v.w) ^ ((bits & 8) << 28));
+        }
+        stage[i] = rht_warp128(v, lane, min(rot, 128u));
+    }
+    __syncthreads();
+    for (unsigned step = 32; step < rot / 4; step *= 2) {
+        if (t < K / 8) {
+            const unsigned i = 2 * t - (t & (step - 1));
+            const float4 a = stage[i], b = stage[i + step];
+            stage[i] = rht_add4(a, b);
+            stage[i + step] = rht_sub4(a, b);
+        }
+        __syncthreads();
+    }
+    float m = 0;
+    for (unsigned i = t; i < K / 4; i += Threads) m = fmaxf(m, rht_amax4(stage[i]));
+    m = rht_decode_max(m, maxima, warps);
+    const auto x = plan.x;
+    auto* dst = reinterpret_cast<uint32_t*>(x.xq + size_t(row) * x.stride);
+    int sum = 0;
+    for (unsigned i = t; i < K / 4; i += Threads) dst[i] = rht_pack4(stage[i], m, sum);
+    sum = __reduce_add_sync(0xffffffffu, sum);
+    if (!lane) sums[t / 32] = sum;
+    __syncthreads();
+    if (t < 32) {
+        sum = __reduce_add_sync(0xffffffffu, t < warps ? sums[t] : 0);
+        if (!t) {
+            x.xamax[row] = m;
+            x.xsum[row] = sum;
+        }
+    }
+}
+
 __host__ __device__ constexpr unsigned routed_words(Code code) {
     constexpr uint64_t sizes = [] {
         uint64_t bits = 0;

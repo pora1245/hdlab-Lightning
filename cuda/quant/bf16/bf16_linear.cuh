@@ -2,12 +2,9 @@
 
 #include "core/bf16_gemv.cuh"
 #include <cstdint>
-#include <cstdlib>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 #ifdef __CUDACC__
-#include <cublasLt.h>
+#include "core/bf16_tc_gemm.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #endif
@@ -356,223 +353,17 @@ inline void launch_embed_lookup(cudaStream_t st, const WeightView& w, const int3
         reinterpret_cast<const __nv_bfloat16*>(w.data), token_ids, out, num_tokens, w.N, w.K);
 }
 
-namespace detail {
-
-struct LtKey {
-    int dev{};
-    uint32_t M{};
-    uint32_t N{};
-    uint32_t K{};
-    uint32_t ld_out{};
-    uint32_t out_dt{};
-    size_t ws_bytes{};
-
-    bool operator==(const LtKey& o) const {
-        return dev == o.dev && M == o.M && N == o.N && K == o.K &&
-               ld_out == o.ld_out && out_dt == o.out_dt && ws_bytes == o.ws_bytes;
-    }
-};
-
-struct LtKeyHash {
-    size_t operator()(const LtKey& k) const noexcept {
-        size_t h = size_t(k.dev) * 1315423911u;
-        h ^= size_t(k.M) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= size_t(k.N) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= size_t(k.K) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= size_t(k.ld_out) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= size_t(k.out_dt) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= k.ws_bytes + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        return h;
-    }
-};
-
-struct LtPlan {
-    cublasLtMatmulDesc_t desc{};
-    cublasLtMatrixLayout_t layout_w{};
-    cublasLtMatrixLayout_t layout_x{};
-    cublasLtMatrixLayout_t layout_out{};
-    cublasLtMatmulAlgo_t algo{};
-    bool valid{false};
-};
-
-inline bool get_or_create_lt_plan(cublasLtHandle_t lt, const LtKey& key, LtPlan& out_plan,
-                                  uint64_t* post_seal_allocs) {
-    static std::mutex mu;
-    static std::unordered_map<LtKey, LtPlan, LtKeyHash> cache;
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        auto it = cache.find(key);
-        if (it != cache.end()) {
-            out_plan = it->second;
-            return out_plan.valid;
-        }
-    }
-
-    // Sealed contexts may only reuse prewarmed plans. Count an attempted
-    // creation before it can allocate a descriptor or grow the cache.
-    if (post_seal_allocs) {
-        ++*post_seal_allocs;
-        return false;
-    }
-    LtPlan plan{};
-    const cublasOperation_t trans_t = CUBLAS_OP_T;
-    const cublasOperation_t trans_n = CUBLAS_OP_N;
-    const cudaDataType_t out_dt = static_cast<cudaDataType_t>(key.out_dt);
-
-    if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
-        return false;
-    cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_t, sizeof(trans_t));
-    cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_n, sizeof(trans_n));
-
-    cublasLtMatrixLayoutCreate(&plan.layout_w, CUDA_R_16BF, key.K, key.N, key.K);
-    cublasLtMatrixLayoutCreate(&plan.layout_x, CUDA_R_16BF, key.K, key.M, key.K);
-    cublasLtMatrixLayoutCreate(&plan.layout_out, out_dt, key.N, key.M, key.ld_out);
-
-    cublasLtMatmulPreference_t pref{};
-    cublasLtMatmulPreferenceCreate(&pref);
-    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                         &key.ws_bytes, sizeof(key.ws_bytes));
-    cublasLtMatmulHeuristicResult_t heur{};
-    int returned = 0;
-    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
-        lt, plan.desc, plan.layout_w, plan.layout_x, plan.layout_out, plan.layout_out,
-        pref, 1, &heur, &returned);
-    cublasLtMatmulPreferenceDestroy(pref);
-
-    if (hs == CUBLAS_STATUS_SUCCESS && returned > 0) {
-        plan.algo = heur.algo;
-        plan.valid = true;
-    } else {
-        cublasLtMatrixLayoutDestroy(plan.layout_out);
-        cublasLtMatrixLayoutDestroy(plan.layout_x);
-        cublasLtMatrixLayoutDestroy(plan.layout_w);
-        cublasLtMatmulDescDestroy(plan.desc);
-        plan = LtPlan{};
-    }
-
-    std::lock_guard<std::mutex> lk(mu);
-    auto [it, inserted] = cache.emplace(key, plan);
-    if (!inserted && plan.valid) {
-        cublasLtMatrixLayoutDestroy(plan.layout_out);
-        cublasLtMatrixLayoutDestroy(plan.layout_x);
-        cublasLtMatrixLayoutDestroy(plan.layout_w);
-        cublasLtMatmulDescDestroy(plan.desc);
-    }
-    out_plan = it->second;
-    return out_plan.valid;
-}
-
-} // namespace detail
-
-template<class OutT>
-inline bool launch_cublaslt_gemm_strided(cublasLtHandle_t lt, cudaStream_t st,
-                                         void* lt_workspace, size_t lt_workspace_bytes,
-                                         const __nv_bfloat16* w, const __nv_bfloat16* x,
-                                         uint32_t M, uint32_t N, uint32_t K, uint32_t ld_out,
-                                         OutT* out, uint64_t* post_seal_allocs) {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const cudaDataType_t out_dt = std::is_same_v<OutT, __nv_bfloat16> ? CUDA_R_16BF : CUDA_R_32F;
-    const detail::LtKey key{dev, M, N, K, ld_out, uint32_t(out_dt), lt_workspace_bytes};
-    detail::LtPlan plan{};
-    if (!detail::get_or_create_lt_plan(lt, key, plan, post_seal_allocs)) return false;
-    const float alpha = 1.0f, beta = 0.0f;
-    return cublasLtMatmul(lt, plan.desc, &alpha, w, plan.layout_w, x, plan.layout_x, &beta,
-                          out, plan.layout_out, out, plan.layout_out, &plan.algo,
-                          lt_workspace, lt_workspace_bytes, st) == CUBLAS_STATUS_SUCCESS;
-}
-
-template<class OutT>
-inline bool launch_cublaslt_gemm(cublasLtHandle_t lt, cudaStream_t st,
-                                 void* lt_workspace, size_t lt_workspace_bytes,
-                                 const __nv_bfloat16* w, const __nv_bfloat16* x,
-                                 uint32_t M, uint32_t N, uint32_t K, OutT* out,
-                                 uint64_t* post_seal_allocs) {
-    return launch_cublaslt_gemm_strided<OutT>(lt, st, lt_workspace, lt_workspace_bytes,
-                                              w, x, M, N, K, N, out, post_seal_allocs);
-}
-
 inline bool is_vec_aligned(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-// The shared Lt heuristic uses the default 256-byte pointer alignment.
-inline bool is_lt_aligned(const void* p) {
-    return p && (reinterpret_cast<uintptr_t>(p) & 255u) == 0u;
-}
-
-inline bool use_m1_cublas() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("HDLAB_BF16_M1_CUBLAS");
-        return value && value[0] == '1';
-    }();
-    return enabled;
-}
-
-// The concatenated GEMM produces [M,sum(N)]. Scatter vectors to the
-// independent [M,N_i] matrices expected by the caller, without padding.
-static __global__ __launch_bounds__(128)
-void bf16_scatter_kernel(const uint4* __restrict__ src, uint32_t stride,
-                         uint4* y0, uint32_t n0, uint4* y1, uint32_t n1,
-                         uint4* y2, uint32_t n2, uint4* y3, uint32_t n3) {
-    const uint32_t m = blockIdx.y;
-    uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= stride) return;
-    const uint4 v = src[size_t(m) * stride + j];
-    if (j < n0) { y0[size_t(m) * n0 + j] = v; return; }
-    j -= n0;
-    if (j < n1) { y1[size_t(m) * n1 + j] = v; return; }
-    j -= n1;
-    if (j < n2) { y2[size_t(m) * n2 + j] = v; return; }
-    y3[size_t(m) * n3 + j - n2] = v;
-}
-
-inline bool launch_concat_bf16(cublasLtHandle_t lt, cudaStream_t st, void* workspace,
-                               size_t workspace_bytes, const MultiBatch& b, const __nv_bfloat16* x,
-                               uint32_t M, void* scratch, uint64_t scratch_bytes, uint64_t* post_seal_allocs) {
-    static const bool enabled = [] {
-        const char* value = std::getenv("HDLAB_BF16_MULTI_CUBLAS");
-        return !value || value[0] != '0';
-    }();
-    if (!enabled || !lt || !is_lt_aligned(scratch) || !b.K ||
-        b.count < 2u || b.count > MultiBatch::max_segs ||
-        !is_lt_aligned(x) || b.K % 8u || uint64_t(M) * b.total_rows * 2u > scratch_bytes)
-        return false;
-    const auto& s = b.segs;
-    if (!is_lt_aligned(s[0].w)) return false;
-    uintptr_t next = reinterpret_cast<uintptr_t>(s[0].w);
-    for (uint32_t i = 0; i < b.count; ++i) {
-        if (!s[i].w || !s[i].N || s[i].N % 8u || !is_vec_aligned(s[i].w) ||
-            !is_vec_aligned(s[i].out) || reinterpret_cast<uintptr_t>(s[i].w) != next)
-            return false;
-        next += size_t(s[i].N) * b.K * sizeof(__nv_bfloat16);
-    }
-    if (!launch_cublaslt_gemm(lt, st, workspace, workspace_bytes,
-                               reinterpret_cast<const __nv_bfloat16*>(s[0].w), x, M,
-                               b.total_rows, b.K, static_cast<__nv_bfloat16*>(scratch), post_seal_allocs))
-        return false;
-    const uint32_t stride = b.total_rows / 8u;
-    bf16_scatter_kernel<<<dim3((stride + 127u) / 128u, M), 128, 0, st>>>(
-        static_cast<const uint4*>(scratch), stride,
-        reinterpret_cast<uint4*>(s[0].out), s[0].N / 8u,
-        reinterpret_cast<uint4*>(s[1].out), s[1].N / 8u,
-        reinterpret_cast<uint4*>(s[2].out), s[2].N / 8u,
-        reinterpret_cast<uint4*>(s[3].out), s[3].N / 8u);
-    return cudaGetLastError() == cudaSuccess;
-}
-
 template<class OutT>
-inline bool launch_linear(cublasLtHandle_t lt, cudaStream_t st, unsigned sms,
-                          void* lt_workspace, size_t lt_workspace_bytes,
-                          const WeightView& w, const __nv_bfloat16* x,
-                          uint32_t M, OutT* out, uint64_t* post_seal_allocs) {
+inline bool launch_linear(cudaStream_t st, unsigned sms, const WeightView& w,
+                          const __nv_bfloat16* x, uint32_t M, OutT* out) {
     if (M == 0) return true;
     const auto* wb = reinterpret_cast<const __nv_bfloat16*>(w.data);
     if (M <= 2u && (w.K % 8u) == 0u && is_vec_aligned(wb) && is_vec_aligned(x)) {
         if (M == 1u) {
-            if (use_m1_cublas() && lt && is_lt_aligned(wb) && is_lt_aligned(x) && is_lt_aligned(out) &&
-                launch_cublaslt_gemm(lt, st, lt_workspace, lt_workspace_bytes, wb, x, M, w.N, w.K, out, post_seal_allocs))
-                return true;
             // Keep one warp per row until even paired rows supply 32 warps/SM.
             if (w.N >= sms * 64u) {
                 const uint32_t grid = (w.N + 7u) / 8u;
@@ -592,21 +383,20 @@ inline bool launch_linear(cublasLtHandle_t lt, cudaStream_t st, unsigned sms,
         }
         return cudaGetLastError() == cudaSuccess;
     }
-    if (!lt) {
-        // Native BF16 weights (e.g. draft convolution and selector projections)
-        // remain BF16 even when the target uses an integer backend.
-        if (w.K % 8u || !is_vec_aligned(wb) || !is_vec_aligned(x) || M > 2u * 65535u) return false;
-        const dim3 grid((w.N + 3u) / 4u, (M + 1u) / 2u);
-        bf16_gemv_vec_kernel<2, 1, OutT><<<grid, 128, 0, st>>>(wb, x, out, M, w.N, w.K);
-        return cudaGetLastError() == cudaSuccess;
-    }
-    return launch_cublaslt_gemm<OutT>(lt, st, lt_workspace, lt_workspace_bytes,
-                                      wb, x, M, w.N, w.K, out, post_seal_allocs);
+    return bf16_tc::launch_gemm(st, sms, wb, x, M, w.N, w.K, out);
 }
 
-inline bool launch_multi_bf16(cudaStream_t st, const MultiBatch& b,
+inline bool launch_multi_bf16(cudaStream_t st, unsigned sms, const MultiBatch& b,
                               const __nv_bfloat16* x, uint32_t M) {
-    if (M == 0 || M > 2u || b.count == 0 || b.total_rows == 0) return false;
+    if (!M || M > 16 || !b.count || b.count > MultiBatch::max_segs || !b.total_rows) return false;
+    if (M > 2) {
+        bf16_tc::MultiSeg segments[4]{};
+        for (uint32_t i = 0; i < b.count; ++i) {
+            const auto& s = b.segs[i];
+            segments[i] = {reinterpret_cast<const __nv_bfloat16*>(s.w), s.N, s.out};
+        }
+        return bf16_tc::launch_multi_bf16(st, sms, segments, b.count, b.total_rows, b.K, x, M);
+    }
     if ((b.K % 8u) != 0u || !is_vec_aligned(x)) return false;
     for (uint32_t i = 0; i < b.count; ++i) {
         if (!b.segs[i].w || !b.segs[i].out || !is_vec_aligned(b.segs[i].w)) return false;
@@ -622,17 +412,15 @@ inline bool launch_multi_bf16(cudaStream_t st, const MultiBatch& b,
     return cudaGetLastError() == cudaSuccess;
 }
 
-inline bool launch_gate_up_swiglu(cublasLtHandle_t lt, cudaStream_t st, unsigned sms,
-                                  void* lt_workspace, size_t lt_workspace_bytes,
+inline bool launch_gate_up_swiglu(cudaStream_t st, unsigned sms,
                                   const WeightView& gate, const WeightView& up,
                                   const __nv_bfloat16* x, uint32_t M, __nv_bfloat16* out) {
-    (void)lt; (void)sms; (void)lt_workspace; (void)lt_workspace_bytes;
-    if (M == 0) return true;
-    if (M == 1u && use_m1_cublas()) return false;
-    if (M <= 2u && gate.N == up.N && gate.K == up.K && (gate.K % 8u) == 0u &&
-        is_vec_aligned(gate.data) && is_vec_aligned(up.data) && is_vec_aligned(x)) {
-        const auto* gb = reinterpret_cast<const __nv_bfloat16*>(gate.data);
-        const auto* ub = reinterpret_cast<const __nv_bfloat16*>(up.data);
+    if (!M) return true;
+    if (gate.N != up.N || gate.K != up.K) return false;
+    const auto* gb = reinterpret_cast<const __nv_bfloat16*>(gate.data);
+    const auto* ub = reinterpret_cast<const __nv_bfloat16*>(up.data);
+    if (M >= 3) return bf16_tc::launch_swiglu_bf16(st, sms, gb, ub, x, M, gate.N, gate.K, out);
+    if (gate.K % 8u == 0 && is_vec_aligned(gb) && is_vec_aligned(ub) && is_vec_aligned(x)) {
         const uint32_t grid = (gate.N + 3u) / 4u;
         if (M == 1u) {
             bf16_gemv_swiglu_kernel<1, 4><<<grid, 128, 0, st>>>(gb, ub, x, out, M, gate.N, gate.K);

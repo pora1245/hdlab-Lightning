@@ -85,14 +85,14 @@ __global__ void unpack_dense_u8_kernel(const __grid_constant__ SegTab table, uin
     }
 }
 
-template<unsigned Stages, bool Direct = false>
+template<unsigned Stages, bool Direct = false, unsigned Rows = 128>
 union PrefillU8Storage {
     struct {
-        uint4 a[Direct ? 256 : 512], b[512];
+        uint4 a[Direct ? 256 : 512], b[4 * Rows];
     } pipe[Stages];
     struct {
-        float4 z[2][32][33];
-        float2 scale[128];
+        float4 z[Rows / 64][32][33];
+        float2 scale[Rows];
     } epi;
 };
 #ifdef HDLAB_FITQ10_SMALL_SMEM
@@ -336,6 +336,8 @@ void dense_u8s8_imma128_kernel(const __grid_constant__ SegTab table, RhtRows x,
 }
 
 #if HDLAB_FAST_FMAD
+using PrefillPacked64Stage = PrefillU8Storage<3, true, 64>;
+static_assert(sizeof(PrefillPacked64Stage) == 24 * 1024);
 using PrefillPackedStage = PrefillU8Storage<3, true>;
 static_assert(sizeof(PrefillPackedStage) == 36 * 1024);
 
@@ -355,6 +357,20 @@ __device__ __forceinline__ void t4_fragments(const uint4* packets, unsigned lane
         hi[2 * i] = even.fragment(1);
         lo[2 * i + 1] = odd.fragment(0);
         hi[2 * i + 1] = odd.fragment(1);
+        prev = c.w;
+    }
+}
+
+// Same two-word coarse packet layout as t4, without a fine plane.
+__device__ __forceinline__ void t2_fragments(const uint4* packets, unsigned lane, unsigned m,
+                                             Frag (&lo)[4], Frag (&hi)[4]) {
+    const unsigned plane = m / 2;
+    uint32_t prev = packets[((plane + 3) & 3u) * 32 + lane].w;
+#pragma unroll
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint4 c = packets[(plane + i) * 32 + lane];
+        T2Pair{prev, c.x, c.y}.fragments(lo[2 * i], hi[2 * i]);
+        T2Pair{c.y, c.z, c.w}.fragments(lo[2 * i + 1], hi[2 * i + 1]);
         prev = c.w;
     }
 }
@@ -383,9 +399,10 @@ __device__ __forceinline__ void mma_t3(Acc& d, Frag a, uint32_t b0, uint32_t b1)
 }
 
 // Both loaders feed the same 2x2 warp tile, scale, rotation and store.
-template<bool OutBf16, Code C>
-__device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x,
-        const uint4* weights, bool large_l2, PrefillU8Storage<3, C != Code::invalid>& s) {
+template<bool OutBf16, Code C, bool Compact = false, unsigned Rows = 128>
+__device__ __forceinline__ void dense_imma_2x2(const SegTab& table, RhtRows x,
+        const uint4* weights, bool large_l2, PrefillU8Storage<3, C != Code::invalid, Rows>& s) {
+    static_assert(Rows == 128 || (Rows == 64 && (C == Code::t3 || C == Code::t4)));
     constexpr bool Direct = C != Code::invalid;
     constexpr unsigned Stages = 3;
     // A complete 16-tile band gives adjacent CTAs a roughly square
@@ -395,19 +412,22 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
     const auto pos = large_l2 && band + 16 <= gridDim.y
         ? DenseBlock{i / 16, band + i % 16}
         : dense_prefill_block(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y);
-    const unsigned token = pos.tile * 128, rows = min(128u, x.rows - token);
+    const unsigned token = pos.tile * Rows, rows = min(Rows, x.rows - token);
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
-    constexpr unsigned A = 4, B = 8;
+    constexpr unsigned A = 4, B = Rows / 16;
     const unsigned m = (warp & 1u) * A, n = (warp >> 1) * B;
     const unsigned kt = x.stride / 64;
     unsigned chunk = pos.chunk, index = 0;
-    while (chunk >= table.segments[index].output.columns / M_CTA)
+    static_assert(!Compact || Direct);
+    while (!Compact && chunk >= table.segments[index].output.columns / M_CTA)
         chunk -= table.segments[index++].output.columns / M_CTA;
     const auto& seg = table.segments[index];
     const auto& w = seg.weight;
     constexpr unsigned packets = Direct ? 8u * tile_words(C) : 512u;
     if constexpr (Direct) weights = reinterpret_cast<const uint4*>(w.data);
-    weights += uint64_t(Direct ? chunk : pos.chunk) * kt * packets + tid;
+    const unsigned lanes = Compact ? w.layout.lanes(chunk) : 32u;
+    const unsigned src = Compact ? packed_packet_index(tid, lanes) : tid;
+    weights += uint64_t(Direct ? chunk : pos.chunk) * kt * packets + src;
     const auto* src0 = x.xq + uint64_t(token + min(tid / 4u, rows - 1u)) * x.stride + (tid & 3u) * 16u;
     const auto* src1 = x.xq + uint64_t(token + min(tid / 4u + 32u, rows - 1u)) * x.stride + (tid & 3u) * 16u;
     const auto* src2 = x.xq + uint64_t(token + min(tid / 4u + 64u, rows - 1u)) * x.stride + (tid & 3u) * 16u;
@@ -418,12 +438,12 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
     const unsigned a_off = m * 32u + lane;
     auto load = [&](unsigned st, unsigned k) {
         auto& p = s.pipe[st];
-        const uint64_t wo = uint64_t(k) * packets;
+        const uint64_t wo = uint64_t(k) * (packets / 32) * lanes;
         cp_async16(p.a + tid + 0u,   weights + wo + 0u);
         if constexpr (packets >= 256u) {
-            cp_async16(p.a + tid + 128u, weights + wo + 128u);
+            cp_async16(p.a + tid + 128u, weights + wo + 4u * lanes);
         } else if constexpr (packets > 128u) {
-            if (tid + 128u < packets) cp_async16(p.a + tid + 128u, weights + wo + 128u);
+            if (tid + 128u < packets) cp_async16(p.a + tid + 128u, weights + wo + 4u * lanes);
         }
         if constexpr (!Direct) {
             cp_async16(p.a + tid + 256u, weights + wo + 256u);
@@ -434,8 +454,10 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
         // even for partial tiles, whose excess results are discarded below.
         cp_async16(p.b + xb0,        src0 + xo);
         cp_async16(p.b + xb1,        src1 + xo);
-        cp_async16(p.b + xb0 + 256u, src2 + xo);
-        cp_async16(p.b + xb1 + 256u, src3 + xo);
+        if constexpr (Rows == 128) {
+            cp_async16(p.b + xb0 + 256u, src2 + xo);
+            cp_async16(p.b + xb1 + 256u, src3 + xo);
+        }
     };
 #pragma unroll
     for (unsigned i = 0; i < Stages - 1; ++i) {
@@ -454,9 +476,10 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
         const auto* base = p.b + b_off;
         if constexpr (Direct) {
             // Same (lane, j) packets as unpack_dense_u8_kernel. Decode each
-            // row pair once for all eight N8 fragments without a global tile.
+            // row pair once for all B N8 fragments without a global tile.
             Frag lo[A], hi[A];
-            if constexpr (C == Code::t3) t3_fragments(p.a, lane, m, lo, hi);
+            if constexpr (C == Code::t2) t2_fragments(p.a, lane, m, lo, hi);
+            else if constexpr (C == Code::t3) t3_fragments(p.a, lane, m, lo, hi);
             else t4_fragments(p.a, lane, m, lo, hi);
 #pragma unroll
             for (unsigned b = 0; b < B; ++b) {
@@ -499,7 +522,7 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
     const float centre = w.layout.code == Code::plain8 ? 128.f : geometry(w.layout.code).centre;
     const auto* scales = w.data + w.layout.bytes();
     auto scale4 = [&](unsigned local) {
-        const unsigned r = chunk * M_CTA + local;
+        const unsigned r = chunk * M_CTA + (Compact ? local & (4 * lanes - 1) : local);
         const uint2 packed = *reinterpret_cast<const uint2*>(scales + 2ull * r);
         const float2 lo = prefill::scale_pair(packed.x), hi = prefill::scale_pair(packed.y);
         return make_float4(lo.x, lo.y, hi.x, hi.y);
@@ -509,7 +532,7 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
     const auto* out_signs = scales + 2ull * w.layout.rows +
                             (w.rot_in > 1 ? 4 * ceil_div(w.layout.columns, 32) : 0) + chunk * 16;
     const unsigned signs = w.rot_out > 1 && w.rot_out != 128u
-        ? out_signs[lane / 2] : 0;
+        ? out_signs[(lane & (lanes - 1)) / 2] : 0;
     const unsigned bits = signs >> ((lane % 2) * 4);
     auto& e = s.epi;
     if (tid < rows)
@@ -519,7 +542,7 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
 
     const unsigned t8 = lane & 7u, sub = lane >> 3;
     uint8_t h2_sg[4]{};
-    if (w.rot_out == 128u) {
+    if (!Compact && w.rot_out == 128u) {
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
             const unsigned g = t8 + j * 8;
@@ -534,10 +557,14 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
         auto* dst = static_cast<uint8_t*>(seg.output.data) + uint64_t(token + row) * seg.output.stride_bytes;
         store_dense4<OutBf16>(dst, chunk * 32 + g, y);
     };
-    // Alternate buffers so each publish barrier retires the previous reads.
+    // The 64-row tile reuses one buffer to stay within the 24 KiB pipe.
+    // Retire its first set of reads before publishing the second set.
 #pragma unroll
     for (unsigned b = 0; b < B; b += 2) {
-        auto& z = e.z[(b / 2) % 2];
+        if constexpr (Rows == 64) {
+            if (b) __syncthreads();
+        }
+        auto& z = e.z[(b / 2) % (Rows / 64)];
 #pragma unroll
         for (unsigned i = 0; i < 2; ++i) {
 #pragma unroll
@@ -563,7 +590,7 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
         }
         __syncthreads();
         // Each warp retires two rows from each of the four N8 groups.
-        if (w.rot_out == 128u) {
+        if (!Compact && w.rot_out == 128u) {
 #pragma unroll
             for (unsigned rp = 0; rp < 2; ++rp) {
                 const unsigned zrow = sub * 8 + rp * 4 + warp;
@@ -586,7 +613,9 @@ __device__ __forceinline__ void dense_imma128_2x2(const SegTab& table, RhtRows x
                     const unsigned row = (b + i % 2 + (i / 2) * B) * 8 + rp * 4 + warp;
                     if (row >= rows) continue;
                     const auto* src = reinterpret_cast<const float*>(z[i * 8 + rp * 4 + warp]);
-                    store(row, lane, prefill::warp_h_out(src, lane, w.rot_out), bits);
+                    // All lanes participate in the shuffle, even on a half chunk.
+                    const float4 y = prefill::warp_h_out(src, lane, w.rot_out);
+                    if (lane < lanes) store(row, lane, y, bits);
                 }
             }
         }
@@ -600,15 +629,25 @@ void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows
                                   bool large_l2 = decode_device().large_l2()) {
     if (skip && *skip) return;
     extern __shared__ PrefillU8Storage<3> pipe128[];
-    dense_imma128_2x2<OutBf16, Code::invalid>(table, x, weights, large_l2, pipe128[0]);
+    dense_imma_2x2<OutBf16, Code::invalid>(table, x, weights, large_l2, pipe128[0]);
 }
 
-template<Code C, bool OutBf16>
+// T3 restores the signed MMA bias in the epilogue and spills at four CTAs on Ampere.
+template<Code C, bool OutBf16, bool Compact = false>
+__global__ __launch_bounds__(128, C == Code::t4 ? 4 : 3)
+void dense_packed_imma64_2x2_kernel(const __grid_constant__ SegTab table, RhtRows x,
+                                   const uint32_t* skip, bool large_l2) {
+    if (skip && *skip) return;
+    extern __shared__ PrefillPacked64Stage packed64[];
+    dense_imma_2x2<OutBf16, C, Compact>(table, x, nullptr, large_l2, packed64[0]);
+}
+
+template<Code C, bool OutBf16, bool Compact = false>
 __global__ __launch_bounds__(128, 2)
 void dense_packed_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows x,
                                 const uint32_t* skip, bool large_l2) {
     if (skip && *skip) return;
     extern __shared__ PrefillPackedStage packed128[];
-    dense_imma128_2x2<OutBf16, C>(table, x, nullptr, large_l2, packed128[0]);
+    dense_imma_2x2<OutBf16, C, Compact>(table, x, nullptr, large_l2, packed128[0]);
 }
 #endif

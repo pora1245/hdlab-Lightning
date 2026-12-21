@@ -864,7 +864,35 @@ async fn api_spec_forward_compat_cors_metadata_and_string_errors() {
     assert!(preflight.headers().contains_key("x-request-id"));
 }
 
-#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn draining_rejects_new_work_and_keeps_the_worker_alive() {
+    let gateway = Gateway::mock(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first"],
+        1,
+        1,
+        Bounds::default(),
+    )
+    .unwrap();
+    let app = gateway.clone().router();
+    gateway.begin_drain();
+    gateway.supervise();
+    let health = api(&app, "/health", "", Value::Null, 200).await;
+    assert_eq!(health["ready"], false);
+    assert_eq!(health["replicas"][0]["ready"], true);
+    let error = api(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"prompt":"drain"}),
+        503,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "worker_unavailable");
+}
+
+// Process-group signals, SIGSTOP and thread-local /proc child discovery.
+#[cfg(unix)]
 mod liveness {
     use super::*;
     use std::time::{Duration, Instant};

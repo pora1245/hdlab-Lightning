@@ -282,10 +282,17 @@ static_assert(sizeof(RoutedFastStage<32>) <= sizeof(Stage<32>));
 
 __device__ __forceinline__ void rk_stream16(void* dst, const void* src) {
     const uint32_t addr = __cvta_generic_to_shared(dst);
+    // CUDA 13.1 ptxas can encode an invalid LDGSTS descriptor on sm_120.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(addr), "l"(src) : "memory");
+#else
     asm volatile("{\n\t.reg .b64 policy;\n\t"
                  "createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n\t"
                  "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, policy;\n}"
                  :: "r"(addr), "l"(src) : "memory");
+#endif
 }
 
 template<Code C, unsigned T>

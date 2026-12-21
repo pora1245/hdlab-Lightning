@@ -13,7 +13,7 @@ fi
 on=(-DHDLAB_ENABLE_QUANT_FITQ10=1 -DHDLAB_ENABLE_MODEL_QWEN38=1 -DHDLAB_ENABLE_VISION=1 -DHDLAB_ENABLE_DRAFTER=1)
 model=cuda/models/qwen38_fn
 mkdir "$work/core"
-for unit in static_arena staging_ring sampling_ops verify_rollback tap_vision_hooks; do
+for unit in platform_os timetable static_arena staging_ring sampling_ops verify_rollback tap_vision_hooks; do
     src="cuda/core/$unit.cpp"
     "$cxx" "${flags[@]}" -MMD -MF "$work/core/$unit.d" -c "$src" -o "$work/core/$unit.o"
     "$cxx" "${flags[@]}" -E "$src" -o "$work/core/$unit.ii"

@@ -14,7 +14,6 @@
 #include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <cublasLt.h>
 #include <sstream>
 #include <type_traits>
 #include <vector>
@@ -33,19 +32,67 @@ constexpr uint32_t attention_splits(unsigned sms, uint32_t heads, uint32_t rows)
     return std::min(4u, 1u + unsigned((sms - 1u) / blocks));
 }
 
+struct ComputeScratch {
+    uint64_t o_hid, o_nrm, o_q, o_k, o_v, o_gate, o_aout, o_pout;
+    uint64_t o_mg, o_mu, o_ma, o_lgt, o_tid, o_pos;
+    uint64_t o_sid, o_verify, o_go, o_gv, o_lr, bytes;
+
+    ComputeScratch(const ModelConfig& cfg, uint32_t max_chunk_rows, uint32_t max_logit_rows, bool verify) {
+        const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t Q = cfg.num_attention_heads * cfg.head_dim;
+        const uint32_t KV = cfg.num_key_value_heads * cfg.head_dim;
+        const uint32_t V = cfg.vocab_size;
+        uint64_t co = 0;
+        auto reserve_c = [&](uint64_t bytes) -> uint64_t {
+            uint64_t off = align_up(co, 256);
+            co = off + bytes;
+            return off;
+        };
+        o_hid  = reserve_c(uint64_t(max_chunk_rows) * H * 2);
+        o_nrm  = reserve_c(uint64_t(max_chunk_rows) * H * 2);
+        o_q    = reserve_c(uint64_t(max_chunk_rows) * Q * 2);
+        o_k    = reserve_c(uint64_t(max_chunk_rows) * KV * 2);
+        o_v    = reserve_c(uint64_t(max_chunk_rows) * KV * 2);
+        o_gate = reserve_c(uint64_t(max_chunk_rows) * Q * 2);
+        o_aout = is_fitq ? 0 : reserve_c(uint64_t(max_chunk_rows) * Q * 2);
+        // In FITQ the embedding is consumed before the first projection.
+        // Q/K/V/gate and MLP gate/up have disjoint lifetimes on the same stream.
+        o_pout = is_fitq ? o_nrm : reserve_c(uint64_t(max_chunk_rows) * H * 2);
+        const uint64_t attention_end = co;
+        if (is_fitq) co = o_q;
+        o_mg   = reserve_c(uint64_t(max_chunk_rows) * I * 2);
+        o_mu   = reserve_c(uint64_t(max_chunk_rows) * I * 2);
+        o_ma   = is_fitq ? 0 : reserve_c(uint64_t(max_chunk_rows) * I * 2);
+        co = std::max(co, attention_end);
+        o_lgt  = reserve_c(uint64_t(max_logit_rows) * V * sizeof(float));
+        o_tid  = reserve_c(uint64_t(max_chunk_rows) * sizeof(int32_t));
+        o_pos  = reserve_c(uint64_t(max_chunk_rows) * sizeof(uint32_t));
+        o_sid  = reserve_c(uint64_t(max_chunk_rows) * sizeof(uint32_t));
+        o_verify = reserve_c((verify ? uint64_t(max_chunk_rows) : 0) * sizeof(VerifyRow));
+        o_go   = reserve_c(uint64_t(max_logit_rows) * sizeof(int32_t));
+        o_gv   = reserve_c(uint64_t(max_logit_rows) * sizeof(float));
+        o_lr   = reserve_c(uint64_t(max_logit_rows) * sizeof(uint32_t));
+        bytes = align_up(co, 4096);
+    }
+};
+
+uint32_t table_width(const ModelConfig& cfg, uint32_t pages) {
+    const auto context = cfg.max_position_embeddings ? cfg.max_position_embeddings : 131072u;
+    return std::min({pages, uint32_t(context / 64u), 2048u});
+}
+
 // One layout for both the capacity query and the actual F allocation.
 struct LinearScratch {
-    uint64_t lt_ws_bytes{}, act_q_bytes{}, act_s_bytes{}, act_g_bytes{};
+    uint64_t act_q_bytes{}, act_s_bytes{}, act_g_bytes{};
     uint32_t max_k{}, split_limit{};
     uint64_t split_bytes{}, fitq_in_bytes{}, fitq_out_bytes{}, fitq_ws_bytes{};
 
     LinearScratch(const ModelConfig& cfg, uint32_t rows, qlinear::QuantKind kind,
                   unsigned sms = 0, uint32_t verify_rows = 0, ExecMode mode = ExecMode::Fast,
-                  uint32_t draft_input = 0) {
-        if (kind == qlinear::QuantKind::Bf16) {
-            lt_ws_bytes = 16ull << 20;
-            return;
-        }
+                  uint32_t draft_input = 0, uint32_t draft_hidden = 0u, bool draft_f32_out = false) {
+        if (kind == qlinear::QuantKind::Bf16) return;
         if (kind == qlinear::QuantKind::Fitq10) {
             max_k = std::max({cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
             // The five concatenated taps widen only the input of draft fc.
@@ -53,11 +100,21 @@ struct LinearScratch {
             fitq_in_bytes = align_up(uint64_t(rows) * input_k * sizeof(float), 256);
             fitq_ws_bytes = 152ull << 20;
 #if HDLAB_FAST_FMAD
-            if (mode == ExecMode::Fast && fitq10::t4_prefill_direct())
-                fitq_ws_bytes = 64ull << 20;
+            if (mode == ExecMode::Fast && fitq10::t4_prefill_direct()) {
+                fitq_ws_bytes = (rows <= 256u) ? (24ull << 20) : (64ull << 20);
+                // Fused QKV needs three independently aligned workspace leases.
+                const auto width = std::max(cfg.hidden_size, draft_hidden);
+                const auto lease = align_up(uint64_t(rows) * (align_up(width, 64) + 8), 256);
+                fitq_ws_bytes = std::max<uint64_t>(fitq_ws_bytes, 3ull * lease);
+            }
             if (mode == ExecMode::Strict)
-#endif
                 fitq_out_bytes = align_up(uint64_t(rows) * max_k * 2 * sizeof(float), 256);
+            else if (draft_f32_out)
+                fitq_out_bytes = align_up(uint64_t(rows) * max_k * sizeof(float), 256);
+#else
+            (void)draft_f32_out;
+            fitq_out_bytes = align_up(uint64_t(rows) * max_k * 2 * sizeof(float), 256);
+#endif
             fitq_ws_bytes = std::max(fitq_ws_bytes, align_up(uint64_t(rows) * (align_up(input_k, 64) + 8), 256));
             if (mode == ExecMode::Strict) return;
         } else {
@@ -75,7 +132,7 @@ struct LinearScratch {
     }
 
     uint64_t split_offset() const {
-        return lt_ws_bytes + act_q_bytes + act_s_bytes + act_g_bytes + fitq_in_bytes + fitq_out_bytes + fitq_ws_bytes;
+        return act_q_bytes + act_s_bytes + act_g_bytes + fitq_in_bytes + fitq_out_bytes + fitq_ws_bytes;
     }
 
     uint64_t bytes() const {
@@ -160,6 +217,7 @@ struct Driver::Impl {
     ModelConfig cfg;
     int device{0};
     unsigned sms{1};
+    bool rht_gqa{};
     uint64_t total_vram{};
     uint64_t avail_vram{};
     uint64_t group_id{1};
@@ -170,7 +228,6 @@ struct Driver::Impl {
     uint64_t post_seal_allocs{0};
 
     cudaStream_t stream{};
-    cublasLtHandle_t lt{};
     qlinear::Context lctx{}, draft_ctx{};
     dflash2::DFlash2Engine draft;
     uint32_t draft_limit{}, verify_slot_limit{};
@@ -242,12 +299,18 @@ struct Driver::Impl {
     uint32_t draft_input_width() const {
         return draft_limit && draft.cfg.fitq ? draft.cfg.hidden_size * draft.cfg.num_taps() : 0u;
     }
+    bool draft_needs_f32_out() const {
+        return draft_limit && draft.cfg.fitq && draft.cfg.fitq->needs_f32_out;
+    }
+
+    static uint32_t verify_slots(const ArenaConfigC& ac) {
+        const uint32_t slots = std::max(1u, ac.n_active + ac.n_pm + ac.n_transit);
+        return ac.n_verify_cap ? std::min(slots, ac.n_verify_cap) : slots;
+    }
 
     uint32_t verify_capacity(const ArenaConfigC& ac, uint32_t rows) const {
         if (!draft_limit) return 0;
-        const uint32_t slots = std::max(1u, ac.n_active + ac.n_pm + ac.n_transit);
-        const auto limit = ac.n_verify_cap ? std::min(slots, ac.n_verify_cap) : slots;
-        return uint32_t(std::min<uint64_t>(rows, uint64_t(limit) * (draft_limit + 1u)));
+        return uint32_t(std::min<uint64_t>(rows, uint64_t(verify_slots(ac)) * (draft_limit + 1u)));
     }
 
     uint64_t ring_slot_bytes(uint32_t rows) const {
@@ -270,26 +333,6 @@ struct Driver::Impl {
         first += skip;
         return draft.ingest_context(stream, slot, d_positions + first,
                                     count - skip, first, err, opts.draft_trace);
-    }
-
-    bool prepare_linear_plans() const {
-        const auto& target = layers.front();
-        for (const auto* w : {&target.q_proj, &target.k_proj, &target.o_proj, &target.mlp_gate,
-                              &target.mlp_down})
-            if (!lctx.prepare_bf16(device, *w, max_chunk_rows)) return false;
-        if (!lctx.prepare_concat(device, {&target.q_proj, &target.k_proj, &target.v_proj, &target.gate_attn},
-                                 decode_rows)) return false;
-        if (!draft.loaded) return lctx.prepare_bf16(device, lm_head_w, max_logit_rows, true);
-        const auto& dl = draft.layers.front();
-        const uint32_t block = draft.cfg.block_size;
-        for (const auto* w : {&draft.fc_w, &dl.k_proj})
-            if (!lctx.prepare_bf16(device, *w, max_chunk_rows)) return false;
-        if (!lctx.prepare_concat(device, {&dl.k_proj, &dl.v_proj}, decode_rows) ||
-            !lctx.prepare_concat(device, {&dl.q_proj, &dl.k_proj, &dl.v_proj}, std::min(block, decode_rows)))
-            return false;
-        for (const auto* w : {&dl.attn_conv_proj, &dl.q_proj, &dl.o_proj, &dl.mlp_gate, &dl.mlp_down, &draft.sel_proj})
-            if (!lctx.prepare_bf16(device, *w, block)) return false;
-        return lctx.prepare_bf16(device, lm_head_w, std::max(block, max_logit_rows), true);
     }
 
     // Arena allocations (single static allocations at init() time; ZERO post-seal allocations)
@@ -809,17 +852,23 @@ struct Driver::Impl {
     bool allocate_arenas(const ArenaConfigC& ac, std::string* err) {
         const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
         if (is_fitq && !qlinear::configure_kernels(
+#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+                dflash2::dflash2_qkv_kernel,
+#endif
                 bf16_lin::bf16_embed_lookup_kernel,
                 fitq10_lin::bf16_to_f32_vec_kernel, fitq10_lin::f32_to_bf16_vec_kernel,
                 rht_attention_kernel<true, true, float>, rht_attention_kernel<false, true, float>,
                 fitq_kernels::rmsnorm_centered_kernel<false, float>,
                 fitq_kernels::rmsnorm_centered_kernel<true, __nv_bfloat16>,
                 fitq_kernels::rmsnorm_post_res_pre_kernel<float>, fitq_kernels::rmsnorm_standard_kernel<float>,
-                fitq_kernels::decode_res_prenorm_kernel, fitq_kernels::split_attention_kernel,
+                fitq_kernels::decode_res_prenorm_kernel<false>, fitq_kernels::decode_res_prenorm_kernel<true>,
+                fitq_kernels::split_attention_kernel,
                 fitq_kernels::merge_attention_kernel, fitq_kernels::gqa_attn_gated_kernel<float>,
                 fitq_kernels::gqa_attn_gated_tc16_kernel<float>, fitq_kernels::swiglu_kernel<float>,
                 rht_attention_kernel<true, false, float>, rht_attention_kernel<false, false, float>,
-                merge_rht_kernel<float>, gqa_attn_prefill_tc_kernel<true, float>)) {
+                rht_grouped_kernel<true, true, float>, rht_grouped_kernel<false, true, float>,
+                rht_grouped_kernel<true, false, float>, rht_grouped_kernel<false, false, float>,
+                merge_rht_single_kernel<float>, merge_rht_kernel<float>, gqa_attn_prefill_tc_kernel<true, float>)) {
             if (err) *err = "failed to configure FITQ kernels";
             return false;
         }
@@ -834,21 +883,27 @@ struct Driver::Impl {
                 qk_norm_rope_store_kv_kernel<true, true>, qk_norm_rope_store_kv_kernel<false, true>,
                 rht_attention_kernel<true, false, __nv_bfloat16>, rht_attention_kernel<false, false, __nv_bfloat16>,
                 rht_attention_kernel<true, true, __nv_bfloat16>, rht_attention_kernel<false, true, __nv_bfloat16>,
+                rht_grouped_kernel<true, true, __nv_bfloat16>, rht_grouped_kernel<false, true, __nv_bfloat16>,
+                rht_grouped_kernel<true, false, __nv_bfloat16>, rht_grouped_kernel<false, false, __nv_bfloat16>,
+                rht_single_kernel, merge_rht_single_kernel<__nv_bfloat16>,
                 merge_rht_kernel<__nv_bfloat16>, gqa_attn_prefill_tc_kernel<true>,
                 gqa_attn_prefill_tc_kernel<false>, swiglu_kernel, logit_softcap_kernel, argmax_f32_batched_kernel,
-                dflash2::dflash2_res_add_kernel, dflash2::dflash2_grouped_conv_kernel,
+                dflash2::dflash2_res_add_kernel, dflash2::dflash2_grouped_conv_kernel<false>,
+                dflash2::dflash2_grouped_conv_kernel<true>,
                 dflash2::dflash2_ctx_store_kv_kernel<true>, dflash2::dflash2_ctx_store_kv_kernel<false>,
-                rht_attention_kernel<false, false, __nv_bfloat16, true>, dflash2::dflash2_qk_norm_rope_kernel,
-                dflash2::dflash2_attn_kernel, dflash2::dflash2_capture_tap_kernel,
-                dflash2::dflash2_topk_kernel, dflash2::dflash2_selector_walk_kernel<SelectorRows8>,
-                dflash2::dflash2_selector_walk_kernel<dflash2::SelectorRowsBF16>)) {
+                rht_attention_kernel<false, false, __nv_bfloat16, true>,
+                rht_attention_kernel<false, false, __nv_bfloat16, true, true>,
+                dflash2::dflash2_qk_norm_rope_kernel<false>, dflash2::dflash2_qk_norm_rope_kernel<true>,
+                dflash2::dflash2_attn_kernel<false>, dflash2::dflash2_attn_kernel<true>, dflash2::dflash2_capture_tap_kernel,
+                dflash2::dflash2_topk_kernel,
+                dflash2::dflash2_selector_walk_kernel<SelectorRows8, false>,
+                dflash2::dflash2_selector_walk_kernel<SelectorRows8, true>,
+                dflash2::dflash2_selector_walk_kernel<dflash2::SelectorRowsBF16, false>,
+                dflash2::dflash2_selector_walk_kernel<dflash2::SelectorRowsBF16, true>)) {
             if (err) *err = "failed to configure shared memory carveout";
             return false;
         }
         const uint32_t H = cfg.hidden_size;
-        const uint32_t I = cfg.intermediate_size;
-        const uint32_t Q = cfg.num_attention_heads * cfg.head_dim;
-        const uint32_t KV = cfg.num_key_value_heads * cfg.head_dim;
         const uint32_t V = cfg.vocab_size;
 
         max_slots = std::max(1u, ac.n_active + ac.n_pm + ac.n_transit);
@@ -860,7 +915,7 @@ struct Driver::Impl {
         pos.resize(max_chunk_rows);
         sids.resize(max_chunk_rows);
         sample_rows.reserve(max_chunk_rows);
-        verify_slot_limit = ac.n_verify_cap ? std::min(max_slots, ac.n_verify_cap) : max_slots;
+        verify_slot_limit = verify_slots(ac);
         const uint32_t max_verify = verify_capacity(ac, max_chunk_rows);
         if (max_verify) {
             verify_rows.resize(max_chunk_rows);
@@ -875,8 +930,18 @@ struct Driver::Impl {
         if (is_fitq) {
             if (!plan_fitq10(err, true)) return false;
         } else if (!load_weights_to_gpu(err)) return false;
+#ifdef _WIN32
+        if (opts.on_arena_ready) opts.on_arena_ready("W", ac.guard_bytes);
+#endif
+        if (draft_limit && !draft.init(opts.draft_dir, max_slots, max_chunk_rows, 0, verify_slot_limit, stream, err,
+                [this](uint8_t** ptr, uint64_t bytes) { return allocate(ptr, bytes); })) return false;
+
+#ifdef _WIN32
+        if (draft_limit && opts.on_arena_ready) opts.on_arena_ready("W_draft", ac.guard_bytes);
+#endif
         if (use_host_embed) {
-            h_embed_stage_bytes = align_up(uint64_t(max_chunk_rows) * H * sizeof(__nv_bfloat16), 4096);
+            const uint64_t rows = std::max(max_chunk_rows, draft.input_rows);
+            h_embed_stage_bytes = align_up(draft.header_bytes + rows * H * sizeof(__nv_bfloat16), 4096);
             if (sealed) ++post_seal_allocs;
             if (!cuda_ok(cudaHostAlloc(&h_embed_stage, h_embed_stage_bytes, cudaHostAllocDefault))) {
                 if (err) *err = "cudaHostAlloc embed stage failed";
@@ -884,20 +949,19 @@ struct Driver::Impl {
             }
         }
 
-        if (draft_limit && !draft.init(opts.draft_dir, max_slots, max_chunk_rows, 0, stream, err,
-                [this](uint8_t** ptr, uint64_t bytes) { return allocate(ptr, bytes); })) return false;
-
         // 2) Fixed scratch F
-        const LinearScratch scratch(cfg, max_chunk_rows, cfg.quant_kind, sms, max_verify, opts.exec_mode, draft_input_width());
+        const LinearScratch scratch(cfg, max_chunk_rows, cfg.quant_kind, sms, max_verify, opts.exec_mode,
+                                    draft_input_width(), draft_limit ? draft.cfg.hidden_size : 0u,
+                                    draft_needs_f32_out());
         f_bytes = scratch.bytes();
         if (!cuda_ok(allocate(&f_buf, f_bytes))) {
             if (err) *err = "cudaMalloc F arena failed";
             return false;
         }
-        lctx.lt = lt;
+#ifdef _WIN32
+        if (opts.on_arena_ready) opts.on_arena_ready("F", ac.guard_bytes);
+#endif
         lctx.sms = sms;
-        lctx.lt_workspace = scratch.lt_ws_bytes ? f_buf : nullptr;
-        lctx.lt_workspace_bytes = scratch.lt_ws_bytes;
         lctx.max_rows = max_chunk_rows;
         scratch.bind_activations(lctx, f_buf);
         if (is_fitq) {
@@ -921,71 +985,37 @@ struct Driver::Impl {
         partials = split_limit ? reinterpret_cast<AttentionPartial*>(f_buf + scratch.split_offset()) : nullptr;
 
         // 3) Compute buffers C
-        uint64_t co = 0;
-        auto reserve_c = [&](uint64_t bytes) -> uint64_t {
-            uint64_t off = align_up(co, 256);
-            co = off + bytes;
-            return off;
-        };
-        const uint64_t o_hid  = reserve_c(uint64_t(max_chunk_rows) * H * 2);
-        const uint64_t o_nrm  = reserve_c(uint64_t(max_chunk_rows) * H * 2);
-        const uint64_t o_q    = reserve_c(uint64_t(max_chunk_rows) * Q * 2);
-        const uint64_t o_k    = reserve_c(uint64_t(max_chunk_rows) * KV * 2);
-        const uint64_t o_v    = reserve_c(uint64_t(max_chunk_rows) * KV * 2);
-        const uint64_t o_gate = reserve_c(uint64_t(max_chunk_rows) * Q * 2);
-        const uint64_t o_aout = is_fitq ? 0 : reserve_c(uint64_t(max_chunk_rows) * Q * 2);
-        // In FITQ the embedding is consumed before the first projection.
-        // Q/K/V/gate and MLP gate/up have disjoint lifetimes on the same stream.
-        const uint64_t o_pout = is_fitq ? o_nrm : reserve_c(uint64_t(max_chunk_rows) * H * 2);
-        const uint64_t attention_end = co;
-        if (is_fitq) co = o_q;
-        const uint64_t o_mg   = reserve_c(uint64_t(max_chunk_rows) * I * 2);
-        const uint64_t o_mu   = reserve_c(uint64_t(max_chunk_rows) * I * 2);
-        const uint64_t o_ma   = is_fitq ? 0 : reserve_c(uint64_t(max_chunk_rows) * I * 2);
-        co = std::max(co, attention_end);
         max_logit_rows = std::max(max_verify, ac.logits_rows ? ac.logits_rows : 32u);
-        if (lt && !prepare_linear_plans()) {
-            if (err) *err = "failed to prepare BF16 plans before seal";
-            return false;
-        }
         picked.resize(max_logit_rows);
-        const uint64_t o_lgt  = reserve_c(uint64_t(max_logit_rows) * V * sizeof(float));
-        const uint64_t o_tid  = reserve_c(uint64_t(max_chunk_rows) * sizeof(int32_t));
-        const uint64_t o_pos  = reserve_c(uint64_t(max_chunk_rows) * sizeof(uint32_t));
-        const uint64_t o_sid  = reserve_c(uint64_t(max_chunk_rows) * sizeof(uint32_t));
-        const uint64_t o_verify = reserve_c(verify_rows.size() * sizeof(VerifyRow));
-        const uint64_t o_go   = reserve_c(uint64_t(max_logit_rows) * sizeof(int32_t));
-        const uint64_t o_gv   = reserve_c(uint64_t(max_logit_rows) * sizeof(float));
-        const uint64_t o_lr   = reserve_c(uint64_t(max_logit_rows) * sizeof(uint32_t));
-        c_bytes = align_up(co, 4096);
+        const ComputeScratch compute(cfg, max_chunk_rows, max_logit_rows, max_verify != 0);
+        c_bytes = compute.bytes;
         if (!cuda_ok(allocate(&c_buf, c_bytes))) {
             if (err) *err = "cudaMalloc C arena failed";
             return false;
         }
-        d_hidden   = reinterpret_cast<__nv_bfloat16*>(c_buf + o_hid);
-        d_norm     = reinterpret_cast<__nv_bfloat16*>(c_buf + o_nrm);
-        d_q        = reinterpret_cast<__nv_bfloat16*>(c_buf + o_q);
-        d_k        = reinterpret_cast<__nv_bfloat16*>(c_buf + o_k);
-        d_v        = reinterpret_cast<__nv_bfloat16*>(c_buf + o_v);
-        d_gate     = reinterpret_cast<__nv_bfloat16*>(c_buf + o_gate);
-        d_attn_out = is_fitq ? nullptr : reinterpret_cast<__nv_bfloat16*>(c_buf + o_aout);
-        d_proj_out = reinterpret_cast<__nv_bfloat16*>(c_buf + o_pout);
-        d_mlp_gate = reinterpret_cast<__nv_bfloat16*>(c_buf + o_mg);
-        d_mlp_up   = reinterpret_cast<__nv_bfloat16*>(c_buf + o_mu);
-        d_mlp_act  = is_fitq ? nullptr : reinterpret_cast<__nv_bfloat16*>(c_buf + o_ma);
-        d_logits   = reinterpret_cast<float*>(c_buf + o_lgt);
-        d_token_ids = reinterpret_cast<int32_t*>(c_buf + o_tid);
-        d_positions = reinterpret_cast<uint32_t*>(c_buf + o_pos);
-        d_slot_ids  = reinterpret_cast<uint32_t*>(c_buf + o_sid);
-        d_verify_rows = reinterpret_cast<VerifyRow*>(c_buf + o_verify);
-        d_greedy_out = reinterpret_cast<int32_t*>(c_buf + o_go);
-        d_greedy_val = reinterpret_cast<float*>(c_buf + o_gv);
-        d_last_rows  = reinterpret_cast<uint32_t*>(c_buf + o_lr);
+#ifdef _WIN32
+        if (opts.on_arena_ready) opts.on_arena_ready("C", ac.guard_bytes);
+#endif
+        d_hidden   = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_hid);
+        d_norm     = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_nrm);
+        d_q        = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_q);
+        d_k        = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_k);
+        d_v        = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_v);
+        d_gate     = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_gate);
+        d_attn_out = is_fitq ? nullptr : reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_aout);
+        d_proj_out = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_pout);
+        d_mlp_gate = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_mg);
+        d_mlp_up   = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_mu);
+        d_mlp_act  = is_fitq ? nullptr : reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_ma);
+        d_logits   = reinterpret_cast<float*>(c_buf + compute.o_lgt);
+        d_token_ids = reinterpret_cast<int32_t*>(c_buf + compute.o_tid);
+        d_positions = reinterpret_cast<uint32_t*>(c_buf + compute.o_pos);
+        d_slot_ids  = reinterpret_cast<uint32_t*>(c_buf + compute.o_sid);
+        d_verify_rows = reinterpret_cast<VerifyRow*>(c_buf + compute.o_verify);
+        d_greedy_out = reinterpret_cast<int32_t*>(c_buf + compute.o_go);
+        d_greedy_val = reinterpret_cast<float*>(c_buf + compute.o_gv);
+        d_last_rows  = reinterpret_cast<uint32_t*>(c_buf + compute.o_lr);
 
-        // QKVG and draft projections all precede or follow
-        // the target MLP on the same stream. Its activation is dead here.
-        lctx.concat_scratch = d_mlp_act;
-        lctx.concat_bytes = uint64_t(max_chunk_rows) * I * sizeof(__nv_bfloat16);
         if (draft.loaded && !is_fitq) {
             draft_ctx = lctx;
             draft.lctx.legacy = &draft_ctx;
@@ -995,7 +1025,7 @@ struct Driver::Impl {
             // A quantized assistant paired with a BF16 target can borrow C.
             // The target's token IDs, positions and logits remain live.
             const LinearScratch assistant(cfg, max_chunk_rows, draft.cfg.quant_kind);
-            if (assistant.bytes() > o_lgt) {
+            if (assistant.bytes() > compute.o_lgt) {
                 if (err) *err = "insufficient compute scratch for quantized drafter";
                 return false;
             }
@@ -1011,6 +1041,9 @@ struct Driver::Impl {
             if (err) *err = "cudaMalloc S arena failed";
             return false;
         }
+#ifdef _WIN32
+        if (opts.on_arena_ready) opts.on_arena_ready("S", ac.guard_bytes);
+#endif
         cudaMemset(s_buf, 0, s_bytes);
         swa_kv_base = reinterpret_cast<__nv_bfloat16*>(s_buf);
 
@@ -1041,8 +1074,7 @@ struct Driver::Impl {
         }
         max_pages = uint32_t(req_pages);
         if (max_verify) page_access.resize(max_pages);
-        max_pages_per_slot = std::min(max_pages, uint32_t((cfg.max_position_embeddings ? cfg.max_position_embeddings : 131072u) / 64u));
-        max_pages_per_slot = std::min(max_pages_per_slot, 2048u); // up to 128K ctx per slot table
+        max_pages_per_slot = table_width(cfg, max_pages);
         const uint64_t pt_bytes = align_up(uint64_t(max_slots) * max_pages_per_slot * sizeof(int32_t), 4096);
         p_bytes = align_up(uint64_t(max_pages) * page_bytes + pt_bytes, 4096);
         if (!cuda_ok(allocate(&p_buf, p_bytes))) {
@@ -1057,6 +1089,9 @@ struct Driver::Impl {
             }
             return false;
         }
+#ifdef _WIN32
+        if (opts.on_arena_ready) opts.on_arena_ready("P", ac.guard_bytes);
+#endif
         global_kv_base = reinterpret_cast<__nv_bfloat16*>(p_buf);
         d_page_tables = reinterpret_cast<int32_t*>(p_buf + uint64_t(max_pages) * page_bytes);
         h_page_tables.assign(size_t(max_slots) * max_pages_per_slot, -1);
@@ -1085,6 +1120,9 @@ struct Driver::Impl {
             const bool ready = prepare_decode_graphs(err);
             opts.trace = trace;
             if (!ready) return false;
+#ifdef _WIN32
+            if (opts.on_arena_ready) opts.on_arena_ready("graphs", ac.guard_bytes);
+#endif
         }
         initialized = true;
         return true;
@@ -1098,7 +1136,7 @@ struct Driver::Impl {
     }
 
     bool stage_host_embed(uint32_t rows, const int32_t* host_token_ids, std::string* err,
-                          __nv_bfloat16* dest = nullptr) {
+                          void* dest = nullptr, size_t header_bytes = 0) {
         if (!use_host_embed) return true;
         if (!host_token_ids || !h_embed_stage) {
             if (err) *err = "host_embed missing token IDs or staging buffer";
@@ -1108,12 +1146,16 @@ struct Driver::Impl {
         const uint32_t V = cfg.vocab_size;
         const size_t row_bytes = size_t(H) * sizeof(__nv_bfloat16);
         uint8_t* dst = reinterpret_cast<uint8_t*>(h_embed_stage);
+        if (header_bytes) {
+            std::memcpy(dst, host_token_ids, header_bytes);
+            dst += header_bytes;
+        }
         for (uint32_t r = 0; r < rows; ++r) {
             const int32_t tid = host_token_ids[r];
             const uint32_t utid = (tid >= 0 && uint32_t(tid) < V) ? uint32_t(tid) : 0u;
             std::memcpy(dst + size_t(r) * row_bytes, h_embed_vec.data() + size_t(utid) * row_bytes, row_bytes);
         }
-        if (!cuda_ok(cudaMemcpyAsync(dest ? dest : d_norm, h_embed_stage, uint64_t(rows) * row_bytes,
+        if (!cuda_ok(cudaMemcpyAsync(dest ? dest : d_norm, h_embed_stage, header_bytes + uint64_t(rows) * row_bytes,
                                      cudaMemcpyHostToDevice, stream))) {
             if (err) *err = "host_embed H2D failed";
             return false;
@@ -1163,13 +1205,27 @@ struct Driver::Impl {
                 sliding, a.capacity, a.window, a.v_stride, a.stride, scale);
             return;
         }
-        const dim3 grid(heads, rows, splits ? splits : 1u);
-        auto launch = [&](auto split) {
-            if (verify) {
-                rht_attention_kernel<decltype(split)::value, true, Out><<<grid, 128, 0, stream>>>(a, out, partials);
-                return;
-            }
-            rht_attention_kernel<decltype(split)::value, false, Out><<<grid, 128, 0, stream>>>(a, out, partials);
+        const bool grouped = rht_gqa && heads == 16 * a.kv_heads;
+        if (grouped && rows == 1 && !verify && partials) {
+            static_assert(decode_rows >= 16);
+            // Fill one wave even when only the first context split is live.
+            const unsigned group = 2ull * heads >= sms ? 8 : 4ull * heads >= sms ? 4 : 2;
+            const unsigned limit = std::max(1u, splits);
+            const dim3 grid(heads / group, 16, limit);
+            rht_single_kernel<<<grid, group * 8, 0, stream>>>(a, partials);
+            merge_rht_single_kernel<Out><<<heads, 128, 0, stream>>>(partials, a, out, limit);
+            return;
+        }
+        const dim3 grid(grouped ? heads / 8 : heads, rows, splits ? splits : 1u);
+        auto launch = [&]<bool Split>(std::bool_constant<Split>) {
+            auto dispatch = [&]<bool Masked>(std::bool_constant<Masked>) {
+                if (grouped)
+                    rht_grouped_kernel<Split, Masked, Out><<<grid, 512, 0, stream>>>(a, out, partials);
+                else
+                    rht_attention_kernel<Split, Masked, Out><<<grid, 128, 0, stream>>>(a, out, partials);
+            };
+            if (verify) dispatch(std::true_type{});
+            else dispatch(std::false_type{});
         };
         if (splits) {
             launch(std::true_type{});
@@ -1195,14 +1251,28 @@ struct Driver::Impl {
         const uint32_t V = cfg.vocab_size;
         const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
         const bool fast_decode = (rows <= decode_rows || verify) && opts.exec_mode != ExecMode::Strict;
-        auto residual_norm = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre) {
+        const bool fuse_input = fitq10_lin::fuse_opt() && !opts.trace && lctx.fitq_mode == fitq10::Mode::Fast;
+        auto residual_norm = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre,
+                                 const qlinear::Weight* ws, __nv_bfloat16* const* outs,
+                                 unsigned count, uint64_t src_id) -> unsigned {
+            if (fuse_input && fast_decode && H <= norm_threads * 8u && H % 128u == 0) {
+                const auto plan = lctx.plan_fitq_input(stream, ws, outs, count, rows, H, src_id);
+                if (plan.ok && plan.x.stride == H) {
+                    const auto& w = ws[0].fitq.w;
+                    fitq_kernels::decode_res_prenorm_kernel<true><<<rows, norm_threads, H * sizeof(float), stream>>>(
+                        nullptr, d_hidden, d_proj_out, post, pre, H, cfg.post_norm_eps, cfg.rms_norm_eps,
+                        plan, w.rot_in, w.rot_in > 1 ? w.data + w.in_offset() : nullptr);
+                    return plan.splits;
+                }
+            }
             if (fast_decode && H <= norm_threads * 8u && H % 8u == 0) {
-                fitq_kernels::decode_res_prenorm_kernel<<<rows, norm_threads, 0, stream>>>(
+                fitq_kernels::decode_res_prenorm_kernel<false><<<rows, norm_threads, 0, stream>>>(
                     lctx.fitq_in, d_hidden, d_proj_out, post, pre, H, cfg.post_norm_eps, cfg.rms_norm_eps);
             } else {
                 fitq_kernels::rmsnorm_post_res_pre_kernel<float><<<rows, 256, 0, stream>>>(
                     lctx.fitq_in, d_hidden, d_proj_out, post, pre, rows, H, cfg.post_norm_eps, cfg.rms_norm_eps);
             }
+            return 0;
         };
         prof_idx = 0;
         lctx.fitq_prof = nullptr;
@@ -1231,6 +1301,9 @@ struct Driver::Impl {
         t_end(prof_acc.norms_act_ms);
         if (opts.trace) emit_trace("embed_out", d_hidden + size_t(rows - 1) * H, H, false);
 
+        // Taps only read the rounded d_hidden, leaving prequantized scratch live.
+        unsigned qkvg_splits = 0;
+        __nv_bfloat16* const qkvg_out[4]{d_q, d_k, d_v, d_gate};
         // 2) 52 Decoder Layers
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const auto& lw = layers[l];
@@ -1247,10 +1320,9 @@ struct Driver::Impl {
 
             // Q, K, V, Gate projections (share single RHT / INT8 activation quant!)
             const qlinear::Weight qkvg_w[4]{lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_attn};
-            __nv_bfloat16* const qkvg_out[4]{d_q, d_k, d_v, d_gate};
             t_begin();
             if (!lctx.linear_fitq_group<__nv_bfloat16>(stream, qkvg_w, qkvg_out, 4u, nullptr, rows,
-                                                       uint64_t(l) * 16ull + 1ull)) {
+                                                       uint64_t(l) * 16ull + 1ull, qkvg_splits)) {
                 if (err) *err = "FITQ10 attention QKV/gate projection failed";
                 return false;
             }
@@ -1323,29 +1395,39 @@ struct Driver::Impl {
             if (opts.trace && l == 3) emit_trace("l3_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
 
             // Fused post-attention CenteredRMSNorm + residual add + pre-FFN CenteredRMSNorm
-            t_begin();
-            residual_norm(lw.post_attn_norm, lw.pre_ffn_norm);
-            t_end(prof_acc.norms_act_ms);
-
             const qlinear::Weight gu_w[2]{lw.mlp_gate, lw.mlp_up};
             __nv_bfloat16* const gu_out[2]{d_mlp_gate, d_mlp_up};
             t_begin();
+            const uint64_t gu_id = uint64_t(l) * 16ull + 2ull;
+            const unsigned gu_splits = residual_norm(lw.post_attn_norm, lw.pre_ffn_norm, gu_w, gu_out, 2, gu_id);
+            t_end(prof_acc.norms_act_ms);
+
+            t_begin();
             if (!lctx.linear_fitq_group<__nv_bfloat16>(stream, gu_w, gu_out, 2u, nullptr, rows,
-                                                       uint64_t(l) * 16ull + 2ull)) {
+                                                       gu_id, gu_splits)) {
                 if (err) *err = "FITQ10 mlp gate/up failed";
                 return false;
             }
             t_end(prof_acc.mlp_gu_ms);
             const uint64_t total_i = uint64_t(rows) * I;
             t_begin();
-            const uint32_t sw_blocks = uint32_t((((total_i + 3ull) / 4ull) + 255ull) / 256ull);
-            fitq_kernels::swiglu_kernel<float><<<sw_blocks, 256, 0, stream>>>(
-                d_mlp_gate, d_mlp_up, lctx.fitq_in, total_i);
+            const uint64_t down_id = uint64_t(l) * 16ull + 4ull;
+            unsigned down_splits = 0;
+            if (fuse_input && lw.mlp_gate.N() == I && lw.mlp_up.N() == I) {
+                const auto plan = lctx.plan_fitq_input(stream, &lw.mlp_down, &d_proj_out, 1, rows, I, down_id);
+                if (fitq10::sm80::rht_hq_swiglu(stream, d_mlp_gate, d_mlp_up, lw.mlp_down.fitq.w, plan))
+                    down_splits = plan.splits;
+            }
+            if (!down_splits) {
+                const uint32_t sw_blocks = uint32_t((((total_i + 3ull) / 4ull) + 255ull) / 256ull);
+                fitq_kernels::swiglu_kernel<float><<<sw_blocks, 256, 0, stream>>>(
+                    d_mlp_gate, d_mlp_up, lctx.fitq_in, total_i);
+            }
             t_end(prof_acc.norms_act_ms);
 
             t_begin();
             const bool dn_ok = lctx.linear_fitq_group<__nv_bfloat16>(stream, &lw.mlp_down, &d_proj_out, 1u, nullptr, rows,
-                                                        uint64_t(l) * 16ull + 4ull);
+                                                        down_id, down_splits);
             if (!dn_ok) {
                 if (err) *err = "mlp down failed";
                 return false;
@@ -1356,7 +1438,9 @@ struct Driver::Impl {
             t_begin();
             if (l + 1u < cfg.num_hidden_layers) {
                 const auto& nw = layers[l + 1u];
-                residual_norm(lw.post_ffn_norm, nw.input_norm);
+                const qlinear::Weight next[4]{nw.q_proj, nw.k_proj, nw.v_proj, nw.gate_attn};
+                qkvg_splits = residual_norm(lw.post_ffn_norm, nw.input_norm, next, qkvg_out, 4,
+                                           uint64_t(l + 1) * 16ull + 1ull);
             } else {
                 fitq_kernels::rmsnorm_centered_kernel<true, __nv_bfloat16><<<rows, 256, 0, stream>>>(
                     nullptr, d_hidden, d_proj_out, lw.post_ffn_norm, rows, H, cfg.post_norm_eps);
@@ -1733,10 +1817,8 @@ struct Driver::Impl {
         if (p_buf) { cudaFree(p_buf); p_buf = nullptr; }
         if (c_buf) { cudaFree(c_buf); c_buf = nullptr; }
         if (f_buf) { cudaFree(f_buf); f_buf = nullptr; }
-        if (lt) { cublasLtDestroy(lt); lt = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         initialized = false;
-        lctx.post_seal_allocs = draft_ctx.post_seal_allocs = nullptr;
         sealed = false;
     }
     ~Impl() { cleanup(); }
@@ -1772,15 +1854,14 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
           (prop.major == 12 && prop.minor == 0)))
         return abi::status(2, "muse_glimmer15 currently supports SM80/SM86/SM120");
     impl_->sms = unsigned(prop.multiProcessorCount);
+    const char* gqa = std::getenv("HDLAB_RHT_GQA_ATTN");
+    impl_->rht_gqa = gqa && std::strcmp(gqa, "1") == 0;
     if (!cuda_ok(cudaStreamCreate(&impl_->stream))) return abi::status(2, "cudaStreamCreate failed");
     std::string err;
     if (!ModelConfig::load(options_.checkpoint_dir, impl_->cfg, &err))
         return abi::status(2, err.c_str());
 
     impl_->cfg.kv_format = options_.kv_format;
-    if (impl_->cfg.quant_kind == qlinear::QuantKind::Bf16 &&
-        cublasLtCreate(&impl_->lt) != CUBLAS_STATUS_SUCCESS)
-        return abi::status(2, "cublasLtCreate failed");
     size_t free_b = 0, tot_b = 0;
     if (!cuda_ok(cudaMemGetInfo(&free_b, &tot_b))) return abi::status(2, "cudaMemGetInfo failed");
     impl_->total_vram = tot_b;
@@ -1793,8 +1874,9 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
         ac.draft_mask = 8;
         if (!impl_->prepare_draft(ac, err)) return abi::status(1, err.c_str());
     }
-    // FITQ drafting accounts for both W arenas explicitly and reserves G in the layout.
-    const uint64_t safe_free = !impl_->draft.cfg.fitq && free_b > (1ull << 30) ? free_b - (1ull << 30) : free_b;
+    // FITQ accounts for W, F, C, S, P explicitly and reserves G in the layout.
+    const bool exact_fitq = impl_->cfg.quant_kind == qlinear::QuantKind::Fitq10 || impl_->draft.cfg.fitq;
+    const uint64_t safe_free = !exact_fitq && free_b > (1ull << 30) ? free_b - (1ull << 30) : free_b;
     impl_->avail_vram = options_.available_bytes ? std::min<uint64_t>(options_.available_bytes, safe_free) : safe_free;
     impl_->generation = o.generation;
     g.id = impl_->group_id;
@@ -1825,16 +1907,11 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
     const uint32_t max_r = std::max(32u, c.chunk_tokens ? c.chunk_tokens : 1024u);
     const uint32_t max_verify = impl_->verify_capacity(c, max_r);
     const uint64_t est_f = LinearScratch(cfg, max_r, cfg.quant_kind, impl_->sms, max_verify, options_.exec_mode,
-                                         impl_->draft_input_width()).bytes();
-    const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
-    const uint64_t q = uint64_t(cfg.num_attention_heads) * cfg.head_dim;
-    const uint64_t kv = uint64_t(cfg.num_key_value_heads) * cfg.head_dim;
-    const uint64_t act_cols = is_fitq
-        ? 2ull * cfg.hidden_size + 2ull * std::max<uint64_t>(q + kv, cfg.intermediate_size)
-        : 3ull * (cfg.hidden_size + q + cfg.intermediate_size) + 2ull * kv;
-    const uint64_t est_c = align_up(max_r * act_cols * 2 +
-                                    (max_verify ? uint64_t(max_r) * sizeof(VerifyRow) : 0) +
-                                    uint64_t(std::max(max_verify, c.logits_rows ? c.logits_rows : 32u)) * cfg.vocab_size * 4 + (4ull << 20), 4096);
+                                         impl_->draft_input_width(),
+                                         impl_->draft_limit ? impl_->draft.cfg.hidden_size : 0u,
+                                         impl_->draft_needs_f32_out()).bytes();
+    const auto logits = std::max(max_verify, c.logits_rows ? c.logits_rows : 32u);
+    const uint64_t est_c = ComputeScratch(cfg, max_r, logits, max_verify != 0).bytes;
     const uint64_t s_slot = impl_->ring_slot_bytes(max_r);
     out.feature_bits = 8ull << 1;
     out.generation = impl_->generation;
@@ -1851,8 +1928,13 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
         r.rank = 0;
         r.W = est_w;
         const uint32_t resident = std::max(1u, c.n_active + c.n_pm + c.n_transit);
-        const uint64_t assistant = impl_->draft_limit ? impl_->draft.scratch_bytes(resident, max_r, 0) : 0;
-        r.F = est_f + est_c + assistant + align_up(uint64_t(resident) * 2048u * sizeof(int32_t), 4096);
+        const uint64_t assistant = impl_->draft_limit
+            ? impl_->draft.scratch_bytes(resident, max_r, 0, impl_->verify_slots(c)) : 0;
+        // Auto-sized page pools need an upper bound until free memory is known.
+        const auto width = table_width(cfg, c.pages ? c.pages : 2048u);
+        const auto tables = align_up(uint64_t(resident) * width * sizeof(int32_t), 4096);
+        const uint64_t pool = uint64_t(c.pages) * page_b;
+        r.F = est_f + est_c + assistant + tables + (align_up(pool, 4096) - pool);
         r.C = 0;
         r.S_slot = s_slot;
         r.S = resident * align_up(s_slot, 256);
@@ -1890,7 +1972,6 @@ StatusC Driver::seal(const GroupC& g) {
     if (!abi::header(&g) || !impl_->initialized) return abi::status(2, "not initialized");
     if (impl_->sealed) return abi::status(0, "ok");
     impl_->post_seal_allocs = 0;
-    impl_->lctx.post_seal_allocs = impl_->draft_ctx.post_seal_allocs = &impl_->post_seal_allocs;
     impl_->sealed = true;
     return abi::status(0, "ok");
 }
@@ -2063,32 +2144,37 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     if (!rows) return abi::status();
 
     if (propose) {
-        // propose_block synchronizes its host result before the next slot
-        // reuses projection scratch. Persistent context is indexed by slot_id.
+        auto embed = [&](const int32_t* ids, int32_t* device_ids, uint32_t n, __nv_bfloat16* dst,
+                         size_t header_bytes) {
+            if (b.use_host_embed) {
+                void* start = header_bytes ? static_cast<void*>(device_ids) : static_cast<void*>(dst);
+                return b.stage_host_embed(n, ids, &b.step_error, start, header_bytes);
+            }
+            const size_t bytes = header_bytes ? header_bytes : n * sizeof(int32_t);
+            if (!cuda_ok(cudaMemcpyAsync(device_ids, ids, bytes, cudaMemcpyHostToDevice, b.stream))) return false;
+            if (b.draft.cfg.fitq) bf16_lin::launch_embed_lookup(b.stream, b.embed_w.bf16, device_ids, n, dst);
+            else b.draft_ctx.embed_lookup(b.stream, b.embed_w, device_ids, n, dst);
+            return true;
+        };
+        const bool batched = p.num_slots > 1 && !b.opts.draft_trace;
+        if (batched && !b.draft.propose_blocks(b.stream, embed, b.lm_head_w, b.d_logits, b.max_logit_rows,
+                                               p.slots, b.toks.data(), p.num_slots, &b.step_error))
+            return abi::status(2, b.step_error.empty() ? "DFlash-2 proposal failed" : b.step_error.c_str());
         for (uint32_t s = 0; s < p.num_slots; ++s) {
             const auto& d = p.slots[s];
             auto& sr = out.results[s];
             sr.token_start = out.num_tokens;
-            float confidence[16]{};
-            auto embed = [&](const int32_t* ids, int32_t* device_ids, uint32_t n, __nv_bfloat16* dst) {
-                if (b.use_host_embed) return b.stage_host_embed(n, ids, &b.step_error, dst);
-                if (!cuda_ok(cudaMemcpyAsync(device_ids, ids, n * sizeof(int32_t),
-                                             cudaMemcpyHostToDevice, b.stream))) return false;
-                if (b.draft.cfg.fitq) bf16_lin::launch_embed_lookup(b.stream, b.embed_w.bf16, device_ids, n, dst);
-                else b.draft_ctx.embed_lookup(b.stream, b.embed_w, device_ids, n, dst);
-                return true;
-            };
-            if (!b.draft.propose_block(b.stream, embed, b.lm_head_w, d.slot_id,
-                                       b.toks[d.row_start], b.pos[d.row_start], d.draft_k, b.picked.data(),
-                                       d.sampler.logprobs_requested ? confidence : nullptr,
-                                       &b.step_error, b.opts.draft_trace))
+            if (!batched && !b.draft.propose_block(b.stream, embed, b.lm_head_w, b.d_logits, b.max_logit_rows,
+                                                   d.slot_id, b.toks[d.row_start], b.pos[d.row_start], d.draft_k,
+                                                   d.sampler.logprobs_requested, &b.step_error, b.opts.draft_trace))
                 return abi::status(2, b.step_error.empty() ? "DFlash-2 proposal failed" : b.step_error.c_str());
+            const auto* picks = b.draft.h_picks.data() + (batched ? sr.token_start : 0);
             for (uint32_t j = 0; j < d.draft_k; ++j) {
                 auto& t = out.tokens[out.num_tokens++];
                 t = abi::record<TokenResultC>();
-                t.token_id = b.picked[j];
+                t.token_id = picks[j].id;
                 t.flags = 4;
-                t.logprob = confidence[j];
+                t.logprob = d.sampler.logprobs_requested ? picks[j].log_confidence : 0.f;
                 t.source_row = d.row_start;
                 t.rng_offset = d.sampler.rng_offset;
             }

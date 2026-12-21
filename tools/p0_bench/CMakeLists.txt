@@ -9,5 +9,5 @@ set_target_properties(p0g_sm80_probe PROPERTIES CUDA_ARCHITECTURES 80-real
   CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
 target_compile_options(p0g_sm80_probe PRIVATE --fmad=false --ftz=false -Xptxas=-v
   -Xcompiler=-Wall,-Wextra,-Werror)
-target_link_libraries(p0g_sm80_probe PRIVATE CUDA::cublasLt Threads::Threads)
+target_link_libraries(p0g_sm80_probe PRIVATE Threads::Threads)
 target_include_directories(p0g_sm80_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../include")

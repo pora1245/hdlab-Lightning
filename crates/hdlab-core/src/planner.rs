@@ -464,6 +464,9 @@ pub struct Profile {
     pub draft_max_k: u32,
     #[serde(default = "single_slot")]
     pub draft_auto_max_active: u32,
+    /// Maximum verification rows per batch, including one per active request. Zero disables the limit.
+    #[serde(default)]
+    pub draft_verify_row_budget: u32,
     /// Cost in ordinary single-token decode steps per proposal and verification.
     #[serde(default = "default_proposal_cost")]
     pub draft_proposal_cost: f32,
@@ -507,6 +510,12 @@ impl Profile {
             (0.0..=1.0).contains(&self.draft_confidence_threshold),
             "invalid draft confidence threshold"
         );
+        if self.draft_verify_row_budget > 0 {
+            ensure!(
+                self.draft != "off" && self.draft_verify_row_budget <= self.chunk_tokens,
+                "invalid draft verify row budget"
+            );
+        }
         ensure!(
             [
                 self.draft_proposal_cost,

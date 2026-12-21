@@ -25,6 +25,7 @@ HDLAB_HD constexpr unsigned sm120_min_blocks(unsigned blocks, [[maybe_unused]] b
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
 #if HDLAB_FAST_FMAD
 #include <cstdlib>
 #endif
@@ -71,6 +72,20 @@ static bool plain8_128t_fast() {
     return !value || *value != '0';
 }
 #endif
+
+static unsigned t4_imma64_policy() {
+    static const unsigned policy = [] {
+        const char* v = std::getenv("HDLAB_T4_IMMA64");
+        if (v) {
+            if (!std::strcmp(v, "0")) return 0u;
+            if (!std::strcmp(v, "32")) return 32u;
+            if (!std::strcmp(v, "64")) return 64u;
+            if (!std::strcmp(v, "128")) return 128u;
+        }
+        return 1u;
+    }();
+    return policy;
+}
 
 static bool c1_atomic_sk_fast() {
     static const bool enabled = [] {
@@ -129,6 +144,66 @@ Status SegTab::append(const SharedRhtGroupSpec& spec, const Segment& next) {
 }
 
 namespace sm80 {
+struct DecodeDevice {
+    unsigned sms, l2_bytes, sm_mhz, mem_gbps, arch;
+
+    bool large_l2() const { return l2_bytes >= (24u << 20); }
+    bool prefer_reuse() const {
+        // At four rows, two INT8 ops per nibble give 16 ops/byte.
+        // Compare with a conservative DP4A ridge of 128 ops/SM-cycle.
+        return large_l2() || !sm_mhz || !mem_gbps ||
+               uint64_t(sms) * sm_mhz * 128 >= 16000ull * mem_gbps;
+    }
+};
+
+#ifdef __CUDACC__
+static DecodeDevice decode_device() {
+    // Fixed storage keeps device switches allocation-free after seal.
+    // A collision only evicts an entry, it never aliases two devices.
+    struct Entry { int ordinal{-1}; DecodeDevice props{}; };
+    static thread_local Entry cache[16];
+    int device;
+    if (cudaGetDevice(&device) != cudaSuccess) return {};
+    auto& entry = cache[unsigned(device) % std::size(cache)];
+    if (entry.ordinal != device) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return {};
+        auto attr = [device](cudaDeviceAttr key) {
+            int value = 0;
+            return cudaDeviceGetAttribute(&value, key, device) == cudaSuccess && value > 0 ? unsigned(value) : 0u;
+        };
+        const auto bus_bytes = attr(cudaDevAttrGlobalMemoryBusWidth) / 8;
+        const auto mem_khz = attr(cudaDevAttrMemoryClockRate);
+        const auto gbps = unsigned(2ull * bus_bytes * mem_khz / 1000000);
+        entry.props = {unsigned(prop.multiProcessorCount), unsigned(prop.l2CacheSize),
+                       attr(cudaDevAttrClockRate) / 1000, gbps, unsigned(prop.major * 10 + prop.minor)};
+        entry.ordinal = device;
+    }
+    return entry.props;
+}
+#else
+static thread_local DecodeDevice host_device{};
+static DecodeDevice decode_device() { return host_device; }
+void set_test_decode_device(unsigned sms, unsigned l2_bytes, unsigned sm_mhz, unsigned mem_gbps, unsigned arch) {
+    host_device = {sms, l2_bytes, sm_mhz, mem_gbps, arch};
+}
+#endif
+
+unsigned decode_sms() { return decode_device().sms; }
+
+#if HDLAB_FAST_FMAD
+static bool t4_packed_gemv(unsigned sms, unsigned blocks, unsigned rows) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("HDLAB_T4_PACKED_GEMV");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!sms || !c1_fast() || !enabled) return false;
+    // One row cannot reuse weights across queries. For short grids with
+    // several rows, prefer IMMA on bandwidth-rich, small-cache devices.
+    return rows == 1 || blocks >= sms || decode_device().prefer_reuse();
+}
+#endif
+
 struct Task {
     uint32_t expert, first, population, token;
     HDLAB_HD RhtRows gather(RhtRows x, const uint32_t* indices, uint32_t fanout) const {
@@ -151,7 +226,52 @@ HDLAB_HD RhtRows projection_rows(RhtRows x, unsigned i) {
 struct Plan {
     uint64_t rht_bytes{}, partial_bytes{}, total{};
     uint32_t chunks{}, tiles{}, tile{};
+    bool packed_direct{}; // Tile 64 also serves generic and unpacked projections.
 };
+
+// Only masked, single-segment kernels can consume compact packets.
+// Unpackers and Full stream kernels still require full chunks.
+static Code dense_code(const SegTab& table, bool allow_compact = false) {
+    const unsigned multiple = allow_compact && table.count == 1 ? M_CTA / 2 : M_CTA;
+    const auto code = table.segments[0].weight.layout.code;
+    if (code != Code::plain8 && code != Code::t2 && code != Code::t3 && code != Code::t4 && code != Code::t5 && code != Code::t6) return Code::invalid;
+    for (unsigned i = 0; i < table.count; ++i) {
+        const auto& l = table.segments[i].weight.layout;
+        if (l.code != code || l.rows % multiple) return Code::invalid;
+    }
+    return code;
+}
+
+static unsigned linear_tile(const SegTab& table, unsigned chunks, LaunchOptions options) {
+    const auto& dst = table.segments[0].output;
+    const bool compact = dst.columns % M_CTA != 0;
+    if ((!compact && dst.rows > 512) || dst.rows > 65535u * 32u) return 0;
+#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+    if (options.preunpacked_weights) return 0;
+#endif
+    const auto code = dense_code(table, true);
+    if (code != Code::t2 && code != Code::t3 && code != Code::t4) return 0;
+    const unsigned alignment = dst.dtype == Dtype::Bf16 ? 8u : 16u;
+    for (unsigned i = 0; i < table.count; ++i) {
+        const auto& seg = table.segments[i];
+        if (seg.swiglu || seg.output.dtype != dst.dtype || seg.output.stride_bytes % alignment ||
+            uintptr_t(seg.output.data) % alignment) return 0;
+    }
+    unsigned tile = 32;
+#if HDLAB_FAST_FMAD
+    tile = packed_linear_tile(dst.rows, chunks, options.linear_sms, t4_imma64_policy(),
+                              decode_device().prefer_reuse());
+#ifdef __CUDACC__
+    if (code == Code::t4 && !t4_prefill_direct()) tile = 32;
+    if (code == Code::t2 && tile == 64u) tile = 128u;
+#endif
+#else
+    (void)chunks;
+    (void)options;
+#endif
+    // Keep the existing wide unpack path available at the prefill boundary.
+    return tile == 32 && !compact && dst.rows == 512 ? 0 : tile;
+}
 
 static bool plan(const SegTab& table, LaunchOptions options, Plan& p) {
     if (!table.count || table.count > 8 || !options.splits ||
@@ -168,6 +288,12 @@ static bool plan(const SegTab& table, LaunchOptions options, Plan& p) {
         cols += s.weight.layout.rows;
     }
     p.tile = dense_tile(rows, p.chunks);
+    if (options.linear_sms && rows > 32 && options.mode == Mode::Fast && options.splits == 1) {
+        if (const unsigned tile = linear_tile(table, p.chunks, options)) {
+            p.tile = tile;
+            p.packed_direct = tile == 64 || tile == 128;
+        }
+    }
     // A single 32-token plane needs eight K splits to retain the 160-CTA
     // grid of the two-plane output projection. Keep at least 8 K tiles/split.
     const auto& seg = table.segments[0];
@@ -189,20 +315,71 @@ static bool plan(const SegTab& table, LaunchOptions options, Plan& p) {
     return true;
 }
 
-// Only the masked, single-segment stream can consume compact packets.
-// Keep all workspace planners, unpackers and Full kernels on full chunks.
-static Code dense_code(const SegTab& table, bool compact_stream = false) {
-    const unsigned multiple = compact_stream && table.count == 1 ? M_CTA / 2 : M_CTA;
-    const auto code = table.segments[0].weight.layout.code;
-    if (code != Code::plain8 && code != Code::t3 && code != Code::t4 && code != Code::t5 && code != Code::t6) return Code::invalid;
-    for (unsigned i = 0; i < table.count; ++i) {
-        const auto& l = table.segments[i].weight.layout;
-        if (l.code != code || l.rows % multiple) return Code::invalid;
+// A WK team consumes one 256-thread slot. Packed streams only widen
+// a CTA when all teams fit in one wave, including on unsplit grids.
+static unsigned stream_wk(unsigned sms, uint64_t ctas, unsigned kt, unsigned tile, Code code) {
+    if (!sms) return 1;
+    const uint64_t slots = 4ull * sms;
+    if (code == Code::t3 || code == Code::t4) {
+        if (tile == 8 && ctas <= slots / 4 && kt >= 8) return 4;
+        return ctas <= slots / 2 && kt >= 4 ? 2 : 1;
     }
-    return code;
+    unsigned best = 1;
+    uint64_t cost = ceil_div(ctas, slots) * kt;
+    for (unsigned wk = 2; wk <= (tile == 8 ? 4u : 2u) && kt >= 2 * wk; wk *= 2) {
+        const auto candidate = ceil_div(ctas * wk, slots) * ceil_div(kt, wk);
+        if (candidate < cost) {
+            best = wk;
+            cost = candidate;
+        }
+    }
+    return best;
+}
+
+unsigned packed_stream_splits(const SegTab& table, unsigned sms, uint64_t bytes) {
+    if (!sms) sms = decode_sms();
+    if (!sms || !table.count || table.count > 8) return 0;
+    const auto code = dense_code(table);
+    const auto& first = table.segments[0];
+    const auto rows = first.output.rows;
+    if ((code != Code::t3 && code != Code::t4) || rows > 32) return 0;
+    for (unsigned i = 0; i < table.count; ++i) {
+        const auto& seg = table.segments[i];
+        if (seg.swiglu || seg.weight.rot_out > 128 || seg.output.dtype != first.output.dtype)
+            return 0;
+    }
+
+    Plan p{};
+    if (!plan(table, {Mode::Fast, 2}, p) || p.total > bytes) return 1;
+    const uint64_t blocks = uint64_t(p.chunks) * p.tiles;
+#if HDLAB_FAST_FMAD
+    if (code == Code::t4 && rows <= 4 && t4_packed_gemv(sms, p.chunks, rows))
+        return small_batch_splits(table, sms, bytes);
+#endif
+    const unsigned kt = first.weight.layout.k_tiles();
+    // Masked split WK=1 uses three CTAs/SM at T>=16 (stream_min_blocks).
+    const bool masked = p.tile >= 16 && (first.output.dtype == Dtype::Bf16 || rows % p.tile);
+    const uint64_t resident = (masked ? 3ull : 4ull) * sms;
+    // T3/T4 keep the same tile and counter count for every split count.
+    const uint64_t capacity = (bytes - (p.total - p.partial_bytes)) / (p.partial_bytes / 2);
+    // Additional waves pay for partial writes and joins on every split.
+    // Fill one resident wave and prefer fewer joins for equal K slices.
+    const unsigned limit = std::min<uint64_t>({8u, kt / 12u, resident / blocks, capacity});
+    unsigned best = 1;
+    unsigned cost = ceil_div(kt, stream_wk(sms, blocks, kt, p.tile, code));
+    for (unsigned n = 2; n <= limit; ++n) {
+        const unsigned wk = stream_wk(sms, blocks * n, kt / n, p.tile, code);
+        const unsigned candidate = ceil_div(kt, n * wk);
+        if (candidate >= cost) continue;
+        best = n;
+        cost = candidate;
+    }
+    return best > 2 && workspace_bytes(table, {Mode::Fast, best}) > bytes ? 1 : best;
 }
 
 unsigned small_batch_splits(const SegTab& table, unsigned sms, uint64_t bytes) {
+    if (!sms) sms = decode_sms();
+    if (!sms) return 1;
     // Two splits give the counter footprint and the cost per additional
     // split. The RHT temporary is dead by the time partials are written.
     Plan p;
@@ -212,7 +389,18 @@ unsigned small_batch_splits(const SegTab& table, unsigned sms, uint64_t bytes) {
     const unsigned blocks = p.chunks * p.tiles;
     const uint64_t capacity = (bytes - (p.total - p.partial_bytes)) / (p.partial_bytes / 2);
     const auto code = dense_code(table);
-    if (sms && (code == Code::plain8 || code == Code::t5 || code == Code::t6)) {
+#if HDLAB_FAST_FMAD
+    // DP4A has no intra-CTA WK groups. Fill one grid across the SMs
+    // using only the partial planes that fit the existing lease.
+    const auto gemv_rows = table.segments[0].output.rows;
+    if (code == Code::t4 && gemv_rows <= 4 && t4_packed_gemv(sms, p.chunks, gemv_rows)) {
+        bool gemv = true;
+        for (unsigned i = 0; i < table.count; ++i)
+            gemv &= !table.segments[i].swiglu && table.segments[i].weight.rot_out <= 128;
+        if (gemv) return std::min<uint64_t>({8u, kt / 8u, ceil_div(sms, blocks), capacity});
+    }
+#endif
+    if (code == Code::plain8 || code == Code::t5 || code == Code::t6) {
         // Price a wave at its longest K slice and avoid extra joins on ties.
         const unsigned rows = table.segments[0].output.rows;
         const unsigned min_kt = rows <= 8 ? 8u : 10u;
@@ -231,40 +419,13 @@ unsigned small_batch_splits(const SegTab& table, unsigned sms, uint64_t bytes) {
         }
         return best;
     }
-    // Preserve four splits on narrow projections and fill the first wave
-    // on wider ones. Leave at least two K tiles per split.
-    const unsigned target = std::max(blocks < 64 ? 4u : 1u, unsigned(ceil_div(sms, blocks)));
+    // Fill a wave without reserving extra partials for already full grids.
+    const auto target = ceil_div(sms, blocks);
     return std::min<uint64_t>({8, kt / 2, target, capacity});
 }
 
-struct DecodeDevice {
-    unsigned sms, l2_bytes;
-
-    bool large_l2() const { return l2_bytes >= (24u << 20); }
-};
-
-#ifdef __CUDACC__
-static DecodeDevice decode_device() {
-    // Cache properties per submitting thread, refreshing on device switches.
-    static thread_local int cached = -1;
-    static thread_local DecodeDevice limits{};
-    int device;
-    if (cudaGetDevice(&device) != cudaSuccess) return {};
-    if (device != cached) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return {};
-        limits = {unsigned(prop.multiProcessorCount), unsigned(prop.l2CacheSize)};
-        cached = device;
-    }
-    return limits;
-}
-#else
-static thread_local DecodeDevice host_device{};
-static DecodeDevice decode_device() { return host_device; }
-void set_test_decode_device(unsigned sms, unsigned l2_bytes) { host_device = {sms, l2_bytes}; }
-#endif
-
 unsigned decode_splits(const SegTab& table, unsigned sms, uint64_t bytes) {
+    if (!sms) sms = decode_sms();
     Plan p;
     const unsigned kt = ceil_div(table.group.K, 64);
     if (!sms || kt < 8 || !plan(table, {Mode::Fast, 2}, p) || p.total > bytes ||
@@ -416,6 +577,24 @@ __device__ __forceinline__ void clear_split_counters(uint32_t* split_cnt, uint64
 
 #include "fitq10_plain8_gemv.cuh"
 #include "fitq10_packed_gemv.cuh"
+
+bool rht_hq_swiglu(cudaStream_t stream, const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                   const Sm80Weight& w, const PrequantPlan& plan) {
+    const unsigned k = w.layout.columns;
+    if (!plan.ok || !gate || !up || ((uintptr_t(gate) | uintptr_t(up)) & 7u) ||
+        k != plan.x.stride || k <= 8192 || k > 24576 || (k & 511u) || w.rot_in > 512) return false;
+    const SwigluInput input{gate, up, k};
+    const unsigned rows = plan.x.rows;
+    // Leave registers for the FP32 activation. Two rounds of 24 warps
+    // cover the whole wide range without the 32-warp register cap.
+    if (rows <= 8 && k >= 24 * 512)
+        rht_reg512_wide_kernel<24, SwigluInput><<<rows, 768, 0, stream>>>(
+            input, w, plan.x, plan.split_cnt, plan.num_cnt, nullptr);
+    else
+        rht_reg512_wide_kernel<16, SwigluInput><<<rows, 512, 0, stream>>>(
+            input, w, plan.x, plan.split_cnt, plan.num_cnt, nullptr);
+    return true;
+}
 
 // Small batches: one CTA per complete rotation. The second launch must
 // still use a single scale across all rotations of the same row.
@@ -757,7 +936,7 @@ __device__ __forceinline__ void dense_accumulate(Stage<T>& s, const Sm80Weight& 
     const unsigned tid = threadIdx.x, lane = tid % 32;
     const auto* base = w.data + uint64_t(block) * w.layout.k_tiles() * 32 * W * 4;
     constexpr bool use_3stage = ThreeStage && T == 8 &&
-        (C == Code::plain8 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6);
+        (C == Code::plain8 || C == Code::t2 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6);
     static_assert(!ThreeStage || use_3stage);
     extern __shared__ __align__(16) unsigned char storage[];
     auto weights = [&](unsigned k) -> uint32_t* {
@@ -822,6 +1001,8 @@ __device__ __forceinline__ void dense_accumulate(Stage<T>& s, const Sm80Weight& 
                 const uint4 even = pair[0], odd = pair[1];
                 lo = {even.x, odd.x, even.y, odd.y};
                 hi = {even.z, odd.z, even.w, odd.w};
+            } else if constexpr (C == Code::t2) {
+                t2_pair(tile, j).fragments(lo, hi);
             } else if constexpr (C == Code::t3) {
                 t3_pair(tile, j).fragments(lo, hi);
             } else if constexpr (C == Code::t4) {
@@ -1027,13 +1208,13 @@ static_assert(sizeof(DenseFastStage<16, Code::plain8>) <= 31u * 1024u);
 template<unsigned T, Code C, bool Split>
 __global__ __launch_bounds__(Stage<T>::threads,
     T == 128 ? 2 : T <= 16 ? 4 :
-    (T == 64 && ((Split && C != Code::plain8) || C == Code::t3 || C == Code::t4)) ? 2 :
+    (T == 64 && ((Split && C != Code::plain8) || C == Code::t2 || C == Code::t3 || C == Code::t4)) ? 2 :
     sm120_min_blocks(3, T == 64 && C == Code::t5))
 void dense_fast_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK split,
                        const uint32_t* skip) {
     if (skip && *skip) return;
     static_assert(T == 16u || T == 32u || T == 64u || (T == 128u && !Split));
-    static_assert(C == Code::plain8 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6);
+    static_assert(C == Code::plain8 || C == Code::t2 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6);
     static_assert((T == 128u || Stage<T>::threads >= 4u * T) && Stage<64>::groups == 1 && Stage<64>::threads == 256);
     constexpr unsigned Threads = Stage<T>::threads;
     constexpr unsigned J = Stage<T>::groups;
@@ -1189,6 +1370,8 @@ void dense_fast_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK s
                     const uint4 even = pair[0], odd = pair[1];
                     lo = {even.x, odd.x, even.y, odd.y};
                     hi = {even.z, odd.z, even.w, odd.w};
+                } else if constexpr (C == Code::t2) {
+                    t2_pair(tile, j).fragments(lo, hi);
                 } else if constexpr (C == Code::t3) {
                     t3_pair(tile, j).fragments(lo, hi);
                 } else if constexpr (C == Code::t4) {
@@ -1623,6 +1806,17 @@ static void resolve_mid_batch_splits(const SegTab& table, LaunchOptions& options
         rows < (code == Code::invalid ? 16u : 17u) || rows > 32) return;
     const auto device = decode_device();
     if (!device.sms) return;
+    if (code == Code::t3 || code == Code::t4) {
+        const unsigned n = packed_stream_splits(table, device.sms, scratch_bytes);
+        if (n) {
+            Plan candidate{};
+            if (n > 1 && plan(table, {options.mode, n}, candidate)) {
+                options.splits = n;
+                p = candidate;
+            }
+            return;
+        }
+    }
     if (rows == 32 && code != Code::invalid &&
         table.group.K == 2560 && (p.chunks == 96 || p.chunks == 128)) {
         for (unsigned i = 0; i < table.count; ++i) {
@@ -1631,7 +1825,7 @@ static void resolve_mid_batch_splits(const SegTab& table, LaunchOptions& options
                 seg.output.dtype != Dtype::F32 || seg.output.stride_bytes % 16 || uintptr_t(seg.output.data) % 16)
                 return;
         }
-        // Round to the nearest wave so 126 SMs still get four splits.
+        // Round to the nearest wave to tolerate a short tail.
         const unsigned target = p.chunks == 128 ?
             std::clamp((4u * device.sms + p.chunks / 2) / p.chunks, 2u, 4u) : 2u;
         Plan candidate{};
@@ -1731,7 +1925,7 @@ static bool rht512_pair() {
 static bool wide_dense_grid(unsigned rows, unsigned chunks, Code code = Code::invalid) {
     if (rows < 512u) return false;
 #ifdef __CUDACC__
-    if (code == Code::t3 || code == Code::t4) {
+    if (code == Code::t2 || code == Code::t3 || code == Code::t4) {
         const unsigned sms = sm80::decode_device().sms;
         if (sms) return uint64_t(chunks) * (rows / 128u) >= uint64_t(2u) * sms;
     }
@@ -1821,6 +2015,7 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
     auto* ws = static_cast<int8_t*>(scratch.data) + p.rht_bytes;
     auto* split_cnt = ws_layout.split_cnt;
     const uint64_t num_cnt = ws_layout.num_cnt;
+    const unsigned sms = decode_sms();
 #if HDLAB_FAST_FMAD
     const bool all_bf16_aligned = [&] {
         if (options.mode != Mode::Fast || x.slots || code == Code::invalid) return false;
@@ -1835,9 +2030,11 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
         return true;
     }();
     const bool bf16_out = options.mode == Mode::Fast && options.splits == 1 && !x.slots &&
-                          table.segments[0].output.dtype == Dtype::Bf16 && dense_bf16_fits(table,scratch);
+                          table.segments[0].output.dtype == Dtype::Bf16 &&
+                          (p.packed_direct || dense_bf16_fits(table, scratch));
     const bool bf16_stream_or_fast = all_bf16_aligned &&
-        ((gemv_ok && input.rows <= 8u && p.tiles == 1u) || (p.tile >= 16u && options.splits == 1u));
+        ((gemv_ok && input.rows <= 8u && p.tiles == 1u) || (p.tile >= 16u && options.splits == 1u) ||
+         ((code == Code::t3 || code == Code::t4) && gemv_ok && input.rows <= 32u));
     for (unsigned i = 0; i < table.count; ++i)
         if (!bf16_out && !bf16_stream_or_fast && compact == Code::invalid &&
             table.segments[i].output.dtype == Dtype::Bf16) return Status::Invalid;
@@ -1992,6 +2189,7 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
         };
         switch (compact) {
         case Code::plain8: launch_compact.template operator()<Code::plain8>(); break;
+        case Code::t2: launch_compact.template operator()<Code::t2>(); break;
         case Code::t3: launch_compact.template operator()<Code::t3>(); break;
         case Code::t4: launch_compact.template operator()<Code::t4>(); break;
         case Code::t5: launch_compact.template operator()<Code::t5>(); break;
@@ -2002,11 +2200,9 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
     }
     const uint64_t total_ctas = uint64_t(p.chunks) * p.tiles * options.splits;
     const unsigned k_per_cta = w.layout.k_tiles() / options.splits;
-    // Scale the 84-SM packed thresholds by wave count. Keep routed schedules unchanged.
-    const unsigned sms = (code == Code::t3 || code == Code::t4) ? decode_device().sms : 0;
-    const unsigned wave_size = sms ? sms : 84u;
-    const bool use_wk1 = 84ull * total_ctas >= 384ull * wave_size || k_per_cta < 4u;
-    const bool use_wk4 = 84ull * total_ctas <= 160ull * wave_size && k_per_cta >= 8u;
+    const unsigned wk = stream_wk(sms, total_ctas, k_per_cta, p.tile, code);
+    const bool use_wk1 = wk == 1;
+    const bool use_wk4 = wk == 4;
     auto launch_stream = [&]<unsigned T, Code C>() {
         if (options.splits > 1) {
             if constexpr (T == 8u) {
@@ -2048,6 +2244,18 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
     if (options.mode == Mode::Fast && !x.slots && code != Code::invalid && gemv_ok &&
         input.rows <= 8u && p.tiles == 1u) {
 #if HDLAB_FAST_FMAD
+        if (tile == 8u && code == Code::t4 && input.rows <= 4u && t4_packed_gemv(sms, p.chunks, input.rows)) {
+            auto launch = [&]<unsigned N>() {
+                constexpr unsigned threads = N == 1 ? 256u : 128u;
+                if (options.splits > 1)
+                    packed_gemv_kernel<Code::t4, N, true><<<grid, threads, 0, stream>>>(table, x, split, options.skip);
+                else
+                    packed_gemv_kernel<Code::t4, N, false><<<grid, threads, 0, stream>>>(table, x, split, options.skip);
+            };
+            if (input.rows == 1) launch.template operator()<1>();
+            else launch.template operator()<4>();
+            return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::Invalid;
+        }
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
         if (code == Code::plain8 && x.rows == 1 && !(x.stride % 64) && split.cnt) {
             const unsigned splits = plain8_128t_splits(p.chunks, x.stride / 64);
@@ -2098,6 +2306,7 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
             w.layout.rows >= 16384 && w.layout.rows == table.segments[0].output.columns)
             plain8_wide_gemv<<<grid, 256, 0, stream>>>(table, x, options.skip);
         else if (code == Code::plain8) launch_stream.template operator()<8u, Code::plain8>();
+        else if (code == Code::t2) launch_stream.template operator()<8u, Code::t2>();
         else if (code == Code::t3) launch_stream.template operator()<8u, Code::t3>();
         else if (code == Code::t4) launch_stream.template operator()<8u, Code::t4>();
         else if (code == Code::t5) launch_stream.template operator()<8u, Code::t5>();
@@ -2129,22 +2338,106 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
                         : (seg.output.stride_bytes % 16u == 0u && uintptr_t(seg.output.data) % 16u == 0u));
     }
 #if HDLAB_FAST_FMAD
-    if (wide && dense_ok && (code == Code::t3 || (code == Code::t4 && t4_prefill_direct()))
+    // The linear planner already checked the homogeneous codec, output
+    // alignment and direct-mode switches, including single compact tails.
+    const bool wide_direct = wide && dense_ok &&
 #ifndef HDLAB_QWEN38_SCALED_TEST
-        && !options.preunpacked_weights
+        !options.preunpacked_weights &&
 #endif
-    ) {
-        const dim3 grid128(p.chunks, ceil_div(input.rows, 128u));
+        (code == Code::t2 || code == Code::t3 || (code == Code::t4 && t4_prefill_direct()));
+    if (p.packed_direct || tile == 128u || wide_direct) {
+        const bool use64 = p.packed_direct && tile == 64u && (w.layout.code == Code::t3 || w.layout.code == Code::t4);
+        static const bool tail_stream_en = []() {
+            const char* v = std::getenv("HDLAB_FITQ_TAIL_STREAM");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        const unsigned rem = (!use64 && input.rows > 128u) ? (input.rows & 127u) : 0u;
+        const bool split_tail = tail_stream_en && rem > 0u && rem <= 32u && !x.slots && gemv_ok &&
+                                options.splits == 1u &&
+                                (w.layout.code == Code::t2 || w.layout.code == Code::t3 || w.layout.code == Code::t4);
+        const unsigned full = split_tail ? (input.rows - rem) : input.rows;
+        SegTab table_main = table;
+        RhtRows x_main = x;
+        if (split_tail) {
+            x_main.rows = full;
+            for (unsigned i = 0; i < table_main.count; ++i)
+                table_main.segments[i].output.rows = full;
+        }
+        const dim3 direct_grid(p.chunks, ceil_div(full, use64 ? 64u : 128u));
         auto direct = [&]<Code C, bool Bf16>() {
-            dense_packed_imma128_2x2_kernel<C, Bf16><<<grid128, 128, sizeof(PrefillPackedStage), stream>>>(
-                table, x, options.skip, decode_device().large_l2());
+            auto launch = [&]<bool Compact>() {
+                if constexpr (C == Code::t3 || C == Code::t4) {
+                    if (use64) {
+                        dense_packed_imma64_2x2_kernel<C, Bf16, Compact>
+                            <<<direct_grid, 128, sizeof(PrefillPacked64Stage), stream>>>(
+                                table_main, x_main, options.skip, decode_device().large_l2());
+                        return;
+                    }
+                }
+                dense_packed_imma128_2x2_kernel<C, Bf16, Compact>
+                    <<<direct_grid, 128, sizeof(PrefillPackedStage), stream>>>(
+                        table_main, x_main, options.skip, decode_device().large_l2());
+            };
+            if (w.layout.rows % M_CTA) launch.template operator()<true>();
+            else launch.template operator()<false>();
         };
-        if (code == Code::t3) {
-            if (all_bf16_aligned) direct.template operator()<Code::t3, true>();
+        const bool bf16 = table.segments[0].output.dtype == Dtype::Bf16;
+        if (w.layout.code == Code::t2) {
+            if (bf16) direct.template operator()<Code::t2, true>();
+            else direct.template operator()<Code::t2, false>();
+        } else if (w.layout.code == Code::t3) {
+            if (bf16) direct.template operator()<Code::t3, true>();
             else direct.template operator()<Code::t3, false>();
         } else {
-            if (all_bf16_aligned) direct.template operator()<Code::t4, true>();
+            if (bf16) direct.template operator()<Code::t4, true>();
             else direct.template operator()<Code::t4, false>();
+        }
+        if (split_tail) {
+            RhtRows x_tail{x.xq + uint64_t(full) * x.stride, x.xamax + full, x.xsum + full,
+                           x.stride, rem, nullptr};
+            SegTab table_tail = table;
+            for (unsigned i = 0; i < table_tail.count; ++i) {
+                auto& out = table_tail.segments[i].output;
+                const uint64_t off = uint64_t(full) * out.stride_bytes;
+                out.data = static_cast<uint8_t*>(out.data) + off;
+                out.bytes -= off;
+                out.rows = rem;
+            }
+            const dim3 grid_tail(p.chunks, 1u, 1u);
+            const unsigned t_tail = rem <= 8u ? 8u : (rem <= 16u ? 16u : 32u);
+            const bool is_compact = (w.layout.rows % M_CTA) != 0u;
+            const unsigned wk_tail = is_compact ? 1u : stream_wk(sms, uint64_t(p.chunks), w.layout.k_tiles(), t_tail, w.layout.code);
+            auto launch_tail = [&]<Code C>() {
+                auto run_t = [&]<unsigned T>() {
+                    if (is_compact) {
+                        dense_stream_kernel<T, C, 1u, false, false, false, true><<<grid_tail, 256, 0, stream>>>(
+                            table_tail, x_tail, SplitK{}, options.skip);
+                    } else if constexpr (T == 8u) {
+                        if (wk_tail == 4u)
+                            dense_stream_kernel<8u, C, 4u, false, false><<<grid_tail, 1024, 0, stream>>>(
+                                table_tail, x_tail, SplitK{}, options.skip);
+                        else if (wk_tail == 1u)
+                            dense_stream_kernel<8u, C, 1u, false, false><<<grid_tail, 256, 0, stream>>>(
+                                table_tail, x_tail, SplitK{}, options.skip);
+                        else
+                            dense_stream_kernel<8u, C, 2u, false, false><<<grid_tail, 512, 0, stream>>>(
+                                table_tail, x_tail, SplitK{}, options.skip);
+                    } else {
+                        if (wk_tail == 1u)
+                            dense_stream_kernel<T, C, 1u, false, false><<<grid_tail, 256, 0, stream>>>(
+                                table_tail, x_tail, SplitK{}, options.skip);
+                        else
+                            dense_stream_kernel<T, C, 2u, false, false><<<grid_tail, 512, 0, stream>>>(
+                                table_tail, x_tail, SplitK{}, options.skip);
+                    }
+                };
+                if (t_tail == 8u) run_t.template operator()<8u>();
+                else if (t_tail == 16u) run_t.template operator()<16u>();
+                else run_t.template operator()<32u>();
+            };
+            if (w.layout.code == Code::t2) launch_tail.template operator()<Code::t2>();
+            else if (w.layout.code == Code::t3) launch_tail.template operator()<Code::t3>();
+            else launch_tail.template operator()<Code::t4>();
         }
         return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::Invalid;
     }
@@ -2206,7 +2499,9 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
     auto launch = [&]<unsigned T>() {
         auto run = [&]<Code C>() {
             if constexpr ((T == 16u || T == 32u) && C != Code::invalid) {
+                // Full always writes float4. Split BF16 needs the masked epilogue.
                 if (dense_fast_ok && gemv_ok && options.splits > 1 &&
+                    !bf16_stream_or_fast &&
                     (input.rows == 16 || input.rows == 32) && input.rows % T == 0) {
                     if (use_wk1)
                         dense_stream_kernel<T, C, 1u, true, false, true><<<grid, 256, 0, stream>>>(table, x, split, options.skip);
@@ -2222,14 +2517,14 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
                     return;
                 }
             }
-            if constexpr ((T == 16u && (C == Code::plain8 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6)) ||
-                          (T == 32u && (C == Code::plain8 || C == Code::t3 || C == Code::t4))) {
+            if constexpr ((T == 16u && (C == Code::plain8 || C == Code::t2 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6)) ||
+                          (T == 32u && (C == Code::plain8 || C == Code::t2 || C == Code::t3 || C == Code::t4))) {
                 if (dense_fast_ok && gemv_ok) {
                     launch_stream.template operator()<T, C>();
                     return;
                 }
             }
-            if constexpr (T >= 16u && (C == Code::plain8 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6)) {
+            if constexpr (T >= 16u && (C == Code::plain8 || C == Code::t2 || C == Code::t3 || C == Code::t4 || C == Code::t5 || C == Code::t6)) {
                 if (dense_fast_ok) {
                     if constexpr (T == 64u) {
                         if (wide) {
@@ -2261,6 +2556,7 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
                 table, x, split, options.mode, options.skip);
         };
         if (code == Code::plain8) run.template operator()<Code::plain8>();
+        else if (code == Code::t2) run.template operator()<Code::t2>();
         else if (code == Code::t3) run.template operator()<Code::t3>();
         else if (code == Code::t4) run.template operator()<Code::t4>();
         else if (code == Code::t5) run.template operator()<Code::t5>();
@@ -2540,6 +2836,8 @@ Status init_sm80() {
     (void)fast_swiglu();
     (void)rht512_pair();
     (void)t4_prefill_direct();
+    (void)sm80::t4_packed_gemv(sm80::decode_sms(), 0, 1);
+    (void)t4_imma64_policy();
     (void)qsa_norm_rope_fuse();
     (void)prefill::fwht_interleave(); // Cache the environment before sealing.
     (void)prefill::h128_half2();
@@ -2608,14 +2906,26 @@ Status init_sm80() {
                cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess;
     };
+    auto configure_packed = [&]<Code C, bool Bf16, bool Compact>() {
+        return configure_u8(dense_packed_imma64_2x2_kernel<C, Bf16, Compact>, sizeof(PrefillPacked64Stage)) &&
+               configure(dense_packed_imma128_2x2_kernel<C, Bf16, Compact>, sizeof(PrefillPackedStage));
+    };
     if (!configure_u8(dense_u8s8_imma128_kernel<false>) ||
         !configure_u8(dense_u8s8_imma128_kernel<true>) ||
         !configure_u8(dense_u8s8_imma128_kernel<true,true>) ||
         !configure_u8(dense_u8s8_imma128_kernel<false,true>) ||
-        !configure(dense_packed_imma128_2x2_kernel<Code::t3, true>, sizeof(PrefillPackedStage)) ||
-        !configure(dense_packed_imma128_2x2_kernel<Code::t4, true>, sizeof(PrefillPackedStage)) ||
-        !configure(dense_packed_imma128_2x2_kernel<Code::t3, false>, sizeof(PrefillPackedStage)) ||
-        !configure(dense_packed_imma128_2x2_kernel<Code::t4, false>, sizeof(PrefillPackedStage)) ||
+        !configure(dense_packed_imma128_2x2_kernel<Code::t2, false, false>, sizeof(PrefillPackedStage)) ||
+        !configure(dense_packed_imma128_2x2_kernel<Code::t2, false, true>, sizeof(PrefillPackedStage)) ||
+        !configure(dense_packed_imma128_2x2_kernel<Code::t2, true, false>, sizeof(PrefillPackedStage)) ||
+        !configure(dense_packed_imma128_2x2_kernel<Code::t2, true, true>, sizeof(PrefillPackedStage)) ||
+        !configure_packed.template operator()<Code::t3, false, false>() ||
+        !configure_packed.template operator()<Code::t3, false, true>() ||
+        !configure_packed.template operator()<Code::t3, true, false>() ||
+        !configure_packed.template operator()<Code::t3, true, true>() ||
+        !configure_packed.template operator()<Code::t4, false, false>() ||
+        !configure_packed.template operator()<Code::t4, false, true>() ||
+        !configure_packed.template operator()<Code::t4, true, false>() ||
+        !configure_packed.template operator()<Code::t4, true, true>() ||
         !configure_u8(dense_u8s8_imma128_2x2_kernel<true>, sizeof(PrefillU8Storage<3>)) ||
         !configure_u8(dense_u8s8_imma128_2x2_kernel<false>, sizeof(PrefillU8Storage<3>))) return Status::Invalid;
 #else
@@ -2645,6 +2955,7 @@ Status init_sm80() {
             return ok;
         };
         return one.template operator()<Code::plain8>() &&
+               one.template operator()<Code::t2>() &&
                one.template operator()<Code::t3>() &&
                one.template operator()<Code::t4>() &&
                one.template operator()<Code::t5>() &&
@@ -2665,13 +2976,18 @@ Status init_sm80() {
                configure_stream(dense_stream_kernel<32u, C, 1u, true, false, true>) &&
                configure_stream(dense_stream_kernel<32u, C, 2u, true, false, true>, 40);
     };
-    if (!configure_stream_variants.template operator()<Code::t3>() ||
+    if (!configure_stream_variants.template operator()<Code::t2>() ||
+        !configure_stream_variants.template operator()<Code::t3>() ||
         !configure_stream_variants.template operator()<Code::t4>() ||
         !configure_stream_variants.template operator()<Code::t5>() ||
         !configure_stream_variants.template operator()<Code::t6>() ||
         !configure_stream_variants.template operator()<Code::plain8>() ||
         !configure_stream_tile.template operator()<8u>() ||
         !configure_stream_tile.template operator()<16u>() ||
+        !configure_stream(dense_stream_kernel<32u, Code::t2, 1u, false, false>) ||
+        !configure_stream(dense_stream_kernel<32u, Code::t2, 1u, true, false>) ||
+        !configure_stream(dense_stream_kernel<32u, Code::t2, 2u, false, false>, 40) ||
+        !configure_stream(dense_stream_kernel<32u, Code::t2, 2u, true, false>, 40) ||
         !configure_stream(dense_stream_kernel<32u, Code::t3, 1u, false, false>) ||
         !configure_stream(dense_stream_kernel<32u, Code::t4, 1u, false, false>) ||
         !configure_stream(dense_stream_kernel<32u, Code::t3, 1u, true, false>) ||
@@ -2692,6 +3008,12 @@ Status init_sm80() {
         !configure_stream(dense_stream_kernel<8u, Code::t5, 2u, true, true>) ||
         !configure_stream(dense_stream_kernel<8u, Code::t5, 4u, false, true>) ||
         !configure_stream(dense_stream_kernel<8u, Code::t5, 4u, true, true>)) return Status::Invalid;
+#if HDLAB_FAST_FMAD
+    if (!configure_max_shared(packed_gemv_kernel<Code::t4, 1, false>) ||
+        !configure_max_shared(packed_gemv_kernel<Code::t4, 4, false>) ||
+        !configure_max_shared(packed_gemv_kernel<Code::t4, 1, true>) ||
+        !configure_max_shared(packed_gemv_kernel<Code::t4, 4, true>)) return Status::Invalid;
+#endif
     if (!configure_max_shared(packed_gemv_kernel<Code::t5, 1, false>) ||
         !configure_max_shared(packed_gemv_kernel<Code::t5, 4, false>) ||
         !configure_max_shared(packed_gemv_kernel<Code::t5, 1, true>) ||
@@ -2716,6 +3038,8 @@ Status init_sm80() {
 #endif
         !configure(rht_reg512_decode_kernel) || !configure(rht_reg512_kernel) || !configure(rht_reg512_wide_kernel<16>) ||
         !configure(rht_reg512_wide_kernel<32>) ||
+        !configure(rht_reg512_wide_kernel<16, SwigluInput>) ||
+        !configure(rht_reg512_wide_kernel<24, SwigluInput>) ||
         !configure(rht_reg4096_kernel) || !configure(rht_reg1024_kernel) ||
 #if HDLAB_FAST_FMAD
         !configure(rht_reg2048_kernel<false, true>) ||
@@ -2730,6 +3054,7 @@ Status init_sm80() {
         !configure(mma_kernel<8, Code::t5, false, true>, sizeof(Stage<8>)) ||
         !configure(mma_kernel<8, Code::t5, true, true>, sizeof(Stage<8>) + dense_prefix<Code::t5>()) ||
         !configure_dense.template operator()<Code::plain8>() ||
+        !configure_dense.template operator()<Code::t2>() ||
         !configure_dense.template operator()<Code::t3>() ||
         !configure_dense.template operator()<Code::t4>() ||
         !configure_dense.template operator()<Code::t5>() ||

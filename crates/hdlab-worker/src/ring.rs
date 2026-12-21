@@ -1,10 +1,17 @@
-//! Linux memfd, with one writer and one reader per lane. The record header
+//! Shared memory, with one writer and one reader per lane. The record header
 //! and payload use only integers. Even untrusted bytes have a valid bit pattern.
 use anyhow::{Context, Result, ensure};
-use memmap2::{MmapMut, MmapOptions};
+use memmap2::MmapMut;
+#[cfg(unix)]
+use memmap2::MmapOptions;
+#[cfg(unix)]
+type View = MmapMut;
+#[cfg(unix)]
+type Event = ();
+#[cfg(windows)]
+use crate::win32::{Event, Resources, View};
 use std::{
     fs::File,
-    os::fd::FromRawFd,
     sync::{
         Arc,
         atomic::{
@@ -38,16 +45,48 @@ struct Lane {
     tail: Cursor,
     records: [Record; CAP],
 }
-#[repr(C, align(64))]
+// Each follower has a mailbox. Check it under the sequence lock so a
+// concurrent publication cannot slip between the check and the wait.
 #[derive(Default)]
-pub(crate) struct FutexPair {
+pub(crate) struct LocalSignal {
+    seq: std::sync::Mutex<u32>,
+    changed: std::sync::Condvar,
+}
+
+impl LocalSignal {
+    pub fn notify_all(&self) {
+        let mut seq = self.seq.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        drop(seq);
+        self.changed.notify_all();
+    }
+
+    pub fn wait_while(&self, timeout: Duration, has_work: impl FnOnce() -> bool) {
+        let seq = self.seq.lock().unwrap();
+        let expected = *seq;
+        if !has_work() {
+            drop(
+                self.changed
+                    .wait_timeout_while(seq, timeout, |n| *n == expected)
+                    .unwrap(),
+            );
+        }
+    }
+}
+
+// Only the coordinator or the elected reader waits on a given lane.
+#[repr(C, align(64))]
+struct ShmSignal {
     seq: AtomicU32,
     waiters: AtomicU32,
 }
-impl FutexPair {
-    fn notify(&self, count: i32) {
+impl ShmSignal {
+    fn notify(&self, _event: &Event) {
         self.seq.fetch_add(1, SeqCst);
         if self.waiters.load(SeqCst) != 0 {
+            #[cfg(windows)]
+            _event.set();
+            #[cfg(unix)]
             // SAFETY: 4-byte-aligned AtomicU32 in MAP_SHARED memfd. Non-private
             // FUTEX_WAKE wakes cross-process waiters sharing this mapping.
             unsafe {
@@ -55,7 +94,7 @@ impl FutexPair {
                     libc::SYS_futex,
                     self.seq.as_ptr(),
                     libc::FUTEX_WAKE,
-                    count,
+                    1,
                     std::ptr::null::<libc::timespec>(),
                     std::ptr::null::<u32>(),
                     0_u32,
@@ -63,31 +102,31 @@ impl FutexPair {
             }
         }
     }
-    fn notify_one(&self) {
-        self.notify(1);
-    }
-    pub(crate) fn notify_all(&self) {
-        self.notify(i32::MAX);
-    }
-    pub(crate) fn wait_while(&self, timeout: Duration, has_work: impl FnOnce() -> bool) {
+    fn wait_while(&self, _event: &Event, timeout: Duration, has_work: impl FnOnce() -> bool) {
         let expected = self.seq.load(Acquire);
-        self.waiters.fetch_add(1, SeqCst);
+        let prev = self.waiters.fetch_add(1, SeqCst);
+        debug_assert_eq!(prev, 0);
         if !has_work() && self.seq.load(SeqCst) == expected {
-            let ts = libc::timespec {
-                tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
-                tv_nsec: timeout.subsec_nanos() as libc::c_long,
-            };
-            // SAFETY: 4-byte-aligned AtomicU32 in MAP_SHARED memfd; relative timeout in ts.
-            unsafe {
-                libc::syscall(
-                    libc::SYS_futex,
-                    self.seq.as_ptr(),
-                    libc::FUTEX_WAIT,
-                    expected,
-                    &ts as *const libc::timespec,
-                    std::ptr::null::<u32>(),
-                    0_u32,
-                );
+            #[cfg(windows)]
+            _event.wait(timeout);
+            #[cfg(unix)]
+            {
+                let ts = libc::timespec {
+                    tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
+                    tv_nsec: timeout.subsec_nanos() as libc::c_long,
+                };
+                // SAFETY: 4-byte-aligned AtomicU32 in MAP_SHARED memfd; relative timeout in ts.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_futex,
+                        self.seq.as_ptr(),
+                        libc::FUTEX_WAIT,
+                        expected,
+                        &ts as *const libc::timespec,
+                        std::ptr::null::<u32>(),
+                        0_u32,
+                    );
+                }
             }
         }
         self.waiters.fetch_sub(1, Release);
@@ -107,9 +146,17 @@ struct Shared {
     // Fill the padding before the cache-line aligned futex pair.
     decode_collect_us: AtomicU64,
     decode_collect_timeouts: AtomicU64,
-    result_futex: FutexPair,
-    cmd_futex: FutexPair,
+    result_futex: ShmSignal,
+    cmd_futex: ShmSignal,
 }
+
+// v7 wire layout. Endpoint events must never become part of Shared.
+const _: () = {
+    assert!(size_of::<ShmSignal>() == 64);
+    assert!(std::mem::offset_of!(Shared, result_futex) == 3_152_320);
+    assert!(std::mem::offset_of!(Shared, cmd_futex) == 3_152_384);
+    assert!(size_of::<Shared>() == 3_152_448);
+};
 
 /// High-water marks and step count in the current worker generation.
 #[derive(Clone, Copy, Debug)]
@@ -206,7 +253,8 @@ impl Lane {
 }
 #[derive(Clone)]
 pub(crate) struct ResultSignal {
-    map: Arc<MmapMut>,
+    map: Arc<View>,
+    result_event: Event,
 }
 impl ResultSignal {
     pub fn stats(&self) -> BatchStats {
@@ -224,7 +272,7 @@ impl ResultSignal {
     }
 
     fn shared(&self) -> &Shared {
-        // SAFETY: validated, fixed-length MAP_SHARED memfd mapping.
+        // SAFETY: validated, fixed-length shared mapping.
         unsafe { &*self.map.as_ptr().cast::<Shared>() }
     }
     pub fn has_results(&self) -> bool {
@@ -232,15 +280,18 @@ impl ResultSignal {
     }
     pub fn wait_results(&self, timeout: Duration, is_live: impl Fn() -> bool) {
         let s = self.shared();
-        s.result_futex
-            .wait_while(timeout, || s.results.has_pending() || !is_live());
+        s.result_futex.wait_while(&self.result_event, timeout, || {
+            s.results.has_pending() || !is_live()
+        });
     }
     pub fn wake_results(&self) {
-        self.shared().result_futex.notify_all();
+        self.shared().result_futex.notify(&self.result_event);
     }
 }
 pub(crate) struct Endpoint {
-    map: Arc<MmapMut>,
+    map: Arc<View>,
+    result_event: Event,
+    cmd_event: Event,
     generation: u64,
 }
 // The consumer sees the complete pass with one release store and wake.
@@ -256,7 +307,7 @@ impl ReplyBatch<'_> {
         let first = s.results.tail.0.load(Relaxed);
         if self.cursor != first {
             s.results.tail.0.store(self.cursor, Release);
-            s.result_futex.notify_one();
+            s.result_futex.notify(&self.endpoint.result_event);
             if self.start != 0 {
                 // Only this producer can reuse these records. Each request
                 // shares the batch publication and the single wake.
@@ -295,19 +346,29 @@ impl Drop for ReplyBatch<'_> {
     }
 }
 impl Endpoint {
+    #[cfg(windows)]
+    pub fn fresh(generation: u64) -> Result<(Self, Resources)> {
+        ensure!(generation != 0);
+        let resources = Resources::new(size_of::<Shared>())?;
+        Ok((Self::attach(&resources, generation)?, resources))
+    }
+    #[cfg(windows)]
+    pub fn attach(resources: &Resources, generation: u64) -> Result<Self> {
+        let map = View::map(resources, size_of::<Shared>())?;
+        ensure!(map.as_ptr().align_offset(align_of::<Shared>()) == 0);
+        Ok(Self {
+            map: Arc::new(map),
+            cmd_event: resources.cmd_event.clone(),
+            result_event: resources.result_event.clone(),
+            generation,
+        })
+    }
+    #[cfg(unix)]
     pub fn fresh(generation: u64) -> Result<(Self, File)> {
         ensure!(generation != 0);
-        // SAFETY: successful memfd_create returns a new owned descriptor.
-        let fd = unsafe {
-            libc::memfd_create(
-                c"hdlab-rings".as_ptr(),
-                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let file = unsafe { File::from_raw_fd(fd) };
+        use std::os::fd::AsRawFd;
+        let file = hdlab_sys::files::temporary(c"hdlab-rings")?;
+        let fd = file.as_raw_fd();
         file.set_len(size_of::<Shared>() as u64)?;
         let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
         if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
@@ -315,6 +376,7 @@ impl Endpoint {
         }
         Ok((Self::attach(&file, generation)?, file))
     }
+    #[cfg(unix)]
     pub fn attach(file: &File, generation: u64) -> Result<Self> {
         use std::os::fd::AsRawFd;
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
@@ -328,12 +390,15 @@ impl Endpoint {
         ensure!(map.as_ptr().align_offset(align_of::<Shared>()) == 0);
         Ok(Self {
             map: Arc::new(map),
+            cmd_event: (),
+            result_event: (),
             generation,
         })
     }
     pub fn signal(&self) -> ResultSignal {
         ResultSignal {
             map: Arc::clone(&self.map),
+            result_event: self.result_event.clone(),
         }
     }
     pub fn replies(&mut self) -> ReplyBatch<'_> {
@@ -353,12 +418,12 @@ impl Endpoint {
     }
     pub fn wait_command(&self, timeout: Duration) {
         let s = self.shared();
-        s.cmd_futex.wait_while(timeout, || {
+        s.cmd_futex.wait_while(&self.cmd_event, timeout, || {
             s.control.has_pending() || s.commands.has_pending()
         });
     }
     fn shared(&self) -> &Shared {
-        // SAFETY: zero-filled memfd, exact size and alignment checked in attach.
+        // SAFETY: zero-filled mapping, size and alignment checked in attach.
         unsafe { &*self.map.as_ptr().cast::<Shared>() }
     }
     pub fn command(&mut self, id: u64, op: u64, data: &[u8], control: bool) -> Result<bool> {
@@ -366,7 +431,7 @@ impl Endpoint {
         let sent =
             (if control { &s.control } else { &s.commands }).send(self.generation, id, op, data)?;
         if sent {
-            s.cmd_futex.notify_one();
+            s.cmd_futex.notify(&self.cmd_event);
         }
         Ok(sent)
     }
@@ -381,7 +446,7 @@ impl Endpoint {
         let s = self.shared();
         let sent = s.results.send(self.generation, id, op, data)?;
         if sent {
-            s.result_futex.notify_all();
+            s.result_futex.notify(&self.result_event);
         }
         Ok(sent)
     }
@@ -430,6 +495,35 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_signal_wakes_32_followers_quickly() {
+        let signal = LocalSignal::default();
+        let (ready, registered) = std::sync::mpsc::channel();
+        let (done, woke) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                scope.spawn(|| {
+                    signal.wait_while(Duration::from_secs(2), || {
+                        ready.send(()).unwrap();
+                        false
+                    });
+                    done.send(std::time::Instant::now()).unwrap();
+                });
+            }
+            // Registration happens under the mutex taken by notify_all.
+            for _ in 0..32 {
+                registered.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let limit = Duration::from_millis(500);
+            let start = std::time::Instant::now();
+            signal.notify_all();
+            for _ in 0..32 {
+                let end = woke.recv_timeout(limit).unwrap();
+                assert!((start..start + limit).contains(&end));
+            }
+        });
+    }
+
     #[test]
     fn wide_pass_publishes_once_and_wraps() {
         let (mut gateway, file) = Endpoint::fresh(7).unwrap();
@@ -508,6 +602,12 @@ pub(crate) struct DeviceRing {
 impl DeviceRing {
     pub const BYTES: u64 = 4096;
 
+    #[cfg(windows)]
+    pub fn attach(_: &File, _: u64, _: u64) -> Result<Self> {
+        anyhow::bail!("qwen38 DeviceRing (non-dflash2) is unsupported on Windows")
+    }
+
+    #[cfg(unix)]
     pub fn attach(file: &File, offset: u64, generation: u64) -> Result<Self> {
         use std::os::fd::AsRawFd;
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };

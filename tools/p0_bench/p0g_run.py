@@ -68,7 +68,7 @@ def summarize(records, trials):
     fixed, baseline, *copies = records
     require(fixed["event"] == "fixed" and fixed["F"] == fixed["baseline_free"] - fixed["free"]
             and fixed["baseline_free"] >= fixed["context_free"] >= fixed["free"]
-            and fixed["F"] >= fixed["workspace"] > 0, "fixed memory evidence")
+            and fixed["workspace"] == 0, "fixed memory evidence")
     require(baseline["event"] == "baseline" and len(baseline["decode_ms"]) >= 100, "decode baseline")
     base = percentiles(baseline["decode_ms"])
     require(base["p99"] > 0, "zero baseline")
@@ -113,7 +113,7 @@ def build(directory, host):
     exe = Path(directory)/"probe"
     flags = ["g++", "-x", "c++", "-std=c++20", "-I"+str(ROOT/"include"), "-O2",
              "-Wall", "-Wextra", "-Werror"] if host else ["nvcc", *FLAGS]
-    cmd = [*flags, str(SOURCE), "-o", str(exe)] + ([] if host else ["-lcublasLt"])
+    cmd = [*flags, str(SOURCE), "-o", str(exe)]
     proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if proc.stdout:
         print(proc.stdout, file=sys.stderr, end="")
@@ -133,7 +133,7 @@ def self_test(tmp):
     sample = Path(tmp)/"mock-ple"
     sample.write_bytes(b"ple!"*4096)
     result["pressure"] = pressure(sample, 8192, tmp, True)
-    records = [dict(event="fixed", F=10, workspace=4, baseline_free=100, context_free=96, free=90),
+    records = [dict(event="fixed", F=10, workspace=0, baseline_free=100, context_free=96, free=90),
                dict(event="baseline", decode_ms=[1]*100)]
     for mode, count in COPIES.items():
         for direction in ("H2D", "D2H"):
@@ -162,10 +162,10 @@ def main():
     p.add_argument("--pressure-mib", type=int)
     args = p.parse_args()
     if args.dry_run:
-        show(dict(gpu_run=False, compile=["nvcc", *FLAGS, str(SOURCE), "-lcublasLt"], gpu=3,
+        show(dict(gpu_run=False, compile=["nvcc", *FLAGS, str(SOURCE)], gpu=3,
                   kv_segments=30720, copies=COPIES, trials=args.trials, bytes=TOTAL, control_bytes=320*MIB))
         return
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         if args.self_test:
             show(self_test(tmp))
             return

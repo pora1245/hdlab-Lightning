@@ -1,3 +1,4 @@
+#include "core/platform_os.hpp"
 #include "quant/fitq10/fitq10_decode.hpp"
 #include "quant/fitq10/fitq10_device.cuh"
 #include "quant/common/views.hpp"
@@ -5,7 +6,7 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__)
+#if (defined(_M_X64) || (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))) && !defined(__CUDA_ARCH__)
 #define HDLAB_X86_DECODE_SIMD 1
 #include <immintrin.h>
 #else
@@ -246,14 +247,15 @@ static void weight_row_sums_16_t3p5_scalar(const uint8_t* p, uint32_t col_tiles,
 
 #if HDLAB_X86_DECODE_SIMD
 static bool has_avx2() {
-    static const bool supported = [] {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2");
-    }();
+    static const bool supported = platform::has_avx2();
     return supported;
 }
 
+#if !defined(_MSC_VER)
 __attribute__((target("avx2")))
+#else
+__declspec(noinline)
+#endif
 static void weight_row_sums_16_t4_avx2(const uint8_t* p, uint32_t col_tiles, int32_t out[16]) {
     const __m256i k0_0 = _mm256_set1_epi32(static_cast<int>(K_FITQ10_0(0)));
     const __m256i k0_1 = _mm256_set1_epi32(static_cast<int>(K_FITQ10_0(1)));
@@ -286,7 +288,11 @@ static void weight_row_sums_16_t4_avx2(const uint8_t* p, uint32_t col_tiles, int
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 8), acc1);
 }
 
+#if !defined(_MSC_VER)
 __attribute__((target("avx2")))
+#else
+__declspec(noinline)
+#endif
 static void weight_row_sums_16_t3p5_avx2(const uint8_t* p, uint32_t col_tiles, int32_t out[16]) {
     const __m256i k0_0 = _mm256_set1_epi32(static_cast<int>(K_FITQ10_0(0)));
     const __m256i k0_1 = _mm256_set1_epi32(static_cast<int>(K_FITQ10_0(1)));

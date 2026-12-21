@@ -25,7 +25,7 @@ struct Replies {
 }
 
 impl Replies {
-    fn forward(&mut self, followers: &FutexPair) -> Result<()> {
+    fn forward(&mut self, followers: &LocalSignal) -> Result<()> {
         if self.readers.is_empty() && self.completed.is_empty() {
             return Ok(());
         }
@@ -123,9 +123,11 @@ impl State {
 pub(crate) struct Connection {
     state: Mutex<State>,
     signal: ResultSignal,
-    followers: FutexPair,
+    followers: LocalSignal,
     ready: AtomicBool,
     pid: u32,
+    #[cfg(windows)]
+    exit: std::os::windows::io::OwnedHandle,
     last_ok: std::sync::atomic::AtomicU64,
     timeout: Duration,
 }
@@ -140,9 +142,17 @@ impl Connection {
     pub fn last_ok_epoch_ms(&self) -> u64 {
         self.last_ok.load(Ordering::Relaxed)
     }
-    pub fn new(endpoint: Endpoint, process: Child, timeout: Duration) -> Self {
+    pub fn new(endpoint: Endpoint, process: Child, timeout: Duration) -> Result<Self> {
         let signal = endpoint.signal();
-        Self {
+        #[cfg(windows)]
+        let mut process = process;
+        #[cfg(windows)]
+        let exit = crate::win32::child_exit(&process).inspect_err(|_| {
+            crate::reap_failed(&mut process);
+        })?;
+        Ok(Self {
+            #[cfg(windows)]
+            exit,
             pid: process.id(),
             last_ok: std::sync::atomic::AtomicU64::new(epoch_ms()),
             state: Mutex::new(State {
@@ -153,10 +163,10 @@ impl Connection {
                 pending: HashMap::new(),
             }),
             signal,
-            followers: FutexPair::default(),
+            followers: LocalSignal::default(),
             ready: AtomicBool::new(true),
             timeout,
-        }
+        })
     }
 
     pub fn stats(&self) -> BatchStats {
@@ -171,6 +181,11 @@ impl Connection {
     pub fn is_ready(&self) -> bool {
         // Non-reaping, nonblocking exit probe. Only fence owns the child.
         if self.is_live() {
+            #[cfg(windows)]
+            if crate::win32::exited(&self.exit) {
+                self.ready.store(false, Ordering::Release);
+            }
+            #[cfg(unix)]
             unsafe {
                 let mut info = std::mem::zeroed();
                 if libc::waitid(
@@ -426,7 +441,7 @@ impl Drop for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use crate::fixture_child;
 
     #[test]
     fn wait_results_wakes_immediately_when_dead() {
@@ -442,8 +457,8 @@ mod tests {
     fn publication_hook_runs_unlocked_before_the_reply() {
         let (parent, file) = Endpoint::fresh(1).unwrap();
         let mut peer = Endpoint::attach(&file, 1).unwrap();
-        let process = Command::new("true").spawn().unwrap();
-        let conn = Connection::new(parent, process, Duration::from_secs(1));
+        let process = fixture_child(false).unwrap();
+        let conn = Connection::new(parent, process, Duration::from_secs(1)).unwrap();
         for op in [crate::TOKEN, crate::CHAIN] {
             let reply = conn
                 .call_with(7, op, &[1], || {
@@ -466,8 +481,8 @@ mod tests {
     fn cancel_orders_abort_after_draw_and_drains_only_one_ack() {
         let (parent, file) = Endpoint::fresh(1).unwrap();
         let mut peer = Endpoint::attach(&file, 1).unwrap();
-        let process = Command::new("sleep").arg("30").spawn().unwrap();
-        let conn = Connection::new(parent, process, Duration::from_secs(1));
+        let process = fixture_child(true).unwrap();
+        let conn = Connection::new(parent, process, Duration::from_secs(1)).unwrap();
         for op in [crate::TOKEN, crate::CHAIN, crate::PIPE, crate::CREDIT] {
             for completed in [false, true] {
                 let reply = conn.call_with(7, op, &[], || {
@@ -513,8 +528,8 @@ mod tests {
     fn full_lane_defers_abort_until_draw_returns() {
         let (parent, file) = Endpoint::fresh(1).unwrap();
         let mut peer = Endpoint::attach(&file, 1).unwrap();
-        let process = Command::new("sleep").arg("30").spawn().unwrap();
-        let conn = Connection::new(parent, process, Duration::from_secs(1));
+        let process = fixture_child(true).unwrap();
+        let conn = Connection::new(parent, process, Duration::from_secs(1)).unwrap();
         conn.call_with(7, crate::TOKEN, &[], || {
             let mut s = conn.state.lock().unwrap();
             for _ in 1..CAP {
@@ -551,8 +566,8 @@ mod tests {
     fn full_pass_wakes_all_followers_and_reuses_stream_ids() {
         let (parent, file) = Endpoint::fresh(1).unwrap();
         let mut peer = Endpoint::attach(&file, 1).unwrap();
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
-        let conn = Connection::new(parent, child, Duration::from_secs(3));
+        let child = fixture_child(true).unwrap();
+        let conn = Connection::new(parent, child, Duration::from_secs(3)).unwrap();
         std::thread::scope(|scope| {
             for id in 1..=CAP as u64 {
                 let conn = &conn;
@@ -588,7 +603,7 @@ mod tests {
     fn drain_skips_dropped_waiter_and_hands_off_to_live_reader() {
         let (parent, file) = Endpoint::fresh(1).unwrap();
         let mut child_ep = Endpoint::attach(&file, 1).unwrap();
-        let child = Command::new("true").spawn().unwrap();
+        let child = fixture_child(false).unwrap();
         let mut replies = Replies::default();
         let mut state = State {
             endpoint: parent,
@@ -611,7 +626,7 @@ mod tests {
         let own = state.drain(1, &mut replies).unwrap().unwrap();
         assert_eq!(own.data, vec![9]);
         assert!(rx4.try_recv().is_err());
-        replies.forward(&FutexPair::default()).unwrap();
+        replies.forward(&LocalSignal::default()).unwrap();
         assert!(matches!(rx2.try_recv(), Ok(Wake::Reply(m)) if m.data == vec![7]));
         assert!(matches!(rx4.try_recv(), Ok(Wake::Read)));
         let _ = state.process.unwrap().wait();

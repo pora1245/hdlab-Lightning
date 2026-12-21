@@ -131,11 +131,27 @@ fn main() -> Result<()> {
             }
         });
         let listener = tokio::net::TcpListener::bind(options.listen).await?;
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        #[cfg(unix)]
+        let terminate = {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            async move { term.recv().await }
+        };
+        #[cfg(windows)]
+        let terminate = {
+            let mut close = tokio::signal::windows::ctrl_close()?;
+            let mut shutdown = tokio::signal::windows::ctrl_shutdown()?;
+            async move {
+                tokio::select! {
+                    _ = close.recv() => {},
+                    _ = shutdown.recv() => {},
+                }
+            }
+        };
         axum::serve(listener, gateway.clone().router())
             .with_graceful_shutdown(async move {
                 tokio::select! {
-                    _ = term.recv() => {},
+                    _ = terminate => {},
                     _ = tokio::signal::ctrl_c() => {},
                     _ = async {
                         while !hdlab_worker::timetable::stopping() {

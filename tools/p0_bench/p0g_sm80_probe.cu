@@ -13,7 +13,6 @@
 #include <vector>
 
 #ifdef __CUDACC__
-#include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <atomic>
 #include <chrono>
@@ -262,12 +261,7 @@ void probe(int trials, size_t before) {
     check(props.major == 8 && props.minor == 0, "sm_80 required");
     size_t ctx{}, available{}, capacity{};
     gpu(cudaMemGetInfo(&ctx, &capacity));
-    cublasLtHandle_t handle{};
-    check(cublasLtCreate(&handle) == CUBLAS_STATUS_SUCCESS, "cuBLASLt initialization");
-    constexpr size_t workspace = 32*MiB;
-    void* work = nullptr;
-    gpu(cudaMalloc(&work, workspace));
-    gpu(cudaMemset(work, 0, workspace));
+    constexpr size_t workspace = 0;
     gpu(cudaDeviceSynchronize());
     gpu(cudaMemGetInfo(&available, &capacity));
     check(before >= ctx && ctx >= available, "invalid pre-context memory baseline");
@@ -294,8 +288,6 @@ void probe(int trials, size_t before) {
             }
         }
     }
-    gpu(cudaFree(work));
-    check(cublasLtDestroy(handle) == CUBLAS_STATUS_SUCCESS, "cuBLASLt destroy");
 }
 #endif
 } // namespace

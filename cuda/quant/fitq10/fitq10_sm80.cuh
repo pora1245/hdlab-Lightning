@@ -1,6 +1,9 @@
 #pragma once
 
 #include "quant/fitq10/fitq10_device.cuh"
+#ifdef __CUDACC__
+#include <cuda_bf16.h>
+#endif
 
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD
 #include <cstdlib>
@@ -47,6 +50,9 @@ struct LaunchOptions {
     // Same ordered weight segments, joined before dispatch and disjoint from scratch.
     const void* preunpacked_weights{};
 #endif
+    // Only the dense linear frontend opts in. Shared and routed projections
+    // retain their own schedules and pre-unpack workspace contracts.
+    uint32_t linear_sms{};
 };
 
 DispatchStatus gemv(MatrixView input, const WeightView& w, MatrixView output, Workspace scratch);
@@ -114,6 +120,32 @@ HDLAB_HD constexpr unsigned dense_tile(unsigned rows, unsigned chunks) {
     return chunks < 128 && rows >= 17 && rows <= 32 ? 16 : token_tile(rows);
 }
 
+// Unsplit packed linear groups. Policy 0 keeps the legacy schedule, 1
+// selects by grid width, and explicit tile sizes allow like-for-like timing.
+HDLAB_HD constexpr unsigned packed_linear_tile(unsigned rows, unsigned chunks, unsigned sms,
+                                               unsigned policy = 1, bool reuse = true) {
+    if (rows <= 32u) return 32u;
+    const uint64_t blocks = uint64_t(chunks) * ceil_div(rows, 128u);
+    if (rows <= 128 && (policy == 32 || policy == 64 || policy == 128)) return policy;
+    if (!sms) return 32;
+    // Share weight reads only if the 64-row grid still fills the device.
+    // For taller inputs, subdivide a severely underfilled 128-row grid.
+    if (rows <= 64) return policy && reuse && blocks >= sms ? 64 : 32;
+    if (blocks * 3 < sms) return policy && rows <= 128 && reuse ? 64 : 32;
+    if (rows < 96 && blocks < sms) return policy ? 64 : 32;
+    return 128;
+}
+
+// A compact final chunk mirrors its 16 physical lanes into both halves
+// of a 32-lane shared packet. The preceding chunks always have 32 lanes.
+HDLAB_HD constexpr unsigned packed_packet_index(unsigned i, unsigned lanes) {
+    return (i / 32) * lanes + (i & (lanes - 1));
+}
+
+unsigned decode_sms();
+// Zero delegates unsupported layouts to the legacy schedule.
+unsigned packed_stream_splits(const SegTab& table, unsigned sms, uint64_t bytes);
+
 // Fast dense dispatch for up to 16 tokens. Use the same physical grid and
 // scratch accounting as integer_mma, including fused segments.
 unsigned small_batch_splits(const SegTab& table, unsigned sms, uint64_t bytes);
@@ -126,6 +158,12 @@ struct PrequantPlan {
     bool ok{};
 };
 PrequantPlan prequant_plan(const SegTab& table, Workspace scratch, LaunchOptions options);
+
+#ifdef __CUDACC__
+// False means the shape cannot use the single-pass register path. No work submitted.
+bool rht_hq_swiglu(cudaStream_t stream, const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                   const Sm80Weight& w, const PrequantPlan& plan);
+#endif
 
 // Rotations are powers of two, so a window never cuts a butterfly in half.
 inline constexpr unsigned quant_window = 256;
@@ -238,13 +276,15 @@ __device__ __forceinline__ uint4 shared_packet(const uint32_t* p) {
     return v;
 }
 
+#endif
+
 // Eight steps share two coarse words and the preceding tail-biting word.
 // The three coarse nibbles and fine term sum to at most 229 per byte.
 template<Code C>
 struct TrellisPair {
     uint32_t prev, lo, hi, fine0, fine1, fine2;
     template<unsigned I>
-    __device__ __forceinline__ uint32_t fine() const {
+    HDLAB_HD uint32_t fine() const {
         if constexpr (C == Code::t4)
             return ((I < 4 ? fine0 : fine1) >> (2 * (I % 4))) & 0x03030303u;
         else if constexpr (I < 6)
@@ -255,20 +295,35 @@ struct TrellisPair {
             return ((fine1 >> 7) & 0x01010101u) | ((fine2 >> 5) & 0x06060606u);
     }
     template<unsigned I>
-    __device__ __forceinline__ uint32_t decode() const {
+    HDLAB_HD uint32_t decode() const {
         constexpr unsigned mask = 0x0f0f0f0fu, P = I % 4;
         constexpr auto g = geometry(C);
-        const unsigned state = __funnelshift_lc(I < 4 ? lo : hi, I < 4 ? prev : lo, 8 * (P + 1));
+        constexpr unsigned shift = 8 * (P + 1);
+        const unsigned cur = I < 4 ? lo : hi, prior = I < 4 ? prev : lo;
+#ifdef __CUDA_ARCH__
+        const unsigned state = __funnelshift_lc(cur, prior, shift);
+#else
+        const unsigned state = unsigned(((uint64_t(prior) << 32) | cur) >> (32 - shift));
+#endif
         const unsigned a = state * K_FITQ10_0(P);
         const unsigned coarse = (a & mask) + ((a >> 4) & mask) + ((state * K_FITQ10_1(P)) & mask);
         return coarse * g.sc + fine<I>() * g.delta;
     }
-    __device__ __forceinline__ Frag fragment(unsigned f) const {
+    HDLAB_HD Frag fragment(unsigned f) const {
         if (!f) return {decode<0>(), decode<4>(), decode<1>(), decode<5>()};
         return {decode<2>(), decode<6>(), decode<3>(), decode<7>()};
     }
 };
 
+// GEMV owns one row (four steps), so only the first half of the pair
+// is live. The two half-warps are four lanes apart, or 16 banks at stride
+// 36. One scalar fine load per thread covers all 32 banks exactly once.
+HDLAB_HD Frag packed_t4_weights(const uint32_t* tile, unsigned row) {
+    const TrellisPair<Code::t4> pair{tile[(row + 15u) & 15u], tile[row], 0, tile[16u + row], 0, 0};
+    return {pair.decode<0>(), pair.decode<1>(), pair.decode<2>(), pair.decode<3>()};
+}
+
+#ifdef __CUDACC__
 template<Code C>
 __device__ __forceinline__ TrellisPair<C> trellis_pair(const uint32_t* base, unsigned lane, unsigned j) {
     static_assert(C == Code::t4 || C == Code::t5);

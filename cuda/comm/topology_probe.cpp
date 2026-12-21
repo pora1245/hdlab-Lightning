@@ -1,4 +1,5 @@
 #include "topology_probe.hpp"
+#include "core/platform_os.hpp"
 
 #include <climits>
 #ifdef __CUDACC__
@@ -81,6 +82,13 @@ ProbeStatus enable_peers(ProbeTable& t, PeerAccess& access) {
 
 #ifdef __CUDACC__
 namespace {
+#ifdef _WIN32
+bool read_link(int id, DeviceC& d) {
+    char bus[32]{};
+    return cudaDeviceGetPCIBusId(bus, sizeof(bus), id) == cudaSuccess &&
+           platform::query_nvml_pcie_link(bus, d.pcie_gen, d.pcie_width);
+}
+#else
 // Linux exposes the negotiated link on the PCI function. The common ancestor
 // above the downstream ports identifies ranks sharing an upstream switch.
 bool read_link(int id, DeviceC& d, char (&upstream)[PATH_MAX]) {
@@ -116,10 +124,14 @@ bool read_link(int id, DeviceC& d, char (&upstream)[PATH_MAX]) {
     return false;
 }
 
+#endif
+
 ProbeStatus enumerate(std::span<const int32_t> ids, ProbeTable& t) {
     int visible = 0;
     if (cudaGetDeviceCount(&visible) != cudaSuccess) return ProbeStatus::Unavailable;
+#ifndef _WIN32
     char upstream[max_ranks][PATH_MAX]{};
+#endif
     t.count = static_cast<uint32_t>(ids.size());
     for (uint32_t i = 0; i < t.count; ++i) {
         const int id = ids[i];
@@ -136,7 +148,11 @@ ProbeStatus enumerate(std::span<const int32_t> ids, ProbeTable& t) {
         if (cudaSetDevice(id) != cudaSuccess ||
             cudaGetDeviceProperties(&prop, id) != cudaSuccess ||
             cudaMemGetInfo(&available, &total) != cudaSuccess ||
+#ifdef _WIN32
+            !read_link(id, d))
+#else
             !read_link(id, d, upstream[i]))
+#endif
             return ProbeStatus::Unavailable;
         if (!((prop.major == 8 && (prop.minor == 0 || prop.minor == 6)) || (prop.major == 12 && prop.minor == 0))) return ProbeStatus::Unsupported;
         d.sm_count = prop.multiProcessorCount;
@@ -147,10 +163,12 @@ ProbeStatus enumerate(std::span<const int32_t> ids, ProbeTable& t) {
     for (uint32_t i = 0; i < t.count; ++i) {
         for (uint32_t j = 0; j < t.count; ++j) {
             if (i == j) continue;
+#ifndef _WIN32
             // A bare PCI root (pciDDDD:BB) is not a switch function.
             const auto* bridge = std::strrchr(upstream[i], '/');
             if (bridge && std::strchr(bridge, '.') && std::strcmp(upstream[i], upstream[j]) == 0)
                 t.shared_switch[i] |= 1u << j;
+#endif
             int direct = 0, native = 0;
             if (cudaDeviceCanAccessPeer(&direct, ids[i], ids[j]) != cudaSuccess ||
                 cudaDeviceGetP2PAttribute(&native, cudaDevP2PAttrNativeAtomicSupported,

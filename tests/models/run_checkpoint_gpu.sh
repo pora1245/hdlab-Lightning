@@ -11,7 +11,7 @@ flags=(-std=c++20 -gencode=arch=compute_80,code=sm_80 --fmad=false --ftz=false -
        -Iinclude -Icuda -DHDLAB_HAS_CUDA=1 -DHDLAB_QWEN38_SCALED_TEST=1
        -DHDLAB_ENABLE_MODEL_QWEN38=1 -DHDLAB_ENABLE_QUANT_FITQ10=1
        -DHDLAB_ENABLE_VISION=1 -DHDLAB_ENABLE_DRAFTER=1)
-sources=(cuda/core/{static_arena,staging_ring,sampling_ops,verify_rollback,tap_vision_hooks}.cpp
+sources=(cuda/core/{platform_os,timetable,static_arena,staging_ring,sampling_ops,verify_rollback,tap_vision_hooks}.cpp
          cuda/abi/abi_shim.cpp cuda/table_store/{tiered_table_store,io_uring_reader}.cpp
          cuda/quant/fitq10/fitq10_{loader.cpp,decode.cpp,kernels.cu}
          cuda/capabilities/{vision/vision_encoder,drafter/drafter_suite}.cpp
@@ -25,7 +25,7 @@ for src in "${sources[@]}"; do
     esac
     "$nvcc" "${flags[@]}" -x "$lang" -c "$src" -o "$work/$(basename "$src").o"
 done
-"$nvcc" "${flags[@]}" -cudart shared "$work"/*.o -o "$work/checkpoint" -lcublasLt
+"$nvcc" "${flags[@]}" -cudart shared "$work"/*.o -o "$work/checkpoint"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC ci/preload_alloc_guard.c -ldl -o "$work/device.so"
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -shared -fPIC tests/models/guard.cpp -o "$work/host.so"
 python3 -B tests/models/checkpoint.py "$work/assets"
