@@ -115,8 +115,9 @@ All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOC
 
 | Hardware / OS | Arch | Tested model | Format | `B=1` decode | Peak batch / concurrent | Prefill | Speculative (`C=1`) |
 |---|---|---|---|---:|---:|---:|---:|
-| RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `DFlash-2 t2` | 53.0 tok/s (NoDraft) | 982.3 tok/s (`DFlash-2 C=4`) | 5,285 tok/s (`P=512`) | 397.4 tok/s (`69.2K` KV, `0 B` paging) |
-| RTX 3060 12 GB (Linux) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2` | 29.2 tok/s (NoDraft) | 532.6 tok/s (`B=30`) / 267.6 (`DFlash-2 C=4`) | 1,381 tok/s (`P=512`) | 166.7 tok/s (`107.8K` KV) |
+| RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `DFlash-2 t2-ldlq` | 53.0 tok/s (NoDraft) | 1,215.4 tok/s (`DFlash-2 C=8`, `151.9/u`) | 5,285 tok/s (`P=512`) | 403.8 tok/s (`82.3K` KV, `0 B` paging) |
+| RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 69.0 tok/s (NoDraft) | 2,011.9 tok/s (`B=80`) / 700.6 (`DFlash-2 C=4`) | 5,209 tok/s (`P=512`) | 373.3 tok/s (`547.3K` KV) |
+| RTX 3060 12 GB (Linux) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 29.3 tok/s (NoDraft) | 534.4 tok/s (`B=30`) / 267.6 (`DFlash-2 C=4`) | 1,388 tok/s (`P=512`) | 166.7 tok/s (`107.8K` KV) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `DFlash-2` | 66.6 tok/s | 1,694.1 tok/s (`DFlash-2 C=64`) | 3,980 tok/s (`W4A8 P=1024`) | 405.4 tok/s (`8.58M` KV) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `W4A8` (`fractional_q4`) + `DFlash-2` | 91.3 tok/s | 2,243.3 tok/s (`B=128`) | 3,980 tok/s (`P=1024`) | 486.4 tok/s (`9.21M` KV) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `BF16` + `DFlash-2` | 34.7 tok/s | 1,482.3 tok/s (`B=64`) | 2,885 tok/s (`P=1024`, 0 `cuBLASLt`) | 217.2 tok/s (`2.87M` KV) |
