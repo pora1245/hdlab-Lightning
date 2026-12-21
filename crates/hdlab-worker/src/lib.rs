@@ -81,7 +81,6 @@ fn operation(op: u64) -> &'static str {
         _ => "op=CONTROL",
     }
 }
-const FIXED: usize = 4096;
 const CONTEXT: u64 = 262144;
 /// The catalog owns the strong references. A slot in the SHM store cannot
 /// be overwritten while a reader or a pinned entry still references it.
@@ -457,6 +456,10 @@ impl Worker {
         }
         Ok(reply?.opcode != PRESSURE)
     }
+    fn checkpoint_cut(&self, tokens: usize) -> usize {
+        let boundary = self.launch.profile().map_or(4096, |p| p.boundary as usize);
+        tokens / boundary * boundary
+    }
     fn prefill_chunk_tokens(&self) -> usize {
         resolved_prefill_chunk(&self.launch) as usize
     }
@@ -575,7 +578,7 @@ impl Worker {
         } else {
             0
         };
-        let cut = prompt.len() / FIXED * FIXED;
+        let cut = self.checkpoint_cut(prompt.len());
         let prefill_start = timetable::now();
         self.prefill(id, &prompt[restored..cut], cancel)?;
         if cut > restored
@@ -900,6 +903,7 @@ fn pipeline_ready(
 }
 
 struct Coordinator<'a> {
+    boundary: u64,
     stream: Option<ring::DeviceRing>,
     bundles: Bundles,
     pages: Vec<Vec<u64>>,
@@ -945,7 +949,7 @@ impl Coordinator<'_> {
             index < 2 * self.ordinary as u64
                 && t > 0
                 && t <= CONTEXT
-                && t.is_multiple_of(FIXED as u64)
+                && t.is_multiple_of(self.boundary)
         );
         let path = self.pages[d.slot_id as usize]
             .get(..(t / 64) as usize)
@@ -1758,6 +1762,7 @@ pub fn child(args: &[String]) -> Result<()> {
             .map_or(prefill_rows as usize, |p| p.chunk_tokens as usize)
             .max(dspark::CHAIN_ROWS as usize),
         ordinary: capacity as usize,
+        boundary: launch.profile().map_or(4096, |p| p.boundary),
         vocab: caps.vocab,
         live: launch.live(),
         decoding: HashSet::with_capacity(slots),
@@ -1897,7 +1902,7 @@ mod chunk_tests {
     }
 
     #[test]
-    fn muse_glimmer_skips_checkpoint_reservation() -> Result<()> {
+    fn muse_glimmer_reserves_checkpoint() -> Result<()> {
         let (mut worker, _peer) = test_worker()?;
         worker.connection.fence();
         let mut profile = hdlab_core::planner::Profile::load(include_str!(
@@ -1905,12 +1910,15 @@ mod chunk_tests {
         ))?;
         for model in ["muse-glimmer-1.5", "muse_glimmer15", "muse-glimmer-1.5-30b"] {
             profile.model = model.into();
+            profile.boundary = 1024;
             worker.launch = Launch::Profile {
                 profile: Box::new(profile.clone()),
                 checkpoint: Some("test".into()),
             };
-            assert!(!worker.launch.supports_checkpoint_offload(), "{model}");
-            assert_eq!(worker.reserve_checkpoint(), None, "{model}");
+            assert!(worker.launch.supports_checkpoint_offload(), "{model}");
+            assert_eq!(worker.checkpoint_cut(3071), 2048);
+            assert_eq!(worker.reserve_checkpoint(), Some(0), "{model}");
+            worker.checkpoints.lock().unwrap()[0] = Some(Weak::new());
         }
         worker.launch = Launch::Mock(Default::default());
         assert!(worker.launch.supports_checkpoint_offload());

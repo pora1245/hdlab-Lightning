@@ -1073,3 +1073,35 @@ fn scheduler_batches_one_pass_and_resumes_partial_prefill() {
     assert_eq!(scheduler.next_batch(4, 100, 33, 512).len(), 32);
     assert_eq!(scheduler.depth(), 0);
 }
+
+#[test]
+fn checkpoint_intervals() {
+    let mut profile =
+        Profile::load(include_str!("../../../configs/glimmer15_bf16_tp1_e1.toml")).unwrap();
+    let mut cache = PrefixCache::default();
+    let ns = cache.create(1, 1).unwrap();
+    let key = Identity::digest(&[b"boundary"]);
+    for t in [512, 1024, 2048, 4096, 8192, 256, 1536, 16384] {
+        let valid = matches!(t, 512 | 1024 | 2048 | 4096 | 8192);
+        profile.boundary = t;
+        assert_eq!(profile.validate().is_ok(), valid);
+        assert_eq!(Scheduler::new(512, 10000, 100, t).is_ok(), valid);
+        let session = Session::new(
+            ns,
+            key,
+            t,
+            1,
+            Snapshot {
+                cut: cut(t),
+                continuation: Default::default(),
+            },
+        );
+        assert_eq!(session.is_ok(), valid);
+        if let Ok(mut session) = session {
+            session.quiesce(Trigger::FixedBoundary64, true).unwrap();
+            let ids = vec![1; t as usize];
+            cache.publish(ns, key, &ids, Arc::new(cut(t))).unwrap();
+            assert!(cache.lookup(ns, key, &ids).is_some());
+        }
+    }
+}

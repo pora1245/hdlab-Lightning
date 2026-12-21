@@ -42,12 +42,7 @@ impl Launch {
     /// Checkpoint SAVE/RESTORE support belongs to the driver, independent of
     /// the served alias and the tokenizer's chat format.
     pub fn supports_checkpoint_offload(&self) -> bool {
-        !self.profile().is_some_and(|p| {
-            matches!(
-                p.model.as_str(),
-                "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
-            )
-        })
+        true
     }
     pub fn validate(&self, ranks: u32, capacity: u32) -> Result<()> {
         self.execution().validate_for_ranks(ranks)?;

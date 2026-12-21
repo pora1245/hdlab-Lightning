@@ -401,7 +401,7 @@ impl Session {
         tp: u32,
         live: Snapshot,
     ) -> Result<Self> {
-        ensure!(matches!(interval, 4096 | 8192) && matches!(tp, 1 | 2 | 4));
+        ensure!(matches!(interval, 512 | 1024 | 2048 | 4096 | 8192) && matches!(tp, 1 | 2 | 4));
         live.cut.position()?;
         let identity = live
             .cut
@@ -597,7 +597,7 @@ impl PrefixCache {
         ensure!(
             self.current(ns)
                 && !ids.is_empty()
-                && ids.len().is_multiple_of(4096)
+                && ids.len().is_multiple_of(512)
                 && cut.position()? == ids.len() as u64
         );
         let key = cut.bundle.map_or(key, |header| header.prefix_identity(key));

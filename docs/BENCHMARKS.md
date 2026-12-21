@@ -264,7 +264,41 @@ Long-context multi-row decode (`c=16` at `14.5K` tokens) improves from `255.8` t
 | `HDLAB_T4_PREFILL_DIRECT` | `1` | `FITQ 1.0 t4`: enable direct fused prefill fast path (`0` disables). |
 | `HDLAB_GLIMMER_HOST_EMBED` | auto | `Muse-Glimmer 1.5`: keep BF16 `embed_tokens` (`2.505 GiB`) in host RAM (`1` by default when GPU VRAM `<= 20 GiB`, `0` otherwise). |
 | `HDLAB_DFLASH2_HOST_CODEBOOK` | auto | `Muse-Glimmer 1.5`: map `DFlash-2` codebooks (`100.20 MiB`) in pinned zero-copy host RAM to free VRAM (`1` by default on `<= 20 GiB` GPUs). |
-| `HDLAB_GLIMMER_GRAPH` | `1` | `Muse-Glimmer 1.5`: capture decode CUDA graphs (`0` disables). |
+| `HDLAB_GLIMMER_GRAPH` | `1` | `Muse-Glimmer 1.5`: capture decode and bucketed verify CUDA graphs, including with `DFlash-2` loaded (`0` disables). |
 | `HDLAB_GLIMMER_KV_BF16` | `0` | `Muse-Glimmer 1.5`: force BF16 KV cache instead of default `RhtInt8Kv` (`1`). |
 | `HDLAB_GLIMMER_DRAFT_DIR` | unset | `Muse-Glimmer 1.5`: path to directory containing `drafter.fitq` (or raw DFlash-2 checkpoint). |
 | `HDLAB_BOOT_TIMEOUT_SECS` | `900` | Worker startup and checkpoint load timeout in seconds. |
+
+## v0.88.0 serving profile updates (`DFlash-2` CUDA graphs, flexible prefix cache, fast checksum)
+
+Summary of live serving measurements across four GPUs with `boundary = 1024`, `draft_cumulative_confidence_threshold = 0.15`, `HDLAB_GLIMMER_GRAPH=1`, and 4-lane 64-bit bulk checkpoint checksums (`glimmer15_driver.cu`, `qwen38_driver.cpp`).
+
+### Prefix cache (`boundary = 1024`)
+
+Repeat prompt TTFT on ~1.6K-token prompts (`P=1,617-1,674`, previously `0` hits at `boundary = 4096`):
+
+| Engine | Cold TTFT | Repeat TTFT | Speedup | Notes |
+|---|---:|---:|---:|---|
+| 80 GB `sm_80` (`Qwen 3.8`, `HC Plain8`, no draft) | 356.3 ms | 133.9 ms | 2.66x (`-62%`) | 4-lane checksum cut `SAVE/RESTORE` by `20-41%` and `C=16` TTFT p50 from `4,950` to `3,374 ms` (`-31.8%`) |
+| 80 GB `sm_80` (`Muse-Glimmer 1.5 W4A8 + DFlash-2`) | 599.4 ms | 225.7 ms | 2.66x (`-62%`) | `P=2,197` (`2,048` hit) dropped `847.0 -> 139.7 ms` (`6.06x`, exact output match) |
+| RTX 3060 12 GB (`sm_86`, `t3 + DFlash-2`) | 1,461.4 ms | 596.8 ms | 2.45x (`-59%`) | Exact target SWA + 10-plane DFlash-2 ring copy, `122 MiB` VRAM free |
+| RTX 5080 16 GB Win11 (`sm_120`, `t4 + DFlash-2`) | 488.5 ms | 220.8 ms | 2.21x (`-55%`) | `chunk_tokens = 256`, `48,128` KV tokens, `760 MiB` free, `0` external NVIDIA DLLs |
+
+### `DFlash-2` CUDA graphs and chunk tuning
+
+| Engine | Metric | Before | After (`v0.88.0`) | Delta |
+|---|---|---:|---:|---|
+| RTX 5080 16 GB Win11 (`t4 + DFlash-2`, `chunk 128->256`) | `P=3,185` prefill (marginal) | 2,821 (3,296) tok/s | 3,438.7 (5,000.4) tok/s | `+21.9%` (`+51.7%`) |
+| RTX 5080 16 GB Win11 (`t4 + DFlash-2`) | `C=1` greedy / Korean decode | 164.6 / 138.1 tok/s | 184.4 / 169.4 tok/s | `+12.0%` / `+22.7%` |
+| RTX 5080 16 GB Win11 (`t4 + DFlash-2`) | `C=2` / `C=4` Korean aggregate | 167.5 / 208.1 tok/s | 178.2 / 227.4 tok/s | `+6.4%` / `+9.3%` |
+| RTX 3060 12 GB (`t3 + DFlash-2`) | `C=1` greedy decode | 101.0 tok/s | 119.9 tok/s | `+18.7%` |
+| RTX 3060 12 GB (`t3 + DFlash-2`) | `C=2` Korean step / `ITL p99` | 69.95 ms / 158.5 ms | 65.05 ms / 104.2 ms | `-7.0%` / `-34.3%` |
+| 80 GB `sm_80` (`W4A8 + DFlash-2`, vs pre-`v0.87.0`) | `C=1` greedy / Korean `ITL p99` | 159.7 tok/s / 49.0 ms | 284.3 tok/s / 33.1 ms | `+78.0%` / `-32.4%` |
+| 80 GB `sm_80` (`Qwen 3.8`, fast bulk checksum) | `C=16` Korean aggregate | 460.0 tok/s | 550.5 tok/s | `+19.7%` |
+
+### Parity and verification notes
+
+- `Muse-Glimmer 1.5` `W4A8` graph parity (`HDLAB_GLIMMER_GRAPH=0` vs `1`): `4/4` sequential prompts matched identically; async `C=4` repeats matched `4/4` with graphs enabled (vs `2/4` with eager dynamic batch sizing).
+- Prefix cache suffix isolation and `presence_penalty` (`SEED`) passed exact match checks across interleaved distinct prefixes and suffixes.
+- Linux `sm_80;sm_86` build reported `0` register spills across `2,106` kernel reports and `0` external GPU math library dependencies.
+- Windows `sm_120` `hdlab_backend.dll` reported `0` external NVIDIA DLL dependencies under `dumpbin /dependents` and added `~48 MiB` VRAM for CUDA graphs on RTX 5080.

@@ -347,7 +347,7 @@ impl Scheduler {
             chunk >= 64
                 && chunk.is_multiple_of(64)
                 && chunk_us > 0
-                && matches!(boundary, 4096 | 8192)
+                && matches!(boundary, 512 | 1024 | 2048 | 4096 | 8192)
         );
         Ok(Self {
             decode: VecDeque::new(),

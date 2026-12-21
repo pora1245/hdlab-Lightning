@@ -17,6 +17,35 @@ use std::fs::File;
 pub fn mapping_budget(profile: &hdlab_core::planner::Profile, slots: u32) -> Result<u64> {
     use hdlab_core::planner::{GIB, align};
     let kv = crate::profile::profile_kv(profile)?;
+    if matches!(
+        profile.model.as_str(),
+        "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
+    ) {
+        use hdlab_core::state::KvFormat;
+        // Mirror table_width and ModelConfig. Target SWA has three times
+        // as many layers as global KV, and retains a whole prefill chunk.
+        let rows = 2048 + u64::from(profile.chunk_tokens) - 1;
+        let rows = if profile.execution.kv_format == KvFormat::Bf16 {
+            rows
+        } else {
+            align(rows, 64)?
+        };
+        let swa = align(rows * 3 * kv.target, 256)?;
+        // DFlash2Config uses the assistant window plus one 16-token block.
+        let draft = if profile.draft == "dflash2" {
+            let row = match profile.execution.draft_kv_format {
+                KvFormat::Bf16 => 256,
+                KvFormat::RhtInt8Kv => 132,
+                _ => anyhow::bail!("unsupported DFlash-2 KV format"),
+            };
+            5 * 2 * 8 * (2048 + 16) * row
+        } else {
+            0
+        };
+        return (256 + swa + draft + 2048 * 64 * kv.target)
+            .checked_mul(2 * u64::from(slots))
+            .context("Glimmer checkpoint mapping overflow");
+    }
     let ceiling = profile.available_bytes.unwrap_or(80 * GIB);
     let ranks = profile.tp;
     // The recurrent state is resident for every slot. Include one draft
@@ -68,7 +97,10 @@ impl Bundles {
     ) -> Result<Self> {
         let mut catalog = driver;
         let header = bind_layout(&mut catalog, execution)?;
-        let tokens = CONTEXT.min(pages.saturating_mul(64));
+        let mut tokens = CONTEXT.min(pages.saturating_mul(64));
+        if driver.context_tokens != 0 {
+            tokens = tokens.min(u64::from(driver.context_tokens));
+        }
         let stride = bundle_extent(&catalog, tokens, 0)?;
         let scratch = if catalog.bundle_state_bytes == driver.bundle_state_bytes {
             0
@@ -217,5 +249,49 @@ fn bf16_checkpoint_stride_uses_physical_pages() -> Result<()> {
     );
     let bundles = Bundles::new(file, caps, execution, 1, pages, size)?;
     assert_eq!(bundles.stride * 2, size);
+    Ok(())
+}
+
+#[test]
+fn glimmer_checkpoint_capacity() -> Result<()> {
+    use hdlab_core::{
+        planner::{GIB, Profile},
+        state::KvFormat,
+    };
+    let mut p = Profile::load(include_str!(
+        "../../../configs/glimmer15_fitq10_tp1_5080.toml"
+    ))?;
+    p.execution.kv_format = KvFormat::RhtInt8Kv;
+    p.execution.draft_kv_format = KvFormat::RhtInt8Kv;
+    for (gib, slots, chunk) in [(12, 1, 512), (16, 4, 512), (80, 128, 1024)] {
+        p.available_bytes = Some(gib * GIB);
+        p.chunk_tokens = chunk;
+        for draft in [false, true] {
+            p.draft = if draft { "dflash2" } else { "off" }.into();
+            let mut caps = ModelCapsC {
+                rank_count: 1,
+                layout_id: 1,
+                context_tokens: 131072,
+                ..Default::default()
+            };
+            caps.bundle_align[0] = 256;
+            caps.bundle_page_bytes[0] = 13 * 2 * 2 * 8448;
+            caps.bundle_state_bytes[0] = 256
+                + 39 * 2 * 2 * (2048 + u64::from(chunk)) * 132
+                + if draft { 5 * 2 * 8 * 129 * 2112 } else { 0 };
+            let budget = mapping_budget(&p, slots)?;
+            assert_eq!(
+                budget,
+                bundle_extent(&caps, 131072, 0)? * 2 * u64::from(slots)
+            );
+            // Exercise the real file path at one slot without creating huge Windows temporary files.
+            let file = hdlab_sys::files::temporary(c"hdlab-glimmer")?;
+            let size = mapping_budget(&p, 1)?;
+            file.set_len(size)?;
+            let bundles = Bundles::new(file, caps, p.execution, 1, 4096, size)?;
+            assert_eq!(bundles.scratch, 0);
+            assert_eq!(bundles.stride * 2, size);
+        }
+    }
     Ok(())
 }

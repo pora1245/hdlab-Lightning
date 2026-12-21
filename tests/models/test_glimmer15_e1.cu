@@ -955,11 +955,13 @@ int main(int argc, char** argv) {
     const uint64_t pair_bytes = 2 * cfg.num_key_value_heads * vector_bytes;
     const uint64_t ring = cfg.num_sliding_layers * capacity * pair_bytes;
     const uint64_t page = cfg.num_global_layers * 64 * pair_bytes;
+    const uint64_t slot = (ring + 255) & ~255ull;
+    const uint64_t assistant = run_draft ? 5 * 2 * 8 * 2064 * vector_bytes : 0;
     if (bf16_kv != env_flag("HDLAB_GLIMMER_KV_BF16") || layout.layout_id != caps.layout_id ||
         quoted.page_bytes != page || rc.page_bytes != page || caps.bundle_page_bytes[0] != page ||
         quoted.kv_bytes_per_token * 64 != page || rc.kv_bytes_per_token * 64 != page ||
         rc.P != rc.page_count * page || quoted.S_slot != ring || rc.S_slot != ring || quoted.S != rc.S ||
-        caps.bundle_state_bytes[0] != ((ring + 255) & ~255ull) || rc.S != caps.bundle_state_bytes[0] * max_slots) {
+        caps.bundle_state_bytes[0] != 256 + slot + assistant || rc.S != slot * max_slots) {
         std::fprintf(stderr, "KV format, page or resident slot accounting mismatch\n");
         return 1;
     }

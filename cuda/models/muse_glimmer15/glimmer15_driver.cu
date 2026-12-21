@@ -1,3 +1,5 @@
+#include "abi/platform_handle.hpp"
+#include "core/static_arena.hpp"
 #include "models/muse_glimmer15/glimmer15_driver.hpp"
 #include "models/muse_glimmer15/glimmer15_dflash2.cuh"
 #include "core/sampling_parallel.hpp"
@@ -22,6 +24,36 @@ namespace hdlab::glimmer15 {
 
 namespace {
 constexpr uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); }
+
+struct alignas(256) GlimmerBundleHeader {
+    uint64_t magic, version, layout_id, anchor_pos, page_count;
+    uint64_t s_slot_bytes, draft_slot_bytes, page_bytes;
+    uint64_t bundle_id, bundle_generation, cache_salt, namespace_epoch;
+    uint64_t state_checksum, pages_checksum, reserved[17], header_checksum;
+};
+static_assert(sizeof(GlimmerBundleHeader) == 256);
+
+uint64_t checksum(const uint8_t* data, uint64_t size) {
+    constexpr uint64_t m = 1099511628211ull;
+    uint64_t h[4] = {14695981039346656037ull, 0x9e3779b97f4a7c15ull,
+                     0xbf58476d1ce4e5b9ull, 0x94d049bb133111ebull};
+    uint64_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        for (int k = 0; k < 4; ++k) {
+            uint64_t w;
+            std::memcpy(&w, data + i + 8 * k, 8);
+            h[k] = (h[k] ^ w) * m;
+            h[k] ^= h[k] >> 32;
+        }
+    }
+    uint64_t r = size;
+    for (uint64_t v : h) {
+        r = (r ^ v) * m;
+        r ^= r >> 32;
+    }
+    for (; i < size; ++i) r = (r ^ data[i]) * m;
+    return r;
+}
 
 constexpr uint32_t decode_rows = 16u;
 
@@ -259,6 +291,32 @@ struct Driver::Impl {
     uint64_t layout_id{0};
     bool initialized{false};
     bool sealed{false};
+    uint8_t* shm{};
+    uint64_t shm_extent{}, next_op{};
+    CompletionC completion{};
+    struct Lease {
+        SlotStepDescC owner{};
+        uint64_t committed{}, seeded{};
+    };
+    std::vector<Lease> leases;
+
+    bool owns(const GroupC& g) const {
+        return abi::header(&g) && sealed && g.id == group_id && g.generation == generation;
+    }
+    bool pending(const GroupC& g, const TransferIdC& id) const {
+        return owns(g) && id.op_id && !std::memcmp(&completion.id, &id, sizeof(id));
+    }
+
+    BundleLayout bundle_layout(uint32_t rows) const {
+        BundleLayout layout{};
+        // Query runs before draft.init, which uses win_cap = 0.
+        const auto cap = draft.loaded ? draft.ring_cap : draft.cfg.ring_capacity(0);
+        const auto assistant = draft_limit ? align_up(draft.cfg.kv_ring_bytes_per_slot(cap), 256) : 0;
+        layout.bundle_align[0] = 256;
+        layout.bundle_state_bytes[0] = sizeof(GlimmerBundleHeader) + align_up(ring_slot_bytes(rows), 256) + assistant;
+        layout.bundle_page_bytes[0] = cfg.global_page_bytes(64);
+        return layout;
+    }
     uint64_t post_seal_allocs{0};
 
     cudaStream_t stream{};
@@ -421,10 +479,14 @@ struct Driver::Impl {
         return phys >= 0 && uint32_t(phys) < max_pages;
     }
 
-    // Decode CUDA Graph cache (killswitch: HDLAB_GLIMMER_GRAPH=0)
+    // Decode and verify CUDA Graph caches (killswitch: HDLAB_GLIMMER_GRAPH=0)
     bool opt_decode{true};
     std::array<cudaGraphExec_t, decode_rows + 1> decode_graphs{};
+    std::vector<cudaGraphExec_t> verify_graphs;  // Indexed by padded row count, null between buckets.
     void destroy_graphs() {
+        for (auto exec : verify_graphs)
+            if (exec) cudaGraphExecDestroy(exec);
+        verify_graphs.clear();
         for (auto& exec : decode_graphs) {
             if (exec) cudaGraphExecDestroy(exec);
             exec = nullptr;
@@ -959,13 +1021,11 @@ struct Driver::Impl {
         toks.resize(max_chunk_rows);
         pos.resize(max_chunk_rows);
         sids.resize(max_chunk_rows);
+        seen_slots.resize(max_slots);
         sample_rows.reserve(max_chunk_rows);
         verify_slot_limit = verify_slots(ac);
         const uint32_t max_verify = verify_capacity(ac, max_chunk_rows);
-        if (max_verify) {
-            verify_rows.resize(max_chunk_rows);
-            seen_slots.resize(max_slots);
-        }
+        if (max_verify) verify_rows.resize(max_chunk_rows);
         step_error.reserve(192);
         host_logits.resize(V);
         candidates.resize(V);
@@ -1140,7 +1200,8 @@ struct Driver::Impl {
             }
         }
         max_pages = uint32_t(req_pages);
-        if (max_verify) page_access.resize(max_pages);
+        page_access.resize(max_pages);
+        leases.resize(max_slots);
         max_pages_per_slot = table_width(cfg, max_pages);
         const uint64_t pt_bytes = align_up(uint64_t(max_slots) * max_pages_per_slot * sizeof(int32_t), 4096);
         p_bytes = align_up(uint64_t(max_pages) * page_bytes + pt_bytes, 4096);
@@ -1179,8 +1240,8 @@ struct Driver::Impl {
             prof_events.resize(nev, nullptr);
             for (uint32_t i = 0; i < nev; ++i) cudaEventCreate(&prof_events[i]);
         }
-        if (!draft.loaded && opts.exec_mode == ExecMode::Fast && !profile_enabled && !prof_enabled && env_use_graph()) {
-            // Capture only full-batch decode. Capture records operations without
+        if (opts.exec_mode == ExecMode::Fast && !profile_enabled && !prof_enabled && env_use_graph()) {
+            // Capture records decode and verify operations without
             // running them, so it must neither invoke trace hooks nor read inputs.
             auto* trace = opts.trace;
             opts.trace = nullptr;
@@ -1566,13 +1627,14 @@ struct Driver::Impl {
     }
 
     bool prepare_decode_graphs(std::string* err) {
-        for (uint32_t rows = 1; rows <= std::min(decode_rows, max_logit_rows); ++rows) {
+        auto capture = [&](uint32_t rows, cudaGraphExec_t& exec, const VerifyRow* verify) {
+            // Inputs are device pointers only. Replay uploads metadata and stages
+            // host embeddings before launch, so capture needs no sample batch.
             cudaError_t status = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
             if (status == cudaSuccess) {
-                const bool ok = run_forward_eager(rows, nullptr, rows, false, err);
+                const bool ok = run_forward_eager(rows, nullptr, rows, false, err, verify, nullptr);
                 cudaGraph_t graph = nullptr;
                 status = cudaStreamEndCapture(stream, &graph);
-                auto& exec = decode_graphs[rows];
                 if (ok && status == cudaSuccess) {
                     note_allocation();
                     status = cudaGraphInstantiate(&exec, graph, 0);
@@ -1583,9 +1645,39 @@ struct Driver::Impl {
                 if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
             }
             if (status != cudaSuccess) {
-                if (err) *err = std::string("decode graph setup failed: ") + cudaGetErrorString(status);
+                if (status == cudaErrorMemoryAllocation) {
+                    destroy_graphs();
+                    cudaGetLastError();
+                    std::fprintf(stderr, "glimmer15: %s graph OOM; falling back to eager\n",
+                                 verify ? "verify" : "decode");
+                    if (err) err->clear();
+                    return true;
+                }
+                if (err) *err = std::string(verify ? "verify" : "decode") + " graph setup failed: " +
+                                cudaGetErrorString(status);
                 return false;
             }
+            return true;
+        };
+        const auto cap = std::min({decode_rows, max_logit_rows, max_slots});
+        for (uint32_t rows = 1; rows <= cap; ++rows) {
+            if (!capture(rows, decode_graphs[rows], nullptr)) return false;
+            if (!decode_graphs[rows]) return true; // OOM fallback cleared all graphs
+        }
+
+        if (draft.loaded && d_verify_rows) {
+            const uint32_t max_verify_rows = uint32_t(std::min<uint64_t>({
+                max_chunk_rows, max_logit_rows, uint64_t(verify_slot_limit) * (draft_limit + 1u)}));
+            if (max_verify_rows == 0) return true;
+            verify_graphs.resize(max_verify_rows + 1);
+            // Include 47 before 48 so W4A8 rows 41-47 do not cross the imma_swiglu threshold.
+            constexpr uint32_t buckets[] = {2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 47, 48, 64, 80, 96, 128, 144, 160, 192, 224};
+            for (auto b : buckets) {
+                if (b >= max_verify_rows) break;
+                if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
+                if (verify_graphs.empty()) return true; // OOM fallback cleared all graphs
+            }
+            return capture(max_verify_rows, verify_graphs[max_verify_rows], d_verify_rows);
         }
         return true;
     }
@@ -1866,6 +1958,10 @@ struct Driver::Impl {
     }
 
     void cleanup() {
+        if (shm) abi::handles::unmap(shm, shm_extent);
+        shm = nullptr;
+        shm_extent = 0;
+        completion = {};
         destroy_graphs();
         for (auto& r : prof_recs) {
             if (r.a) cudaEventDestroy(r.a);
@@ -1914,6 +2010,16 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     auto supported = [](KvFormat f) { return f == KvFormat::Bf16 || f == KvFormat::RhtInt8Kv; };
     if (!supported(options_.kv_format) || !supported(options_.draft_kv_format))
         return abi::status(1, "unsupported Glimmer KV format");
+    if (impl_->shm) return abi::status(1, "checkpoint already mapped");
+    if (o.bundle_bytes && abi::handles::valid(o.bundle_fd)) {
+        const auto fd = abi::handles::duplicate(o.bundle_fd, o.bundle_bytes);
+        if (!abi::handles::valid(fd)) return abi::status(1, "invalid checkpoint file");
+        auto* view = abi::handles::map_shared(fd, o.bundle_bytes);
+        abi::handles::close_file(fd);
+        if (!view) return abi::status(2, "checkpoint mapping failed");
+        impl_->shm = static_cast<uint8_t*>(view);
+        impl_->shm_extent = o.bundle_bytes;
+    }
     impl_->device = o.device_ids[0];
     if (!cuda_ok(cudaSetDevice(impl_->device))) return abi::status(2, "cudaSetDevice failed");
     cudaDeviceProp prop{};
@@ -1985,11 +2091,12 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
     out.feature_bits = 8ull << 1;
     out.generation = impl_->generation;
     out.layout_id = impl_->kv_layout_id(max_r);
-    out.context_tokens = cfg.max_position_embeddings ? cfg.max_position_embeddings : 131072u;
+    out.context_tokens = table_width(cfg, 2048u) * 64u;
     out.vocab = cfg.vocab_size;
     out.rank_count = 1;
-    out.bundle_align[0] = 256;
-    out.bundle_state_bytes[0] = align_up(s_slot, 256);
+    const auto bundle = impl_->bundle_layout(max_r);
+    out.bundle_align[0] = bundle.bundle_align[0];
+    out.bundle_state_bytes[0] = bundle.bundle_state_bytes[0];
     out.bundle_page_bytes[0] = page_b;
     if (out.ranks && out.rank_capacity >= 1) {
         auto& r = out.ranks[0];
@@ -2130,8 +2237,9 @@ bool Driver::forward_raw(const int32_t* host_token_ids,
 
 StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     auto& b = *impl_;
-    if (!abi::header(&g) || !abi::header(&p) || !abi::header(&out) || !b.sealed)
+    if (!b.owns(g) || !abi::header(&p) || !abi::header(&out))
         return abi::status(2, "step rejected (not sealed)");
+    if (b.completion.id.op_id) return abi::status(4);
     if (p.layout_id != b.layout_id) return abi::status(1, "Glimmer KV layout mismatch");
     const bool propose = p.step_kind == 3;
     const bool verify = p.step_kind == 4;
@@ -2144,7 +2252,6 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         if (!b.draft.loaded || p.draft_strategy != 8 || !p.num_slots || p.num_slots > b.max_slots ||
             (verify && (p.num_slots > b.verify_slot_limit || !p.verify_words || p.verify_words_len != p.num_rows)))
             return abi::status(1, "invalid block-tap batch");
-        std::fill(b.seen_slots.begin(), b.seen_slots.end(), 0);
     }
 
     out.generation = p.generation;
@@ -2155,6 +2262,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     out.num_tokens = out.num_topk = 0;
     b.step_error.clear();
     b.sample_rows.clear();
+    if (p.num_rows || propose || verify) std::fill(b.seen_slots.begin(), b.seen_slots.end(), 0);
     uint32_t rows = 0;
     uint64_t proposals = 0;
     const uint32_t vocab = b.cfg.vocab_size;
@@ -2166,11 +2274,21 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             d.page_start > p.flat_page_ids_len || d.page_count > p.flat_page_ids_len - d.page_start ||
             d.page_count > b.max_pages_per_slot - (d.committed_pos + 63) / 64)
             return abi::status(1, "invalid slot range");
-        if (propose || verify) {
-            if (b.seen_slots[d.slot_id] || (propose && !d.draft_k) || d.draft_k > b.draft_limit ||
-                d.row_count != (propose ? 1u : d.draft_k + 1u) || (verify && d.verify_kind != 1))
-                return abi::status(1, "invalid block-tap chain or duplicate slot");
+        if (d.row_count && (d.op == 3 || b.leases[d.slot_id].seeded != b.leases[d.slot_id].committed))
+            return abi::status(1, "incomplete checkpoint history");
+        if (b.opts.from_manifest && p.num_rows &&
+            (!d.row_count || d.slot_generation != b.leases[d.slot_id].owner.slot_generation ||
+             d.committed_pos != b.leases[d.slot_id].committed))
+            return abi::status(5, "stale step lease");
+        if (p.num_rows) {
+            if (b.seen_slots[d.slot_id])
+                return abi::status(1, "duplicate slot in step");
             b.seen_slots[d.slot_id] = 1;
+        }
+        if (propose || verify) {
+            if ((propose && !d.draft_k) || d.draft_k > b.draft_limit ||
+                d.row_count != (propose ? 1u : d.draft_k + 1u) || (verify && d.verify_kind != 1))
+                return abi::status(1, "invalid block-tap chain");
             if (propose) proposals += d.draft_k;
         }
         for (uint32_t j = 0; j < d.row_count; ++j, ++rows) {
@@ -2209,7 +2327,37 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     if (rows != p.num_rows || samples > b.max_logit_rows ||
         needed > out.token_capacity || (needed && !out.tokens))
         return abi::status(1, "invalid row or output capacity");
-    if (!rows) return abi::status();
+    if (!rows) {
+        for (uint32_t s = 0; s < p.num_slots; ++s) {
+            const auto& d = p.slots[s];
+            auto& lease = b.leases[d.slot_id];
+            if (d.op == 1 || d.op == 2) {
+                lease = {};
+                if (d.op == 1) lease.owner = d;
+                // Only bound pages are reachable. New deltas or RESTORE
+                // upload each valid entry before attention can read it.
+                if (b.opts.from_manifest)
+                    std::fill_n(b.h_page_tables.data() + size_t(d.slot_id) * b.max_pages_per_slot,
+                                b.max_pages_per_slot, -1);
+            } else if (d.op == 3) {
+                // SEED is chunked sampler history, with no forward rows.
+                const auto& a = d.sampler;
+                if (p.step_kind || !p.history || !a.history_count || a.history_start > p.history_len ||
+                    a.history_count > p.history_len - a.history_start ||
+                    d.slot_generation != lease.owner.slot_generation || d.committed_pos != lease.committed ||
+                    lease.seeded + a.history_count > lease.committed)
+                    return abi::status(1, "invalid checkpoint history");
+                auto* dst = b.token_history.data() + size_t(d.slot_id) * context + lease.seeded;
+                for (uint32_t j = 0; j < a.history_count; ++j) {
+                    const auto token = uint32_t(p.history[a.history_start + j]);
+                    if (token >= vocab) return abi::status(1, "invalid checkpoint token");
+                    dst[j] = token;
+                }
+                lease.seeded += a.history_count;
+            }
+        }
+        return abi::status();
+    }
 
     if (propose) {
         auto embed = [&](const int32_t* ids, int32_t* device_ids, uint32_t n, __nv_bfloat16* dst,
@@ -2295,16 +2443,38 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             return abi::status(2, "page upload failed");
     }
     const uint32_t* indices = samples && samples != rows ? b.d_last_rows : nullptr;
+    // Verify validation requires every row to sample. Only uploads and the
+    // forward pass see padding. Sampling and tap ingestion retain real counts.
+    uint32_t bucket = rows;
+    cudaGraphExec_t graph = nullptr;
+    if (verify && !indices && samples == rows && !(b.opts.trace && b.opts.trace->on_tensor)) {
+        for (uint32_t n = rows; n < b.verify_graphs.size(); ++n) {
+            if (!b.verify_graphs[n]) continue;
+            graph = b.verify_graphs[n];
+            bucket = n;
+            break;
+        }
+        for (uint32_t r = rows; r < bucket; ++r) {
+            b.toks[r] = 0;
+            b.pos[r] = UINT32_MAX;
+            b.sids[r] = 0;
+            b.verify_rows[r] = {0, 0};
+        }
+    }
     auto upload = [&](void* dst, const void* src, size_t bytes) {
         return cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, b.stream));
     };
-    if (!upload(b.d_token_ids, b.toks.data(), rows * sizeof(int32_t)) ||
-        !upload(b.d_positions, b.pos.data(), rows * sizeof(uint32_t)) ||
-        !upload(b.d_slot_ids, b.sids.data(), rows * sizeof(uint32_t)) ||
-        (verify && !upload(b.d_verify_rows, b.verify_rows.data(), rows * sizeof(VerifyRow))) ||
+    if (!upload(b.d_token_ids, b.toks.data(), bucket * sizeof(int32_t)) ||
+        !upload(b.d_positions, b.pos.data(), bucket * sizeof(uint32_t)) ||
+        !upload(b.d_slot_ids, b.sids.data(), bucket * sizeof(uint32_t)) ||
+        (verify && !upload(b.d_verify_rows, b.verify_rows.data(), bucket * sizeof(VerifyRow))) ||
         (indices && !upload(b.d_last_rows, b.sample_rows.data(), samples * sizeof(uint32_t))))
         return abi::status(2, "step upload failed");
-    if (!b.run_forward(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error, verify ? b.d_verify_rows : nullptr))
+    const bool ok = graph
+        ? b.stage_host_embed(bucket, b.toks.data(), &b.step_error) && cuda_ok(cudaGraphLaunch(graph, b.stream))
+        : b.run_forward(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error,
+                        verify ? b.d_verify_rows : nullptr);
+    if (!ok)
         return abi::status(2, b.step_error.empty() ? "target forward failed" : b.step_error.c_str());
 
     const uint32_t mask_words = (vocab + 31u) / 32u;
@@ -2454,12 +2624,136 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     }
     if (b.draft.loaded && !cuda_ok(cudaStreamSynchronize(b.stream)))
         return abi::status(2, "draft context synchronization failed");
+    for (uint32_t s = 0; s < p.num_slots; ++s) {
+        const auto& d = p.slots[s];
+        auto& lease = b.leases[d.slot_id];
+        lease.committed = lease.seeded = out.results[s].new_committed_pos;
+    }
     return abi::status();
 }
 
-StatusC Driver::enqueue(const GroupC&, const OffloadC&, TransferIdC&) { return abi::status(2, "offload not implemented for muse_glimmer15"); }
-StatusC Driver::poll(const GroupC&, const TransferIdC&, CompletionC&) { return abi::status(2, "offload not implemented"); }
-StatusC Driver::cancel(const GroupC&, const TransferIdC&) { return abi::status(0, "ok"); }
+StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
+    auto& b = *impl_;
+    if (!b.owns(g) || !abi::header(&o) || o.layout_id != b.layout_id) return abi::status(5);
+    if (b.completion.id.op_id) return abi::status(4);
+    const auto layout = b.bundle_layout(b.max_chunk_rows);
+    if (!b.shm || o.direction > 1 || !o.bundle_id || !o.bundle_generation || !o.slot_generation ||
+        o.slot_id >= b.max_slots || !o.anchor_pos || o.anchor_pos > uint64_t(b.max_pages_per_slot) * 64 ||
+        !o.pages || !validate_bundle_extent(layout, 1, o.anchor_pos, o.page_count, o.shm_offset,
+                                             o.shm_bytes, b.shm_extent))
+        return abi::status(1, "invalid Glimmer checkpoint extent");
+
+    const bool restore = o.direction == 1;
+    auto& lease = b.leases[o.slot_id];
+    const auto& owner = lease.owner;
+    if (owner.slot_generation != o.slot_generation || owner.state_slot_id != o.state_slot_id ||
+        owner.state_generation != o.state_generation || owner.cache_salt != o.cache_salt ||
+        owner.namespace_epoch != o.namespace_epoch || lease.committed != (restore ? 0 : o.anchor_pos) ||
+        lease.seeded != lease.committed)
+        return abi::status(5, "stale Glimmer checkpoint lease");
+
+    const size_t base = size_t(o.slot_id) * b.max_pages_per_slot;
+    auto* table = b.h_page_tables.data() + base;
+    if (restore) {
+        std::fill(b.page_access.begin(), b.page_access.end(), 0);
+        // A restore writes whole pages. Reject aliases with committed
+        // prefixes in other slots as well as repeated destinations.
+        for (size_t slot = 0; slot < b.leases.size(); ++slot) {
+            const auto count = (b.leases[slot].committed + 63) / 64;
+            for (size_t j = 0; j < count; ++j) {
+                const auto phys = b.h_page_tables[slot * b.max_pages_per_slot + j];
+                if (phys >= 0) b.page_access[phys] = 1;
+            }
+        }
+    }
+    for (uint32_t j = 0; j < o.page_count; ++j) {
+        const auto& page = o.pages[j];
+        if (!abi::header(&page) || page.id >= b.max_pages || page.id > INT32_MAX ||
+            (restore ? b.page_access[page.id] != 0 : table[j] != int32_t(page.id)))
+            return abi::status(1, "invalid Glimmer checkpoint page");
+        if (restore) b.page_access[page.id] = 1;
+    }
+
+    const auto swa = b.swa_slot_stride_elems * sizeof(uint16_t);
+    const auto plane = b.draft.kv_slot_stride_elems * sizeof(uint16_t);
+    const auto planes = b.draft.loaded ? 2u * b.draft.cfg.num_hidden_layers : 0u;
+    const auto page_bytes = layout.bundle_page_bytes[0];
+    const auto state_bytes = layout.bundle_state_bytes[0] - sizeof(GlimmerBundleHeader);
+    if (swa + planes * plane != state_bytes) return abi::status(1, "inconsistent Glimmer ring sizes");
+    auto* image = b.shm + o.shm_offset;
+    auto* state = image + sizeof(GlimmerBundleHeader);
+    auto* pages = state + state_bytes;
+    GlimmerBundleHeader header{0x48444C4731354231ULL, 2, o.layout_id, o.anchor_pos, o.page_count,
+                               swa, planes * plane, page_bytes, o.bundle_id, o.bundle_generation,
+                               o.cache_salt, o.namespace_epoch, 0, 0, {}, 0};
+    auto sign = [&] {
+        header.state_checksum = checksum(state, state_bytes);
+        header.pages_checksum = checksum(pages, o.page_count * page_bytes);
+        header.header_checksum = checksum(reinterpret_cast<const uint8_t*>(&header),
+                                          offsetof(GlimmerBundleHeader, header_checksum));
+    };
+    if (restore) {
+        // Rebuild the entire expected header before touching any device state.
+        sign();
+        if (std::memcmp(image, &header, sizeof(header))) return abi::status(1, "invalid Glimmer checkpoint");
+    } else {
+        std::memset(image, 0, sizeof(header));
+    }
+
+    bool ok = true;
+    auto copy = [&](void* host, void* device, size_t bytes) {
+        if (ok) ok = cuda_ok(restore
+            ? cudaMemcpyAsync(device, host, bytes, cudaMemcpyHostToDevice, b.stream)
+            : cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost, b.stream));
+    };
+    // Target is [slot][layer][K/V]. Assistant is [layer][K/V][slot].
+    copy(state, b.s_buf + o.slot_id * swa, swa);
+    for (uint32_t i = 0; i < planes; ++i)
+        copy(state + swa + i * plane, b.draft.kv_ring_base + i * b.draft.kv_layer_stride_elems +
+             o.slot_id * b.draft.kv_slot_stride_elems, plane);
+    for (uint32_t j = 0; j < o.page_count; ++j) {
+        copy(pages + j * page_bytes, b.p_buf + o.pages[j].id * page_bytes, page_bytes);
+        if (restore) table[j] = int32_t(o.pages[j].id);
+    }
+    if (restore) copy(table, b.d_page_tables + base, o.page_count * sizeof(int32_t));
+    if (!cuda_ok(cudaStreamSynchronize(b.stream)) || !ok) {
+        if (restore) std::fill_n(table, b.max_pages_per_slot, -1);
+        return abi::status(2, "Glimmer checkpoint copy failed");
+    }
+    if (restore) {
+        lease.committed = o.anchor_pos;
+        lease.seeded = 0;
+    } else {
+        sign();
+        std::memcpy(image, &header, sizeof(header));
+    }
+
+    id = {HDLAB_ABI_VERSION, sizeof(id), g.generation, ++b.next_op, o.slot_generation, o.namespace_epoch};
+    auto& c = b.completion;
+    c = abi::record<CompletionC>();
+    c.id = id;
+    c.bundle_id = o.bundle_id;
+    c.bundle_generation = o.bundle_generation;
+    c.completed_rank_mask = 1;
+    c.bytes_done = o.shm_bytes;
+    c.state = 1;
+    c.result = abi::status();
+    return abi::status();
+}
+
+StatusC Driver::poll(const GroupC& g, const TransferIdC& id, CompletionC& c) {
+    if (!impl_->pending(g, id)) return abi::status(5);
+    c = impl_->completion;
+    impl_->completion = {};
+    return abi::status();
+}
+
+StatusC Driver::cancel(const GroupC& g, const TransferIdC& id) {
+    if (!impl_->pending(g, id)) return abi::status(5);
+    // Transfer completes synchronously in enqueue(); leave its true completion state for poll().
+    return abi::status();
+}
+
 StatusC Driver::shutdown(const GroupC&) { impl_->cleanup(); return abi::status(0, "ok"); }
 
 } // namespace hdlab::glimmer15

@@ -564,7 +564,7 @@ impl Profile {
                 && self.chunk_tokens.is_multiple_of(64)
         );
         ensure!(
-            matches!(self.boundary, 4096 | 8192)
+            matches!(self.boundary, 512 | 1024 | 2048 | 4096 | 8192)
                 && matches!(
                     self.table_mode.as_str(),
                     "ram" | "hybrid" | "nvme-cache" | "page_cache"

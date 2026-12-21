@@ -414,13 +414,27 @@ fn profiled(text: &str) -> Router {
 
 #[cfg(all(feature = "model-qwen38-fn", feature = "quant-fitq10"))]
 #[tokio::test]
-async fn models_disables_prefix_cache_for_glimmer_driver_even_with_mock_template() {
+async fn glimmer_profile_advertises_and_reuses_short_prefixes() {
     let app = profiled(
         &include_str!("../../configs/glimmer15_bf16_tp1_e1.toml")
-            .replace("muse-glimmer-1.5", "muse_glimmer15"),
+            .replace("muse-glimmer-1.5", "muse_glimmer15")
+            .replace("boundary = 4096", "boundary = 1024"),
     );
     let models = api(&app, "/v1/models", "first", Value::Null, 200).await;
-    assert_eq!(models["data"][0]["capabilities"]["prefix_cache"], false);
+    assert_eq!(models["data"][0]["capabilities"]["prefix_cache"], true);
+    let prefix = "A".repeat(1024);
+    for suffix in ["B", "C"] {
+        api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{prefix}{suffix}"),"max_tokens":1}),
+            200,
+        )
+        .await;
+    }
+    let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(metrics.contains("hdlab_cache_hits_total 1\n"), "{metrics}");
 }
 
 #[cfg(all(feature = "model-qwen38-fn", feature = "quant-fitq10"))]

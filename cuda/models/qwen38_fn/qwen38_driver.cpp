@@ -64,6 +64,28 @@ uint64_t digest(const void* data,size_t n,uint64_t h = basis) {
     for (size_t i = 0; i < n; ++i) h = (h^p[i])*1099511628211ULL;
     return h;
 }
+uint64_t digest_bulk(const void* data,size_t n,uint64_t seed = basis) {
+    constexpr uint64_t m = 1099511628211ULL;
+    auto p = static_cast<const uint8_t*>(data);
+    uint64_t h[4] = {seed, 0x9e3779b97f4a7c15ULL ^ seed,
+                     0xbf58476d1ce4e5b9ULL ^ seed, 0x94d049bb133111ebULL ^ seed};
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        for (int k = 0; k < 4; ++k) {
+            uint64_t w;
+            std::memcpy(&w, p + i + 8 * k, 8);
+            h[k] = (h[k] ^ w) * m;
+            h[k] ^= h[k] >> 32;
+        }
+    }
+    uint64_t r = seed ^ n;
+    for (uint64_t v : h) {
+        r = (r ^ v) * m;
+        r ^= r >> 32;
+    }
+    for (; i < n; ++i) r = (r ^ p[i]) * m;
+    return r;
+}
 template<class T> bool array(const T* p, uint64_t count, uint64_t bound) {
     if (!count) return !p;
     return p && count <= bound && uintptr_t(p)%alignof(T) == 0 &&
@@ -3191,7 +3213,7 @@ bool Driver::Impl::bundle() {
         auto* bytes = base+desc->state_offset+part.offset;
         SectionEntry e{desc->state_offset+part.offset,part.bytes,0,uint32_t(part.kind),part.layer};
         if (load) {
-            e.checksum = digest(bytes,e.length);
+            e.checksum = digest_bulk(bytes,e.length);
             if (std::memcmp(entries+i*sizeof(e),&e,sizeof(e))) return false;
         }
         auto field = [&](size_t offset, void* data, size_t size) {
@@ -3245,17 +3267,17 @@ bool Driver::Impl::bundle() {
         default: return false;
         }
         if (!load) {
-            e.checksum = digest(bytes,e.length);
+            e.checksum = digest_bulk(bytes,e.length);
             std::memcpy(entries+i*sizeof(e),&e,sizeof(e));
         }
     }
 #if HDLAB_ENABLE_DRAFTER
     if (desc->draft_bundle_bytes) {
         auto data = base+desc->state_offset+model.S_slot;
-        if ((load && h.draft_checksum != digest(data,desc->draft_bundle_bytes)) ||
+        if ((load && h.draft_checksum != digest_bulk(data,desc->draft_bundle_bytes)) ||
             !client->ring(o.slot_id)->transfer({data,desc->draft_bundle_bytes},h.cut,load))
             return false;
-        if (!load) h.draft_checksum = digest(data,desc->draft_bundle_bytes);
+        if (!load) h.draft_checksum = digest_bulk(data,desc->draft_bundle_bytes);
     }
 #endif
     uint64_t prefix = basis;
@@ -3271,7 +3293,7 @@ bool Driver::Impl::bundle() {
             uint64_t sum = ph.checksum;
             ph.checksum = 0;
             if (ph.index != j || ph.valid != valid ||
-                sum != digest(data,model.page_bytes,digest(&ph,sizeof(ph)))) return false;
+                sum != digest_bulk(data,model.page_bytes,digest(&ph,sizeof(ph)))) return false;
         } else {
             std::memset(data,0,model.page_bytes);
             ph.index = j;
@@ -3310,7 +3332,7 @@ bool Driver::Impl::bundle() {
             }
         }
         if (!load) {
-            ph.checksum = digest(data,model.page_bytes,digest(&ph,sizeof(ph)));
+            ph.checksum = digest_bulk(data,model.page_bytes,digest(&ph,sizeof(ph)));
             std::memcpy(page,&ph,sizeof(ph));
         }
     }

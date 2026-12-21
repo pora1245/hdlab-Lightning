@@ -509,6 +509,7 @@ void qk_norm_rope_store_kv_kernel(__nv_bfloat16* __restrict__ q,
     const bool is_q = h_idx < q_heads;
     const uint32_t head = is_q ? h_idx : (h_idx - q_heads);
     const uint32_t pos = positions[row];
+    if (pos == UINT32_MAX) return;  // Verify padding never owns a KV address.
     const uint32_t slot = slot_ids[row];
 
     const __nv_bfloat16* src = is_q
@@ -661,6 +662,15 @@ struct RhtAttention {
     uint32_t slot{}, pos0{};
 };
 
+// A padded row may exceed the real-row split scratch capacity. Split kernels
+// skip it entirely and the merge writes zeros without reading any partials.
+template<class Out>
+__device__ __forceinline__ void zero_attention(Out* out, size_t head, unsigned heads = 1,
+                                               unsigned threads = blockDim.x) {
+    for (unsigned i = threadIdx.x & (threads - 1u); i < heads * decode_head_dim; i += threads)
+        out[head * decode_head_dim + i] = Out(0.f);
+}
+
 template<class Out>
 __device__ __forceinline__ void finish_rht(RhtVector& acc, float mass, const __nv_bfloat16* gate,
                                            Out* out, size_t head) {
@@ -694,6 +704,10 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, 
         a.slot = b.slot;
     }
     const unsigned pos = Draft ? a.pos0 + (row - first) : a.positions[row];
+    if (!Draft && pos == UINT32_MAX) {
+        if constexpr (!Split) zero_attention(out, head);
+        return;
+    }
     const unsigned slot = Draft ? a.slot : a.slots[row];
     const unsigned start = a.window && pos + 1 > a.window ? pos + 1 - a.window : 0;
     const unsigned end = Draft ? a.pos0 + length : pos + 1;
@@ -851,6 +865,10 @@ template<bool Split, bool Masked, class Out>
 __global__ __launch_bounds__(512, 1)
 void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
     const unsigned row = blockIdx.y, h0 = blockIdx.x * 8;
+    if (a.positions[row] == UINT32_MAX) {
+        if constexpr (!Split) zero_attention(out, size_t(row) * a.heads + h0, 8);
+        return;
+    }
     const unsigned end = a.positions[row] + 1, slot = a.slots[row];
     const unsigned start = a.window && end > a.window ? end - a.window : 0;
     const unsigned splits = Split ? rht_splits(end - start, gridDim.z) : 1;
@@ -932,6 +950,7 @@ void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
 // each split's 16 token streams across CTAs without repartitioning tokens.
 __global__ __launch_bounds__(64)
 void rht_single_kernel(RhtAttention a, AttentionPartial* partials) {
+    if (a.positions[0] == UINT32_MAX) return;
     const unsigned end = a.positions[0] + 1, slot = a.slots[0];
     const unsigned start = a.window && end > a.window ? end - a.window : 0;
     const unsigned splits = rht_splits(end - start, gridDim.z);
@@ -959,6 +978,7 @@ void rht_single_kernel(RhtAttention a, AttentionPartial* partials) {
 template<class Out>
 __global__ __launch_bounds__(128)
 void merge_rht_single_kernel(const AttentionPartial* partials, RhtAttention a, Out* out, unsigned limit) {
+    if (a.positions[0] == UINT32_MAX) return zero_attention(out, blockIdx.x);
     const unsigned h = blockIdx.x, tid = threadIdx.x, length = a.positions[0] + 1;
     const unsigned splits = rht_splits(a.window ? min(a.window, length) : length, limit);
     __shared__ float weights[16], masses[16], result[128];
@@ -1003,6 +1023,8 @@ __global__ __launch_bounds__(128, 4)
 void merge_rht_kernel(const AttentionPartial* partials, RhtAttention a, Out* out, unsigned limit) {
     const unsigned h = blockIdx.x * 16 + threadIdx.x / 8;
     if (h >= a.heads) return;
+    if (a.positions[blockIdx.y] == UINT32_MAX)
+        return zero_attention(out, size_t(blockIdx.y) * a.heads + h, 1, 8);
     const unsigned row = blockIdx.y, length = a.positions[row] + 1;
     const unsigned splits = rht_splits(a.window ? min(a.window, length) : length, limit);
     const auto* base = partials + size_t(row) * limit * a.heads + h;
@@ -1047,6 +1069,10 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     if (row >= rows || qh >= q_heads) return;
     const uint32_t kvh = qh / (q_heads / kv_heads);
     const uint32_t pos = positions[row];
+    if (pos == UINT32_MAX) {
+        if constexpr (!Split) zero_attention(out, size_t(row) * q_heads + qh);
+        return;
+    }
     const uint32_t slot = slot_ids[row];
     const uint32_t start = (is_sliding && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     const uint32_t end = pos + 1u;
@@ -1203,10 +1229,14 @@ void merge_attention_kernel(const AttentionPartial* __restrict__ partials,
                             __nv_bfloat16* __restrict__ out) {
     const uint32_t row = blockIdx.y;
     const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t h = blockIdx.x * 4u + (threadIdx.x >> 5);
+    if (positions[row] == UINT32_MAX) {
+        if (h < heads) zero_attention(out, size_t(row) * heads + h, 1, 32);
+        return;
+    }
     const uint32_t length = positions[row] + 1u;
     const uint32_t splits = active_splits(window ? min(window, length) : length, limit);
     const AttentionPartial* base = partials + size_t(row) * limit * heads;
-    const uint32_t h = blockIdx.x * 4u + (threadIdx.x >> 5);
     if (h < heads) {
         const size_t idx = (size_t(row) * heads + h) * warpSize + lane;
         const uint2 g = __ldg(reinterpret_cast<const uint2*>(gate) + idx);
@@ -1314,8 +1344,12 @@ void gqa_attn_prefill_tc_kernel(const __nv_bfloat16* __restrict__ q,
     const uint32_t col_t = lane & 3u;  // 0..3
 
     const uint32_t my_row = row_base + warp;
-    const bool valid_row = (my_row < rows);
-    const uint32_t my_pos = valid_row ? positions[my_row] : 0u;
+    // Prefill shares tiles across four warps. Inactive warps must still
+    // participate in block barriers until the final output store.
+    const uint32_t my_pos = my_row < rows ? positions[my_row] : UINT32_MAX;
+    if (my_row < rows && my_pos == UINT32_MAX)
+        zero_attention(out, size_t(my_row) * q_heads + qh_base, Q_GRP, 32);
+    const bool valid_row = my_pos != UINT32_MAX;
     const uint32_t my_slot = valid_row ? slot_ids[my_row] : slot_ids[row_base];
     const uint32_t my_start = (valid_row && is_sliding && my_pos + 1u > sliding_window)
         ? (my_pos + 1u - sliding_window) : 0u;
@@ -1334,6 +1368,7 @@ void gqa_attn_prefill_tc_kernel(const __nv_bfloat16* __restrict__ q,
             const uint32_t r = row_base + w;
             if (r < rows) {
                 const uint32_t p = positions[r];
+                if (p == UINT32_MAX) continue;
                 const uint32_t s = (is_sliding && p + 1u > sliding_window) ? (p + 1u - sliding_window) : 0u;
                 mins = min(mins, s);
                 maxe = max(maxe, p + 1u);
@@ -2000,6 +2035,7 @@ void split_attention_kernel(const __nv_bfloat16* __restrict__ q,
     if (row >= rows || qh >= q_heads) return;
     const uint32_t kvh = qh / (q_heads / kv_heads);
     const uint32_t pos = positions[row];
+    if (pos == UINT32_MAX) return;
     const uint32_t slot = slot_ids[row];
     const uint32_t start = (is_sliding && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     const uint32_t end = pos + 1u;
@@ -2114,10 +2150,14 @@ void merge_attention_kernel(const AttentionPartial* __restrict__ partials,
                             float* __restrict__ out) {
     const uint32_t row = blockIdx.y;
     const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t h = blockIdx.x * 4u + (threadIdx.x >> 5);
+    if (positions[row] == UINT32_MAX) {
+        if (h < heads) zero_attention(out, size_t(row) * heads + h, 1, 32);
+        return;
+    }
     const uint32_t length = positions[row] + 1u;
     const uint32_t splits = active_splits(window ? min(window, length) : length, limit);
     const AttentionPartial* base = partials + size_t(row) * limit * heads;
-    const uint32_t h = blockIdx.x * 4u + (threadIdx.x >> 5);
     if (h < heads) {
         const size_t idx = (size_t(row) * heads + h) * warpSize + lane;
         const uint2 g = __ldg(reinterpret_cast<const uint2*>(gate) + idx);
@@ -2173,6 +2213,7 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     if (row >= rows || qh >= q_heads) return;
     const uint32_t kvh = qh / (q_heads / kv_heads);
     const uint32_t pos = positions[row];
+    if (pos == UINT32_MAX) return zero_attention(out, size_t(row) * q_heads + qh);
     const uint32_t slot = slot_ids[row];
     const uint32_t start = (is_sliding && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     const uint32_t end = pos + 1u;
@@ -2316,6 +2357,7 @@ void gqa_attn_gated_tc16_kernel(const __nv_bfloat16* __restrict__ q,
     if (row >= rows || kvh >= kv_heads) return;
     const uint32_t qh_base = kvh * 16u;
     const uint32_t pos = positions[row];
+    if (pos == UINT32_MAX) return zero_attention(out, size_t(row) * q_heads + qh_base, 16);
     const uint32_t slot = slot_ids[row];
     const uint32_t start = (is_sliding && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     const uint32_t end = pos + 1u;
