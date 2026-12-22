@@ -116,8 +116,8 @@ struct DFlash2Config {
     uint32_t selector_top_k{16};
     float rms_norm_eps{1e-5f};
     float rope_theta{500000.0f};
-    std::vector<uint32_t> target_layer_ids;      // 1-indexed from config ([1,13,25,37,49])
-    std::vector<uint32_t> capture_layer_zero;    // 0-indexed post-layer outputs ([0,12,24,36,48])
+    std::vector<uint32_t> target_layer_ids;      // 0-indexed layer ids from config ([1,13,25,37,49])
+    std::vector<uint32_t> capture_layer_zero;    // 0-indexed post-layer outputs ([1,13,25,37,49])
     qlinear::QuantKind quant_kind{qlinear::QuantKind::Bf16};
     uint32_t quant_group_size{256};
 
@@ -207,7 +207,7 @@ struct DFlash2Config {
                 item.d != std::floor(item.d)) return fail("invalid target_layer_ids entry");
             const uint32_t id1 = uint32_t(std::llround(item.d));
             out.target_layer_ids.push_back(id1);
-            out.capture_layer_zero.push_back(id1 - 1u);
+            out.capture_layer_zero.push_back(id1);
         }
 
         if (out.fitq) {

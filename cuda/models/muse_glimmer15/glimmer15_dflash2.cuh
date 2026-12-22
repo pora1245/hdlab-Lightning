@@ -1065,7 +1065,12 @@ struct DFlash2Engine : DraftScratch {
         const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
 
         auto* d_proj_out = d_conv_in;
-        rmsnorm_weightless_kernel<<<M, 256, 0, st>>>(d_h, embeddings, M, H, 1e-5f);
+        // DFlash-2 consumes raw target token embeddings without embed_norm.
+        if (cudaMemcpyAsync(d_h, embeddings, size_t(M) * H * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+            if (err) *err = "dflash2 raw_embed copy failed";
+            return false;
+        }
 
         const dim3 conv_grid((H + 255u) / 256u, M);
         const uint32_t qk_warps = M * (cfg.num_attention_heads + cfg.num_key_value_heads);

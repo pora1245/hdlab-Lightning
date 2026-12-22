@@ -387,7 +387,7 @@ struct Driver::Impl {
             return false;
         }
         dc.kv_format = opts.draft_kv_format;
-        constexpr std::array<uint32_t, 5> tap_layers{0, 12, 24, 36, 48};
+        constexpr std::array<uint32_t, 5> tap_layers{1, 13, 25, 37, 49};
         if (dc.hidden_size != cfg.hidden_size || dc.vocab_size != cfg.vocab_size ||
             !std::equal(tap_layers.begin(), tap_layers.end(), dc.capture_layer_zero.begin(), dc.capture_layer_zero.end()) ||
             dc.capture_layer_zero.back() >= cfg.num_hidden_layers || ac.max_k > dc.max_draft_k() ||
