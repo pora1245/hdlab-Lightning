@@ -503,11 +503,11 @@ void gather(const __grid_constant__ Lookup lookup,float* dst,unsigned* bad) {
     for (unsigned i = threadIdx.x; i < ple_width; i += blockDim.x)
         dst[index*ple_width+i] = scale*(int(src.bytes[i])-128);
 }
-__global__ __launch_bounds__(160)
-void gather_ptr(const Part* __restrict__ parts,float* __restrict__ dst,unsigned* __restrict__ bad) {
-#ifndef HDLAB_QWEN38_SCALED_TEST
-    static_assert(ple_width == 160);
+#ifdef HDLAB_QWEN38_FIXED_TILES
+static_assert(ple_width == 160);
 #endif
+__global__ __launch_bounds__(ple_width)
+void gather_ptr(const Part* __restrict__ parts,float* __restrict__ dst,unsigned* __restrict__ bad) {
     const unsigned index = blockIdx.x;
     const Part src = parts[index];
     const float scale = __half2float(__ushort_as_half(*src.scale));
@@ -515,13 +515,8 @@ void gather_ptr(const Part* __restrict__ parts,float* __restrict__ dst,unsigned*
         if (!threadIdx.x) atomicExch(bad,1u);
         return;
     }
-    if constexpr (ple_width == 160u) {
-        const unsigned tid = threadIdx.x;
-        dst[index*ple_width+tid] = scale*(int(src.bytes[tid])-128);
-    } else {
-        for (unsigned i = threadIdx.x; i < ple_width; i += blockDim.x)
-            dst[index*ple_width+i] = scale*(int(src.bytes[i])-128);
-    }
+    const unsigned tid = threadIdx.x;
+    dst[index*ple_width+tid] = scale*(int(src.bytes[tid])-128);
 }
 } // namespace
 cudaError_t launch(const Lookup& lookup,unsigned rows,float* dst,unsigned* bad,cudaStream_t stream) {
@@ -529,7 +524,7 @@ cudaError_t launch(const Lookup& lookup,unsigned rows,float* dst,unsigned* bad,c
     return cudaGetLastError();
 }
 cudaError_t launch_ptr(const Part* parts,unsigned rows,float* dst,unsigned* bad,cudaStream_t stream) {
-    gather_ptr<<<rows*16,160,0,stream>>>(parts,dst,bad);
+    gather_ptr<<<rows*16,ple_width,0,stream>>>(parts,dst,bad);
     return cudaGetLastError();
 }
 } // namespace hdlab::qwen38::ple_async

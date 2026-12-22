@@ -95,6 +95,26 @@ void advance(Tail& tail, uint32_t token, uint64_t position) {
 }
 DispatchStatus decode_ple(const TableDescriptor& table, std::span<const StorageView> parts,
                           MatrixView out, Workspace) {
+#ifdef HDLAB_MODEL_QWEN4_35B
+    if (table.format == QuantFormatId::Exact) {
+        if (table.width != ple_width || parts.size()!=1 || !parts[0].data ||
+            parts[0].dtype!=Dtype::Bf16 || !out.data || out.dtype!=Dtype::F32 ||
+            out.columns!=ple_width || !out.rows || out.rows>table.row_count ||
+            uintptr_t(out.data)%4) return DispatchStatus::Invalid;
+        const auto step = parts[0].stride_bytes ? parts[0].stride_bytes : 2*ple_width;
+        const auto stride = out.stride_bytes ? out.stride_bytes : 4*ple_width;
+        if (step<2*ple_width || stride<4*ple_width || stride%4 ||
+            parts[0].bytes<2*ple_width || (parts[0].bytes-2*ple_width)/step<out.rows-1 ||
+            out.bytes<4*ple_width || (out.bytes-4*ple_width)/stride<out.rows-1)
+            return DispatchStatus::Capacity;
+        for (unsigned r=0;r<out.rows;++r) {
+            auto* src = static_cast<const uint8_t*>(parts[0].data)+r*step;
+            auto* dst = reinterpret_cast<float*>(static_cast<uint8_t*>(out.data)+r*stride);
+            for (unsigned j=0;j<ple_width;++j) dst[j] = quant::from_bf16(quant::load16(src+2*j));
+        }
+        return DispatchStatus::Ok;
+    }
+#endif
     if (table.format != QuantFormatId::Int8Row || table.width != ple_width ||
         parts.size() != 2 || !parts[0].data || !parts[1].data ||
         parts[0].dtype != Dtype::U8 || parts[1].dtype != Dtype::F16 ||

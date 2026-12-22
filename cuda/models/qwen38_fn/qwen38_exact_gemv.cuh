@@ -961,7 +961,7 @@ __global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 static bool decode_bf16_fuse() {
     static const bool enabled = [] {
         const char* value = std::getenv("HDLAB_DECODE_BF16_FUSE");

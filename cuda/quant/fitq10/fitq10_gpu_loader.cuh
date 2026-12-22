@@ -268,7 +268,7 @@ HDLAB_HD GpuVerifyErr repack_and_validate_slice(const GpuTensorDesc& d,
 } // namespace detail
 
 #ifdef __CUDACC__
-__global__ void gpu_repack_sm80_and_validate_kernel(const uint8_t* __restrict__ raw_base,
+static __global__ void gpu_repack_sm80_and_validate_kernel(const uint8_t* __restrict__ raw_base,
                                                     const uint8_t* __restrict__ all_signs,
                                                     const GpuTensorDesc* __restrict__ descs,
                                                     uint32_t count,

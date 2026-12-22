@@ -14,6 +14,11 @@ bool hc_inject(std::span<float> streams, std::span<const float,4> gates,
                std::span<const float> block);
 
 struct PleConstants {
+#ifdef HDLAB_MODEL_QWEN4_35B
+    // Live binding must supply all three table_const tensors before use.
+    uint64_t head_offsets[16]{}, head_vocab_sizes[16]{}, layer_multipliers[3]{};
+#else
+    // Defaults for the asset-free Qwen 3.8 simulator only.
     uint64_t head_offsets[16] = {0,20000003,40000026,60000059,80000106,100000165,
         120000228,140000297,160000374,180000455,200000548,220000655,240000802,
         260000955,280001114,300001275};
@@ -21,6 +26,7 @@ struct PleConstants {
         20000063,20000069,20000077,20000081,20000093,20000107,20000147,20000153,
         20000159,20000161,20000171};
     uint64_t layer_multipliers[3] = {23703573157769ULL,20109073645365ULL,8052911324071ULL};
+#endif
 };
 struct Tail {
     uint64_t last_eos{HDLAB_NO_POS};

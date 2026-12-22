@@ -46,6 +46,7 @@ pub struct Request {
     pub chat_template_kwargs: Option<Value>,
     pub priority: Option<i32>,
     pub reasoning_effort: Option<String>,
+    pub thinking_budget: Option<u32>,
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -69,6 +70,7 @@ pub struct Prepared {
     pub usage: bool,
     pub chat: bool,
     pub thinking_enabled: bool,
+    pub thinking_budget: Option<u32>,
     pub muse_glimmer: bool,
     pub auto_tools: bool,
     pub tool_properties: std::collections::HashMap<String, Value>,
@@ -419,6 +421,40 @@ fn structure(
     }
     Ok((None, schema, auto_tools))
 }
+
+const DEFAULT_THINKING_BUDGET: u32 = 16_384;
+const AUTO_THINKING_BUDGET_MIN_MAX_TOKENS: u32 = 2_048;
+
+fn default_thinking_budget() -> u32 {
+    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("HDLAB_THINKING_BUDGET")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_THINKING_BUDGET)
+    })
+}
+
+pub(crate) fn resolve_thinking_budget(
+    active: bool,
+    max_tokens: u32,
+    requested: Option<u32>,
+    default_budget: u32,
+) -> Option<u32> {
+    if !active || max_tokens < 2 {
+        return None;
+    }
+    match requested {
+        Some(0) => None,
+        Some(b) => Some(b.min(max_tokens - 1)),
+        None if default_budget > 0 && max_tokens >= AUTO_THINKING_BUDGET_MIN_MAX_TOKENS => {
+            let reserve = (max_tokens / 4).min(2_048);
+            Some(default_budget.min(max_tokens.saturating_sub(reserve)).max(1))
+        }
+        None => None,
+    }
+}
+
 pub fn prepare(
     r: Request,
     chat: bool,
@@ -559,6 +595,12 @@ pub fn prepare(
     );
     validate(&sampler, model.width, 20)?;
     let thinking_enabled = thinking_enabled && tool.is_none() && grammar.is_none();
+    let thinking_budget = resolve_thinking_budget(
+        thinking_enabled && !model.muse_glimmer && model.think_end.is_some(),
+        max,
+        r.thinking_budget,
+        default_thinking_budget(),
+    );
     Ok(Prepared {
         prompt,
         target,
@@ -574,6 +616,7 @@ pub fn prepare(
         usage: r.stream_options.is_some_and(|x| x.include_usage),
         chat,
         thinking_enabled,
+        thinking_budget,
         muse_glimmer: model.muse_glimmer,
         auto_tools,
         tool_properties: r
@@ -844,4 +887,24 @@ fn render_muse_glimmer(
     }
     prompt.push_str("<|start|>assistant");
     Ok((prompt, last, thinking_enabled))
+}
+
+#[cfg(test)]
+mod thinking_budget_tests {
+    use super::resolve_thinking_budget;
+
+    #[test]
+    fn resolves_auto_and_explicit_budgets() {
+        assert_eq!(resolve_thinking_budget(false, 65536, None, 16384), None);
+        assert_eq!(resolve_thinking_budget(true, 1024, None, 16384), None);
+        assert_eq!(resolve_thinking_budget(true, 8192, None, 16384), Some(6144));
+        assert_eq!(resolve_thinking_budget(true, 16384, None, 16384), Some(14336));
+        assert_eq!(resolve_thinking_budget(true, 32768, None, 16384), Some(16384));
+        assert_eq!(resolve_thinking_budget(true, 65536, None, 16384), Some(16384));
+        assert_eq!(resolve_thinking_budget(true, 65536, Some(0), 16384), None);
+        assert_eq!(resolve_thinking_budget(true, 65536, None, 0), None);
+        assert_eq!(resolve_thinking_budget(true, 8192, Some(512), 16384), Some(512));
+        assert_eq!(resolve_thinking_budget(true, 8192, Some(99999), 16384), Some(8191));
+        assert_eq!(resolve_thinking_budget(true, 1, Some(10), 16384), None);
+    }
 }

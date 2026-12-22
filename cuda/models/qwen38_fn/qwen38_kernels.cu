@@ -2,7 +2,7 @@
 #include "core/sampling_parallel.hpp"
 #endif
 #include "qwen38_sm80.cuh"
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 #include "qwen38_qsa_epilogue.cuh"
 #include <algorithm>
 #endif
@@ -1530,12 +1530,13 @@ __global__ __launch_bounds__(128,4) void gdn_wy_recur_kernel(const __grid_consta
             write_state(state[(8*(i%2)+pair+r%2)*128+16*(warp+4*(i/2))+m+8*(r/2)],s[i][r]);
 }
 
+#ifndef HDLAB_MODEL_QWEN4_35B
 // One record per (row, KV head, split). Keep the unnormalized numerator
 // in the rotated basis until all splits have a common softmax denominator.
 struct AttentionPartial {
-    float value[12][head_dim], maximum[12], mass[12];
+    float value[q_heads/kv_heads][head_dim], maximum[q_heads/kv_heads], mass[q_heads/kv_heads];
 };
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 constexpr unsigned max_splits = 64;
 
 bool qsa_split64() {
@@ -1548,7 +1549,7 @@ bool qsa_split64() {
 #else
 constexpr unsigned max_splits = 32;
 #endif
-static_assert(sizeof(AttentionPartial) == 12*(head_dim+2)*sizeof(float));
+static_assert(sizeof(AttentionPartial) == (q_heads/kv_heads)*(head_dim+2)*sizeof(float));
 
 struct AttentionTile {
     struct alignas(16) KV { uint16_t k[16][264], v[16][264]; };
@@ -1570,7 +1571,7 @@ struct AttentionTile {
 static_assert(sizeof(AttentionTile)+sizeof(AttentionTile::KV)+sizeof(unsigned)*(index_top_k/32) <= 40*1024);
 static_assert(2*sizeof(AttentionTile)+sizeof(unsigned)*(index_top_k/32) <= 48*1024);
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 bool qsa_c1_direct() {
     static const bool enabled = [] {
         const char* v = std::getenv("HDLAB_QSA_C1_DIRECT");
@@ -1607,7 +1608,7 @@ template<class P, unsigned Rows, bool Split>
 __device__ __forceinline__ void attention_gqa12(
         const BatchRow* rows,unsigned n,unsigned layer,const Selection* groups,const float* q,
         float* out,const float* gate,bool rot,AttentionPartial* work
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         ,bool tile_split = false
 #endif
         ) {
@@ -1642,7 +1643,7 @@ __device__ __forceinline__ void attention_gqa12(
     const unsigned count = min(complete,index_top_k);
     const unsigned keys = qsa_key_count(length,count,false);
     unsigned begin = 0, end = keys, shared_keys = 0;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     const bool direct = Split && out && direct_row(meta);
 #endif
     AttentionPartial* partial_out = nullptr;
@@ -1650,13 +1651,13 @@ __device__ __forceinline__ void attention_gqa12(
         // Partition whole tiles. Lengths live on device, so each row can
         // use fewer splits without a host readback or graph dependency.
         const unsigned nt = (keys+Tile-1)/Tile;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const unsigned active = tile_split || keys > 256 ? min(nt,gridDim.z) : 1u;
 #else
         const unsigned active = keys <= 256 ? 1u : min(nt,gridDim.z);
 #endif
         partial_out = work+(r*kv_heads+kv)*gridDim.z+blockIdx.z;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         // Reuse the split dimension for query heads. No sentinel is consumed.
         if (direct) {
             if (blockIdx.z >= 12) return;
@@ -1681,7 +1682,7 @@ __device__ __forceinline__ void attention_gqa12(
         }
         begin = (nt*blockIdx.z/active)*Tile;
         end = min(keys,(nt*(blockIdx.z+1)/active)*Tile);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         }
 #endif
     } else if constexpr (Rows == 2) {
@@ -1710,7 +1711,7 @@ __device__ __forceinline__ void attention_gqa12(
 #pragma unroll
     for (unsigned h = tid/16; h < 16; h += 8) {
         Vec query{};
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (direct ? h == blockIdx.z : (h < 12 && r < n)) {
 #else
         if (h < 12 && r < n) {
@@ -1986,14 +1987,14 @@ __device__ __forceinline__ void attention_gqa12(
     if (tid < 96 && !(tid%8)) {
         const unsigned h = tid/8;
         if constexpr (Split) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             if (direct) sm.inv_sum[h] = 1.f/sum;
             else {
 #endif
                 partial_out->maximum[h] = maximum;
                 partial_out->mass[h] = sum;
                 sm.inv_sum[h] = 1.f;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             }
 #endif
         } else sm.inv_sum[h] = keys ? 1.f/sum : 0.f;
@@ -2008,7 +2009,7 @@ __device__ __forceinline__ void attention_gqa12(
                 auto* dst = sm.prefill_out[h]+d+4*(d/16);
                 *reinterpret_cast<float2*>(dst) = make_float2(x*inv,y*inv);
             } else {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (!direct || h == blockIdx.z) {
                     sm.out[h][d] = x*inv;
                     sm.out[h][d+1] = y*inv;
@@ -2024,7 +2025,7 @@ __device__ __forceinline__ void attention_gqa12(
     }
     __syncthreads();
     if constexpr (Split) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (direct) {
             if (tid >= 16) return;
             Vec vec;
@@ -2070,7 +2071,7 @@ __device__ __forceinline__ void attention_gqa12(
 
 template<class P>
 __global__ __launch_bounds__(128,3) void attention_gqa12_split_kernel(
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const BatchRow* rows,unsigned layer,const Selection* groups,const float* q,AttentionPartial* work,
         float* out = nullptr,const float* gate = nullptr,bool rot = false,bool tile_split = false) {
     attention_gqa12<P,1,true>(rows,gridDim.y,layer,groups,q,out,gate,rot,work,tile_split);
@@ -2399,14 +2400,14 @@ __device__ __forceinline__ void sparse_rotate(quant::rht_kv::Warp<head_dim>& v) 
 }
 
 template<unsigned Bc,bool Cache = false
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
          ,bool Single = false
 #endif
          >
 __global__ __launch_bounds__(4*Bc, Bc == 64 && !Cache ? 3 : 4) void attention_gqa12_sparse_kernel(
         const BatchRow* rows,unsigned layer,const Selection* groups,const float* q,
         float* out,const float* gate,bool rot) {
-#if !HDLAB_FAST_FMAD || defined(HDLAB_QWEN38_SCALED_TEST)
+#if !HDLAB_FAST_FMAD || !defined(HDLAB_QWEN38_FIXED_TILES)
     constexpr bool Single = false;
 #endif
     static_assert(!Single || Cache);
@@ -2862,7 +2863,7 @@ __global__ __launch_bounds__(4*Bc, Bc == 64 && !Cache ? 3 : 4) void attention_gq
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 bool qsa_single_fast() {
     static const bool enabled = [] {
         const char* v = std::getenv("HDLAB_QSA_INT8_PV");
@@ -3993,7 +3994,7 @@ __global__ __launch_bounds__(32*Rows,1) void attention_gqa12_q16_kernel(
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 namespace kv_rht = quant::rht_kv::detail;
 
 // Transpose the codec's sign words once, so adjacent coordinates can
@@ -4158,7 +4159,7 @@ void attention_gqa12_epi_kernel(const AttentionPartial* work,unsigned parts,cons
 #endif
 
 __global__ void attention_gqa12_combine_kernel(const AttentionPartial* work,unsigned parts,
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                                                float* out,const float* gate,bool rot,const BatchRow* rows = nullptr) {
     if (rows && direct_row(rows[0])) return;
 #else
@@ -4169,7 +4170,7 @@ __global__ void attention_gqa12_combine_kernel(const AttentionPartial* work,unsi
     const auto* src = work+(blockIdx.y*kv_heads+blockIdx.x/12)*parts;
     __shared__ float weight[max_splits], result[head_dim];
     if (tid < 32) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const float2 w = split_weight(src,parts,h,tid);
         weight[tid] = w.x;
         if (parts > 32) weight[tid+32] = w.y;
@@ -4187,7 +4188,7 @@ __global__ void attention_gqa12_combine_kernel(const AttentionPartial* work,unsi
     for (unsigned i = 0; i < parts; ++i)
         if (weight[i] != 0.f) y += weight[i]*src[i].value[h][tid];
     if (rot) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const bool shift = __syncthreads_or(kv_rht::needs_shift(y));
         if (shift) y *= 0x1p-9f;
 #pragma unroll
@@ -4220,6 +4221,7 @@ __global__ void attention_gqa12_combine_kernel(const AttentionPartial* work,unsi
     } else out[start+tid] = y*(gate ? sigmoid(gate[start+tid]) : 1.f);
 #endif
 }
+#endif
 
 // Sparse simulation uses the same ordered reductions as host.
 __global__ void sparse_query_kernel(const Cell* cells, unsigned n, float key, float* out) {
@@ -4231,6 +4233,7 @@ __global__ void head_kernel(float* logits, uint32_t center) {
     const auto i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i < vocab) logits[i] = synthetic_logit(i,center);
 }
+#ifndef HDLAB_MODEL_QWEN4_35B
 std::atomic<bool> q16_ready{false}, sparse64_ready{false};
 
 template<unsigned Rows = 16>
@@ -4245,6 +4248,7 @@ cudaError_t launch_q16(const BatchRow* rows,unsigned n,unsigned layer,const Sele
             rows,n,layer,groups,q,out,gate,rotate_v(policy));
     return cudaGetLastError();
 }
+#endif
 #if HDLAB_FAST_FMAD
 template<bool CoalW>
 void launch_wy_prep(DeviceGdn b,unsigned slots,bool packed,cudaStream_t stream) {
@@ -4314,7 +4318,7 @@ cudaError_t test_q16(const BatchRow* rows,unsigned n,const Selection* groups,con
     return launch_q16(rows,n,0,groups,q,out,gate,policy,nullptr);
 }
 #endif
-#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_PROD_PARITY) && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_PROD_PARITY) && defined(HDLAB_QWEN38_FIXED_TILES)
 cudaError_t test_qreg4w(const BatchRow* rows,unsigned n,const Selection* groups,const float* q,
                         float* out,const float* gate,bool rot) {
     attention_gqa12_sparse_qreg4w_kernel<<<dim3(n,kv_heads),128,sizeof(SparseTile4W)>>>(
@@ -4369,7 +4373,7 @@ static bool gdn_v64_fast() {
 }
 #endif
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 void configure_qsa_splits() {
     (void)qsa_split64();
     (void)qsa_tile_split_short();
@@ -4392,6 +4396,7 @@ cudaError_t configure_kernels() {
     if (status != cudaSuccess) return status;
     status = cudaDeviceGetAttribute(&capacity,cudaDevAttrMaxSharedMemoryPerBlockOptin,device);
     if (status != cudaSuccess) return status;
+#ifndef HDLAB_MODEL_QWEN4_35B
     if (capacity >= int(sizeof(Prefill16))) {
         for (const void* fn : {reinterpret_cast<const void*>(attention_gqa12_q16_kernel<QsaPage,4>),
                                reinterpret_cast<const void*>(attention_gqa12_q16_kernel<Bf16Page,4>),
@@ -4413,7 +4418,7 @@ cudaError_t configure_kernels() {
                                       cudaFuncAttributePreferredSharedMemoryCarveout,
                                       cudaSharedmemCarveoutMaxShared);
         if (status != cudaSuccess) return status;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         (void)qsa_c1_direct();
         (void)qsa_single_fast();
         (void)qsa_qreg4w_fast();
@@ -4468,6 +4473,7 @@ cudaError_t configure_kernels() {
     if (status != cudaSuccess) return status;
     sparse64_ready = wide;
     q16_ready = capacity >= int(sizeof(Prefill16));
+#endif
     int l2_bytes;
     status = cudaDeviceGetAttribute(&l2_bytes,cudaDevAttrL2CacheSize,device);
     if (status != cudaSuccess) return status;
@@ -4523,11 +4529,13 @@ cudaError_t configure_kernels() {
         reinterpret_cast<const void*>(scan_kernel<false>),
         reinterpret_cast<const void*>(scan_kernel<true>), reinterpret_cast<const void*>(router_topk_kernel<experts,top_k>),
         reinterpret_cast<const void*>(router_topk_kernel<experts,top_k,true>),
+#ifndef HDLAB_MODEL_QWEN4_35B
         reinterpret_cast<const void*>(attention_gqa12_prefill_kernel<QsaPage,2>),
         reinterpret_cast<const void*>(attention_gqa12_prefill_kernel<Bf16Page,2>),
         reinterpret_cast<const void*>(attention_gqa12_split_kernel<QsaPage>),
         reinterpret_cast<const void*>(attention_gqa12_split_kernel<Bf16Page>),
         reinterpret_cast<const void*>(attention_gqa12_combine_kernel),
+#endif
         reinterpret_cast<const void*>(attention_kernel<QsaPage>),
         reinterpret_cast<const void*>(attention_kernel<Bf16Page>), reinterpret_cast<const void*>(head_kernel),
         reinterpret_cast<const void*>(sparse_query_kernel), reinterpret_cast<const void*>(ple_kernel),
@@ -4747,7 +4755,7 @@ cudaError_t launch_qsa(const Bf16Page* const* pages, uint32_t length, const Sele
 }
 cudaError_t launch_attention(const BatchRow* rows,unsigned n,unsigned layer,const Selection* groups,
                              const float* q,float* out,const float* gate,RhtKvPolicy policy,cudaStream_t stream,
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                              void* work,uint64_t work_bytes,bool fast,bool allow_q16,unsigned group_limit,
                              const BatchRow* host_rows) {
     QsaEpilogue epi{};
@@ -4771,10 +4779,11 @@ cudaError_t launch_attention_epi(const BatchRow* rows,unsigned n,unsigned layer,
 #else
                              void* work,uint64_t work_bytes,bool fast,bool allow_q16,unsigned group_limit) {
 #endif
+#ifndef HDLAB_MODEL_QWEN4_35B
     if (fast && q_heads == 12*kv_heads && n && n <= 16 && work &&
         !(reinterpret_cast<uintptr_t>(work)%alignof(AttentionPartial))) {
         const uint64_t capacity = work_bytes/(n*kv_heads*sizeof(AttentionPartial));
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const bool bf16 = policy.kv_format == KvFormat::Bf16;
         const bool short_tiles = epi.short_decode && !bf16 && qsa_tile_split_short();
         const bool sparse = qsa_epi_sparse_v1();
@@ -4790,7 +4799,7 @@ cudaError_t launch_attention_epi(const BatchRow* rows,unsigned n,unsigned layer,
         if (parts >= 2) {
             const dim3 grid(kv_heads,n,parts);
             auto* partial = static_cast<AttentionPartial*>(work);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             const bool rot = !bf16 && rotate_v(policy);
             // Keep all partials disjoint from FITQ outputs and counters,
             // even across token CTAs. Never reduce the chosen split count.
@@ -4842,7 +4851,7 @@ cudaError_t launch_attention_epi(const BatchRow* rows,unsigned n,unsigned layer,
         }
     }
     if (fast && q_heads == 12*kv_heads && n > 8) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         // A captured graph can replay against different positions. Only use
         // host metadata when it describes this exact submission.
         if (policy.kv_format == KvFormat::RhtInt8Kv && n <= 65535 && host_rows &&
@@ -4865,14 +4874,14 @@ cudaError_t launch_attention_epi(const BatchRow* rows,unsigned n,unsigned layer,
         }
         if (policy.kv_format == KvFormat::RhtInt8Kv && n <= 65535) {
             const dim3 grid(n,kv_heads);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             if (sparse64_ready && (n >= 128 || (n > 16 && qsa_qreg4w_batch_fast())) &&
                 qsa_single_fast() && qsa_qreg4w_fast() && qsa_occ4_fast()) {
                 return launch_prefix(rows,n,0,layer,groups,q,out,gate,rotate_v(policy),stream);
             } else
 #endif
             if (sparse64_ready && n >= 128) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 const bool single = qsa_single_fast();
                 if (single && qsa_qreg4w_fast())
                     attention_gqa12_sparse_qreg4w_kernel<<<grid,128,sizeof(SparseTile4W),stream>>>(
@@ -4902,6 +4911,7 @@ cudaError_t launch_attention_epi(const BatchRow* rows,unsigned n,unsigned layer,
                 rows,n,layer,groups,q,out,gate,rotate_v(policy));
         return cudaGetLastError();
     }
+#endif
     const dim3 grid(q_heads,n);
     if (policy.kv_format == KvFormat::Bf16)
         attention_kernel<Bf16Page><<<grid,16*splits,0,stream>>>(nullptr,0,groups,group_limit,q,out,nullptr,false,gate,rows,layer);

@@ -16,6 +16,7 @@
 #include "quant/common/epilogues.hpp"
 #include "table_store/tiered_table_store.hpp"
 
+namespace hdlab::safetensors { class Checkpoint; }
 namespace hdlab::qwen38 {
 #if defined(__CUDACC__) || defined(HDLAB_HAS_CUDA)
 // One owner per concurrent stream. Complete each DMA before touching its slot again.
@@ -114,6 +115,9 @@ struct Mixer {
 struct Layer {
     Mixer attn, mlp;
     Tensor input_norm, post_norm, router, shared_gate, shared_up, shared_down, shared_router;
+#ifdef HDLAB_MODEL_QWEN4_35B
+    Tensor stacked_gu, stacked_down;
+#endif
     struct Expert { Tensor gate_up, down; };
     std::array<Expert,experts> expert;
     Tensor qkv, z, a, b, conv, decay, bias, gdn_norm;
@@ -288,6 +292,12 @@ private:
         Destination destination{};
         bool row8{};
     };
+#ifdef HDLAB_MODEL_QWEN4_35B
+    std::shared_ptr<safetensors::Checkpoint> hf_;
+    std::array<const uint8_t*,128> bf16_rows_{};
+    std::map<std::string,fitq10::Tensor> exact_;
+    void open_hf(DriverOptions&,bool,bool);
+#endif
     std::vector<fitq10::Container> files_;
     std::map<std::string,Record,std::less<>> index_;
     std::vector<HostShard> shards_;

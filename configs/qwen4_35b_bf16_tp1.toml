@@ -1,0 +1,35 @@
+# Candidate limits. Re-query each rank and check the host budget before sealing.
+model = "qwen4-35b-a3b"
+quant = "bf16"
+tp = 1
+n_active = 16
+n_pm = 1
+n_transit = 1
+n_verify_cap = 0
+chunk_tokens = 2048
+min_context = 4096
+boundary = 1024
+guard_bytes = 536870912
+table_mode = "ram"
+graph_count = 2
+graph_rows = [1, 16]
+draft = "off"
+vision = false
+max_vision_pixels = 0
+max_image_tiles = 0
+
+min_free_kv_pct_new = 20
+min_free_kv_pct_long_ctx = 5
+exec_mode = "fast"
+fast_math = false
+router_precision = "fp32"
+linear_state_dtype = "fp32"
+kv_format = "rht_int8_kv"
+v_rot_enabled = true
+rht_sign_mask_version = 1
+draft_kv_format = "rht_int8_kv"
+draft_window_cap = 4096
+draft_sink_tokens = 16
+draft_kv_offload = false
+cp_kv_degree = 1
+attn_kv_shard_mode = "tp_sharded"

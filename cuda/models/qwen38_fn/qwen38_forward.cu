@@ -3,13 +3,13 @@
 #include "quant/fitq10/plain8_rows.hpp"
 #include "qwen38_decode_graph.hpp"
 #include "quant/fitq10/fitq10_gpu_loader.cuh"
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST) && defined(__CUDACC__)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES) && defined(__CUDACC__)
 #include "quant/fitq10/fitq10_prequant.cuh"
 #include "qwen38_qsa_epilogue.cuh"
 #endif
 #include "qwen38_dsampler.cuh"
 #include "qwen38_dspark.cuh"
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST) && defined(__CUDACC__)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES) && defined(__CUDACC__)
 namespace hdlab::qwen38 {
 namespace {
 __device__ __forceinline__ void shared_down_row(const uint4*,const float*,float*,unsigned);
@@ -64,7 +64,11 @@ struct Untimed {
 // Queue jobs can split an expert and small batches bypass Queue entirely.
 // Count from the actual route IDs after both MoE streams have rejoined.
 __global__ void count_active_experts(const Route* routes,unsigned slots,unsigned* result) {
+#ifdef HDLAB_MODEL_QWEN4_35B
+    static_assert(experts == 256 && top_k == 8);
+#else
     static_assert(experts == 512);
+#endif
     __shared__ unsigned bits[16];
     const unsigned t = threadIdx.x;
     if (t < 16) bits[t] = 0;
@@ -105,6 +109,7 @@ bool launch_expert_count(const Route* routes,unsigned n,unsigned* result,float* 
     return cudaGetLastError() == cudaSuccess;
 }
 
+#ifndef HDLAB_MODEL_QWEN4_35B
 // Keep the shared router's 16 group sums, normalized FP32 keys and
 // integer REDUX tie-break. Merge its four sorted lists in parallel: each
 // warp compares its ten winners with the other thirty in a single ballot
@@ -169,7 +174,7 @@ void router_topk_prefill_kernel(const float* input,Route* output) {
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 struct PackedDecodeFlags {
     bool router, router_sk, shared, down;
 };
@@ -283,6 +288,7 @@ void router_topk_prefill_redux_kernel(const float* __restrict__ input,Route* __r
 }
 #endif
 
+#endif
 // Use the same integer warp reductions as wide decode for small rows.
 // Softmax, lower-ID ties and top-k mass retain the original order.
 cudaError_t forward_route(const float* scores,Route* routes,unsigned n,cudaStream_t st,const BatchRow* decode = nullptr) {
@@ -291,12 +297,15 @@ cudaError_t forward_route(const float* scores,Route* routes,unsigned n,cudaStrea
         else router_topk_decode_kernel<experts,top_k,false,BatchRow><<<n,128,0,st>>>(scores,routes,decode);
         return cudaGetLastError();
     }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     if (n >= 256 && !(uintptr_t(scores) & 15u) && router_redux_fast()) {
         router_topk_prefill_redux_kernel<<<ceil_div(n,8u),256,0,st>>>(scores,routes,n);
         return cudaGetLastError();
     }
 #endif
+#ifdef HDLAB_MODEL_QWEN4_35B
+    return launch_route(scores,routes,n,st);
+#else
     if (n >= 256) {
         router_topk_prefill_kernel<<<n,128,0,st>>>(scores,routes);
         return cudaGetLastError();
@@ -304,6 +313,7 @@ cudaError_t forward_route(const float* scores,Route* routes,unsigned n,cudaStrea
     if (n != 1) return launch_route(scores,routes,n,st);
     router_topk_kernel<experts,top_k,true><<<1,128,0,st>>>(scores,routes);
     return cudaGetLastError();
+#endif
 }
 
 struct Counted : Untimed {};
@@ -952,7 +962,11 @@ uint64_t prof_now_ns() {
 constexpr unsigned Q = q_heads*head_dim, K = kv_heads*head_dim;
 constexpr unsigned G = gdn_heads*state_dim, D = key_heads*state_dim;
 constexpr unsigned H4 = 4*hidden, max_pages = context/page_tokens;
+#ifdef HDLAB_QWEN38_SCALED_TEST
 constexpr unsigned hc_rank = 320;
+#else
+constexpr unsigned hc_rank = hidden/8;
+#endif
 constexpr unsigned blocks = context/pool_ratio, score_rows = 16;
 struct MtpHidden {
     uint16_t values[hidden];
@@ -1159,7 +1173,7 @@ bool run([[maybe_unused]] void* stream,unsigned rows,unsigned n,Op op) {
 // the packed view. DSpark ingest later borrows the whole buffer as scratch.
 struct HcStorage {
     float* data;
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     bool bf16;
     HcStorage(float* p,bool packed = false) : data(p), bf16(packed) {}
 #else
@@ -1181,6 +1195,7 @@ struct Embed {
     const uint16_t* images;
     HcStorage out;
     unsigned stride{H4};
+    bool bf16{};
     HDLAB_HD void operator()(unsigned r,unsigned j) const {
         // Only sequence heads carry a count. Continuation tokens still have state.
         if (!meta[r].count && !meta[r].state) {
@@ -1188,6 +1203,12 @@ struct Embed {
             return;
         }
         auto token = meta[r].token;
+#ifdef HDLAB_MODEL_QWEN4_35B
+        if (bf16) {
+            out.store(r*stride+j,quant::from_bf16(quant::load16(bytes+2*(token*hidden+j%hidden))));
+            return;
+        }
+#endif
         auto s = quant::from_fp16(quant::load16(bytes+2*token));
         out.store(r*stride+j,meta[r].image ? quant::from_bf16(images[r*hidden+j%hidden]) :
             s*(int(bytes[2*vocab+token*hidden+j%hidden])-128));
@@ -2336,13 +2357,13 @@ bool run_exact_batch(void* stream,unsigned count,const Bf16GemvBatch& batch,
 }
 #endif
 
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 __device__ __forceinline__ char4 hc_quant4(float4 v,float inv) {
     return make_char4(row8::quantize(v.x,inv),row8::quantize(v.y,inv),
                       row8::quantize(v.z,inv),row8::quantize(v.w,inv));
 }
 #endif
-#if defined(__CUDACC__) && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
 #include "qwen38_hc_prefill.cuh"
 #if HDLAB_FAST_FMAD
 #include "qwen38_hc_mup.cuh"
@@ -2352,6 +2373,20 @@ bool run_exact(void* stream,unsigned count,const Exact& op,Workspace work = {},b
                [[maybe_unused]] ExactSplit split = {}) {
 #ifdef __CUDACC__
     auto st = static_cast<cudaStream_t>(stream);
+#ifdef HDLAB_MODEL_QWEN4_35B
+    // HC owns the projection workspace until the next projection on this stream.
+    // Quantize each activation row once, keeping scales after the contiguous bytes.
+    if (fast && op.w.type == Dtype::I8 && !op.precise && work.data &&
+        uint64_t(count)*(op.w.cols+sizeof(float)) <= work.bytes &&
+        !((uintptr_t(work.data)|uintptr_t(op.w.raw))&15) && !((op.w.rows|op.w.cols)&31)) {
+        auto* x = static_cast<int8_t*>(work.data);
+        auto* scales = reinterpret_cast<float*>(x+uint64_t(count)*op.w.cols);
+        const auto* w = reinterpret_cast<const int8_t*>(op.w.raw);
+        const auto* ws = reinterpret_cast<const float*>(w+uint64_t(op.w.rows)*op.w.cols);
+        return plain8_tc::launch_quantize_rows_i8(st,op.x,count,op.w.cols,x,scales) &&
+               plain8_tc::launch_gemm_i8(st,{x,scales},{w,ws},count,op.w.rows,op.w.cols,op.y);
+    }
+#endif
     const bool paired = fast && packed_bf16(op.w) && !(uintptr_t(op.x)&7);
     const bool packed = paired && !(op.w.cols&63);
     if (packed && !op.precise && !(uintptr_t(op.x)&15) && !(uintptr_t(op.w.raw)&15) && count <= 2 &&
@@ -2374,7 +2409,7 @@ bool run_exact(void* stream,unsigned count,const Exact& op,Workspace work = {},b
         Bf16GemvBatch batch{op.x,op.w.cols,1u,op.w.rows,{{op.w.raw,op.y,op.w.rows}}};
         return run_bf16_gemv_n12(st,count,batch);
     }
-    const bool narrow = packed && op.w.rows <= 640 && op.w.cols >= 2560;
+    const bool narrow = packed && op.w.rows <= 640 && op.w.cols >= (hidden == 2048 ? 2048u : 2560u);
     // Router retains both limbs. Tiny injection and shared-router GEMVs stay FP32.
     const bool single = paired && !op.precise && op.w.rows > 8;
     const bool aligned16 = !(uintptr_t(op.x)&15);
@@ -2389,7 +2424,7 @@ bool run_exact(void* stream,unsigned count,const Exact& op,Workspace work = {},b
             exact_bf16_tc_128_kernel<><<<grid,256,0,st>>>(op,count);
         return cudaGetLastError() == cudaSuccess;
     }
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
     if (single && aligned16 && w_aligned16 && !(uintptr_t(op.y)&15) &&
         op.w.rows == hc_rank && op.w.cols == H4 && count >= 64) {
         return run_hc_down<false>(st,count,op,work,split.sms);
@@ -3194,7 +3229,7 @@ __global__ void hc_norm_kernel(const __grid_constant__ Producer op,float* out,
 
 // Give small batches more warps for the producer and gain passes while
 // retaining norm_kernel's exact 128-lane FMA and XOR reduction order.
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 __device__ __forceinline__ uint2 hc_pack4(float4 v) {
     uint2 bits;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(bits.x) : "f"(v.y),"f"(v.x));
@@ -3210,7 +3245,7 @@ __global__ __launch_bounds__(512)
 #endif
 void hc_norm_small_kernel(
         const __grid_constant__ Producer op,float* out,const __grid_constant__ Tensor w) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     constexpr unsigned Threads=Quantize ? 640 : 512;
 #else
     constexpr unsigned Threads=512;
@@ -3229,7 +3264,7 @@ void hc_norm_small_kernel(
     }
     __syncthreads();
     const float inv = 1.f/::sqrtf(warp_reduce<false,4>(partial[tid%4])/hidden+1.e-6f);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     if constexpr (Bf16Out) {
         for (unsigned i = tid; i < hidden/4; i += Threads) {
             const unsigned j = i*4, wi = w.cols == hidden ? j : h*hidden+j;
@@ -3290,7 +3325,8 @@ __device__ __forceinline__ void hc_copy16_evict(void* dst, const void* src, uint
 template<unsigned N_CAP>
 __global__ __launch_bounds__(8*N_CAP,N_CAP == 16 ? 5 : 4) void hc_down_inject_act(
         const uint8_t* down,const uint8_t* inject,const float* x,float* part,unsigned n) {
-    constexpr unsigned width = 10240, span = width/hc_splits;
+    constexpr unsigned width = 32*hc_rank, span = width/hc_splits;
+    static_assert(span % 128 == 0);
     static_assert(N_CAP == 16 || N_CAP == 32);
     constexpr unsigned Groups = N_CAP/16, Threads = Groups*128;
     __shared__ union {
@@ -3306,7 +3342,7 @@ __global__ __launch_bounds__(8*N_CAP,N_CAP == 16 ? 5 : 4) void hc_down_inject_ac
     const auto policy = hc_copy_policy();
     // Interleave K64 stripes across groups. Both consume the same staged rows.
     #pragma unroll
-    for (unsigned i = 0; i < 10/Groups; ++i) {
+    for (unsigned i = 0; i < span/64/Groups; ++i) {
         const unsigned r = tid/8, k = (i*Groups+group)*64+(tid%8)*8;
         hc_copy16_evict(&sm.w[r][hc_pair(r,k/2)],down+2*((tile*16+r)*width+base+k),policy);
     }
@@ -3405,7 +3441,7 @@ __global__ __launch_bounds__(64,16) void hc_down_finish(
 
 // Each group computes 16 tokens. Split the copies of each weight row
 // between groups and share the K64 double buffer across both halves.
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 template<unsigned N,bool Pack,bool Bf16Norm = false,bool W8 = false>
 #else
 template<unsigned N,bool Pack,bool W8 = false>
@@ -3497,7 +3533,7 @@ __device__ __forceinline__ void hc_up_body(const uint8_t* up,const float* low,
         for (unsigned i = 0; i < 4; ++i)
         {
             const unsigned j = r*H4+i*hidden+c;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             if constexpr (Bf16Norm) {
                 const uint2 bits = __ldg(reinterpret_cast<const uint2*>(normalized)+j/4);
                 const unsigned pair = (c&2) ? bits.y : bits.x;
@@ -3523,21 +3559,21 @@ __device__ __forceinline__ void hc_up_body(const uint8_t* up,const float* low,
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 template<unsigned N,bool Bf16Norm = false,bool W8 = false>
 #else
 template<unsigned N>
 #endif
 __global__ __launch_bounds__(8*N,128/N) void hc_up_mix(
         const uint8_t* up,const float* low,const float* normalized,float* x,unsigned n) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     hc_up_body<N,false,Bf16Norm,W8>(up,low,normalized,x,n,nullptr,nullptr);
 #else
     hc_up_body<N,false>(up,low,normalized,x,n,nullptr,nullptr);
 #endif
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 template<unsigned N,bool Bf16Norm = false,bool W8 = false>
 __global__ __launch_bounds__(8*N,128/N) void hc_up_pack(
         const uint8_t* up,const float* low,const float* normalized,float* x,unsigned n,
@@ -3591,7 +3627,7 @@ __global__ __launch_bounds__(128,8) void hc_up_mix_gemv_n1_kernel(
     total += __shfl_xor_sync(0xffffffffu,total,16);
     if (!lane) x[c] = .25f*total;
 }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 __global__ __launch_bounds__(640,2) void hc_down_gemv_n1_kernel(
         const uint8_t* down,const uint8_t* inject,const float* normalized,float* low,float* injection) {
     constexpr unsigned packets = H4/8, warps = 640/32;
@@ -3650,7 +3686,7 @@ __global__ __launch_bounds__(128,8) void hc_up_mix_gemv_n1_bf16_kernel(
     if (!lane) x[c] = .25f*total;
 }
 #endif
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
 #include "qwen38_hc_sm80.cuh"
 
 // Called only by the packed Fast path and its parity harness.
@@ -3667,7 +3703,7 @@ static bool hc_prefill_fast() {
 }
 
 #if HDLAB_FAST_FMAD
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
 static bool prefill_shared_late_join() {
     static const bool enabled = fitq10::prefill::enabled_by_default("HDLAB_PREFILL_SHARED_LATE_JOIN");
     return enabled;
@@ -3727,7 +3763,7 @@ static bool hc_down_n1_fast() {
 
 static void inject_combined(cudaStream_t st,unsigned n,MoeInject op,float* normalized,
                             Tensor norm,const uint8_t* weights,float* gates,bool bf16_norm = false) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     if (bf16_norm && hc_warpnorm_batch())
         hc_norm_inject_decode_kernel<true,true,true><<<dim3(4,n),640,0,st>>>(op,normalized,norm);
     else
@@ -3748,7 +3784,7 @@ static void inject_combined(cudaStream_t st,unsigned n,MoeInject op,float* norma
             op,normalized,norm,weights,gates);
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 static bool prefill_mup_zero_fuse() {
     static const char* value = std::getenv("HDLAB_PREFILL_MUP_ZERO_FUSE");
     static const bool enabled = !value || std::strcmp(value,"0") != 0;
@@ -3833,7 +3869,7 @@ bool run_inject(void* stream,unsigned n,Inject op,float* normalized,Tensor norm,
 #ifdef __CUDACC__
     if (fuse) {
         auto st = static_cast<cudaStream_t>(stream);
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
         const bool vec = hidden == 2560u && !(uintptr_t(op.hyper.data)&15u) && !(uintptr_t(op.block)&15u) &&
             (!op.shared || !(uintptr_t(op.shared)&15u)) && !(uintptr_t(normalized)&15u);
         if (n <= 32u && vec) {
@@ -4324,7 +4360,7 @@ bool run_prep(cudaStream_t st,unsigned n,Convolve conv,Decay decay,const float* 
     gdn_prep_kernel<Conv,PublishRows><<<grid,128,0,st>>>(conv,decay,n,result);
     return cudaGetLastError() == cudaSuccess;
 }
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
 #include "qwen38_decode_mega.cuh"
 #endif
 #endif
@@ -4561,7 +4597,7 @@ static bool qsa_nr_warp_fast() {
     return enabled;
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 template<bool PackedQ,bool SharedKey = false>
 __device__ __forceinline__ void qsa_norm_rope_head(
     const Rope& op,const Tensor& qn,const Tensor& kn,const Tensor& inorm,
@@ -4622,7 +4658,7 @@ __global__ __launch_bounds__(256, 4) void qsa_norm_rope_warp_kernel(
     };
     const float x = norm(a,lane), y = norm(b,32+lane);
     const auto phase = op.meta[r].rotation.phase[lane];
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     auto write = [&](auto* out,auto value) {
         if constexpr (SharedKey) *out = value;
         else __stcs(out,value);
@@ -4645,7 +4681,7 @@ __global__ __launch_bounds__(256, 4) void qsa_norm_rope_warp_kernel(
                 const uint2 bits = __ldg(reinterpret_cast<const uint2*>(bf+i));
                 g = exact_unpack(bits.x,bits.y);
             }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             write(reinterpret_cast<float4*>(dst+i),make_float4(
 #else
             __stcs(reinterpret_cast<float4*>(dst+i),make_float4(
@@ -4657,7 +4693,7 @@ __global__ __launch_bounds__(256, 4) void qsa_norm_rope_warp_kernel(
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 template<bool PackedQ = false>
 __global__ __launch_bounds__(256, 4) void qsa_norm_rope_warp_kernel(
     const __grid_constant__ Rope op,const __grid_constant__ Tensor qn,
@@ -4849,7 +4885,7 @@ struct RestoreDevice {
     }
 };
 
-#if HDLAB_ENABLE_DRAFTER || !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_ENABLE_DRAFTER || defined(HDLAB_QWEN38_FIXED_TILES)
 static __global__ void commit_verify(const ds::DeviceAcceptOut* out,const dspark::VerifyStage* stage,
         drafter::DraftLayout layout,int8_t* codes,float* scales,uint64_t base,ProposeParams* params) {
     const unsigned writes = out->valid ? out->writes : 0;
@@ -4872,7 +4908,7 @@ static __global__ void commit_verify(const ds::DeviceAcceptOut* out,const dspark
 
 // Two warps per 256-vector. K and V run concurrently, sharing only the
 // final validity check. Preserve the codec's butterfly order and overflow shift.
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 __device__ __forceinline__ void store_kv_head(BatchRow* meta,unsigned layer,unsigned h,
                                                const float* k,const float* v,bool rot) {
 #else
@@ -4882,7 +4918,7 @@ __global__ __launch_bounds__(128) void store_kv_tiny(BatchRow* meta,unsigned lay
     namespace codec = quant::rht_kv::detail;
     static_assert(head_dim == 256);
     constexpr unsigned dim = head_dim;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     const unsigned tid = threadIdx.x, warp = tid/32, lane = tid%32;
 #else
     const unsigned h = blockIdx.x, tid = threadIdx.x, warp = tid/32, lane = tid%32;
@@ -4892,7 +4928,7 @@ __global__ __launch_bounds__(128) void store_kv_tiny(BatchRow* meta,unsigned lay
     if (!meta->pages) return;
     auto* page = meta->page<QsaPage>(layer,meta->pos,row);
     auto& plane = side ? page->v[h] : page->k[h];
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     const float* src = (side ? v : k)+base;
 #else
     const float* src = (side ? v : k)+h*dim+base;
@@ -4911,7 +4947,7 @@ __global__ __launch_bounds__(128) void store_kv_tiny(BatchRow* meta,unsigned lay
     __syncthreads();
     if (!side || rot) {
         const bool shift = shift_mask || shifts[warp^1];
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         // Force constant evaluation even when inlining into the larger prologue.
         auto apply_sign = [&]<unsigned I>() {
             constexpr unsigned a = codec::sign_word(I), b = codec::sign_word(I+4);
@@ -4984,7 +5020,7 @@ __global__ __launch_bounds__(128) void store_kv_tiny(BatchRow* meta,unsigned lay
     if (!base) plane.scale[row] = scale;
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 __global__ __launch_bounds__(128) void store_kv_tiny(BatchRow* meta,unsigned layer,
                                                      const float* k,const float* v,bool rot) {
     const unsigned h = blockIdx.x;
@@ -5150,7 +5186,7 @@ __global__ void score_groups(const BatchRow* rows,unsigned layer,const float* in
     const auto* page = m.page<P>(layer,4*group+3,off);
     score_group(r,group,index,page->pooled[off/4],scores,stride);
 }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 inline bool indexer_decode_fast() {
     static const bool enabled = fitq10::prefill::enabled_by_default("HDLAB_INDEXER_DECODE_FAST");
     return enabled;
@@ -5532,7 +5568,7 @@ void select_groups_prefill(const BatchRow* rows,const float* all,Selection* out,
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 static bool score_r32_p32_fast() {
     static const bool enabled = [] {
         const char* value = std::getenv("HDLAB_SCORE_R32_P32");
@@ -5858,7 +5894,7 @@ void launch_select_prefill(cudaStream_t st,unsigned count,unsigned groups,const 
     else
         select_groups_prefill<0><<<count,256,0,st>>>(meta,scores,selected,limit,stride);
 }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 static bool configure_mup() {
     (void)mup::mup_n128_fast();
     using mup::hc_mup_mix_h4_kernel;
@@ -5889,7 +5925,7 @@ static bool configure_mup() {
 }
 #endif
 template<class... Ops> bool configure_forward() {
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     (void)qsa_prologue_v1();
     (void)qsa_prefill_prelude_opt();
     (void)qsa_score_dyn_stride();
@@ -5927,7 +5963,7 @@ template<class... Ops> bool configure_forward() {
     (void)routed::rs_down_direct();
     (void)routed::prefill_tail_down_direct();
 #endif
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     (void)packed_decode_flags();
     for (unsigned n : {16u,32u})
         if (configure_sm80_kernel_attrs(reinterpret_cast<const void*>(bf16_gemv::split_k_kernel(n)),0)
@@ -5974,7 +6010,9 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(router_topk_kernel<experts,top_k,true>),
         reinterpret_cast<const void*>(router_topk_decode_kernel<experts,top_k,false,BatchRow>),
         reinterpret_cast<const void*>(router_topk_decode_kernel<experts,top_k,true,BatchRow>),
+#ifndef HDLAB_MODEL_QWEN4_35B
         reinterpret_cast<const void*>(router_topk_prefill_kernel),
+#endif
         reinterpret_cast<const void*>(exact_bf16_tc_m8_kernel<8>),
         reinterpret_cast<const void*>(exact_bf16_tc_m8_kernel<16>),
         reinterpret_cast<const void*>(shared_gate_up_swiglu_tc_kernel<8>),
@@ -6027,7 +6065,7 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(conv_prefill_vec256_bf16_kernel<true>),
         reinterpret_cast<const void*>(gdn_norm_rht2048_kernel<false,true,true>),
         reinterpret_cast<const void*>(gdn_norm_rht2048_kernel<true,true>),
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
         reinterpret_cast<const void*>(decode_gate_router<1>),
         reinterpret_cast<const void*>(decode_gate_router<4>),
         reinterpret_cast<const void*>(decode_shared_down<1>),
@@ -6111,7 +6149,7 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(hc_down_finish),
         reinterpret_cast<const void*>(hc_up_mix<16>),
         reinterpret_cast<const void*>(hc_up_mix<32>),
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
         reinterpret_cast<const void*>(hc_down_inject_act_sm80<true>),
         reinterpret_cast<const void*>(hc_down_inject_act_sm80<false>),
         reinterpret_cast<const void*>(hc_up_mix_sm80<true>),
@@ -6128,7 +6166,7 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(hc_up_mix_prefill_kernel<true>),
         reinterpret_cast<const void*>(hc_activate_fast_kernel<false>),
         reinterpret_cast<const void*>(hc_activate_fast_kernel<true>),
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         reinterpret_cast<const void*>(hc_activate_fast_kernel<true,true>),
 #endif
 #if HDLAB_FAST_FMAD
@@ -6168,7 +6206,7 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(norm_kernel),reinterpret_cast<const void*>(gdn_norm_rht2048_kernel<false>),
         reinterpret_cast<const void*>(gdn_norm_rht2048_kernel<false,true>),
         reinterpret_cast<const void*>(gdn_norm_rht2048_kernel<true>),
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         qsa_epilogue_kernel_ptr(),
         reinterpret_cast<const void*>(qsa_prep_kv_prologue_kernel<false>),
         reinterpret_cast<const void*>(qsa_prep_kv_prologue_kernel<true>),
@@ -6200,7 +6238,7 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(score_groups_tiled<Bf16Page,true>),
         reinterpret_cast<const void*>(score_groups_tiled<QsaPage>),
         reinterpret_cast<const void*>(score_groups_tiled<Bf16Page>),
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         reinterpret_cast<const void*>(score_groups_decode_fast<QsaPage>),
         reinterpret_cast<const void*>(score_groups_decode_fast<Bf16Page>),
         reinterpret_cast<const void*>(select_groups_decode_1024t),
@@ -6219,7 +6257,7 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(select_groups_prefill<16>),
         reinterpret_cast<const void*>(select_groups_prefill<32>),
         reinterpret_cast<const void*>(select_groups_prefill<0>),
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
         reinterpret_cast<const void*>(commit_verify),
         reinterpret_cast<const void*>(routed::group_routes<experts,top_k,4>),
 #if HDLAB_FAST_FMAD
@@ -6247,7 +6285,7 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(routed::route_counts<experts,top_k>),
         reinterpret_cast<const void*>(routed::route_scatter<experts,top_k>),
         reinterpret_cast<const void*>(routed::rht_reference<routed::Shape>),
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         reinterpret_cast<const void*>(fitq10::sm80::rht_down_1warp_kernel<expert_width,false,hidden,true>),
         reinterpret_cast<const void*>(fitq10::sm80::rht_down_1warp_kernel<expert_width,true,hidden,true>),
         reinterpret_cast<const void*>(routed::rht_hq<routed::Shape,true,true>),
@@ -6260,7 +6298,7 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(routed::moe_combine<routed::Shape,true>)};
     for (auto fn : kernels)
         if (configure_sm80_kernel_attrs(fn,0) != cudaSuccess) return false;
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
     if (!routed::configure_small_decode()) return false;
 #endif
     auto configure_routed = []<unsigned T>(std::integral_constant<unsigned,T>) {
@@ -6360,13 +6398,13 @@ bool scan_host(Scratch& s,Gdn v,unsigned g,unsigned seq,bool bf16,Accepted repla
 template<class P>
 bool prepare_attention(Scratch& s,unsigned n,unsigned seqs,unsigned layer,uint64_t offset,Tensor norm,
                        RhtKvPolicy policy,[[maybe_unused]] unsigned longest,void* stream,[[maybe_unused]] bool fast,
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                        bool parallel_pool,[[maybe_unused]] const BatchRow* host_rows,
                        [[maybe_unused]] bool prepared) {
 #else
                        bool parallel_pool = false) {
 #endif
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 #ifdef __CUDACC__
     auto st = static_cast<cudaStream_t>(stream);
 #endif
@@ -6380,7 +6418,7 @@ bool prepare_attention(Scratch& s,unsigned n,unsigned seqs,unsigned layer,uint64
         !run_norm(stream,n,1,Norm{s.pooled,s.pooled,index_dim,index_dim,norm}) ||
         !run(stream,n,Mrope::pairs,PoolRope<P>{s.meta,s.pooled,layer})) return false;
 #ifdef __CUDACC__
-#if !HDLAB_FAST_FMAD || defined(HDLAB_QWEN38_SCALED_TEST)
+#if !HDLAB_FAST_FMAD || !defined(HDLAB_QWEN38_FIXED_TILES)
     auto st = static_cast<cudaStream_t>(stream);
 #endif
     if (fast && n == 1 && tiny_decode_fast()) {
@@ -6392,12 +6430,12 @@ bool prepare_attention(Scratch& s,unsigned n,unsigned seqs,unsigned layer,uint64
         store_kv<P><<<dim3(kv_heads,n),16,0,st>>>(s.meta,layer,s.k,s.v,rotate_v(policy));
     }
 #endif
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     }
 #endif
 #ifdef __CUDACC__
     if (longest/pool_ratio > s.group_limit) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         unsigned dense_prefix = 0;
         if (fast && host_rows && s.group_limit == index_top_k && qsa_skip_dense_score()) {
             while (dense_prefix < n) {
@@ -6412,7 +6450,7 @@ bool prepare_attention(Scratch& s,unsigned n,unsigned seqs,unsigned layer,uint64
 #endif
         const unsigned groups = longest/pool_ratio;
         unsigned stride = blocks, slice_cap = s.score_capacity;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (fast && n >= 128 && dense_prefix < n && qsa_score_dyn_stride()) {
             stride = std::min<unsigned>(blocks,ceil_div(groups,16u)*16u);
             if (!stride) stride = blocks;
@@ -6438,7 +6476,7 @@ bool prepare_attention(Scratch& s,unsigned n,unsigned seqs,unsigned layer,uint64
             const unsigned count = std::min(n-first,slice_cap);
             const auto* meta = s.meta+first;
             const float* index = s.index+first*5*index_dim;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             if (fast && count >= 256 && groups >= 512 && score_r32_p32_fast())
                 launch_score_r32<P>(meta,layer,index,s.index_scores,count,groups,st,stride);
             else
@@ -6449,7 +6487,7 @@ bool prepare_attention(Scratch& s,unsigned n,unsigned seqs,unsigned layer,uint64
             else if (fast && count >= score_rows)
                 score_groups_tiled<P,true><<<score_grid(groups,count),score_warps*32,0,st>>>(
                     meta,layer,index,s.index_scores,count,stride);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             else if (fast && indexer_decode_fast()) {
                 const dim3 grid(std::min<unsigned>(ceil_div(groups,16u),256u),count);
                 score_groups_decode_fast<P><<<grid,256,0,st>>>(meta,layer,index,s.index_scores,stride);
@@ -6461,14 +6499,14 @@ bool prepare_attention(Scratch& s,unsigned n,unsigned seqs,unsigned layer,uint64
             else
                 score_groups<P><<<dim3((longest/4+3)/4,count),128,0,st>>>(meta,layer,index,s.index_scores,stride);
             auto* selected = s.groups+first*s.group_limit;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             if (fast && count < 128 && indexer_decode_fast())
                 select_groups_decode_1024t<<<count,1024,0,st>>>(meta,s.index_scores,selected,s.group_limit,stride);
             else
 #endif
             if (count < 128)
                 select_groups_kernel<<<count,256,0,st>>>(meta,s.index_scores,selected,s.group_limit,stride);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             else if (longest > 16384u*pool_ratio && longest <= 32768u*pool_ratio && select_64k_512t_fast())
                 select_groups_prefill_512t<16><<<count,512,0,st>>>(meta,s.index_scores,selected,s.group_limit,stride);
             else if (longest > 8192u*pool_ratio && longest <= 16384u*pool_ratio && select_64k_512t_fast())
@@ -6535,7 +6573,7 @@ bool test_select(const BatchRow* rows,const float* scores,Selection* out,unsigne
     return cudaGetLastError() == cudaSuccess;
 }
 #if HDLAB_FAST_FMAD
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
 bool test_hc_down_n1(const uint16_t* weights,const uint16_t* up,const float* norm,
                      const uint16_t* packed,float* part,float* ref,float* got,bool inject) {
     const auto* down = reinterpret_cast<const uint8_t*>(weights);
@@ -6707,7 +6745,7 @@ bool test_hc_fusion(unsigned n,float* hyper,float* normalized,float* inject,floa
         run_mix(nullptr,n,{normalized,mix,x},post,fast);
 }
 #if HDLAB_FAST_FMAD
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
 bool test_c1_parts(float* x,float* out,const fitq10::ExpertDesc* table,const Route* routes,
                    Workspace work,bool parts5,bool fused) {
     const auto stream = static_cast<cudaStream_t>(work.stream);
@@ -6799,7 +6837,7 @@ bool test_gdn_prep(unsigned n,BatchRow* meta,float* qkv,float* a,float* b,
         run(nullptr,n,gdn_heads,op);
 }
 #if HDLAB_FAST_FMAD
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
 bool test_router_redux(const float* input,Route* ref,Route* out,unsigned n) {
     router_topk_prefill_kernel<<<n,128>>>(input,ref);
     if (cudaGetLastError() != cudaSuccess) return false;
@@ -7000,7 +7038,7 @@ bool test_shared_gate_up_swiglu(Tensor gate,Tensor up,Tensor router,const float*
         return launch_shared_prefill(static_cast<cudaStream_t>(work.stream),gate,up,router,x,out,scale,n);
     return run_shared_gate_up_swiglu(work.stream,n,gate,up,router,x,out,scale,work,split);
 }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 bool test_score_r32(const BatchRow* meta,const float* index,float* ref,float* got,unsigned groups,unsigned n,bool bf16) {
     auto launch = [&]<class P>() {
         score_groups_tiled<P,true,2><<<score_grid<2>(groups,n),256>>>(meta,0,index,ref,n);
@@ -7122,7 +7160,7 @@ bool test_decode_resources() {
            check("selection 2048",0,select_groups_prefill<8>,256) &&
            check("selection 4096",0,select_groups_prefill<16>,256) &&
            check("selection 8192",0,select_groups_prefill<32>,256) &&
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
            check("selection 16384",0,select_groups_prefill_512t<8>,512) &&
            check("selection 32768",0,select_groups_prefill_512t<16>,512) &&
            check("index R32 QSA",2,score_groups_r32_p32_kernel<QsaPage,2>,256) &&
@@ -7171,7 +7209,7 @@ bool test_decode_resources() {
            check("HC inject",0,hc_norm_inject_prefill_kernel<true>,256) &&
            check("HC mix",16,hc_up_mix<16>,128,0,8) &&
            check("HC mix",32,hc_up_mix<32>,256,0,4) &&
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
            check("HC down GEMV",1,hc_down_gemv_n1_kernel,640,0,2) &&
            check("HC mix GEMV",1,hc_up_mix_gemv_n1_bf16_kernel,128) &&
 #endif
@@ -7235,7 +7273,7 @@ bool test_rs_projection(const Route* routes,unsigned slots,void* storage,const f
 // Exercise T=16 separately from the T=32 FP32 oracle in test_routed.
 bool test_routed_decode32(float* x,float* y,const fitq10::ExpertDesc* table,const Route* routes,
                           Workspace queues,Workspace work,bool all_t4) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     return routed::launch_tile<16>(32,x,y,table,routes,queues,work,all_t4,fitq10::Mode::Fast,nullptr,false,nullptr,false);
 #else
     return routed::launch_tile<16>(32,x,y,table,routes,queues,work,all_t4,fitq10::Mode::Fast,nullptr,false);
@@ -7243,7 +7281,7 @@ bool test_routed_decode32(float* x,float* y,const fitq10::ExpertDesc* table,cons
 }
 bool test_routed(unsigned n,float* x,float* y,const fitq10::ExpertDesc* table,const Route* routes,
                  Workspace queues,Workspace work,bool all_t4,fitq10::Mode mode) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     // This fixture inspects per-expert down storage. The fused path has
     // no such storage and is exercised separately in c1_graph_parity.
     if (mode == fitq10::Mode::Fast && n == 1)
@@ -7252,7 +7290,7 @@ bool test_routed(unsigned n,float* x,float* y,const fitq10::ExpertDesc* table,co
     // Keep the DP4A bitwise oracle on the FP32 cache. Test BF16 before
     // intermediate requantization in test_rs_projection.
     if (mode == fitq10::Mode::Fast && n > 8) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (n >= 32) return routed::launch_tile<32>(n,x,y,table,routes,queues,work,all_t4,mode,nullptr,false,nullptr,false);
         return routed::launch_tile<8>(n,x,y,table,routes,queues,work,all_t4,mode,nullptr,false,nullptr,false);
 #else
@@ -7294,7 +7332,7 @@ struct LiveBatch {
 #ifdef __CUDACC__
     bool hc_up_tc = true;
     // Live owns this batch through graph teardown, including partial bind failures.
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     fitq10::prefill::BucketSync moe_bkt_{};
     bool initialize_buckets(cudaStream_t main) {
         auto& sync = moe_bkt_;
@@ -7348,7 +7386,7 @@ struct LiveBatch {
         return aux && input;
     }
     ~LiveBatch() {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         for (auto stream : moe_bkt_.aux) if (stream) cudaStreamSynchronize(stream);
         for (auto event : moe_bkt_.join) if (event) cudaEventDestroy(event);
         if (moe_bkt_.fork) cudaEventDestroy(moe_bkt_.fork);
@@ -7425,7 +7463,7 @@ static bool overlap_routed(LiveBatch& b,MatrixView input,const fitq10::ExpertDes
     RhtRows h{hq,stats,reinterpret_cast<int*>(stats+slots),dh,slots};
     // Gate input reads table[0] only, independent of routes and queue construction.
     if constexpr (aligned) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (input.dtype == Dtype::Bf16)
             rht_hq<routed::Shape,false,true><<<n,rht_hq_threads<routed::Shape,false>(),0,prep>>>(input,table,nullptr,x);
         else if (n <= 32 && decode_fast() && !(uintptr_t(s.x)&15u))
@@ -7437,7 +7475,7 @@ static bool overlap_routed(LiveBatch& b,MatrixView input,const fitq10::ExpertDes
     } else rht_reference<routed::Shape><<<n,128,0,prep>>>(input,table,nullptr,x,false);
     if (!b.join_moe(st,prep != st,route != st) || cudaGetLastError() != cudaSuccess) return false;
     auto project = [&]<bool Gu>(RhtRows rows,MatrixView dst) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if constexpr (T == 32)
             return launch_projection<T,Gu>(table,s.routes,queue,slots,rows,dst,all_t4,true,st,
                                            rs_fast(),&b.moe_bkt_);
@@ -7449,12 +7487,12 @@ static bool overlap_routed(LiveBatch& b,MatrixView input,const fitq10::ExpertDes
         launch_projection<T,Gu>(table,s.routes,queue,slots,rows,dst,all_t4,true,st);
 #endif
     };
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     auto mid = mid_view(tmp,slots,aligned && (T != 32 || queue));
 #else
     auto mid = matrix(tmp,slots,expert_width);
 #endif
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     if (!project.template operator()<true>(x,mid)) return false;
 #else
     project.template operator()<true>(x,mid);
@@ -7462,7 +7500,7 @@ static bool overlap_routed(LiveBatch& b,MatrixView input,const fitq10::ExpertDes
     if constexpr (aligned) launch_rht_down(mid,table,s.routes,h,st);
     else rht_reference<routed::Shape><<<slots,128,0,st>>>(mid,table,s.routes,h,true);
     const auto dst = down_view(dbuf,slots,aligned && (T != 32 || queue),down != nullptr);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     if (!project.template operator()<false>(h,dst)) return false;
 #else
     project.template operator()<false>(h,dst);
@@ -7473,12 +7511,12 @@ static bool overlap_routed(LiveBatch& b,MatrixView input,const fitq10::ExpertDes
 static bool overlap_moe(LiveBatch& b,MatrixView input,const fitq10::ExpertDesc* table,bool all_t4,
                         cudaStream_t st,cudaStream_t route,cudaStream_t prep,float** down,
                           [[maybe_unused]] const float* partial,unsigned* active) {
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
     if (b.n <= 8) {
         auto& s = b.s;
         return routed::small_moe(b.n,s.x,s.block,table,s.routes,s.queues,s.work,down,
                                  route,prep,[&] { return b.join_moe(st,prep != st,route != st); }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                                  ,active
 #endif
                                  );
@@ -7811,7 +7849,7 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
             const auto fmt = r.tensor->format;
             const bool is_mat = !r.row8 && (fmt == QuantFormatId::Plain8 || fmt == QuantFormatId::FitqPacked);
             if (is_mat && uintptr_t(dst)%16) throw std::runtime_error("invalid SM80 weight alignment");
-            if (r.file->is_streamed()) {
+            if (r.file && r.file->is_streamed()) {
                 active_targets.emplace(FileNameKey{r.file, std::string_view(name)},
                                        TargetBind{&r, dst, r.bytes, is_mat, fmt == QuantFormatId::Exact, false});
             } else {
@@ -8365,7 +8403,7 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
                 }
             }
         }
-        d.model.tables = table_descriptors_;
+        if (!tables_.empty()) d.model.tables = table_descriptors_;
 
         // Assert 100.000% of every tensor & gap in every streamed Container passed FIPS 180-4 SHA-256!
         for (auto& f : files_)
@@ -8438,6 +8476,9 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
     }
     for (unsigned l = 0; l < layers+d.loader.mtp; ++l) {
         const auto& layer = layers_[l];
+#ifdef HDLAB_MODEL_QWEN4_35B
+        if (layer.stacked_gu.raw) continue;
+#endif
         auto* table = b.expert.data()+l*experts;
         all_t4_[l] = true;
         for (unsigned e = 0; e < experts; ++e) {
@@ -8486,7 +8527,7 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
          (d.dspark && (cudaStreamCreateWithFlags(&b.dspark_stream_,cudaStreamNonBlocking) != cudaSuccess ||
                        cudaEventCreateWithFlags(&b.ev_dspark_fork_,cudaEventDisableTiming) != cudaSuccess ||
                        cudaEventCreateWithFlags(&b.ev_dspark_join_,cudaEventDisableTiming) != cudaSuccess)) ||
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
          !b.initialize_buckets(st) ||
 #endif
          !b.s.router_split.initialize(st) || !b.fork_moe(st,true) || !b.join_moe(st,true)))
@@ -8589,7 +8630,7 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
                 return forward_body(b.s.ple,nullptr,nullptr,true,Untimed{});
             }) || !finish()) throw std::runtime_error("verify graph setup failed");
     }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     // One executable in the existing graph pool. Require full score tiles
     // and a single slice even at the largest captured stride. OuterK changes
     // only the number of independent 64-group iterations per CTA. Selection
@@ -8836,7 +8877,7 @@ const uint32_t* Live::verify_stage_status(const drafter::DraftRing& ring,uint64_
     const auto& p = desc_->policy;
     if (!can_queue_dspark() || !propose_graph_ || !b.dspark_stream_ || b.seqs != 1 || b.compact ||
         !b.rows[0].shadow || b.rows[0].branches || b.rows[0].pos != base || b.n > dspark::VerifyStage::rows ||
-        tap_mode_ != TapMode::Mean || b.tap.tap_layers.size() != dspark::L || b.tap.tap_layers.back() != 45 ||
+        tap_mode_ != TapMode::Mean || b.tap.tap_layers.size() != dspark::L || b.tap.tap_layers.back() != DSparkWeights::target_layer_ids.back() ||
         ring.committed() != base || !eligible_dspark(ring,{p.draft_window_cap,p.draft_sink_tokens},0)) return nullptr;
     const auto& d = b.s.draft;
     const auto& ws = b.s.work.data && b.s.work.bytes >= d.mma.bytes ? b.s.work : d.mma;
@@ -9297,10 +9338,10 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
     const bool spare_work = used && shared_offset+shared_bytes <= s.work.bytes;
     const bool dspark_overlap_ingest = fast && !prof_ && desc_->dspark && verify && !proposing &&
         b.seqs == 1 && !b.rows[0].branches && n <= dspark::VerifyStage::rows && b.dspark_stream_ &&
-        tap_mode_ == TapMode::Mean && b.tap.tap_layers.size() == dspark::L && b.tap.tap_layers.back() == 45;
+        tap_mode_ == TapMode::Mean && b.tap.tap_layers.size() == dspark::L && b.tap.tap_layers.back() == DSparkWeights::target_layer_ids.back();
 #endif
     struct Projection { const Tensor& w; float* y; bool precise = false; };
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     const bool dense_bf16 = fast && n >= 128 && !verify && !proposing &&
                             fitq10::sm80::dense_out_bf16_fast();
     // Only commit to packed storage if the complete group can use IMMA128.
@@ -9426,7 +9467,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 }
             }
 #endif
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             auto result = dense_mma(input,table,work,opt);
 #else
             auto result = fitq10::integer_mma(input,table,work,opt);
@@ -9447,7 +9488,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             return ok;
         };
         bool kvi_tc = false;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         // Keep K/V/index together through table construction. Prefer a single
         // workspace-free TC batch when possible.
         bool defer_bf16 = false;
@@ -9485,7 +9526,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             const auto& [w,y,precise] = item;
             if (w.raw) {
 #ifdef __CUDACC__
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (defer_bf16 && !kvi_tc) continue;
 #endif
                 if (!kvi_tc && fast && count >= 8 && (w.rows >= 64 || count >= 64) &&
@@ -9534,7 +9575,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (table.append(group,fitq10::Segment{w.matrix,matrix(y,count,w.rows)}) != DispatchStatus::Ok) return false;
         }
 #ifdef __CUDACC__
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (kvi_tc && exact_batch.count != 3) kvi_tc = false;
         if (kvi_tc) defer_bf16 = false;
         if (kvi_tc || defer_bf16 || (rht_bf16_overlap() && fast && count == n && n <= 32 && x == s.x && !lease.data &&
@@ -9610,7 +9651,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
         return flush();
     };
-#if defined(__CUDACC__) && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
     auto row_prefill = [&](const Mixer& m) {
 #if HDLAB_FAST_FMAD
         return fast && n>32 && m.down.raw && m.up.raw && m.down.rows==hc_rank &&
@@ -9639,7 +9680,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                uintptr_t(s.x)|uintptr_t(s.block)|uintptr_t(s.shared))&15u);
     };
 #endif
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     const bool fast_decode = fast && n <= 32 && decode_fast();
     // Serial reference and scaled trace consumers retain FP32 storage.
     const HcStorage hyper{s.hyper,fast && b.aux_stream_ && hyper_bf16_enabled()};
@@ -9653,16 +9694,16 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
     auto decode_hc = [&](const Mixer& m) {
         const unsigned stride = m.inject.raw ? hc_rank+4 : hc_rank;
         const uint64_t bytes = uint64_t(n)*hc_splits*stride*sizeof(float);
-#if !HDLAB_FAST_FMAD || defined(HDLAB_QWEN38_SCALED_TEST)
+#if !HDLAB_FAST_FMAD || !defined(HDLAB_QWEN38_FIXED_TILES)
         if (row_hc(m)) return false;
 #endif
-        return fast && n <= 32 && hidden == 2560 && m.down.raw && m.up.raw &&
+        return fast && n <= 32 && H4 == 32*hc_rank && m.down.raw && m.up.raw &&
             m.down.rows == hc_rank && m.down.cols == H4 && (packed_bf16(m.down) || m.down.type==Dtype::I8) &&
             m.up.rows == H4 && m.up.cols == hc_rank && (packed_bf16(m.up) || m.up.type==Dtype::I8) &&
             (!m.inject.raw || (m.inject.rows == 4 && m.inject.cols == H4 && packed_bf16(m.inject))) &&
             s.work.data && s.work.bytes >= bytes;
     };
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     // The preceding inject must choose the same format as the next mixer,
     // including when a tensor or workspace forces the FP32 fallback.
     auto packed_decode = [&](const Mixer& m) {
@@ -9674,7 +9715,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
 #endif
     auto inject_next = [&](Inject op,const Mixer* next,bool& ready) {
-#if defined(__CUDACC__) && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
 #if HDLAB_FAST_FMAD
         if (next && packed_decode(*next)) {
             ready = false;
@@ -9721,11 +9762,11 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #ifdef __CUDACC__
         const unsigned stride = m.inject.raw ? hc_rank+4 : hc_rank;
         if (decode_hc(m)) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             const bool bf16_norm = packed_decode(m);
 #endif
             if (!normalized && !measure(&ProfAccum::hc_n,[&] {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (m.down.type==Dtype::I8)
                     hc_norm_small_kernel<HcInput,true,true><<<dim3(4,n),640,0,st>>>(HcInput{hyper,H4},s.normalized,m.norm);
                 else if (bf16_norm)
@@ -9737,7 +9778,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             })) return false;
             if (!measure(&ProfAccum::hc_e,[&] {
                 auto* part = static_cast<float*>(s.work.data);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (n==1 && m.down.type==Dtype::I8) {
                     hc_down_gemv_n1_i8_kernel<<<stride,640,0,st>>>(m.down.raw,m.inject.raw,s.normalized,s.low,s.inject);
                     return cudaGetLastError()==cudaSuccess;
@@ -9782,7 +9823,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 return cudaGetLastError() == cudaSuccess;
             })) return false;
             return measure(&ProfAccum::hc_m,[&] {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (fast_decode && mlp && mlp->router && !norm.raw) {
                     if (auto* packed = decode_pack(st,s,n,m.up.raw,mlp->router,bf16_norm,m.up.type==Dtype::I8)) {
                         mlp->input = packed;
@@ -9793,7 +9834,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 }
 #endif
                 const bool aligned_low = !(uintptr_t(s.low)&15u);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (m.up.type==Dtype::I8) {
                     if (n==1) hc_up_mix_gemv_n1_i8_kernel<<<hidden/8,128,0,st>>>(m.up.raw,s.low,s.normalized,s.x);
                     else if (n<=16) hc_up_mix<16,true,true><<<hidden/8,128,0,st>>>(m.up.raw,s.low,s.normalized,s.x,n);
@@ -9801,21 +9842,21 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 } else
 #endif
                 if (n == 1 && aligned_low) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                     if (bf16_norm)
                         hc_up_mix_gemv_n1_bf16_kernel<<<hidden/4,128,0,st>>>(m.up.raw,s.low,s.normalized,s.x);
                     else
 #endif
                         hc_up_mix_gemv_n1_kernel<<<hidden/4,128,0,st>>>(m.up.raw,s.low,s.normalized,s.x);
                 } else if (n > 16) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                     if (bf16_norm)
                         hc_up_mix<32,true><<<hidden/8,256,0,st>>>(m.up.raw,s.low,s.normalized,s.x,n);
                     else
 #endif
                         hc_up_mix<32><<<hidden/8,256,0,st>>>(m.up.raw,s.low,s.normalized,s.x,n);
                 } else {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                     if (bf16_norm)
                         hc_up_mix<16,true><<<hidden/8,128,0,st>>>(m.up.raw,s.low,s.normalized,s.x,n);
                     else
@@ -9828,7 +9869,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 return cudaGetLastError() == cudaSuccess;
             });
         }
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
         if (packed_hc(m) && (!normalized || inject_ready)) {
             // Embedding, PLE and taps have no preceding fused inject. Produce
             // the same packed format directly from hyper in that case.
@@ -9923,13 +9964,13 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                         !((uintptr_t(packed)|uintptr_t(s.normalized)|uintptr_t(s.x))&15u);
             const bool use_router = use_mup && !norm.raw && mlp && mlp->router && hc_mix_fuse();
 #endif
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             const bool zero_scale = use_router && prefill_mup_zero_fuse();
 #endif
             if (!measure(&ProfAccum::hc_e,[&] {
                 if (!run_bf16(st,s.split.sms,n,m.down,s.normalized,s.low)) return false;
                 const unsigned vectors = n*(m.down.rows/4);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (zero_scale)
                     hc_activate_fast_kernel<true,true><<<ceil_div(vectors,256u),256,0,st>>>(low,packed,vectors,n);
                 else
@@ -9951,7 +9992,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                             auto launch = [&]<bool Float>() {
                                 return mup::launch<Float,true,true>(st,n,m.up,packed,s.normalized,
                                     s.x,dst,mlp->router,s.low,mup::mup_n128_fast()
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
                                     ,zero_scale
 #endif
                                     );
@@ -10017,7 +10058,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         constexpr bool fused_up_prefill = false;
 #endif
         if (!normalized && !measure(&ProfAccum::hc_n,[&] {
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             if (hyper.bf16) {
                 hc_norm_small_kernel<<<dim3(4,n),512,0,st>>>(HcInput{hyper,H4},s.normalized,m.norm);
                 return cudaGetLastError() == cudaSuccess;
@@ -10027,7 +10068,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         })) return false;
         if (!measure(&ProfAccum::hc_e,[&] {
             bool activated = false;
-#if defined(__CUDACC__) && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
             if (fast && n >= 64 && m.down.raw && packed_bf16(m.down) &&
                 m.down.rows == hc_rank && m.down.cols == H4 &&
                 !((uintptr_t(s.normalized)|uintptr_t(s.low))&15)) {
@@ -10040,9 +10081,9 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 (activated || run(stream_,n,m.down.rows,Activate{s.low,nullptr,m.down.rows,.25f})) &&
                 (fused_up_prefill || project(s.low,{{m.up,s.mix}}));
         })) return false;
-#if defined(__CUDACC__) && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
         if (fused_up_prefill) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             // Unpacked down and inject have retired. Fused up uses no routed scratch.
             if (attn_pack && overlap_unpack && !unpack_input(0)) return false;
 #endif
@@ -10099,7 +10140,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #ifdef __CUDACC__
         if (!in_graph) begin_forward(st,pinned_io_);
 #endif
-        return run(stream_,n,H4,Embed{s.meta,embed_.raw,s.images,hyper});
+        return run(stream_,n,H4,Embed{s.meta,embed_.raw,s.images,hyper,H4,embed_.type==Dtype::Bf16});
     })) return false;
 #ifdef HDLAB_QWEN38_SCALED_TEST
     if (!observe(&TraceRow::embedding,s.hyper)) return false;
@@ -10123,7 +10164,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (!proposing && !output()) return false;
             if (!tick(&ProfAccum::emb,[&] {
                 return run(stream_,n,hidden,SaveHidden{s.meta,s.x,s.previous,s.saved,offset,proposing}) &&
-                    run(stream_,n,hidden,Embed{s.meta,embed_.raw,s.images,s.low,hidden}) &&
+                    run(stream_,n,hidden,Embed{s.meta,embed_.raw,s.images,s.low,hidden,embed_.type==Dtype::Bf16}) &&
                     run_norm(stream_,n,1,Norm{s.low,s.low,hidden,hidden,norm_e_}) &&
                     run_norm(stream_,n,1,Norm{s.previous,s.previous,hidden,hidden,norm_h_}) &&
                     project(s.low,{{mtp_e_,s.x}}) && project(s.previous,{{mtp_h_,s.block}}) &&
@@ -10155,7 +10196,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
         }
         const void* packed_x = nullptr;
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         // Packed HC leaves routed scratch free for input unpacking.
         attention_layer = i;
         if (overlap_unpack && packed_hc(l.attn) && (!normalized || inject_ready) &&
@@ -10174,14 +10215,14 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #ifdef HDLAB_QWEN38_SCALED_TEST
         if (!log(&TraceLayer::input,s.x)) return false;
 #endif
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const bool pack_output = dense_bf16 && hc_prefill_fast() && l.mlp.inject.raw && packed_hc(l.mlp);
         bool packed_block = false;
 #endif
         if (i < layers && i%4 != 3) {
             const unsigned g = i-i/4;
             const Gdn v = verify ? s.journal.layer(g,s.verifying) : s.ordinary;
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             fitq10::SegTab packed_in, packed_out;
             const bool can_pack_out = pack_output && packed_group(packed_out,s.recur,{{l.out,s.block}});
             const uint64_t conv_bytes_needed = uint64_t(n)*channels*sizeof(uint16_t) +
@@ -10205,7 +10246,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             // All four projections share one dispatch, so gdn_e stays zero.
             if (!tick(&ProfAccum::gdn_f,[&] {
 #ifdef __CUDACC__
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 // FITQ owns s.work. Borrow only the
                 // idle recurrent output plane, bounded by ordinary.qkv. Packed
                 // X lives in s.block, outside the entire attention overlay.
@@ -10280,7 +10321,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 }
             }
 #if HDLAB_FAST_FMAD
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
             if (can_pack_out && pq.ok && pq.splits == 1 && pq.x.stride == G) {
                 table = packed_out;
                 packed_block = true;
@@ -10328,7 +10369,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                         s.work.bytes >= prefix+uint64_t(gdn_heads)*ceil_div(n,32u)*wy_chunk_bytes) {
                         bf16_conv = true;
                         scan_offset = prefix;
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
                         if (packed_gdn)
                             return run_conv_norm_bf16(st,n,conv,Decay{v,l.decay,l.bias},static_cast<float*>(s.work.data),true);
 #endif
@@ -10365,7 +10406,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                     run(stream_,n,gdn_heads,Decay{v,l.decay,l.bias});
             })) return false;
 #ifdef __CUDACC__
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             // Keep the convolution prefix and every possible WY slot live.
             if (overlap_unpack && !start_unpack(s.recur,{{l.out,s.block}},scan_offset+
                 uint64_t(gdn_heads)*(ceil_div(n,32u)+b.seqs-1)*wy_chunk_bytes)) return false;
@@ -10391,7 +10432,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 if (!verify) {
                     scan.work = scan_offset ? static_cast<uint8_t*>(s.work.data)+scan_offset : s.work.data;
                     scan.work_bytes = s.work.bytes-scan_offset;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                     if (pending_weights) scan.work_bytes = unpack_offset-scan_offset;
 #endif
 #if HDLAB_FAST_FMAD
@@ -10417,7 +10458,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #if HDLAB_FAST_FMAD
                     if (gdn_rht_fast()) {
                         auto launch = [&]<bool Decode,bool SharedGain = false,bool Compact = false>() {
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
                             if constexpr (!Decode) {
                                 if (packed_gdn) {
                                     gdn_norm_rht2048_fast_kernel<false,SharedGain,Compact,true><<<n,384,0,st>>>(
@@ -10455,7 +10496,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                     if (cudaGetLastError() != cudaSuccess) return false;
                     opt.splits = pq.splits;
                     opt.prequantized = true;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                     return dense_mma(matrix(s.recur,n,G),table,s.work,opt) == DispatchStatus::Ok;
 #else
                     return fitq10::integer_mma(matrix(s.recur,n,G),table,s.work,opt)
@@ -10471,14 +10512,14 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 !log(&TraceLayer::beta,v.b) || !log(&TraceLayer::recurrent,s.recur)) return false;
 #endif
         } else {
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             fitq10::SegTab packed_q;
             const bool packed_qsa = dense_bf16 && fitq10::qsa_norm_rope_fuse() &&
                 can_use_qsa_warp({s.meta,s.qg,s.q,s.gate,s.k,s.index},l.q_norm,l.k_norm,l.iq_norm) &&
                 n <= 65535 && l.q.rows == 2*Q && packed_group(packed_q,s.x,{{l.q,s.qg}});
 #endif
             if (!tick(&ProfAccum::qsa_f,[&] {
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (packed_qsa)
                     return project_packed(s.x,packed_q) &&
                            project(s.x,{{l.k,s.k},{l.v,s.v},{l.index,s.index}},n,{},packed_x);
@@ -10489,7 +10530,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                                                     [](const BatchRow& row) { return row.shadow != nullptr; });
             const bool parallel_pool = !verify && !proposing && !any_shadow_qsa && n > b.seqs;
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             const Rope rope{s.meta,s.qg,s.q,s.gate,s.k,s.index};
             const bool prefill = fast && packed_qsa && parallel_pool && n >= 64 &&
                 desc_->policy.kv_format != KvFormat::Bf16 && qsa_prefill_prelude_opt() &&
@@ -10518,7 +10559,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
             if (fast && fitq10::qsa_norm_rope_fuse()) {
                 if (!tick(&ProfAccum::qsa_e,[&] {
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
                     if (packed_qsa) {
                         qsa_norm_rope_warp_kernel<true><<<dim3(ceil_div(q_heads+kv_heads+4u,8u),n),256,0,st>>>(
                             {s.meta,s.qg,s.q,s.gate,s.k,s.index},l.q_norm,l.k_norm,l.iq_norm);
@@ -10547,12 +10588,12 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 })) return false;
             }
             const auto policy = desc_->policy;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST) && !defined(__CUDACC__)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES) && !defined(__CUDACC__)
             constexpr bool prepared = false;
 #endif
             auto prepare = [&]<class P>() {
                 return prepare_attention<P>(s,n,b.seqs,i/4,proposing ? 0 : state_offset_[i],l.ik_norm,
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                                             policy,b.longest,stream_,fast,parallel_pool,
                                             in_graph ? nullptr : b.rows.data(),prepared);
 #else
@@ -10564,7 +10605,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                     prepare.template operator()<QsaPage>();
             })) return false;
 #ifdef __CUDACC__
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             // AttentionPartial scratch is decode-only (n <= 16).
             if (overlap_unpack && !start_unpack(s.attn,{{l.out,s.block}},0)) return false;
             QsaEpilogue epi{};
@@ -10584,7 +10625,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             }
 #endif
             if (!tick(&ProfAccum::qsa_a,[&] {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 return launch_attention_epi(s.meta,n,i/4,s.groups,s.q,s.attn,s.gate,policy,st,
                                             s.work.data,pending_weights ? unpack_offset : s.work.bytes,
                                             fast,allow_q16,s.group_limit,
@@ -10595,7 +10636,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
             })) return false;
 #endif
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             fitq10::SegTab packed_out;
             packed_block = pack_output && packed_group(packed_out,s.attn,{{l.out,s.block}});
             if (epi.produced) {
@@ -10622,13 +10663,18 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         MlpPack mlp{};
 #ifdef __CUDACC__
         const BatchRow* decode_meta = in_graph && !verify && n == b.seqs && n > 1 && n <= 32 ? s.meta : nullptr;
-        const bool overlap = b.aux_stream_ && l.router.raw;
+#ifdef HDLAB_MODEL_QWEN4_35B
+        const bool exact_moe = l.stacked_gu.raw != nullptr;
+#else
+        constexpr bool exact_moe = false;
+#endif
+        const bool overlap = !exact_moe && b.aux_stream_ && l.router.raw;
         const bool fuse_post = false;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         auto bf16 = [](const Tensor& w,unsigned rows,unsigned cols) {
             return w.raw && packed_bf16(w) && w.rows == rows && w.cols == cols;
         };
-        const bool tiny_mlp = fast && n <= 4 && decode_bf16_fuse() &&
+        const bool tiny_mlp = !exact_moe && fast && n <= 4 && decode_bf16_fuse() &&
             bf16(l.shared_gate,shared_width,hidden) && bf16(l.shared_up,shared_width,hidden) &&
             bf16(l.shared_down,hidden,shared_width) && bf16(l.shared_router,1,hidden) &&
             bf16(l.router,experts,hidden) && !(uintptr_t(s.x)&15);
@@ -10637,13 +10683,13 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
         const bool shared_i8 = l.shared_gate.type == Dtype::I8 && l.shared_gate.raw &&
             l.shared_up.raw && l.shared_down.raw && l.shared_router.raw && packed_bf16(l.shared_router);
-        const bool packed_mlp = fast && n >= 8 && !(hidden&15) && !(shared_width&15) &&
+        const bool packed_mlp = !exact_moe && fast && n >= 8 && !(hidden&15) && !(shared_width&15) &&
             bf16_eligible(l.router) && l.shared_router.raw &&
             (shared_i8 || (bf16_eligible(l.shared_down) &&
              bf16_eligible(l.shared_gate) && bf16_eligible(l.shared_up) &&
              can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,
                                            s.x,s.shared_gate,s.shared_scale)));
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (packed_mlp) {
             mlp.router = l.shared_router.raw;
             mlp.bf16 = overlap && !fuse_post && !verify && !proposing && i < layers &&
@@ -10653,7 +10699,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
         bool mlp_inject_ready = false;
         if (!tick(&ProfAccum::hc_m,[&] {
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (packed_block) {
                     if (int_tc(l.mlp))
                         hc_norm_inject_prefill_kernel<true,true,true,true,true,false,true,true><<<n,256,0,st>>>(
@@ -10673,7 +10719,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         auto* shared_scale = mlp.input && !mlp.partial ? s.low : s.shared_scale;
 #ifdef __CUDACC__
         auto routed_input = matrix(s.x,n,hidden);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (mlp.partial && (!overlap || n <= 8 || (uintptr_t(s.x)&15u))) {
             routed::finish_router_decode<routed::Shape><<<ceil_div(n,4u),128,0,st>>>(mlp.partial,shared_scale,n);
             if (cudaGetLastError() != cudaSuccess) return false;
@@ -10689,7 +10735,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (cudaGetLastError() != cudaSuccess) return false;
         }
         // Publish scores and shared activations before any optional fork.
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const auto& tc = packed_decode_flags();
         auto decode_tile = [&](bool enabled,const Tensor& w,unsigned rows,unsigned cols,
                                const void* input,const void* output) {
@@ -10700,7 +10746,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         if (tiny_mlp && !tiny_gate_router(st,n,l,s.x,s.shared_gate,s.scores,s.shared_scale)) return false;
 #endif
         auto packed_router = [&](cudaStream_t stream) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             const bool split = tc.router_sk && packed_decode_split_k(n,experts,hidden,s.split.sms);
             const unsigned m = decode_tile(tc.router || split,l.router,experts,hidden,mlp.input,s.scores);
             if (m && split)
@@ -10742,11 +10788,11 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                         n,shared_width,hidden,nullptr,y,ys,shared_router,s.shared) &&
                     plain8_tc::launch_gemm_i8(shared_st,{y,ys},rows(l.shared_down),n,hidden,shared_width,s.shared);
             }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             if (tiny_mlp) return tiny_shared_down(shared_st,n,l.shared_down,s.shared_gate,s.shared);
 #endif
             if (packed_mlp) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 const unsigned gate_m = decode_tile(tc.shared,l.shared_gate,shared_width,hidden,
                                                     mlp.input,s.shared_gate);
                 if (gate_m && bf16(l.shared_up,shared_width,hidden) && !(uintptr_t(l.shared_up.raw)&15)) {
@@ -10760,7 +10806,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                             bf16_data(l.shared_up.raw),bf16_data(mlp.input),n,shared_width,hidden,
                             reinterpret_cast<__nv_bfloat16*>(s.shared_gate))) return false;
                 }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 if (unsigned m = decode_tile(tc.down,l.shared_down,hidden,shared_width,s.shared_gate,s.shared))
                     return bf16_gemv::launch_packed<false>(shared_st,m,n,hidden,shared_width,
                                                            s.shared_gate,l.shared_down.raw,nullptr,s.shared);
@@ -10805,11 +10851,11 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (timetable::sink == expert_sink && i < layers) active = count_tail(pinned_io_)+i;
         }
         bool retain = fuse_post;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         // PLE, taps and the final layer may consume hyper without a next norm.
         // Keep their ordinary combine. The overlap fork joins before inject,
         // and the optional expert counter only reads routes and writes scores.
-        if (fast && n > 1 && i+1 < layers && i+1 != ple_layer &&
+        if (!exact_moe && fast && n > 1 && i+1 < layers && i+1 != ple_layer &&
             (b.tap.tap_layers.empty() || tap_mode_ == TapMode::Mean) && moe_combine_fuse()) {
             const auto& next = layers_[i+1].attn;
             retain = n <= 32 || (next.inject.raw && packed_hc(next));
@@ -10833,7 +10879,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (spare_work && packed)
                 shared_work = {static_cast<uint8_t*>(s.work.data)+shared_offset,s.work.bytes-shared_offset,st};
             bool late_join = shared_i8 && n <= 32 && b.input_stream_ && b.moe_aux();
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
             if (n >= 9 && n <= 32 && used && packed && l.shared_down.raw && l.shared_router.raw &&
                 can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,
                                               s.x,s.shared_gate,s.shared_scale)) {
@@ -10847,7 +10893,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 if (late_join && !spare_work) shared_work = retired;
             }
 #endif
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             // Packed shared projections need no routed scratch.
             if (!late_join && n >= 128 && packed_mlp && retain && b.input_stream_ &&
                 b.moe_aux() && prefill_shared_late_join()) late_join = true;
@@ -10855,7 +10901,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             const bool parallel_input = late_join || (spare_work && packed);
             const auto route = late_join ? st : b.moe_aux();
             const auto prep = parallel_input ? b.input_stream_ : st;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             if (late_join) shared_work.stream = b.moe_aux();
 #else
             if (late_join) shared_work.stream = l.shared_gate.type==Dtype::I8 ? b.moe_aux() : b.aux_stream_;
@@ -10886,6 +10932,11 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (retain && !tick(&ProfAccum::sh_e,[&] { return shared_expert(s.work); })) return false;
             if (!tick(&ProfAccum::rtk,[&] { return forward_route(s.scores,s.routes,n,st,decode_meta) == cudaSuccess; }) ||
                 !tick(&ProfAccum::moe,[&] {
+#ifdef HDLAB_MODEL_QWEN4_35B
+                    if (exact_moe)
+                        return routed::launch_bf16(n,s.x,s.block,l.stacked_gu.raw,l.stacked_down.raw,
+                                                   s.routes,s.queues,s.work,st);
+#endif
                     return routed::launch(n,s.x,s.block,s.experts_device+i*experts,s.routes,s.queues,s.work,
                                           all_t4_[i],options_.mode,retain ? &down : nullptr,active);
                 })) return false;
@@ -10904,7 +10955,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 if (!tick(&ProfAccum::sh_e,[&] { return shared_expert(s.work); })) return false;
         }
 #ifdef __CUDACC__
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (active && !(fast && routed::active_counted_in_moe(n)) &&
 #else
         if (active && !(fast && routed::count_in_queue(n)) &&
@@ -10916,7 +10967,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                      (b.tap.tap_layers.empty() || tap_mode_ == TapMode::Mean);
         inject_ready = false;
         if (!tick(&ProfAccum::sh_a,[&] {
-#if defined(__CUDACC__) && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
 #if HDLAB_FAST_FMAD
             if (down && n > 1) {
                 const auto& next = layers_[i+1].attn;
@@ -10968,7 +11019,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (!tick(&ProfAccum::head,[&] {
                 if (tap_mode_ == TapMode::Mean) {
                     TapHc4Mean tap{s.hyper,plane};
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                     tap.bf16 = hyper.bf16;
 #endif
                     return run(stream_,n,hidden,tap);
@@ -10976,7 +11027,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 return mix(final_,norm_,Untimed{}) && run(stream_,n,hidden,Capture{s.x,plane});
             })) return false;
 #ifdef __CUDACC__
-            if (dspark_overlap_ingest && i == 45 && !b.stage_verify(st,n)) return false;
+            if (dspark_overlap_ingest && i == DSparkWeights::target_layer_ids.back() && !b.stage_verify(st,n)) return false;
 #endif
             if (!desc_->dspark && (!finish() || !copy(b.tap.activations+j*b.tap.tap_stride,
                                                      plane,2ULL*hidden*n,Copy::Download))) return false;

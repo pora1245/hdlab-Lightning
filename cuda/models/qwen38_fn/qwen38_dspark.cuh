@@ -88,19 +88,19 @@ struct DSparkScratch {
 };
 
 struct TapHc4Mean {
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
     // Scaled parity uses a 64-wide target with the full-size draft fixture.
     static_assert(dspark::H == hidden);
     static_assert(dspark::packed == dspark::L * hidden);
 #endif
     const float* hyper;
     uint16_t* out;
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     bool bf16{};
 #endif
     HDLAB_HD void operator()(unsigned r,unsigned j) const {
         constexpr unsigned h = hidden;
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (bf16) {
             const auto* x = reinterpret_cast<const uint16_t*>(hyper)+r*4*h+j;
             out[r*h+j] = quant::to_bf16(.25f*(quant::from_bf16(x[0])+quant::from_bf16(x[h])+

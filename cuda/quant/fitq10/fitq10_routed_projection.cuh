@@ -1435,7 +1435,9 @@ template<class Shape,unsigned T, Code Fixed, bool Gu, bool Decode, bool FastRs =
 #else
 template<class Shape,unsigned T, Code Fixed, bool Gu, bool Decode, bool FastRs = false>
 #endif
-__global__ __launch_bounds__(256, 4)
+// The four-chunk gate/up fallback needs more than 64 registers per thread
+// on Ampere. Leave the decode and register-streaming occupancy unchanged.
+__global__ __launch_bounds__(256, (Shape::gu_chunks == 4 && T == 16 && Gu && !Decode && !FastRs) ? 3 : 4)
 void routed_stream_kernel(const ExpertDesc* table, const Route* routes, Queue* queue,
                           unsigned slots, RhtRows rows, MatrixView output,unsigned wave
 #if HDLAB_FAST_FMAD

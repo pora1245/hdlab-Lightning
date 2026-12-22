@@ -324,6 +324,17 @@ bool Descriptor::build(const ArenaConfigC& c, uint64_t generation, uint64_t avai
     m.tables = {&table,1};
     pinned_tables = c.table_mode == 0 ? ple_bytes : (c.table_mode == 3 ? 0 : c.row_cache_bytes);
     cache_tables = c.table_mode == 3 ? ple_bytes : 0;
+#ifdef HDLAB_MODEL_QWEN4_35B
+    if (weights.bf16_table) {
+        if (!ram) return false;
+        ple_prefetch.mlock_resident = false;
+        table.format = Format::Exact;
+        pinned_tables = 0;
+        cache_tables = uint64_t(ple_rows)*ple_width*2;
+        parts[0] = {0,cache_tables,2*ple_width,2*ple_width,2,Dtype::Bf16,PinKind::EvictableCache};
+        table.parts = {parts,1};
+    }
+#endif
 
     auto& r = request;
     r = {};

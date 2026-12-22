@@ -105,3 +105,21 @@ impl Launch {
         Ok(serde_json::to_vec(&value)?)
     }
 }
+
+#[test]
+fn qwen4_launch_manifest() -> Result<()> {
+    let profile = Profile::load(include_str!("../../../configs/qwen4_35b_fitq10_tp1.toml"))?;
+    let launch = Launch::Profile {
+        profile: Box::new(profile),
+        checkpoint: Some("/weights/qwen4".into()),
+    };
+    launch.validate(1, 32)?;
+    assert!(launch.supports_checkpoint_offload());
+    let manifest: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+    assert_eq!(manifest["model"], "qwen4-35b-a3b");
+    assert_eq!(manifest["checkpoint_dir"], "/weights/qwen4");
+    assert_eq!(manifest["drafter"], "off");
+    assert_eq!(manifest["ple_table"], "int8row");
+    assert_eq!(manifest["kv_format"], "rht_int8_kv");
+    Ok(())
+}

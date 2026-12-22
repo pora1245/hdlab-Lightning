@@ -15,6 +15,7 @@ pub(crate) struct Model {
     pub muse_glimmer: bool,
     pub thinking_template: bool,
     pub reasoning_efforts: Vec<String>,
+    pub think_end: Option<u32>,
 }
 impl Model {
     pub fn mock() -> Result<Self> {
@@ -30,6 +31,7 @@ impl Model {
             muse_glimmer: false,
             thinking_template: false,
             reasoning_efforts: Vec::new(),
+            think_end: None,
         })
     }
 
@@ -50,11 +52,25 @@ impl Model {
             }
             self.valid_ids = Arc::from(valid_ids);
         }
+        if let Some(id) = self.think_end
+            && !self.valid_ids.is_empty()
+            && !hdlab_core::sampling::allowed(&self.valid_ids, id)
+        {
+            self.think_end = None;
+        }
         self.width = width;
         Ok(())
     }
 
     pub fn checkpoint(name: String, dir: &Path) -> Result<Self> {
+        // Original Qwen4 ships the HuggingFace JSON tokenizer alongside its
+        // template in tokenizer-compat, with a tiktoken model at the root.
+        let compat = dir.join("tokenizer-compat");
+        let dir = if !dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists() {
+            compat.as_path()
+        } else {
+            dir
+        };
         let mut config: Value = match fs::read(dir.join("tokenizer_config.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == ErrorKind::NotFound => Value::Null,
@@ -167,6 +183,11 @@ impl Model {
             && source.contains("<|message|>")
             && source.contains("<|eot|>");
         let lookup = |name: &str| vocab.tokenizer.token_to_id(name);
+        let think_end = if thinking_template && !muse_glimmer {
+            lookup("</think>")
+        } else {
+            None
+        };
         // For Muse-Glimmer, <|eom|> is an inter-channel delimiter (e.g. to=self -> to=user),
         // NOT end-of-turn. Only <|eot|> (and <|end_of_text|> from config) terminates generation.
         let stop_tags: &[&str] = if muse_glimmer {
@@ -218,6 +239,7 @@ impl Model {
             muse_glimmer,
             thinking_template,
             reasoning_efforts,
+            think_end,
             valid_ids: Arc::from([]),
         })
     }
@@ -248,6 +270,27 @@ mod tests {
             "{% elif detail == 'high' %}{% endif %}"
         );
         assert_eq!(Model::reasoning_efforts(&[branches]), ["low", "xhigh"]);
+    }
+
+    #[test]
+    fn qwen4_compat_tokenizer() -> Result<()> {
+        if let Some(path) = std::env::var_os("HDLAB_TEST_QWEN4_BF16_DIR") {
+            let model = Model::checkpoint("qwen4-35b-a3b".into(), Path::new(&path))?;
+            assert!(model.supports_chat());
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("hdlab-qwen4-{}", std::process::id()));
+        let compat = dir.join("tokenizer-compat");
+        fs::create_dir_all(&compat)?;
+        let tokenizer = Vocabulary::byte_level()?.tokenizer;
+        fs::write(
+            compat.join("tokenizer.json"),
+            tokenizer.to_string(false).unwrap(),
+        )?;
+        fs::write(compat.join("chat_template.jinja"), "<think>")?;
+        assert!(Model::checkpoint("qwen4-35b-a3b".into(), &dir)?.thinking_template);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

@@ -18,6 +18,13 @@ constexpr uint32_t kv_capacity(KvFormat format, uint32_t tokens) {
     return format == KvFormat::Bf16 ? tokens : (tokens + Page::slots - 1) / Page::slots * Page::slots;
 }
 
+// Before wrap the visible positions are a prefix. After wrap every
+// physical row is live. RHT page scales and codes must travel together.
+template<class Page>
+constexpr uint32_t active_ring_tokens(KvFormat format, uint64_t anchor, uint32_t capacity) {
+    return anchor >= capacity ? capacity : kv_capacity<Page>(format, uint32_t(anchor));
+}
+
 // Strides and offsets are in 16-bit arena units for both formats. Each
 // compressed slab is [local page][head], with independent K and V slabs.
 struct KvAddress {

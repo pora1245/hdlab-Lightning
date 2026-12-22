@@ -268,12 +268,24 @@ struct RhtTile {
 
 __device__ __forceinline__ void rht_window(RhtTile& tile, MatrixView x, uint32_t token,
                                            const Sm80Weight& w, unsigned start, unsigned len) {
-    for (unsigned i = threadIdx.x; i < len; i += 128) {
-        const auto a = quant::input_at(x, token, start + i);
-        tile.at(i) = w.rot_in == 1 ? a : fneg_if(a, w.data + w.in_offset(), start + i);
+    if (w.rot_in == 8192u) {
+        const unsigned base = start & ~8191u;
+        const bool sub = (start & 4096u) != 0u;
+        const auto* signs = w.data + w.in_offset();
+        for (unsigned i = threadIdx.x; i < len; i += 128) {
+            const float a = fneg_if(quant::input_at(x, token, base + i), signs, base + i);
+            const float b = fneg_if(quant::input_at(x, token, base + 4096u + i), signs, base + 4096u + i);
+            tile.at(i) = sub ? __fsub_rn(a, b) : __fadd_rn(a, b);
+        }
+    } else {
+        for (unsigned i = threadIdx.x; i < len; i += 128) {
+            const auto a = quant::input_at(x, token, start + i);
+            tile.at(i) = w.rot_in == 1 ? a : fneg_if(a, w.data + w.in_offset(), start + i);
+        }
     }
     __syncthreads();
-    for (unsigned step = 1; step < w.rot_in; step *= 2) {
+    const unsigned limit = min(w.rot_in, 4096u);
+    for (unsigned step = 1; step < limit; step *= 2) {
         for (unsigned j = threadIdx.x; j < len / 2; j += 128) {
             const unsigned i = 2 * j - (j & (step - 1));
             const float a = tile.at(i), b = tile.at(i + step);

@@ -1,5 +1,5 @@
 #pragma once
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST) && defined(__CUDACC__)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES) && defined(__CUDACC__)
 #include "qwen38_sm80.cuh"
 #include "quant/fitq10/fitq10_sm80.cuh"
 

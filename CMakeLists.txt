@@ -18,6 +18,7 @@ if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^(80-real|86-real|120-real)(;(80-real|8
   message(FATAL_ERROR "Expected 80-real, 86-real, 120-real or a semicolon-separated combination")
 endif()
 option(HDLAB_ENABLE_MODEL_QWEN38 "Build model_qwen38_fn" ON)
+option(HDLAB_ENABLE_MODEL_QWEN4_35B "Build model_qwen4_35b" ON)
 option(HDLAB_ENABLE_MODEL_GLM53 "Build model_glm53_flash" OFF)
 option(HDLAB_ENABLE_MODEL_DEEPSEEK_V41 "Build model_deepseek_v41_flash" OFF)
 option(HDLAB_ENABLE_MODEL_MUSE_GLIMMER15 "Build model_muse_glimmer15" ON)
@@ -69,6 +70,16 @@ if(BUILD_TESTING AND HDLAB_ENABLE_MODEL_MUSE_GLIMMER15)
   add_executable(test_glimmer15_kv tests/models/test_glimmer15_kv.cpp ${hdlab_exe_manifest})
   target_link_libraries(test_glimmer15_kv PRIVATE hdlab::headers)
   add_test(NAME glimmer15.kv COMMAND test_glimmer15_kv)
+endif()
+
+if(BUILD_TESTING AND HDLAB_ENABLE_MODEL_QWEN4_35B AND NOT HDLAB_WITH_CUDA AND NOT WIN32)
+  add_executable(test_qwen4_35b tests/models/test_qwen4_35b.cpp
+    cuda/abi/abi_shim.cpp cuda/models/registry.cpp cuda/models/qwen38_fn/qwen38_driver.cpp
+    cuda/models/qwen38_fn/qwen38_descriptor.cpp cuda/models/qwen38_fn/qwen38_ops.cpp)
+  target_compile_definitions(test_qwen4_35b PRIVATE HDLAB_ENABLE_MODEL_QWEN4_35B=1
+    HDLAB_LINK_REGISTRY=1 HDLAB_MODEL_QWEN4_35B=1 qwen38=qwen4_35b)
+  target_link_libraries(test_qwen4_35b PRIVATE hdlab::core)
+  add_test(NAME qwen4_35b.geometry COMMAND test_qwen4_35b)
 endif()
 
 if(BUILD_TESTING AND HDLAB_ENABLE_MODEL_QWEN38)

@@ -19,10 +19,18 @@ struct TokenMask {
 struct SampleInput {
     const float* logits{};
     uint32_t vocab{};
-    // Includes the current input and only its ancestors. Null for empty history.
+    // Optional chain IDs follow the dense histogram at counts[vocab].
+    // This length occupies existing padding and includes the current row.
+    uint32_t extra_count{};
     const uint32_t* counts{};
     TokenMask grammar{}, lang_guard{};
     SamplingParams params{};
+
+    HDLAB_HD SampleInput(const float* scores = nullptr, uint32_t size = 0,
+                         const uint32_t* history = nullptr, TokenMask mask = {},
+                         TokenMask language = {}, SamplingParams sampling = {}, uint32_t chain = 0)
+        : logits(scores), vocab(size), extra_count(chain), counts(history),
+          grammar(mask), lang_guard(language), params(sampling) {}
 };
 struct Candidate {
     double score{};
@@ -69,7 +77,7 @@ HDLAB_HD unsigned uniform_candidates(const SampleInput& in) {
 }
 HDLAB_HD bool valid(const SampleInput& in) {
     const auto& p = in.params;
-    return in.vocab && in.logits && finite_float(p.temperature) && p.temperature >= 0 &&
+    return in.vocab && in.logits && (!in.extra_count || in.counts) && finite_float(p.temperature) && p.temperature >= 0 &&
         finite_float(p.repetition_penalty) && p.repetition_penalty > 0 &&
         finite_float(p.presence_penalty) && finite_float(p.frequency_penalty) &&
         p.min_p >= 0 && finite_float(p.min_p) && p.top_p >= 0 && p.top_p <= 1 &&
@@ -81,7 +89,9 @@ HDLAB_HD bool valid(const SampleInput& in) {
 HDLAB_HD double penalized(const SampleInput& in, uint32_t id, float logit) {
     const auto& p = in.params;
     double score = logit;
-    const uint32_t count = in.counts ? in.counts[id] : 0;
+    uint32_t count = in.counts ? in.counts[id] : 0;
+    for (uint32_t j = 0; j < in.extra_count; ++j)
+        count += in.counts[in.vocab + j] == id;
     if (count) {
         score = score > 0 ? score / p.repetition_penalty : score * p.repetition_penalty;
         score -= p.presence_penalty + double(count) * p.frequency_penalty;

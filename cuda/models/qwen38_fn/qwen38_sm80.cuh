@@ -260,7 +260,7 @@ cudaError_t launch_qsa(const Bf16Page* const*, uint32_t, const Selection*, uint3
 cudaError_t launch_attention(const BatchRow*,unsigned,unsigned,const Selection*,const float*,
                              float*,const float*,RhtKvPolicy,cudaStream_t,void* work = nullptr,
                              uint64_t work_bytes = 0,bool fast = false,bool allow_q16 = false,
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                              unsigned group_limit = index_top_k,const BatchRow* host_rows = nullptr);
 #else
                              unsigned group_limit = index_top_k);

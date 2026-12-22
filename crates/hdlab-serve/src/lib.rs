@@ -287,7 +287,8 @@ impl Gateway {
         let (slots, bounds) = if let Some(profile) = launch.profile() {
             profile.validate_build()?;
             ensure!(
-                cfg!(feature = "model-qwen38-fn")
+                (profile.model == "qwen4-35b-a3b" && cfg!(feature = "model-qwen4-35b"))
+                    || (profile.model == "qwen38-fn" && cfg!(feature = "model-qwen38-fn"))
                     || matches!(
                         profile.model.as_str(),
                         "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"

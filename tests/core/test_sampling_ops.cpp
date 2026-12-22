@@ -11,6 +11,25 @@ static bool close_to(float logprob, double probability) {
 }
 
 int main() {
+    // A shared committed histogram plus the inclusive verify prefix must
+    // score exactly like a separately materialized history at every depth.
+    {
+        const float logits[]{4, 2, -1, -3};
+        uint32_t packed[20]{2, 0, 1, 0}, dense[]{2, 0, 1, 0};
+        SamplingParams params{};
+        params.repetition_penalty = 1.25f;
+        params.presence_penalty = 0.3f;
+        params.frequency_penalty = 0.7f;
+        for (unsigned j = 0; j < 16; ++j) {
+            packed[4 + j] = (j * j + j / 3) % 4;
+            ++dense[packed[4 + j]];
+            SampleInput chain{logits, 4, packed, {}, {}, params, j + 1};
+            SampleInput full{logits, 4, dense, {}, {}, params};
+            for (unsigned i = 0; i < 4; ++i)
+                CHECK(sampling_detail::penalized(chain, i, logits[i]) ==
+                      sampling_detail::penalized(full, i, logits[i]));
+        }
+    }
     for (const auto& test : sampling_extremes) {
         const uint32_t counts[]{1,1,0};
         SampleInput in{test.logits,test.vocab,counts};

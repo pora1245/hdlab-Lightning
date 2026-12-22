@@ -20,6 +20,7 @@ except ModuleNotFoundError:  # Python 3.10 workbench
 ROOT = Path(__file__).resolve().parents[1]
 CMAKE = {
     "model_qwen38_fn": "MODEL_QWEN38",
+    "model_qwen4_35b": "MODEL_QWEN4_35B",
     "model_glm53_flash": "MODEL_GLM53",
     "model_deepseek_v41_flash": "MODEL_DEEPSEEK_V41",
     "model_muse_glimmer15": "MODEL_MUSE_GLIMMER15",
@@ -126,7 +127,7 @@ def check(root, require_build_files=False):
         raise ValueError("anthropic_api must be false")
     forbid(features)
     if features.keys() != CMAKE.keys() or any(type(v) is not bool for v in features.values()):
-        raise ValueError("expected exactly the eight boolean build features")
+        raise ValueError("expected exactly the boolean build features matching CMAKE")
     toolchain = root / "rust-toolchain.toml"
     if toolchain.exists() or require_build_files:
         if read(toolchain)["toolchain"]["channel"] != build["rust_version"]:
@@ -144,7 +145,7 @@ def check(root, require_build_files=False):
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        flags = {key: key in ("model_qwen38_fn", "model_muse_glimmer15", "quant_fitq10", "capability_vision",
+        flags = {key: key in ("model_qwen38_fn", "model_qwen4_35b", "model_muse_glimmer15", "quant_fitq10", "capability_vision",
                              "capability_drafter") for key in CMAKE}
         manifest = ('[build]\ncuda_arch = "80-real"\nrust_version = "1.100.1"\n'
                     '[features]\nanthropic_api = false\n')

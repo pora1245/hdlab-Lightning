@@ -302,3 +302,45 @@ Repeat prompt TTFT on ~1.6K-token prompts (`P=1,617-1,674`, previously `0` hits 
 - Prefix cache suffix isolation and `presence_penalty` (`SEED`) passed exact match checks across interleaved distinct prefixes and suffixes.
 - Linux `sm_80;sm_86` build reported `0` register spills across `2,106` kernel reports and `0` external GPU math library dependencies.
 - Windows `sm_120` `hdlab_backend.dll` reported `0` external NVIDIA DLL dependencies under `dumpbin /dependents` and added `~48 MiB` VRAM for CUDA graphs on RTX 5080.
+
+## v0.89.0 serving profile updates (pinned SAVE/RESTORE, GPU penalties, batched DFlash-2 ingest, Qwen4-35B-A3B BF16 & FITQ)
+
+Summary of live serving measurements after adding 8 MiB double-buffered pinned `SAVE/RESTORE` with active-ring-only state copy (`version 3`), GPU-side `presence`/`frequency`/`repetition_penalty` in `sampling_parallel.cuh` (`0 B` extra VRAM), batched multi-slot async `DFlash-2` ingest, `rot_in = 8192` windowed RHT (`H_2 x H_4096`), and `Qwen4-35B-A3B` (`qwen4_moe`) direct original BF16 safetensors and `FITQ 1.0` drivers.
+
+### Universal engine optimization delta (`v0.88.0` -> `v0.89.0`)
+
+| Engine | Metric | `v0.88.0` | `v0.89.0` | Delta |
+|---|---|---:|---:|---|
+| 80 GB `sm_80` (`Muse-Glimmer 1.5 W4A8 + DFlash-2`) | Isolated `SAVE(1K)` / `RESTORE(1K)` | 97.7 / 19.6 ms | 45.0 / 7.8 ms | `-53.9%` / `-60.2%` |
+| 80 GB `sm_80` (`Muse-Glimmer 1.5 W4A8 + DFlash-2`) | `C=16` `TTFT p50` / step | 9,253 ms / 45.85 ms | 7,938 ms / 36.75 ms | `-14.2%` / `-19.8%` |
+| 80 GB `sm_80` (`Muse-Glimmer 1.5 W4A8 + DFlash-2`) | `C=16` user / aggregate | 40.2 / 250.8 tok/s | 44.1 / 288.2 tok/s | `+9.7%` / `+14.9%` |
+| 80 GB `sm_80` (`Muse-Glimmer 1.5 W4A8 + DFlash-2`) | `C=4` `TTFT p50` / `C=1` Korean `ITL p99` | 2,221 ms / 33.1 ms | 1,907 ms / 29.4 ms | `-14.1%` / `-11.2%` |
+| RTX 5080 16 GB Win11 (`sm_120`, `t4 + DFlash-2`) | `C=4` step / user / aggregate | 39.19 ms / 89.5 / 227.4 tok/s | 36.11 ms / 105.8 / 252.7 tok/s | `-7.9%` / `+18.2%` / `+11.1%` |
+| RTX 5080 16 GB Win11 (`sm_120`, `t4 + DFlash-2`) | `SAVE(1K)` / `RESTORE(1K)` / free VRAM | - / - / 760 MiB | 15.5 / 14.3 ms / 760 MiB | `0 MiB` VRAM delta |
+| RTX 3060 12 GB (`sm_86`, `t3 + DFlash-2`) | `RESTORE(1K)` / `C=2` `TTFT p50` | 44.0 ms / 2,713 ms | 31.2 ms / 2,260 ms | `-29.1%` / `-16.7%` |
+| RTX 3060 12 GB (`sm_86`, `t3 + DFlash-2`) | `C=2` user / aggregate | 57.1 / 54.2 tok/s | 61.7 / 68.7 tok/s | `+8.1%` / `+26.8%` |
+| 80 GB `sm_80` (`Qwen 3.8`, `HC Plain8`, no draft) | `P=1,674` cold / repeat / `P=3,312` cold | 356.3 / 133.9 / 619.7 ms | 324.0 / 127.9 / 565.9 ms | `-9.1%` / `-4.5%` / `-8.7%` |
+
+GPU-side penalty sampling (`presence_penalty = 0.3`, `frequency_penalty = 0.2`, `temperature = 0`, deterministic `seed = 42`) passed exact repeatability across all five tested setups (`214.3 tok/s` on 80 GB `W4A8 + DF2`, `142.8 tok/s` on 80 GB `Qwen 3.8`, `138.8 tok/s` on RTX 5080 Win11, `90.6 tok/s` on RTX 3060, `94.7 tok/s` on 80 GB `Qwen4-35B` BF16).
+
+### `Qwen4-35B-A3B` (`qwen4_moe`, 80 GB `sm_80`, TP=1, no draft)
+
+Head-to-head live comparison on a single 80 GB Ampere card (`boundary = 1024`, `RhtInt8Kv`, `HDLAB_HC_PLAIN8=1` on FITQ, zero offline conversion on BF16):
+
+| Metric | Direct Original BF16 (safetensors) | `FITQ 1.0` (`4.50bpw`) | Notes |
+|---|---:|---:|---|
+| Cold boot & seal | 22 s | 23 s | Zero offline conversion for BF16; 32,024 SHA-256 verified tensors for FITQ |
+| GPU weight arena (`W`) | 66.8 GiB (`+38.15 GiB` mmap host PLE) | 19.5 GiB (`-70.8%`) | Both seal cleanly inside 80 GB (`post_seal_alloc_calls = 0`) |
+| Paged KV pool (`P`) | 11.7 GiB (`1,049,280` tokens) | 57.4 GiB (`5,156,160` tokens) | `4.91x` KV capacity with FITQ |
+| `P=1,688` cold / repeat TTFT | 857.5 ms (`1,968.6 tok/s`) / 248.0 ms (`3.46x`) | 537.0 ms (`3,143.6 tok/s`) / 211.2 ms (`2.54x`) | `boundary = 1024` prefix cache |
+| `P=3,340` cold / repeat TTFT | 982.3 ms (`3,400.2 tok/s`) / 163.9 ms (`5.99x`) | 908.0 ms (`3,678.3 tok/s`) / 160.1 ms (`5.67x`) | `boundary = 1024` prefix cache |
+| `C=1` decode (`user` / `ITL p50` / `p99`) | 96.7 tok/s / 10.15 ms / 21.18 ms | 63.5 tok/s / 15.13 ms / 30.29 ms | BF16 uses fused 2-kernel decode MoE |
+| `C=4` Korean (`user` / `agg` / `ITL p50`) | 41.5 / 157.0 tok/s / 23.97 ms | 60.4 / 227.2 tok/s / 15.97 ms | `1.45x` aggregate with FITQ |
+| `C=16` Korean (`user` / `agg` / `ITL p50`) | 22.6 / 340.8 tok/s / 43.98 ms | 50.2 / 733.9 tok/s / 19.21 ms | `2.15x` aggregate with FITQ |
+| `C=32` Korean (`user` / `agg` / `TTFT p50` / `ITL p50`) | - (`max_slots = 16`) | 45.3 / 1,312.5 tok/s / 267.6 ms / 21.50 ms | Single 80 GB card |
+
+### Verification summary (`v0.89.0`)
+
+- Linux `sm_80;sm_86` build: `3,116` kernel reports, `0` register spills (`STACK:0 LOCAL:0`), `0` compiler warnings, `0` external GPU math library dependencies.
+- Windows `sm_120` native build (`-DHDLAB_ENABLE_MODEL_QWEN38=OFF -DHDLAB_ENABLE_MODEL_QWEN4_35B=OFF`): passed all tests with `0` external NVIDIA DLLs and `0 MiB` VRAM delta on RTX 5080.
+- GPU unit tests: `test_qwen4_bf16_moe` (`n=1,4,16` decode `cos = 1.000000000`, `max_abs_err <= 1.35e-8`; `n=64,128` TC prefill `cos >= 0.9999986`, `max_abs_err <= 4.45e-5`), `test_sampling_parallel_gpu` (`1,670/1,670`), `test_glimmer15_ingest_gpu` (`PASS`), host quant suite including `wide8192` positive parity and `too_wide` (`16384`) negative rejection (`PASS`), and Rust workspace (`198/198` under `RUSTFLAGS=-Dwarnings`).

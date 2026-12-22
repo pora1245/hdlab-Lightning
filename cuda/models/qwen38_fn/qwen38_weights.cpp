@@ -1,6 +1,9 @@
 #include "core/timetable.hpp"
 #include "qwen38_live.hpp"
 #include "qwen38_sha256.hpp"
+#ifdef HDLAB_MODEL_QWEN4_35B
+#include "quant/safetensors/safetensors.hpp"
+#endif
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
@@ -154,9 +157,88 @@ DispatchStatus RamShard::lookup(std::span<const uint64_t> ids,uint64_t,MatrixVie
     return DispatchStatus::Ok;
 }
 
+#ifdef HDLAB_MODEL_QWEN4_35B
+void Live::open_hf(DriverOptions& o,bool hc8,bool shared8) {
+    require(!o.manifest_vision && !o.manifest_draft && o.ple_table_path.empty(),
+            "Qwen4 BF16 requires text-only inference with the embedded PLE table");
+    auto& w = o.weights;
+    w.bf16_table = true;
+    Sha256 digest,tokenizer;
+    auto hash = [&](Sha256& h,const char* file) {
+        std::string bytes;
+        require(safetensors::detail::read_file_bytes(o.checkpoint_dir+"/"+file,bytes),
+                std::string("cannot read ")+file);
+        h.update(bytes.data(),bytes.size());
+    };
+    hash(digest,"model.safetensors.index.json");
+    hash(digest,"config.json");
+    if (hc8) digest.update("HDLAB_HC_PLAIN8=1",17);
+    if (shared8) digest.update("HDLAB_SHARED_PLAIN8=1",21);
+    w.digest = digest.finish();
+    const std::string prefix = fs::exists(fs::path(o.checkpoint_dir)/"tokenizer.json")
+        ? "" : "tokenizer-compat/";
+    for (auto file : {"tokenizer.json","tokenizer_config.json","chat_template.jinja"}) {
+        const auto path = prefix+file;
+        if (fs::exists(fs::path(o.checkpoint_dir)/path)) hash(tokenizer,path.c_str());
+    }
+    w.tokenizer_digest = tokenizer.finish();
+
+    hf_ = std::make_shared<safetensors::Checkpoint>();
+    std::string error;
+    auto text = [](std::string_view k) {
+        return k.starts_with("model.language_model.") || k == "lm_head.weight";
+    };
+    if (!hf_->open_dir(o.checkpoint_dir,text,&error)) throw std::runtime_error(error);
+    const std::string ple = "model.language_model.layers.1.ple.ple_embedding.";
+    for (const auto& [name,v] : hf_->tensors()) {
+        using DT = safetensors::Dtype;
+        if (name.starts_with(ple+"ngram_embedding.shard_") && name.ends_with(".weight")) {
+            auto id = shard_id(name);
+            require(!bf16_rows_[id] && v.dtype == DT::BF16 &&
+                    v.shape == std::vector<int64_t>{ple_rows/128,ple_width},"invalid shard "+name);
+            bf16_rows_[id] = v.data;
+            continue;
+        }
+        // Adapt mmap spans to the existing Exact resolver and staging workers.
+        auto& t = exact_[name];
+        t.format = Format::Exact;
+        t.parts["data"].bytes = {v.data,v.nbytes};
+        t.shape.assign(v.shape.begin(),v.shape.end());
+        if (name.starts_with(ple)) {
+            const bool mult = name == ple+"layer_multipliers";
+            require((mult || name == ple+"ngram_heads_offsets" || name == ple+"ngram_heads_vocab_sizes") &&
+                    v.dtype == DT::I64 && v.shape == std::vector<int64_t>{mult ? 3 : 16},
+                    "invalid PLE constant "+name);
+            t.dtype = "I64";
+            read_constants(name,t,constants);
+            continue;
+        }
+        require(v.dtype == DT::BF16,"expected BF16 "+name);
+        t.dtype = "BF16";
+        if (name.ends_with(".experts.gate_up_proj") || name.ends_with(".experts.down_proj")) {
+            const bool gu = name.ends_with("gate_up_proj");
+            require(v.shape == std::vector<int64_t>{experts,gu ? 2*expert_width : hidden,
+                    gu ? hidden : expert_width},"invalid expert stack "+name);
+            t.shape = {experts*t.shape[1],t.shape[2]};
+        }
+        const bool row8 = (hc8 && (name.ends_with("input_mix_weight_down.weight") ||
+                                   name.ends_with("input_mix_weight_up.weight"))) ||
+                          (shared8 && fitq10::shared_projection(name));
+        if (row8) require(t.shape.size()==2 && t.shape[1]%16==0,"invalid Plain8 shape");
+        uint64_t bytes = row8 ? fitq10::row8_size(t.shape[0],t.shape[1]) : v.nbytes;
+        index_.emplace(name,Record{nullptr,&t,w.trunk,bytes,nullptr,Destination::Device,row8});
+        require(checked_add(w.trunk,bytes,w.trunk) && align_up(w.trunk,16,w.trunk),"BF16 W overflow");
+    }
+    for (auto ptr : bf16_rows_) require(ptr,"missing BF16 PLE shard");
+    for (auto suffix : {"layer_multipliers","ngram_heads_offsets","ngram_heads_vocab_sizes"})
+        require(exact_.contains(ple+suffix),"missing PLE constant "+ple+suffix);
+    PleRows ids;
+    require(ple_ids(constants,{},0,ids),"invalid PLE offsets or vocabularies");
+    resolve();
+}
+#endif
+
 void Live::open(DriverOptions& o) {
-    auto paths = discover(o);
-    files_.reserve(paths.size());
     options_.mode = o.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict;
     auto& w = o.weights;
     w.trunk = w.vision = w.mtp = w.block_drafter = 0;
@@ -167,6 +249,13 @@ void Live::open(DriverOptions& o) {
     const char* shared8 = std::getenv("HDLAB_SHARED_PLAIN8");
     const bool convert_shared = shared8 && std::string_view(shared8) == "1";
     if (convert_shared) hashes.update("HDLAB_SHARED_PLAIN8=1",21);
+#ifdef HDLAB_MODEL_QWEN4_35B
+    const fs::path dir(o.checkpoint_dir);
+    if (!fs::exists(dir/"model.fitq") && fs::is_regular_file(dir/"model.safetensors.index.json"))
+        return open_hf(o,convert,convert_shared);
+#endif
+    auto paths = discover(o);
+    files_.reserve(paths.size());
     const auto external = o.ple_table_path.empty() ? fs::path{} : fs::canonical(o.ple_table_path);
     fs::path draft;
     if (o.manifest_draft == 8 && !o.drafter && !o.drafter_path.empty()) {
@@ -292,6 +381,9 @@ void Live::open(DriverOptions& o) {
     uint64_t rows = 0;
     for (unsigned i = 0; i < shards_.size(); ++i) {
         require(shards_[i].id == i,"missing or duplicate PLE shard");
+#ifdef HDLAB_MODEL_QWEN4_35B
+        require(shards_[i].rows == ple_rows/128,"invalid Qwen4 PLE shard height");
+#endif
         rows += shards_[i].rows;
     }
     require(rows == ple_rows,"missing or incomplete PLE table");
@@ -328,13 +420,13 @@ void Live::resolve() {
             // Norms can span multiple streams, and depthwise filters have
             // a singleton channel axis. Projections always require [out,in].
             const bool matrix = t.shape.size() == 2 && t.shape[0] == rows && t.shape[1] == cols;
-            const bool vector = flatten && !t.shape.empty();
+            const bool vector = flatten && !t.shape.empty() && (r.file || t.shape.size()==1);
             const bool filter = name.ends_with("conv1d.weight") && t.shape.size() == 3 &&
                 t.shape[0] == rows && t.shape[1] == 1 && t.shape[2] == cols;
             uint64_t bytes;
             require((matrix || vector || filter) && checked_mul(uint64_t(rows)*cols,width,bytes) &&
                     (r.row8 || r.bytes == bytes) && data_part.byte_size() == bytes,"wrong shape for "+name);
-            if (!r.file->is_streamed()) {
+            if (r.file && !r.file->is_streamed()) {
                 if (!fitq10::valid_finite_exact(data_part.bytes, dst.type))
                     throw std::runtime_error("nonfinite exact weight "+name);
             }
@@ -358,6 +450,9 @@ void Live::resolve() {
         require(it != index_.end() && it->second.tensor->shape.size() == 2,
                 "missing or invalid mixer "+down);
         auto rank = it->second.tensor->shape.front();
+#ifdef HDLAB_MODEL_QWEN4_35B
+        require(rank == hidden/8,"invalid Qwen4 HC rank");
+#endif
         require(rank && rank <= hidden,"unsupported HC rank");
         vector(m.norm,pre+"hc_norm.weight",4*hidden);
         take(m.down,down,rank,4*hidden);
@@ -420,6 +515,13 @@ void Live::resolve() {
         require((l.shared_gate.type==Dtype::I8)==(l.shared_up.type==Dtype::I8) &&
                 (l.shared_gate.type==Dtype::I8)==(l.shared_down.type==Dtype::I8),
                 "incomplete shared Plain8 projections");
+#ifdef HDLAB_MODEL_QWEN4_35B
+        if (hf_) {
+            take(l.stacked_gu,m+"experts.gate_up_proj",experts*2*expert_width,hidden);
+            take(l.stacked_down,m+"experts.down_proj",experts*hidden,expert_width);
+            continue;
+        }
+#endif
         for (unsigned e = 0; e < experts; ++e) {
             auto expert = m+"experts."+std::to_string(e)+".";
             take(l.expert[e].gate_up,expert+"gate_up",2*expert_width,hidden);
@@ -432,6 +534,25 @@ void Live::resolve() {
 
 DispatchStatus Live::lookup(std::span<const uint64_t> ids,uint64_t generation,MatrixView output,
                             Workspace scratch) {
+#ifdef HDLAB_MODEL_QWEN4_35B
+    if (hf_) {
+        if (output.rows != ids.size() || !output.data || output.dtype != Dtype::F32 ||
+            output.columns != ple_width || output.stride_bytes < ple_width*4 ||
+            output.stride_bytes%4 || uintptr_t(output.data)%4 ||
+            output.rows > output.bytes/output.stride_bytes) return DispatchStatus::Invalid;
+        constexpr unsigned height = ple_rows/128;
+        auto* dst = static_cast<uint8_t*>(output.data);
+        // ple_ids has already applied the integer multipliers to token IDs.
+        for (auto row : ids) {
+            if (row >= ple_rows) return DispatchStatus::Invalid;
+            auto src = bf16_rows_[row/height]+(row%height)*ple_width*2;
+            for (unsigned j=0;j<ple_width;++j)
+                reinterpret_cast<float*>(dst)[j] = quant::from_bf16(quant::load16(src+2*j));
+            dst += output.stride_bytes;
+        }
+        return DispatchStatus::Ok;
+    }
+#endif
     size_t first = 0;
     for (const auto& store : tables_) {
         const auto& t = store->descriptor();

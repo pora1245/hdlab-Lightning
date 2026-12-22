@@ -35,7 +35,7 @@ esac
 flags=(-gencode=arch=compute_80,code=sm_80 -std=c++20 --fmad="$fmad" --ftz=false -Xptxas=-v -Xcompiler -fPIC
        -Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract="$contract",-pthread -O2
        -Iinclude -Icuda -DHDLAB_HAS_CUDA=1 -DHDLAB_FAST_FMAD="${HDLAB_FAST_FMAD-0}" -UHDLAB_ENABLE_HW_FP8_KV)
-features=(-DHDLAB_ENABLE_MODEL_QWEN38=1 -DHDLAB_ENABLE_QUANT_FITQ10=1
+features=(-DHDLAB_ENABLE_MODEL_QWEN38=1 -DHDLAB_ENABLE_MODEL_QWEN4_35B=1 -DHDLAB_ENABLE_QUANT_FITQ10=1
           -DHDLAB_ENABLE_VISION=1 -DHDLAB_ENABLE_DRAFTER=1 -DHDLAB_ENABLE_GGUF_CODECS=1
           -DHDLAB_QWEN38_LINK_BATCH=1)
 
@@ -62,6 +62,16 @@ for src in "${sources[@]}"; do
         cuda/capabilities/*/*.cpp) opts+=(-x cu) ;;
     esac
     echo "Compiling $src"
+    "$nvcc" "${flags[@]}" "${opts[@]}" -c "$src" -o "$base.o" 2>&1 | tee "$base.log"
+    objects+=("$base.o")
+    logs+=("--log=$base.log")
+done
+
+for src in cuda/models/qwen38_fn/*.{cpp,cu}; do
+    base="$work/qwen4_35b_${src//\//_}"
+    opts=("${features[@]}" -DHDLAB_MODEL_QWEN4_35B=1 -Dqwen38=qwen4_35b)
+    [[ "$src" == *.cu ]] && opts+=(-x cu)
+    echo "Compiling $src (qwen4_35b)"
     "$nvcc" "${flags[@]}" "${opts[@]}" -c "$src" -o "$base.o" 2>&1 | tee "$base.log"
     objects+=("$base.o")
     logs+=("--log=$base.log")

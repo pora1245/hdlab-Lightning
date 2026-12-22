@@ -578,6 +578,13 @@ impl Profile {
         if let Some(path) = &self.drafter_path {
             ensure!(self.draft != "off" && !path.trim().is_empty());
         }
+        if self.model == "qwen4-35b-a3b" {
+            ensure!(
+                matches!(self.quant.as_str(), "fitq10" | "bf16")
+                    && self.draft == "off"
+                    && self.tp == 1
+            );
+        }
         if self.draft == "dflash2" {
             ensure!(matches!(
                 self.model.as_str(),
@@ -708,4 +715,20 @@ mod draft_tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn qwen4_profile() -> Result<()> {
+    let mut p = Profile::load(include_str!("../../../configs/qwen4_35b_fitq10_tp1.toml"))?;
+    p.validate()?;
+    assert_eq!(&p.graph_rows[..2], &[1, 32]);
+    p = Profile::load(include_str!("../../../configs/qwen4_35b_bf16_tp1.toml"))?;
+    p.validate()?;
+    assert_eq!(p.quant, "bf16");
+    p.quant = "fractional_q4".into();
+    assert!(p.validate().is_err());
+    p.quant = "fitq10".into();
+    p.draft = "external-mtp".into();
+    assert!(p.validate().is_err());
+    Ok(())
 }

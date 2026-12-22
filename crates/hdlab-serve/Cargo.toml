@@ -5,8 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["model-qwen38-fn", "model-muse-glimmer15", "quant-fitq10", "capability-vision", "capability-drafter"]
+default = ["model-qwen38-fn", "model-qwen4-35b", "model-muse-glimmer15", "quant-fitq10", "capability-vision", "capability-drafter"]
 model-qwen38-fn = ["hdlab-worker/model-qwen38-fn"]
+model-qwen4-35b = ["hdlab-worker/model-qwen4-35b"]
 model-muse-glimmer15 = ["hdlab-worker/model-muse-glimmer15"]
 model-glm53-flash = ["hdlab-worker/model-glm53-flash"]
 model-deepseek-v41-flash = ["hdlab-worker/model-deepseek-v41-flash"]

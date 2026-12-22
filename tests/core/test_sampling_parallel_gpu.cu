@@ -122,6 +122,47 @@ int main() {
         for (unsigned i=0; i<result.top_count; ++i) CHECK(exact(top[i],reference[i]));
         ++tests;
     }
+    // Compare batched verify rows against independent CPU histograms,
+    // including repeated IDs and a different RNG counter for every row.
+    for (float temperature : {0.f, 0.75f}) {
+        constexpr unsigned n = 16, v = 32;
+        unsigned dense[v]{};
+        SampleOutput expected[n]{};
+        Logprob reference[n][k]{};
+        for (unsigned i = 0; i < v; ++i) {
+            logits[i] = 2.f - i * 0.25f;
+            dense[i] = counts[i] = i % 5 == 0;
+        }
+        for (unsigned j = 0; j < n; ++j) {
+            counts[v+j] = (j*j + j/3) % 9;
+            ++dense[counts[v+j]];
+            SamplingParams p{};
+            p.temperature = temperature;
+            p.presence_penalty = .25f;
+            p.frequency_penalty = .5f;
+            p.repetition_penalty = 1.25f;
+            p.logprobs_requested = true;
+            p.logprobs_k = k;
+            p.rng_offset = j;
+            inputs[j] = {logits.data,v,counts.data,{},{},p,j+1};
+            buffers[j] = {scratch.data+j*wide,wide,top.data+j*k,k};
+            CHECK(sample_token({logits.data,v,dense,{},{},p},
+                               {work.data(),v,reference[j],k},expected[j]) == SampleStatus::Ok);
+        }
+        check(launch_sample_parallel(inputs.data,buffers.data,results.data,codes.data,n,nullptr));
+        check(cudaDeviceSynchronize());
+        for (unsigned j = 0; j < n; ++j) {
+            auto exact = [](Logprob a, Logprob b) {
+                return a.token == b.token && a.logprob == b.logprob;
+            };
+            CHECK(codes[j] == SampleStatus::Ok);
+            CHECK(exact(results[j].chosen,expected[j].chosen));
+            CHECK(results[j].next_rng_offset == expected[j].next_rng_offset);
+            CHECK(results[j].top_count == expected[j].top_count);
+            for (unsigned i = 0; i < expected[j].top_count; ++i)
+                CHECK(exact(top[j*k+i],reference[j][i]));
+        }
+    }
     SamplingParams pair{};
     pair.temperature = 0;
     pair.logprobs_requested = true;

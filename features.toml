@@ -4,6 +4,7 @@ rust_version = "1.100.1"
 
 [features]
 model_qwen38_fn = true
+model_qwen4_35b = true
 model_glm53_flash = false
 model_deepseek_v41_flash = false
 model_muse_glimmer15 = true

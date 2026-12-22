@@ -168,7 +168,8 @@ bool rht_hq_swiglu(cudaStream_t stream, const __nv_bfloat16* gate, const __nv_bf
 // Rotations are powers of two, so a window never cuts a butterfly in half.
 inline constexpr unsigned quant_window = 256;
 inline constexpr unsigned rht_width(unsigned rotation) {
-    return rotation > quant_window ? rotation : quant_window;
+    const unsigned clamped = rotation > 4096u ? 4096u : rotation;
+    return clamped > quant_window ? clamped : quant_window;
 }
 
 struct SplitK {

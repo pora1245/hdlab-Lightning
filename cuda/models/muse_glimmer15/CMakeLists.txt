@@ -16,3 +16,10 @@ add_executable(test_glimmer15_e1 "${e1_source}" ${hdlab_exe_manifest})
 target_link_libraries(test_glimmer15_e1 PRIVATE hdlab_glimmer15 hdlab_abi_shim
   hdlab_quant_fitq10 hdlab_core hdlab::headers CUDA::cudart)
 set_target_properties(test_glimmer15_e1 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
+
+if(BUILD_TESTING)
+  # Opt-in only, like test_sampling_parallel_gpu.
+  add_executable(test_glimmer15_ingest_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_glimmer15_ingest_gpu.cu"
+    ${hdlab_exe_manifest})
+  target_link_libraries(test_glimmer15_ingest_gpu PRIVATE hdlab_glimmer15 hdlab_quant_fitq10 hdlab_core)
+endif()

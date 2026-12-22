@@ -14,6 +14,24 @@ void check(bool ok) {
     if (!ok) std::abort();
 }
 
+template<class Page>
+void prefixes(KvFormat format, uint32_t cap, unsigned heads) {
+    const auto stride = cap * heads * kv_row_bytes(format);
+    for (uint64_t anchor = 0; anchor <= 2ull * cap; ++anchor) {
+        const auto active = active_ring_tokens<Page>(format, anchor, cap);
+        const auto live = std::min<uint64_t>(cap, anchor);
+        check(active >= live && active <= cap);
+        if (format == KvFormat::Bf16) check(active == live);
+        else check(active % Page::slots == 0 && active - live < Page::slots);
+        const auto bytes = active * heads * kv_row_bytes(format);
+        check(bytes <= stride && (anchor < cap || bytes == stride));
+        if (live && format != KvFormat::Bf16) {
+            const auto last = ring_address<Page>(1, uint32_t(live - 1), cap, heads - 1, heads, stride / 2);
+            check(last.offset * 2 + sizeof(Page) == stride + bytes);
+        }
+    }
+}
+
 void accounting() {
     ModelConfig target;
     target.num_sliding_layers = 39;
@@ -31,6 +49,8 @@ void accounting() {
         check(target.swa_ring_bytes_per_slot(512) == (bf16 ? 102196224 : 52715520));
         check(target.swa_ring_bytes_per_slot(1024) == (bf16 ? 122643456 : 63258624));
         check(target.global_page_bytes() == (bf16 ? 851968 : 439296));
+        prefixes<TargetPage>(target.kv_format, target.ring_capacity(1024), target.num_key_value_heads);
+        prefixes<DraftPage>(draft.kv_format, draft.ring_capacity(0), draft.num_key_value_heads);
         check(draft.ring_capacity(0) == 2064);
         check(draft.kv_ring_bytes_per_slot(draft.ring_capacity(0)) == (bf16 ? 42270720 : 21795840));
     }

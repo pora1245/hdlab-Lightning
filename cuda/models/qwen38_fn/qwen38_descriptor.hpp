@@ -4,11 +4,27 @@
 #include "quant/rht_kv/rht_kv.hpp"
 #include <array>
 #include <string_view>
+// Fixed 2560-wide HC, 512-expert MoE and GQA12 specializations.
+#if !defined(HDLAB_MODEL_QWEN4_35B) && !defined(HDLAB_QWEN38_SCALED_TEST)
+#define HDLAB_QWEN38_FIXED_TILES 1
+#endif
 
 namespace hdlab::qwen38 {
+#ifdef HDLAB_MODEL_QWEN4_35B
+inline constexpr uint32_t layers = 40, gdn_layers = 30, qsa_layers = 10;
+inline constexpr std::array<unsigned,5> default_taps{1,10,19,28,37};
+#else
 inline constexpr uint32_t layers = 48, gdn_layers = 36, qsa_layers = 12;
+inline constexpr std::array<unsigned,5> default_taps{1,12,23,34,45};
+#endif
 inline constexpr uint32_t context = 262144;
-#ifdef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_MODEL_QWEN4_35B
+inline constexpr uint32_t hidden = 2048, vocab = 248320;
+inline constexpr uint32_t q_heads = 16, ple_rows = 160003584, eos_id = 248044, image_id = 248056;
+inline constexpr uint32_t experts = 256, top_k = 8, expert_width = 512;
+inline constexpr uint32_t shared_experts = 1, shared_width = 512;
+inline constexpr uint32_t gdn_heads = 32, key_heads = 16, state_dim = 128;
+#elif defined(HDLAB_QWEN38_SCALED_TEST)
 // Same execution graph, with smaller matrices for the host checkpoint test.
 inline constexpr uint32_t hidden = 64, vocab = 64, experts = 512, top_k = 10;
 inline constexpr uint32_t expert_width = 16, shared_width = 16, shared_experts = 1;
@@ -55,7 +71,10 @@ inline constexpr uint64_t graph_pool_bytes = 16ULL * mib;
 inline constexpr uint64_t gib = 1ULL << 30;
 inline constexpr uint32_t bf16_stride = 4*kv_heads*head_dim + index_dim*sizeof(float)/pool_ratio;
 static_assert(source_stride == 1168);
-#if !defined(HDLAB_QWEN38_SCALED_TEST) && !defined(HDLAB_QWEN38_TEST_GDN32)
+#ifdef HDLAB_MODEL_QWEN4_35B
+static_assert(tree_scratch_bytes == (16ULL<<20));
+static_assert(base_state == 66179072 && ple_bytes == 20800465920ULL);
+#elif !defined(HDLAB_QWEN38_SCALED_TEST) && !defined(HDLAB_QWEN38_TEST_GDN32)
 static_assert(tree_scratch_bytes == (24ULL<<20));
 static_assert(base_state == 118063104 && source_stride <= 1184 && ple_bytes == 51840248832ULL);
 
@@ -98,7 +117,12 @@ struct LoaderPlan {
 struct Weights {
     // Nominal ledger values for the asset-free simulator. Real binding supplies
     // measured aligned tensor extents, the digest and the table fd lease.
+#ifdef HDLAB_MODEL_QWEN4_35B
+    bool bf16_table{};
+    uint64_t trunk{19 * gib}, vision{897862112}, mtp{1889257472};
+#else
     uint64_t trunk{65 * gib + gib / 2}, vision{897862112}, mtp{1889257472};
+#endif
     uint64_t block_drafter{5*hidden*2}, table_fd{}, data_offset{}, scales_offset{uint64_t(ple_rows)*ple_width};
     std::array<uint8_t,32> digest{}, sidecar_digest{}, vision_digest{}, tokenizer_digest{};
     uint64_t recipe_version{1}, draft_policy{}, live_scratch{};

@@ -1674,15 +1674,16 @@ static void transform(float* y, unsigned n, unsigned rotation) {
 
 static void rht_hq(MatrixView input, const Sm80Weight& shared, RhtRows x,
                    const ExpertDesc* experts = nullptr, const Selection* routes = nullptr) {
-    float y[4096];
+    float y[8192];
     for (unsigned t = 0; t < x.rows; ++t) {
         const auto& w = experts ? experts[routes[t].expert].down : shared;
         auto* q = x.xq + uint64_t(t) * x.stride;
         float m = 0;
         int sum = 0;
+        const unsigned win = w.rot_in == 8192u ? 8192u : 4096u;
         for (unsigned pass = 0; pass < 2; ++pass)
-            for (unsigned start = 0; start < input.columns; start += 4096) {
-                const unsigned len = std::min(4096u, input.columns - start);
+            for (unsigned start = 0; start < input.columns; start += win) {
+                const unsigned len = std::min(win, input.columns - start);
                 for (unsigned i = 0; i < len; ++i) {
                     const auto a = quant::input_at(input, t, start + i);
                     y[i] = w.rot_in == 1 ? a : fneg_if(a, w.data + w.in_offset(), start + i);

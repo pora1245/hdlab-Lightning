@@ -591,12 +591,19 @@ struct Driver::Impl {
 };
 
 bool model_name(std::string_view name) {
+#ifdef HDLAB_MODEL_QWEN4_35B
+    return name == "qwen4-35b-a3b" || name == "qwen4_35b" || name == "qwen4-35b";
+#else
     return name == "qwen38-fn" || name == "qwen38_fn" || name == "Qwen3.8-FN" ||
            name == "Qwen3.8-Flash-Next" || name == "qwen38-fn-uncensored-4.50bpw" ||
            name == "qwen4_exp";
+#endif
 }
 
 bool configure(const abi::ManifestSpec& s, DriverOptions& o) {
+#ifdef HDLAB_MODEL_QWEN4_35B
+    if (s.drafter_mode != "off") return false;
+#endif
     if (s.validate_sm80().code || s.ple_table != "int8row" || s.mock ||
         (s.fast_math && s.exec_mode != "fast" && s.exec_mode != "Fast") ||
         (!s.vision_enabled && !s.vision_path.empty()) ||
@@ -671,7 +678,11 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
         abi::ManifestSpec spec;
         auto result = abi::detail::read_manifest(o,spec);
         if (result.code) return result;
+#ifdef HDLAB_MODEL_QWEN4_35B
+        if (spec.model.empty()) spec.model = "qwen4-35b-a3b";
+#else
         if (spec.model.empty()) spec.model = "qwen38-fn";
+#endif
         if (!configure(spec,opt)) return status(2,"unsupported Qwen manifest (requires int8row PLE and compatible vision/drafter settings)");
     }
     if (!valid_policy(opt.policy())) return status(2,"unsupported Qwen KV policy");
@@ -3180,7 +3191,20 @@ bool Driver::Impl::bundle() {
         restored.prefix = h.prefix;
         restored.tail = {h.last_eos,{h.tail[0],h.tail[1]},h.tail_count};
     } else {
-        std::memset(base,0,model.bundle_state_bytes[0]);
+        // Live sections overwrite their payload through pinned_io_. Only
+        // clear the directory, padding and fields without a live producer.
+        std::memset(base,0,live_model && o.anchor_pos ? desc->state_offset : model.bundle_state_bytes[0]);
+        if (live_model && o.anchor_pos) {
+            size_t end = 0;
+            for (const auto& part : model.state) {
+                if (part.offset > end) std::memset(base+desc->state_offset+end,0,part.offset-end);
+                end = part.offset+part.bytes;
+                if (part.kind == StateKind::RopeDelta)
+                    std::memset(base+desc->state_offset+part.offset,0,part.bytes);
+            }
+            // The draft ring initializes its own complete image.
+            std::memset(base+desc->state_offset+end,0,model.S_slot-end);
+        }
         h.magic = 0x31544e42414c4448ULL;
         h.layout = desc->layout_id;
         h.kv_policy = policy_key(model.rht_kv);
@@ -3295,7 +3319,7 @@ bool Driver::Impl::bundle() {
             if (ph.index != j || ph.valid != valid ||
                 sum != digest_bulk(data,model.page_bytes,digest(&ph,sizeof(ph)))) return false;
         } else {
-            std::memset(data,0,model.page_bytes);
+            if (!live_model) std::memset(data,0,model.page_bytes);
             ph.index = j;
             ph.valid = valid;
         }
@@ -3459,3 +3483,17 @@ StatusC Driver::cancel(const GroupC& g, const TransferIdC& id) {
     return status();
 }
 } // namespace hdlab::qwen38
+
+#ifdef HDLAB_MODEL_QWEN4_35B
+namespace hdlab::qwen4_35b {
+std::unique_ptr<abi::IBackendDriver> make_driver(std::string_view model, ExecMode mode) {
+    if (!model_name(model)) return {};
+    return std::make_unique<Driver>(DriverOptions{.exec_mode=mode});
+}
+std::unique_ptr<abi::IBackendDriver> make_driver(const abi::ManifestSpec& spec) {
+    DriverOptions options;
+    if (!configure(spec,options)) return {};
+    return std::make_unique<Driver>(std::move(options));
+}
+}
+#endif

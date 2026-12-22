@@ -29,7 +29,7 @@ struct alignas(256) GlimmerBundleHeader {
     uint64_t magic, version, layout_id, anchor_pos, page_count;
     uint64_t s_slot_bytes, draft_slot_bytes, page_bytes;
     uint64_t bundle_id, bundle_generation, cache_salt, namespace_epoch;
-    uint64_t state_checksum, pages_checksum, reserved[17], header_checksum;
+    uint64_t state_checksum, pages_checksum, active_swa_tokens, active_draft_tokens, reserved[15], header_checksum;
 };
 static_assert(sizeof(GlimmerBundleHeader) == 256);
 
@@ -53,6 +53,13 @@ uint64_t checksum(const uint8_t* data, uint64_t size) {
     }
     for (; i < size; ++i) r = (r ^ data[i]) * m;
     return r;
+}
+
+struct PenaltyPair { uint32_t id, count; };
+
+__global__ void scatter_counts(uint32_t* counts, const PenaltyPair* pairs, uint32_t size) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) counts[pairs[i].id] = pairs[i].count;
 }
 
 constexpr uint32_t decode_rows = 16u;
@@ -297,6 +304,7 @@ struct Driver::Impl {
     struct Lease {
         SlotStepDescC owner{};
         uint64_t committed{}, seeded{};
+        uint32_t counted{}, unique{};
     };
     std::vector<Lease> leases;
 
@@ -328,12 +336,17 @@ struct Driver::Impl {
     uint64_t guard_bytes{};
     AttentionPartial* partials{};
     uint32_t split_limit{};
-    std::vector<int32_t> toks, picked;
-    std::vector<uint32_t> pos, sids, sample_rows;
-    std::vector<VerifyRow> verify_rows;
+    dflash2::PinnedArray<int32_t> toks, picked;
+    dflash2::PinnedArray<uint32_t> pos, sids, sample_rows;
+    dflash2::PinnedArray<VerifyRow> verify_rows;
     std::vector<uint8_t> seen_slots, page_access;
     std::vector<int32_t> row_gpu_idx;
     std::vector<const void*> mask_sources;
+    static constexpr size_t slab_bytes = 4u << 20;
+    dflash2::PinnedArray<uint8_t> bounce;
+    cudaEvent_t slab_done[2]{};
+    uint64_t forward_bytes{};
+    __nv_bfloat16* compact_taps{};
     uint8_t* sampler_stage{};
     SampleInput *h_s_in{}, *d_s_in{};
     SampleBuffers *h_s_buf{}, *d_s_buf{};
@@ -345,7 +358,8 @@ struct Driver::Impl {
     uint64_t d_s_scratch_bytes{};
     std::vector<float> host_logits;
     std::vector<Candidate> candidates;
-    std::vector<uint32_t> token_counts, token_history;
+    std::vector<uint32_t> token_counts, token_history, pair_indices;
+    dflash2::PinnedArray<PenaltyPair> penalty_pairs;
     std::string step_error;
 
     // Optional host-RAM BF16 embedding table (reduces GPU W by ~2.5 GiB on 16 GiB cards)
@@ -997,7 +1011,11 @@ struct Driver::Impl {
                 gqa_attn_prefill_tc_kernel<false>, swiglu_kernel, logit_softcap_kernel, argmax_f32_batched_kernel,
                 dflash2::dflash2_res_add_kernel, dflash2::dflash2_grouped_conv_kernel<false>,
                 dflash2::dflash2_grouped_conv_kernel<true>,
-                dflash2::dflash2_ctx_store_kv_kernel<true>, dflash2::dflash2_ctx_store_kv_kernel<false>,
+                scatter_counts, dflash2::gather_context,
+                dflash2::dflash2_ctx_store_kv_batched_kernel<true, false>,
+                dflash2::dflash2_ctx_store_kv_batched_kernel<false, false>,
+                dflash2::dflash2_ctx_store_kv_batched_kernel<true, true>,
+                dflash2::dflash2_ctx_store_kv_batched_kernel<false, true>,
                 rht_attention_kernel<false, false, __nv_bfloat16, true>,
                 rht_attention_kernel<false, false, __nv_bfloat16, true, true>,
                 dflash2::dflash2_qk_norm_rope_kernel<false>, dflash2::dflash2_qk_norm_rope_kernel<true>,
@@ -1018,14 +1036,21 @@ struct Driver::Impl {
 
         guard_bytes = ac.guard_bytes ? ac.guard_bytes : (512ull << 20);
         swa_capacity = cfg.ring_capacity(max_chunk_rows);
-        toks.resize(max_chunk_rows);
-        pos.resize(max_chunk_rows);
-        sids.resize(max_chunk_rows);
         seen_slots.resize(max_slots);
-        sample_rows.reserve(max_chunk_rows);
         verify_slot_limit = verify_slots(ac);
         const uint32_t max_verify = verify_capacity(ac, max_chunk_rows);
-        if (max_verify) verify_rows.resize(max_chunk_rows);
+        if (!toks.allocate(max_chunk_rows) || !pos.allocate(max_chunk_rows) ||
+            !sids.allocate(max_chunk_rows) || !sample_rows.allocate(max_chunk_rows) ||
+            !verify_rows.allocate(max_verify ? max_chunk_rows : 0) || !bounce.allocate(2 * slab_bytes)) {
+            if (err) *err = "pinned host buffer allocation failed";
+            return false;
+        }
+        for (auto& event : slab_done) {
+            if (!event && !cuda_ok(cudaEventCreateWithFlags(&event, cudaEventDisableTiming))) {
+                if (err) *err = "checkpoint slab event creation failed";
+                return false;
+            }
+        }
         step_error.reserve(192);
         host_logits.resize(V);
         candidates.resize(V);
@@ -1091,7 +1116,7 @@ struct Driver::Impl {
 
         // 3) Compute buffers C
         max_logit_rows = std::max(max_verify, ac.logits_rows ? ac.logits_rows : 32u);
-        picked.resize(max_logit_rows);
+        if (!picked.allocate(max_logit_rows)) return false;
         const ComputeScratch compute(cfg, max_chunk_rows, max_logit_rows, max_slots, max_verify != 0);
         c_bytes = compute.bytes;
         if (!cuda_ok(allocate(&c_buf, c_bytes))) {
@@ -1101,6 +1126,7 @@ struct Driver::Impl {
 #ifdef _WIN32
         if (opts.on_arena_ready) opts.on_arena_ready("C", ac.guard_bytes);
 #endif
+        forward_bytes = compute.o_lgt;
         d_hidden   = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_hid);
         d_norm     = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_nrm);
         d_q        = reinterpret_cast<__nv_bfloat16*>(c_buf + compute.o_q);
@@ -1157,6 +1183,16 @@ struct Driver::Impl {
                 return false;
             }
             assistant.bind_activations(draft_ctx, c_buf);
+        }
+
+        // After sampling the target activations are dead. Borrow their tail
+        // for gathered taps, outside the optional assistant activation prefix.
+        if (draft.loaded) {
+            const uint64_t bytes = uint64_t(max_chunk_rows) * draft.cfg.hidden_size * draft.cfg.num_taps() * 2;
+            const uint64_t prefix = draft_ctx.act_q == reinterpret_cast<int8_t*>(c_buf)
+                ? LinearScratch(cfg, max_chunk_rows, draft.cfg.quant_kind).bytes() : 0;
+            if (bytes + prefix <= forward_bytes)
+                compact_taps = reinterpret_cast<__nv_bfloat16*>(c_buf + forward_bytes - bytes);
         }
 
         // 4) SWA rings S (39 sliding layers per slot)
@@ -1232,6 +1268,8 @@ struct Driver::Impl {
         cudaMemcpy(d_page_tables, h_page_tables.data(), h_page_tables.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
 
         token_history.resize(size_t(max_slots) * max_pages_per_slot * 64u);
+        pair_indices.resize(size_t(max_slots) * V);
+        if (!penalty_pairs.allocate(size_t(max_slots) * std::min(V, max_pages_per_slot * 64u))) return false;
         const char* opt = std::getenv("HDLAB_GLIMMER_OPT_DECODE");
         opt_decode = !opt || opt[0] != '0';
         if (const char* pe = std::getenv("HDLAB_GLIMMER_PROFILE"); !is_fitq && pe && pe[0] == '1') {
@@ -1958,6 +1996,20 @@ struct Driver::Impl {
     }
 
     void cleanup() {
+        if (stream) cudaStreamSynchronize(stream);
+        toks.reset();
+        pos.reset();
+        sids.reset();
+        sample_rows.reset();
+        verify_rows.reset();
+        picked.reset();
+        penalty_pairs.reset();
+        bounce.reset();
+        for (auto& event : slab_done) {
+            if (event) cudaEventDestroy(event);
+            event = nullptr;
+        }
+        compact_taps = nullptr;
         if (shm) abi::handles::unmap(shm, shm_extent);
         shm = nullptr;
         shm_extent = 0;
@@ -2261,7 +2313,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     out.num_results = p.num_slots;
     out.num_tokens = out.num_topk = 0;
     b.step_error.clear();
-    b.sample_rows.clear();
+    uint32_t samples = 0;
     if (p.num_rows || propose || verify) std::fill(b.seen_slots.begin(), b.seen_slots.end(), 0);
     uint32_t rows = 0;
     uint64_t proposals = 0;
@@ -2284,6 +2336,9 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             if (b.seen_slots[d.slot_id])
                 return abi::status(1, "duplicate slot in step");
             b.seen_slots[d.slot_id] = 1;
+            // Discard tentative prefill counts after a failed step or rewind.
+            auto& lease = b.leases[d.slot_id];
+            if (lease.counted > d.committed_pos) lease.counted = lease.unique = 0;
         }
         if (propose || verify) {
             if ((propose && !d.draft_k) || d.draft_k > b.draft_limit ||
@@ -2309,7 +2364,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                     (r.grammar_index >= p.num_grammar_masks || !p.grammar_masks[r.grammar_index].ptr ||
                      p.grammar_masks[r.grammar_index].bytes != ((vocab + 31u) / 32u) * sizeof(uint32_t)))
                     return abi::status(1, "invalid vocabulary mask");
-                b.sample_rows.push_back(rows);
+                b.sample_rows[samples++] = rows;
             }
         }
         auto& sr = out.results[s];
@@ -2322,7 +2377,6 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         sr.pending_index = HDLAB_NONE;
         sr.next_rng_offset = d.sampler.rng_offset;
     }
-    const uint32_t samples = uint32_t(b.sample_rows.size());
     const uint64_t needed = propose ? proposals : samples;
     if (rows != p.num_rows || samples > b.max_logit_rows ||
         needed > out.token_capacity || (needed && !out.tokens))
@@ -2359,6 +2413,12 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         return abi::status();
     }
 
+    // On early CUDA errors a partially submitted DMA can still reference
+    // pinned step storage. Normal paths already wait for the sampled outputs.
+    struct UploadGuard {
+        cudaStream_t stream;
+        ~UploadGuard() { if (stream) cudaStreamSynchronize(stream); }
+    } uploads{b.stream};
     if (propose) {
         auto embed = [&](const int32_t* ids, int32_t* device_ids, uint32_t n, __nv_bfloat16* dst,
                          size_t header_bytes) {
@@ -2396,6 +2456,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             }
             sr.token_count = d.draft_k;
         }
+        uploads.stream = nullptr;
         return abi::status();
     }
 
@@ -2483,10 +2544,15 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     std::fill_n(b.row_gpu_idx.begin(), samples, -1);
     if (samples && parallel_sampler_enabled()) {
         uint32_t sample_index = 0;
+        size_t count_bytes = 0;
+        auto* scratch = b.f_bytes > b.forward_bytes ? b.f_buf : b.c_buf;
+        const auto capacity = std::max(b.f_bytes, b.forward_bytes);
         for (uint32_t s = 0; s < p.num_slots; ++s) {
             const auto& d = p.slots[s];
             const auto& a = d.sampler;
             const bool penalties = has_penalties(a);
+            uint32_t* counts = nullptr;
+            uint32_t prefix = 0;
             uint64_t draws = 0;
             for (uint32_t j = 0; j < d.row_count; ++j) {
                 const uint32_t row = d.row_start + j;
@@ -2494,7 +2560,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                 if (!r.sample) continue;
                 const uint32_t k = verify ? row : sample_index++;
                 const uint64_t draw = draws++;  // Includes rows that fall back to the CPU.
-                if (penalties || !(a.temperature > 0.f || a.logprobs_requested || r.grammar_index != HDLAB_NONE))
+                if (!penalties && !(a.temperature > 0.f || a.logprobs_requested || r.grammar_index != HDLAB_NONE))
                     continue;
 
                 TokenMask mask{};
@@ -2509,12 +2575,54 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                     }
                     mask = {b.d_s_mask + size_t(m) * mask_words, mask_words};
                 }
+                if (penalties && !counts) {
+                    // Ordinary prefill folds all inputs through the first sampled
+                    // row into the histogram. Verify shares only committed history.
+                    prefix = verify ? 0u : j + 1u;
+                    const auto suffix = d.row_count - prefix;
+                    const size_t bytes = align_up((size_t(vocab) + suffix) * sizeof(uint32_t), 8);
+                    // Reuse dead forward activations. The upload scratch after
+                    // this table is reusable by the next slot on the same stream.
+                    const auto max_pairs = std::min<uint64_t>(vocab, d.committed_pos + prefix);
+                    if (count_bytes + bytes + max_pairs * sizeof(PenaltyPair) > capacity)
+                        continue; // Small custom chunks retain the CPU fallback.
+                    counts = reinterpret_cast<uint32_t*>(scratch + count_bytes);
+                    count_bytes += bytes;
+                    auto* tmp = reinterpret_cast<PenaltyPair*>(scratch + count_bytes);
+                    // Each slot owns a pinned list. Validate the reverse index
+                    // against the live prefix so lease resets are constant time.
+                    const size_t slot = d.slot_id;
+                    auto& lease = b.leases[slot];
+                    auto* pairs = b.penalty_pairs.data() + slot * std::min(vocab, context);
+                    auto* index = b.pair_indices.data() + slot * vocab;
+                    auto add = [&](uint32_t id) {
+                        auto& i = index[id];
+                        if (i >= lease.unique || pairs[i].id != id) {
+                            i = lease.unique++;
+                            pairs[i] = {id, 0};
+                        }
+                        ++pairs[i].count;
+                    };
+                    auto* history = b.token_history.data() + slot * context;
+                    for (uint32_t t = lease.counted; t < d.committed_pos; ++t) add(history[t]);
+                    for (uint32_t t = 0; t < prefix; ++t) add(uint32_t(b.toks[d.row_start + t]));
+                    lease.counted = uint32_t(d.committed_pos) + prefix;
+                    const auto n = lease.unique;
+                    // Forward overwrites this memory every step, so clear only
+                    // active tables. No persistent per-slot VRAM is reserved.
+                    if (!cuda_ok(cudaMemsetAsync(counts, 0, vocab * sizeof(uint32_t), b.stream)) ||
+                        (n && !upload(tmp, pairs, n * sizeof(PenaltyPair))) ||
+                        (suffix && !cuda_ok(cudaMemcpyAsync(counts + vocab, b.d_token_ids + d.row_start + prefix,
+                            suffix * sizeof(uint32_t), cudaMemcpyDeviceToDevice, b.stream))))
+                        return abi::status(2, "penalty upload failed");
+                    if (n) scatter_counts<<<(n + 255) / 256, 256, 0, b.stream>>>(counts, tmp, n);
+                }
                 const uint64_t offset = a.temperature
                     ? (a.rng_offset <= UINT64_MAX - draw ? a.rng_offset + draw : UINT64_MAX)
                     : a.rng_offset;
                 b.row_gpu_idx[k] = int32_t(gpu_n);
-                b.h_s_in[gpu_n++] = {b.d_logits + size_t(k) * vocab, vocab, nullptr, mask, {},
-                                     sampling_params(a, offset)};
+                b.h_s_in[gpu_n++] = {b.d_logits + size_t(k) * vocab, vocab, counts, mask, {},
+                                     sampling_params(a, offset), counts ? j + 1u - prefix : 0u};
                 need_tops |= a.logprobs_k != 0;
             }
         }
@@ -2543,6 +2651,11 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         !cuda_ok(cudaStreamSynchronize(b.stream)))
         return abi::status(2, "target synchronization failed");
 
+    uploads.stream = nullptr;
+    const bool batch_ingest = b.draft.loaded && p.num_slots > 1 && b.compact_taps && !b.opts.draft_trace &&
+        (b.draft.cfg.quant_kind != qlinear::QuantKind::FractionalQ4 || p.num_rows <= 128);
+    using ProjectionRows = dflash2::DFlash2Engine::ProjectionRows;
+    uint32_t group_rows[3]{};
     uint32_t sample_index = 0;
     for (uint32_t s = 0; s < p.num_slots; ++s) {
         const auto& d = p.slots[s];
@@ -2551,15 +2664,11 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         sr.token_start = out.num_tokens;
         auto* history = b.token_history.data() + size_t(d.slot_id) * context;
         const bool penalties = has_penalties(a);
-        if (penalties) {
-            std::fill(b.token_counts.begin(), b.token_counts.end(), 0u);
-            for (uint64_t j = 0; j < d.committed_pos; ++j) ++b.token_counts[history[j]];
-        }
+        uint32_t cpu_counted = 0;
         for (uint32_t j = 0; j < d.row_count; ++j) {
             const uint32_t row = d.row_start + j;
             const auto& r = p.rows[row];
             history[r.position] = uint32_t(b.toks[row]);
-            if (penalties) ++b.token_counts[history[r.position]];
             if (!r.sample) continue;
             auto& t = out.tokens[out.num_tokens++];
             t = abi::record<TokenResultC>();
@@ -2589,6 +2698,10 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                     if (!cuda_ok(cudaMemcpy(b.host_logits.data(), b.d_logits + size_t(k) * vocab,
                                             vocab * sizeof(float), cudaMemcpyDeviceToHost)))
                         return abi::status(2, "logit download failed");
+                    if (penalties) {
+                        if (!cpu_counted) std::fill(b.token_counts.begin(), b.token_counts.end(), 0u);
+                        while (cpu_counted <= r.position) ++b.token_counts[history[cpu_counted++]];
+                    }
                     SampleInput input{b.host_logits.data(), vocab, penalties ? b.token_counts.data() : nullptr,
                                       mask, {}, sampling_params(a, sr.next_rng_offset)};
                     st = sample_token(input, {b.candidates.data(), vocab, top, sampler_top}, draw);
@@ -2619,11 +2732,37 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         }
         const uint32_t advance = verify ? sr.accepted_count + 1u : d.row_count;
         sr.new_committed_pos = sr.rollback_token_cursor = sr.state_restore_cursor = d.committed_pos + advance;
-        if (!b.ingest(d.slot_id, d.row_start, advance, &b.step_error))
+        if (batch_ingest) {
+            const auto count = std::min(advance, b.draft.ring_cap);
+            group_rows[ProjectionRows::group(count)] += count;
+        } else if (!b.ingest(d.slot_id, d.row_start, advance, &b.step_error))
             return abi::status(2, b.step_error.empty() ? "draft context failed" : b.step_error.c_str());
     }
-    if (b.draft.loaded && !cuda_ok(cudaStreamSynchronize(b.stream)))
-        return abi::status(2, "draft context synchronization failed");
+    if (batch_ingest) {
+        const uint32_t width = b.draft.cfg.hidden_size * b.draft.cfg.num_taps();
+        uint32_t cursor[]{0, group_rows[0], group_rows[0] + group_rows[1]};
+        for (uint32_t s = 0; s < p.num_slots; ++s) {
+            const auto& d = p.slots[s];
+            const auto advance = uint32_t(out.results[s].new_committed_pos - d.committed_pos);
+            const uint32_t count = std::min(advance, b.draft.ring_cap);
+            if (!count) continue;
+            const uint32_t first = d.row_start + advance - count;
+            auto& dst = cursor[ProjectionRows::group(count)];
+            // Target positions and slot IDs are dead after sampling.
+            dflash2::gather_context<<<count, 256, 0, b.stream>>>(
+                b.draft.d_tap_buf + size_t(first) * width, b.compact_taps + size_t(dst) * width,
+                b.d_positions + dst, b.d_slot_ids + dst, width, b.pos[first], d.slot_id);
+            dst += count;
+        }
+        const auto total = group_rows[0] + group_rows[1] + group_rows[2];
+        if (total && !b.draft.ingest_context_batched(b.stream, b.compact_taps, b.d_positions,
+                b.d_slot_ids, total, &b.step_error, {group_rows[0], group_rows[1]}))
+            return abi::status(2, b.step_error.empty() ? "batched draft context failed" : b.step_error.c_str());
+    }
+    // The next forward, proposal and checkpoint DMA all use this stream.
+    // No host buffer is read by the pending ingest kernels.
+    if (b.draft.loaded && !cuda_ok(cudaGetLastError()))
+        return abi::status(2, "draft context launch failed");
     for (uint32_t s = 0; s < p.num_slots; ++s) {
         const auto& d = p.slots[s];
         auto& lease = b.leases[d.slot_id];
@@ -2683,11 +2822,20 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
     auto* image = b.shm + o.shm_offset;
     auto* state = image + sizeof(GlimmerBundleHeader);
     auto* pages = state + state_bytes;
-    GlimmerBundleHeader header{0x48444C4731354231ULL, 2, o.layout_id, o.anchor_pos, o.page_count,
+    const auto active_swa = active_ring_tokens<TargetPage>(b.cfg.kv_format, o.anchor_pos, b.swa_capacity);
+    const auto active_draft = planes ? active_ring_tokens<DraftPage>(
+        b.draft.cfg.kv_format, o.anchor_pos, b.draft.ring_cap) : 0u;
+    const auto target_planes = 2u * b.cfg.num_sliding_layers;
+    const auto target_stride = b.swa_layer_stride_elems * sizeof(uint16_t);
+    const auto target_bytes = active_swa * kv_row_bytes(b.cfg.kv_format) * b.cfg.num_key_value_heads;
+    const auto draft_bytes = active_draft * kv_row_bytes(b.draft.cfg.kv_format) * b.draft.cfg.num_key_value_heads;
+    const auto packed_bytes = target_planes * target_bytes + planes * draft_bytes;
+    // V3 packs plane prefixes together. Global pages retain their fixed offset.
+    GlimmerBundleHeader header{0x48444C4731354231ULL, 3, o.layout_id, o.anchor_pos, o.page_count,
                                swa, planes * plane, page_bytes, o.bundle_id, o.bundle_generation,
-                               o.cache_salt, o.namespace_epoch, 0, 0, {}, 0};
+                               o.cache_salt, o.namespace_epoch, 0, 0, active_swa, active_draft, {}, 0};
     auto sign = [&] {
-        header.state_checksum = checksum(state, state_bytes);
+        header.state_checksum = checksum(state, packed_bytes);
         header.pages_checksum = checksum(pages, o.page_count * page_bytes);
         header.header_checksum = checksum(reinterpret_cast<const uint8_t*>(&header),
                                           offsetof(GlimmerBundleHeader, header_checksum));
@@ -2700,27 +2848,61 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
         std::memset(image, 0, sizeof(header));
     }
 
+    // Alternate two pinned slabs so CPU first-touch/copy can overlap DMA.
+    // A slab cannot be consumed (SAVE) or overwritten (RESTORE) until its event.
+    struct Pending { uint8_t* host{}; size_t size{}; };
+    Pending pending[2]{};
     bool ok = true;
+    unsigned next = 0;
+    auto retire = [&](unsigned i) {
+        auto& p = pending[i];
+        if (!p.size || !ok) return;
+        ok = cuda_ok(cudaEventSynchronize(b.slab_done[i]));
+        if (ok && !restore) std::memcpy(p.host, b.bounce.data() + i * b.slab_bytes, p.size);
+        p = {};
+    };
     auto copy = [&](void* host, void* device, size_t bytes) {
-        if (ok) ok = cuda_ok(restore
-            ? cudaMemcpyAsync(device, host, bytes, cudaMemcpyHostToDevice, b.stream)
-            : cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost, b.stream));
+        auto* h = static_cast<uint8_t*>(host);
+        auto* d = static_cast<uint8_t*>(device);
+        while (ok && bytes) {
+            const unsigned i = next;
+            next ^= 1;
+            retire(i);
+            if (!ok) break;
+            const size_t n = std::min(bytes, b.slab_bytes);
+            auto* slab = b.bounce.data() + i * b.slab_bytes;
+            if (restore) std::memcpy(slab, h, n);
+            ok = cuda_ok(restore ? cudaMemcpyAsync(d, slab, n, cudaMemcpyHostToDevice, b.stream)
+                                 : cudaMemcpyAsync(slab, d, n, cudaMemcpyDeviceToHost, b.stream)) &&
+                 cuda_ok(cudaEventRecord(b.slab_done[i], b.stream));
+            pending[i] = {h, n};
+            h += n;
+            d += n;
+            bytes -= n;
+        }
     };
     // Target is [slot][layer][K/V]. Assistant is [layer][K/V][slot].
-    copy(state, b.s_buf + o.slot_id * swa, swa);
+    auto* target = b.s_buf + o.slot_id * swa;
+    if (target_bytes == target_stride) copy(state, target, target_planes * target_stride);
+    else for (uint32_t i = 0; i < target_planes; ++i)
+        copy(state + i * target_bytes, target + i * target_stride, target_bytes);
+    auto* assistant = state + target_planes * target_bytes;
     for (uint32_t i = 0; i < planes; ++i)
-        copy(state + swa + i * plane, b.draft.kv_ring_base + i * b.draft.kv_layer_stride_elems +
-             o.slot_id * b.draft.kv_slot_stride_elems, plane);
+        copy(assistant + i * draft_bytes, b.draft.kv_ring_base + i * b.draft.kv_layer_stride_elems +
+             o.slot_id * b.draft.kv_slot_stride_elems, draft_bytes);
     for (uint32_t j = 0; j < o.page_count; ++j) {
         copy(pages + j * page_bytes, b.p_buf + o.pages[j].id * page_bytes, page_bytes);
         if (restore) table[j] = int32_t(o.pages[j].id);
     }
     if (restore) copy(table, b.d_page_tables + base, o.page_count * sizeof(int32_t));
+    retire(0);
+    retire(1);
     if (!cuda_ok(cudaStreamSynchronize(b.stream)) || !ok) {
         if (restore) std::fill_n(table, b.max_pages_per_slot, -1);
         return abi::status(2, "Glimmer checkpoint copy failed");
     }
     if (restore) {
+        lease.counted = lease.unique = 0;
         lease.committed = o.anchor_pos;
         lease.seeded = 0;
     } else {

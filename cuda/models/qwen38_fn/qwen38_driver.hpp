@@ -30,7 +30,7 @@ struct DriverOptions {
     VisionAdapterIface* encoder{};
     HostTableDescriptor* table{};
     uint64_t tap_id{1};
-    std::vector<uint32_t> tap_layers{1,12,23,34,45};
+    std::vector<uint32_t> tap_layers{default_taps.begin(),default_taps.end()};
     TapAttnKind tap_attn{TapAttnKind::FullAttention};
     uint32_t block_size{7};
     bool shared_lm_head{true}, token_recycling{true};

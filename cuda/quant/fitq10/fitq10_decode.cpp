@@ -19,7 +19,7 @@ using F = QuantFormatId;
 bool valid_sm80(const Sm80Chunk128x64& l, uint32_t ri, uint32_t ro) {
     // 65535 * 255 * 128 fits in signed INT32, including signed I8 input.
     return l.rows && !(l.rows % 16) && l.columns && !(l.columns % 16) &&
-           l.columns <= 65535 && tile_words(l.code) && power_of_two(ri) && ri <= 4096 &&
+           l.columns <= 65535 && tile_words(l.code) && power_of_two(ri) && ri <= 8192 &&
            !(l.columns % ri) && power_of_two(ro) && ro <= 128 && !(l.rows % ro);
 }
 

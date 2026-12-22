@@ -35,7 +35,15 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
             separate_draft: 0,
         });
     }
-    ensure!(profile.model == "qwen38-fn" && profile.quant == "fitq10");
+    let layers = match profile.model.as_str() {
+        "qwen38-fn" if profile.quant == "fitq10" => 12,
+        "qwen4-35b-a3b"
+            if profile.draft == "off" && matches!(profile.quant.as_str(), "fitq10" | "bf16") =>
+        {
+            10
+        }
+        _ => anyhow::bail!("unsupported model or draft mode"),
+    };
     // K and V each have 2 x 256 elements. Pooled keys stay FP32.
     let source = |format| match format {
         KvFormat::RhtInt8K | KvFormat::RhtInt8Kv => 4 * (256 + 4),
@@ -47,7 +55,7 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
             u64::from(profile.n_active) + u64::from(profile.n_pm) + u64::from(profile.n_transit),
         )?;
         let kv = dspark_kv(
-            12 * source(profile.execution.kv_format),
+            layers * source(profile.execution.kv_format),
             slots,
             profile.execution.draft_window_cap,
         )?;
@@ -55,7 +63,7 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
         return Ok(kv);
     }
     Ok(Kv {
-        target: 12 * source(profile.execution.kv_format),
+        target: layers * source(profile.execution.kv_format),
         draft: if profile.draft == "off" {
             0
         } else {
@@ -326,4 +334,14 @@ mod glimmer_tests {
             assert_eq!(kv.separate_draft, 0);
         }
     }
+}
+
+#[test]
+fn qwen4_kv_stride() -> Result<()> {
+    let profile = Profile::load(include_str!("../../../configs/qwen4_35b_fitq10_tp1.toml"))?;
+    let kv = profile_kv(&profile)?;
+    assert_eq!((kv.target, kv.draft, kv.separate_draft), (10 * 1168, 0, 0));
+    let direct = Profile::load(include_str!("../../../configs/qwen4_35b_bf16_tp1.toml"))?;
+    assert_eq!(profile_kv(&direct)?.target, kv.target);
+    Ok(())
 }

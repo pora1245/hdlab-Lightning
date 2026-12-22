@@ -1100,7 +1100,7 @@ static void host_fixtures(int argc, char** argv) {
     rejects([&] { file.repack_sm80("plain", strip, fail); });
     rejects([&] { file.repack_sm80("t2", std::span(strip).first(1024), fail); });
     CHECK(sm80::quantize_rne(0.5f, 127.f) == 0 && sm80::quantize_rne(-1.5f, 127.f) == -2);
-    for (const auto* key : {"t2","t2p5","t3","t3p5","t4","t5","t6","plain","compact","full","wide"}) {
+    for (const auto* key : {"t2","t2p5","t3","t3p5","t4","t5","t6","plain","compact","full","wide","wide8192"}) {
         Prepared p(file, key, strip);
         layout(file, key, p);
         const auto& tensor = file.tensors.at(key);

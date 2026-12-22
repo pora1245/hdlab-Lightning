@@ -2,7 +2,7 @@
 #include "qwen38_prefill_layout.hpp"
 #include "qwen38_sm80.cuh"
 #include "quant/fitq10/fitq10_routed_projection.cuh"
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 #include "core/router_topk.cuh"
 #endif
 #include <algorithm>
@@ -38,7 +38,7 @@ inline bool mask_decode(unsigned slots) {
 }
 
 inline bool count_in_queue(unsigned n) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     return mask_decode(n*top_k);
 #else
     (void)n;
@@ -46,7 +46,7 @@ inline bool count_in_queue(unsigned n) {
 #endif
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 inline bool active_counted_in_moe(unsigned n) {
     return n == 1 || count_in_queue(n) || n >= 128;
 }
@@ -59,7 +59,7 @@ inline void build_queue(const Route* routes,unsigned slots,Queue* queue,
         if (slots > 1024) {
             const unsigned chunks = route_chunks<top_k>(slots);
             route_counts<experts,top_k><<<chunks,experts,0,stream>>>(routes,slots,queue);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             // prefill_span<top_k>(slots) == 128 always takes the multi-block route_counts path.
             static_assert(128 * top_k > 1024);
             const bool schedule = T != 32 || !table || prefill_span<top_k>(slots) != 128 ||
@@ -86,7 +86,7 @@ inline void build_queue(const Route* routes,unsigned slots,Queue* queue,
     group_routes<experts,top_k,T><<<1,experts,0,stream>>>(routes,slots,queue,table);
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 inline bool rht_1warp_fast() {
     static const bool enabled = [] {
         const char* value = std::getenv("HDLAB_RHT_1WARP");
@@ -101,7 +101,7 @@ inline void launch_rht_down(MatrixView mid,const ExpertDesc* table,const Route* 
     // The arena provides aligned packed rows. valid_sm80 bounds the down
     // rotation by the largest power-of-two divisor of expert_width.
     const unsigned slots = h.rows;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     if (mid.dtype == Dtype::Bf16) {
         if (slots >= 1024u && rht_1warp_fast())
             rht_down_1warp_kernel<expert_width,true,hidden,true><<<ceil_div(slots,8u),256,0,st>>>(mid,table,routes,h);
@@ -144,7 +144,7 @@ inline bool prefill_moe_tail_fast() {
     return enabled;
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 inline bool prefill_tail_opt() {
     static const bool enabled = moe_option("HDLAB_PREFILL_TAIL_OPT");
     return enabled;
@@ -169,7 +169,7 @@ inline bool rs_fast() {
 #endif
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 static_assert(decode_waves == 2);
 inline bool rs_wave_split() {
     static const bool enabled = moe_option("HDLAB_RS_WAVE_SPLIT");
@@ -207,8 +207,12 @@ inline void combine_down(MatrixView dst,const Route* routes,float* out,cudaStrea
     if (dst.dtype == Dtype::Bf16) moe_combine<Shape,true><<<grid,threads,0,stream>>>(data,routes,out);
     else moe_combine<Shape,false><<<grid,threads,0,stream>>>(data,routes,out);
 }
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
 #include "qwen38_small_moe.cuh"
+#endif
+
+#ifdef HDLAB_MODEL_QWEN4_35B
+#include "qwen4_bf16_moe.cuh"
 #endif
 
 // The first qualifying job costs MinRows slots per expert. Each
@@ -223,14 +227,14 @@ inline unsigned job_cap(unsigned slots) {
 // queue length and K partition remain device decisions on every replay.
 inline unsigned wave_rows(unsigned chunks) {
     unsigned sms = 1; // A minimal striding grid also works before configuration.
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
     sms = std::max(sms,small_decode_sms_cache());
 #endif
     return 4*((sms+chunks-1)/chunks);
 }
 
 template<unsigned T,bool Gu>
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 inline auto launch_projection(const ExpertDesc* table,const Route* routes,Queue* queue,
                               unsigned slots,RhtRows rows,MatrixView dst,bool all_t4,
                               bool fast,cudaStream_t stream,[[maybe_unused]] bool enable_rs = rs_fast(),
@@ -249,7 +253,7 @@ inline void launch_projection(const ExpertDesc* table,const Route* routes,Queue*
     if constexpr (aligned) {
         if constexpr (T == 32) {
             if (fast && queue) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 auto tail_fn = [&](cudaStream_t stream) {
 #endif
                 const unsigned cap_y = std::min(std::min(slots,experts),wave_rows(width/M_CTA));
@@ -261,7 +265,7 @@ inline void launch_projection(const ExpertDesc* table,const Route* routes,Queue*
 #if HDLAB_FAST_FMAD
                     unsigned jobs = FastRs && C == Code::invalid && (Gu || prefill_tail_down_direct())
                         ? std::min(slots,experts) : cap_y;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                     // Mixed GU indexes one job directly. Down strides over count[0],
                     // so retain four waves for load balance across different codecs.
                     if constexpr (!Gu && FastRs && C == Code::invalid)
@@ -293,12 +297,12 @@ inline void launch_projection(const ExpertDesc* table,const Route* routes,Queue*
                 };
                 if (all_t4) tail.template operator()<Code::t4>();
                 else tail.template operator()<Code::invalid>();
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 };
 #endif
                 const bool wide = prefill_span<top_k>(slots) == 128u;
                 const auto cap = wide ? job_cap<128,17>(slots) : job_cap<64,17>(slots);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 using fitq10::prefill::BucketLaunch;
                 BucketLaunch buckets[3];
                 unsigned count = 0;
@@ -342,7 +346,7 @@ inline void launch_projection(const ExpertDesc* table,const Route* routes,Queue*
 #if HDLAB_FAST_FMAD
                 const bool fast_decode = decode_options().one_pass;
                 const bool pipe_t5 = decode_options().pipe_t5;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                 const bool wave_split = rs_wave_split();
 #else
                 const char* split = std::getenv("HDLAB_RS_WAVE_SPLIT");
@@ -351,7 +355,7 @@ inline void launch_projection(const ExpertDesc* table,const Route* routes,Queue*
 #endif
                 auto run_stream = [&]<unsigned Tile,bool Decode>() {
                     constexpr unsigned chunks = width/M_CTA;
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                     const unsigned wave = Decode && Gu && wave_split && gate_wave_rows()
                         ? gate_wave_rows() : Decode ? wave_rows(chunks) : 0;
 #else
@@ -359,7 +363,7 @@ inline void launch_projection(const ExpertDesc* table,const Route* routes,Queue*
 #endif
                     const dim3 grid(chunks,
 #if HDLAB_FAST_FMAD
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                         Decode && Gu && wave_split
                             ? std::max(decode_waves*wave,std::max(slots,std::min(2u*slots,4u*wave)))
                             :
@@ -414,7 +418,7 @@ inline void launch_projection(const ExpertDesc* table,const Route* routes,Queue*
         }
     }
     if constexpr (T >= 8) {
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (all_t4) run.template operator()<T,Code::t4>(jobs);
         else run.template operator()<T,Code::invalid>(jobs);
         if constexpr (T == 32) return true;
@@ -427,7 +431,7 @@ inline void launch_projection(const ExpertDesc* table,const Route* routes,Queue*
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
 inline bool moe_mid_bf16_fast() {
     static const bool enabled = moe_option("HDLAB_MOE_MID_BF16");
     return enabled;
@@ -443,7 +447,7 @@ inline MatrixView mid_view(float* tmp,unsigned slots,bool allow_bf16) {
 template<unsigned T>
 inline bool launch_tile(unsigned n,float* input,float* out,const ExpertDesc* table,const Route* routes,
                    Workspace queues,Workspace work,bool all_t4,fitq10::Mode mode,
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                    float** down,bool enable_rs = rs_fast(),unsigned* active = nullptr,
                    bool allow_bf16 = true) {
 #else
@@ -472,7 +476,7 @@ inline bool launch_tile(unsigned n,float* input,float* out,const ExpertDesc* tab
     RhtRows h{hq,stats,reinterpret_cast<int*>(stats+slots),dh,slots};
     if (fast) rht_hq<Shape,false><<<n,rht_hq_threads<Shape,false>(),0,stream>>>(matrix(input,n,hidden),table,routes,x);
     else rht_reference<Shape><<<n,128,0,stream>>>(matrix(input,n,hidden),table,routes,x,false);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
     // finish_gemv writes FP32 directly. Keep the split projection scratch before tmp intact.
     const auto mid = mid_view(tmp,slots,allow_bf16 && fast && !(gemv && T <= 4) && (T != 32 || queue));
 #else
@@ -502,12 +506,12 @@ inline bool launch_tile(unsigned n,float* input,float* out,const ExpertDesc* tab
 inline bool launch(unsigned n,float* input,float* out,const ExpertDesc* table,const Route* routes,
                    Workspace queues,Workspace work,bool all_t4,fitq10::Mode mode,
                    float** down = nullptr,unsigned* active = nullptr) {
-#ifndef HDLAB_QWEN38_SCALED_TEST
+#ifdef HDLAB_QWEN38_FIXED_TILES
     if (mode == fitq10::Mode::Fast && n <= 8)
         return small_moe(n,input,out,table,routes,queues,work,down,
                          static_cast<cudaStream_t>(work.stream),static_cast<cudaStream_t>(work.stream),
                          [] { return true; }
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
                          ,active
 #endif
                          );
@@ -523,7 +527,7 @@ inline bool launch(unsigned n,float* input,float* out,const ExpertDesc* table,co
             return false;
         if (count_in_queue(n))
             return launch_tile<16>(n,input,out,table,routes,queues,work,all_t4,mode,down,rs_fast(),active);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         return launch_tile<32>(n,input,out,table,routes,queues,work,all_t4,mode,down,rs_fast(),n >= 128 ? active : nullptr);
 #else
         return launch_tile<32>(n,input,out,table,routes,queues,work,all_t4,mode,down);

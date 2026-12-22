@@ -1,4 +1,5 @@
 #pragma once
+#include "qwen38_descriptor.hpp"
 #include "qwen38_dspark_vocab64k.hpp"
 
 #include "quant/fitq10/canonical_json.hpp"
@@ -47,7 +48,7 @@ struct DSparkFC : DSparkMatrix {
 
 struct DSparkWeights {
     static constexpr bool borrow_embed_tokens = true, borrow_lm_head = true;
-    static constexpr std::array<unsigned, 5> target_layer_ids{1, 12, 23, 34, 45};
+    static constexpr auto target_layer_ids = default_taps;
     DSparkFC fc;
     std::array<DSparkLayerWeights, 5> layers;
     DSparkBf16 hidden_norm, norm, markov_w1, markov_w2, confidence_weight, confidence_bias;

@@ -496,6 +496,7 @@ pub(super) struct Generation {
     pending: Option<u32>,
     deferred_text: Option<(u32, Option<Draw>)>,
     pipelined: bool,
+    pipe_remaining: u32,
     generated: usize,
     cached_tokens: usize,
     reasoning_usage: ReasoningUsage,
@@ -654,6 +655,7 @@ impl Generation {
             pending: None,
             deferred_text: None,
             pipelined: false,
+            pipe_remaining: 0,
             generated: 0,
             cached_tokens: admission.restored,
             reasoning_usage: ReasoningUsage {
@@ -858,16 +860,22 @@ impl Generation {
         }
         if self.r.guard.is_none()
             && self.r.grammar.is_none()
+            && self.force_think_end().is_none()
             && let Some(control) = &self.gateway.0.drafter
             && !control.gate.bypass_draft(active)
         {
             // CHAIN requests queue at the single worker. Only the worker
             // holds a shadow, exclusively for one propose/verify pair.
+            let budget_cap = self
+                .thinking_budget_left()
+                .map(|left| left.saturating_sub(1))
+                .unwrap_or(u32::MAX);
             let depth = control
                 .throttle
                 .limits
                 .depth(1, 0, self.r.priority)
-                .min(self.r.sampler.remaining_tokens.saturating_sub(1));
+                .min(self.r.sampler.remaining_tokens.saturating_sub(1))
+                .min(budget_cap);
             if depth > 0 {
                 let root = self
                     .pending
@@ -1016,6 +1024,20 @@ impl Generation {
         self.draft = Some(draft);
         Ok(piece)
     }
+    fn thinking_budget_left(&self) -> Option<u32> {
+        let budget = self.r.thinking_budget?;
+        if !self.reasoning_usage.active {
+            return None;
+        }
+        Some(budget.saturating_sub(self.reasoning_usage.tokens.min(u32::MAX as usize) as u32))
+    }
+    fn force_think_end(&self) -> Option<u32> {
+        if self.thinking_budget_left()? == 0 {
+            self.gateway.0.model.think_end
+        } else {
+            None
+        }
+    }
     fn next_draw(&mut self, submitted: impl FnOnce(&mut Self)) -> Result<Draw> {
         let prep = timetable::Span::new("gw_grammar_mask", 0, self.id, 1, "op=TOKEN");
         let gateway = self.gateway.clone();
@@ -1037,6 +1059,28 @@ impl Generation {
             .pending
             .or_else(|| self.r.prompt.last().copied())
             .context("missing decode input")?;
+        if !self.pipelined
+            && let Some(end_id) = self.force_think_end()
+        {
+            let mut force = vec![0u32; model.width.div_ceil(32)];
+            force[end_id as usize / 32] |= 1 << (end_id % 32);
+            let mut force_sampler = self.r.sampler;
+            force_sampler.temperature = 0.;
+            force_sampler.top_p = 1.;
+            force_sampler.min_p = 0.;
+            force_sampler.repetition_penalty = 1.;
+            force_sampler.presence_penalty = 0.;
+            force_sampler.frequency_penalty = 0.;
+            force_sampler.top_k = 0;
+            force_sampler.stop_flags = 0;
+            force_sampler.lang_guard_flags = 0;
+            let worker = Arc::clone(&self.worker);
+            drop(prep);
+            let draw = worker.sample_with(self.id, input, &force_sampler, &force, || submitted(self))?;
+            ensure!(draw.token == end_id, "backend violated forced think-end mask");
+            self.pending = Some(draw.token);
+            return Ok(draw);
+        }
         let mut mask = if let Some(grammar) = &mut self.r.grammar {
             grammar.mask()?
         } else if self.r.guard.is_some() && !self.reasoning_usage.active {
@@ -1070,7 +1114,12 @@ impl Generation {
         // Only immutable, ordinary decode can spend a one-token credit.
         // Grammar, string stops, priority and draft selection stay synchronous.
         let draw = if self.pipelined {
-            worker.credit_decode(self.id, || submitted(self))?
+            let draw = worker.credit_decode(self.id, || submitted(self))?;
+            self.pipe_remaining = self.pipe_remaining.saturating_sub(1);
+            if self.pipe_remaining == 0 {
+                self.pipelined = false;
+            }
+            draw
         } else if worker.supports_lookahead(mask)
             && allow_pipe(
                 gateway.0.drafter.as_ref().map(|d| (d.pipe_restore, d.gate)),
@@ -1086,9 +1135,23 @@ impl Generation {
             } else {
                 model.eos.as_slice()
             };
+            let pipe_rem = match self.thinking_budget_left() {
+                Some(left) => left.max(1).min(sampler.remaining_tokens),
+                None => sampler.remaining_tokens,
+            };
+            let pipe_sampler = hdlab_core::sampling::SamplerC {
+                remaining_tokens: pipe_rem,
+                ..sampler
+            };
             let draw =
-                worker.start_decode(self.id, input, &sampler, mask, eos, || submitted(self))?;
-            self.pipelined = true;
+                worker.start_decode(self.id, input, &pipe_sampler, mask, eos, || submitted(self))?;
+            if pipe_rem > 1 {
+                self.pipelined = true;
+                self.pipe_remaining = pipe_rem - 1;
+            } else {
+                self.pipelined = false;
+                self.pipe_remaining = 0;
+            }
             draw
         } else {
             worker.sample_with(self.id, input, &sampler, mask, || submitted(self))?

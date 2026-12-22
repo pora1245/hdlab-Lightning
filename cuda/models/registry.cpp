@@ -7,6 +7,13 @@
 #include "muse_glimmer15/glimmer15_driver.hpp"
 #endif
 
+#if HDLAB_ENABLE_MODEL_QWEN4_35B
+namespace hdlab::qwen4_35b {
+std::unique_ptr<abi::IBackendDriver> make_driver(std::string_view, ExecMode);
+std::unique_ptr<abi::IBackendDriver> make_driver(const abi::ManifestSpec&);
+}
+#endif
+
 namespace hdlab::models {
 std::unique_ptr<abi::IBackendDriver> make_driver(std::string_view model) {
     return make_driver(model,ExecMode::Strict);
@@ -14,6 +21,9 @@ std::unique_ptr<abi::IBackendDriver> make_driver(std::string_view model) {
 std::unique_ptr<abi::IBackendDriver> make_driver([[maybe_unused]] std::string_view model,
                                                  ExecMode mode) {
     if (mode > ExecMode::Fast) return {};
+#if HDLAB_ENABLE_MODEL_QWEN4_35B
+    if (auto driver = qwen4_35b::make_driver(model,mode)) return driver;
+#endif
 #if HDLAB_ENABLE_MODEL_QWEN38
     if (qwen38::model_name(model))
         return std::make_unique<qwen38::Driver>(qwen38::DriverOptions{.exec_mode=mode});
@@ -28,6 +38,9 @@ std::unique_ptr<abi::IBackendDriver> make_driver([[maybe_unused]] std::string_vi
 
 namespace hdlab::abi {
 std::unique_ptr<IBackendDriver> create_driver_from_manifest([[maybe_unused]] const ManifestSpec& spec) {
+#if HDLAB_ENABLE_MODEL_QWEN4_35B
+    if (auto driver = qwen4_35b::make_driver(spec)) return driver;
+#endif
 #if HDLAB_ENABLE_MODEL_QWEN38
     qwen38::DriverOptions options;
     if (qwen38::configure(spec,options))
