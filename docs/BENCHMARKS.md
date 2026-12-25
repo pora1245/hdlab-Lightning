@@ -377,4 +377,4 @@ Measured serially on a physical RTX 3060 12 GB with Golden `3L` / `5L` drafters 
 | `12 GB Win11 Clean` (`11,286M`) | `t3-max` + **3L** / **5L** | 11,285 MiB | 149.1K / 82.9K | **131,072** / **78,784** | 69.9 / **89.8** | 65.0 / **93.1** | PASS |
 | `12 GB Win11 Strict` (`10,650M`) | `t3-max` + NoDraft / **3L** | 10,649 MiB | 117.8K / 51.9K | **111,872** / **49,280** | 29.4 / **69.9** | 29.1 / **65.0** | PASS |
 
-*(\* With cumulative draft confidence threshold `0.05` enabled. Full unified checkpoint suite and raw logs: [`pora1245/Muse-Glimmer-1.5-30B-FITQ`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ).)*
+*(\* With cumulative draft confidence threshold `0.05` enabled. Full unified checkpoint suite and raw logs: [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning).)*

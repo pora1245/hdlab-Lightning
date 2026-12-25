@@ -128,7 +128,7 @@ All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOC
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `BF16` + `DFlash-2` | 34.7 tok/s | 1,482.3 tok/s (`B=64`) | 2,885 tok/s (`P=1024`, 0 `cuBLASLt`) | 217.2 tok/s (`2.87M` KV) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 142.0 tok/s (`FMAD`) / 110.7 | 1,736.7 tok/s (`C=32`) | 11,263 tok/s (`4K`, 0 `cuBLASLt`) | 129.0 tok/s (`DSpark`) |
 
-Unified `Muse-Glimmer 1.5 30B` checkpoints (`t4-max`, `t3-max`, `t2-max`, Golden `3L`/`5L` drafters, `vision_t4`): [`pora1245/Muse-Glimmer-1.5-30B-FITQ`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ). Full concurrency sweeps, Engine v5.2 RTX 5080 and RTX 3060 tables, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Unified `Muse-Glimmer 1.5 30B` checkpoints (`t4-max`, `t3-max`, `t2-max`, Golden `3L`/`5L` drafters, `vision_t4`): [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning). Full concurrency sweeps, Engine v5.2 RTX 5080 and RTX 3060 tables, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Host gates
 
