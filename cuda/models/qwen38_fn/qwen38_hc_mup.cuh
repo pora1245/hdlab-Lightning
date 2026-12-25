@@ -36,7 +36,7 @@ __device__ __forceinline__ unsigned swz32(unsigned r, unsigned c4) { return (c4 
 __device__ __forceinline__ unsigned swz32_f4(unsigned loc, unsigned c) { return c ^ ((loc & 7u) << 2); }
 
 template<bool WriteX, bool WritePack, bool DoRouter>
-__global__ __launch_bounds__(256, 3)
+__global__ __launch_bounds__(256, hdlab::sm90_relax_blocks(3))
 void hc_mup_mix_h4_kernel(const __nv_bfloat16* __restrict__ up,
                           const __nv_bfloat16* __restrict__ low,
                           const __nv_bfloat16* __restrict__ norm,

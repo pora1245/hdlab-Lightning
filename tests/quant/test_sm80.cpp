@@ -333,13 +333,16 @@ static void packed_wave_splits() {
         {"4070",46,36,2475,504,89}, {"4080",76,64,2505,717,89},
         {"5080",84,64,2617,960,120}, {"A100",108,40,1410,1946,80},
         {"4090",128,72,2520,1008,89}, {"H100",132,50,1830,3350,90},
-        {"5090",170,96,2407,1792,120}, {"3090",82,6,1695,936,86}
+        {"5090",170,96,2407,1792,120}, {"3090",82,6,1695,936,86},
+        {"Orin",16,4,1300,204,87}, {"L40S",142,96,2520,864,89},
+        {"B200",148,96,1965,8000,100}, {"B300",160,96,2100,8000,103},
+        {"GB10",48,24,2400,273,121}
     };
     for (auto d : devices) {
         const unsigned l2 = d.l2 << 20;
         sm80::set_test_decode_device(d.sms, l2, d.mhz, d.gbps, d.arch);
         const auto tile = sm80::packed_linear_tile(256, 52, d.sms);
-        CHECK(tile == (d.sms == 170 ? 32u : 128u));
+        CHECK(tile == (d.sms >= 139 ? 32u : 128u));
         const auto band = sm80::l2_band_tiles(l2, 128, 19968);
         CHECK(band && band <= 16 && !(band & (band - 1)));
         CHECK(band == 1 || 2ull * band * 128 * 19968 <= l2);
@@ -374,7 +377,7 @@ static void packed_wave_splits() {
                           << fc << ' ' << head << ' ' << wide(19968) << ' ' << tile << ' ' << band << '\n';
                 if (d.sms <= 84 && d.name != std::string_view("3090")) CHECK(o == 1);
                 CHECK(gu == 1 && head == 1);
-                if (d.sms >= 108) CHECK(down > 1 && fc > 1);
+                if (d.sms >= 108 && d.gbps >= 1000) CHECK(down > 1 && fc > 1);
                 // Device IDs alone must never affect scheduling.
                 sm80::set_test_decode_device(d.sms, l2, d.mhz, d.gbps, 0);
                 CHECK(splits(4096, {6656}) == o && splits(19968, {6656}) == down);

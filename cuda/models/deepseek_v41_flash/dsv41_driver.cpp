@@ -19,8 +19,8 @@ std::vector<std::string> launch_plan(int rank, const comm::Config &cfg, int &sms
     cudaDeviceProp device{};
     check(cudaGetDeviceProperties(&device, rank));
     sms = device.multiProcessorCount;
-    if (device.major != 8 || device.minor != 0 || device.multiProcessorCount < min_sm_count)
-        throw std::runtime_error("TP3 requires SM80 and at least 108 SMs per rank");
+    if (device.major < 8 || device.multiProcessorCount <= 0)
+        throw std::runtime_error("TP3 requires NVIDIA Ampere (SM 8.0) or newer");
     std::vector<std::string> plan{std::to_string(min_sm_count)};
     for (auto key :
          {"CUDA_MODULE_LOADING", "HDLAB_MHC_FN_BF16_CACHE", "HDLAB_SM80_MID_M_BM32", "HDLAB_MXFP8_ASYM_WAVE",

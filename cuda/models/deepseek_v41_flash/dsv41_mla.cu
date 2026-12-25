@@ -1,3 +1,4 @@
+#include "core/sm80_common.hpp"
 // SPDX-License-Identifier: Apache-2.0
 // Clean-room SM80+ Sparse MLA kernels (prefill H=16 D=512 + decode 8-warp FP8-KV + SWA).
 
@@ -1080,7 +1081,7 @@ __device__ __forceinline__ void mladec_dequant_8_fp8_auto(uint32_t x, uint32_t y
 }
 
 template <bool SINGLE_SPLIT, bool HAS_EXTRA, bool VEC16, bool EXACT_P, bool INV_ROPE = false, bool EXTRA_FP4 = false, bool MAIN_FULL_MX = false>
-__global__ __launch_bounds__(256, 2) void sm80_sparse_mla_decode_8w_kernel(
+__global__ __launch_bounds__(256, hdlab::sm90_relax_blocks(2)) void sm80_sparse_mla_decode_8w_kernel(
     const uint16_t* __restrict__ q_ptr,
     const uint8_t* __restrict__ main_cache_ptr,
     const int32_t* __restrict__ main_indices_ptr,

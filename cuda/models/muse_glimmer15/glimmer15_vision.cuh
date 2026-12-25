@@ -94,8 +94,11 @@ static __global__ void finish(B* x,const B* bias,int width,B* residual,bool gelu
 static __global__ void rope(B* q,B* k,Grid grid){
     int a,b,r=grid.raster(blockIdx.x,a,b);
     int d=threadIdx.x%48;
-    float angle=(1+(d<24?r%grid.w:r/grid.w))*powf(10000.f,-float(d%24)/24);
-    float c=float(B(cosf(angle))),s=float(B(sinf(angle)));
+    float angle=(1+(d<24?r%grid.w:r/grid.w))*float(exp2(double(-float(d%24)/24.f)*13.2877123795494493914817761139845));
+    double ax=double(angle)*0.318309886183790671537767526745028724;
+    float sv,cv;
+    sincospif(float(ax-rint(ax*0.5)*2.0),&sv,&cv);
+    float c=float(B(cv)),s=float(B(sv));
     for(int j=threadIdx.x;j<D/2;j+=192){
         int i=blockIdx.x*D+j/48*96+d;
         for(int z=0;z<2;z++){

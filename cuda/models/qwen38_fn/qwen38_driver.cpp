@@ -758,10 +758,11 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     if (cudaSetDevice(*o.device_ids) != cudaSuccess ||
         cudaGetDeviceProperties(&prop,*o.device_ids) != cudaSuccess ||
         cudaMemGetInfo(&free_bytes,&total) != cudaSuccess) return status(10);
-    if (prop.major != 8 || (prop.minor != 0 && prop.minor != 6)) return status(2);
+    if (prop.major < 8) return status(2,"qwen38_fn requires NVIDIA Ampere (SM 8.0) or newer");
     device.sm_count = prop.multiProcessorCount;
     device.total_bytes = total;
-    device.available_bytes = std::min(device.available_bytes,uint64_t(free_bytes));
+    const uint64_t budget = opt.available_bytes ? opt.available_bytes : uint64_t(total);
+    device.available_bytes = std::min(budget,uint64_t(free_bytes));
 #endif
     p->available = device.available_bytes;
     if (o.bundle_bytes) {

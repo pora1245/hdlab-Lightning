@@ -382,13 +382,15 @@ HDLAB_HD constexpr unsigned stream_min_blocks(unsigned t, Code c, unsigned wk,
         // registers only for variants that spill with CUDA 13.
         const bool heavy = c == Code::t6 || c == Code::plain8;
         const unsigned blocks = split && (t >= 16 || heavy) ? 3 : 4;
-        return sm120_min_blocks(blocks, t == 16 && c == (split ? Code::t6 : Code::plain8));
+        return sm120_min_blocks(blocks, (t == 16 && c == (split ? Code::t6 : Code::plain8)) ||
+                                        hdlab::sm90_relax_blocks(2) == 1);
     }
     const unsigned blocks = !full && t >= 16 && split && wk == 1 ? 3 : 4 / wk;
     const bool plain = t == 8 && c == Code::plain8 && wk == 1 && split;
     const bool packed = t == 16 && ((c == Code::t5 && full) ||
                                     (c == Code::t6 && wk == 2 && (full || !split)));
-    return sm120_min_blocks(blocks, !independent && (plain || packed));
+    return sm120_min_blocks(blocks, (!independent && (plain || packed)) ||
+                                    hdlab::sm90_relax_blocks(2) == 1);
 }
 
 template<unsigned T, Code C, unsigned WK, bool Split, bool Independent = false, bool Full = false,

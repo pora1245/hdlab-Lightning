@@ -2059,7 +2059,12 @@ __global__ void gate(const __nv_bfloat16* x, const uint4* w, const uint8_t* s, M
     }
 }
 template <int WK, int TOPK, int LOCAL_E>
-__global__ __launch_bounds__(WK * 32) void down(const __nv_bfloat16* __restrict__ mid,
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__global__ __launch_bounds__(WK * 32, 1) void down(
+#else
+__global__ __launch_bounds__(WK * 32) void down(
+#endif
+const __nv_bfloat16* __restrict__ mid,
                                                 const uint4* __restrict__ w, const uint8_t* __restrict__ s,
                                                 Meta<LOCAL_E>* __restrict__ m, const float* __restrict__ tw,
                                                 const __nv_bfloat16* shared, __nv_bfloat16* out,

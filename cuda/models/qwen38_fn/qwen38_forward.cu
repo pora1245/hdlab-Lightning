@@ -2837,7 +2837,7 @@ template<bool Decode,bool SharedGain = false,bool Compact = false>
 #else
 template<bool Decode,bool SharedGain = false>
 #endif
-__global__ __launch_bounds__(Decode ? 768 : 384,Decode ? 2 : 4)
+__global__ __launch_bounds__(Decode ? 768 : 384,hdlab::sm90_relax_blocks(Decode ? 2 : 4))
 void gdn_norm_rht2048_kernel(const float* recur,const float* gate_z,
                              const __grid_constant__ Tensor gdn_norm,
                              const __grid_constant__ fitq10::Sm80Weight w,

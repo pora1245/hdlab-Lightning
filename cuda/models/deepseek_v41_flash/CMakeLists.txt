@@ -1,8 +1,3 @@
-# Keep the DeepSeek kernels and their tests on SM80 when requested.
-if("80-real" IN_LIST CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 80-real)
-endif()
-
 add_library(hdlab_deepseek_v41 STATIC
   dsv41_mxfp4_moe.cu dsv41_mxfp4_int8.cu dsv41_mxfp8.cu dsv41_mhc.cu dsv41_mla.cu
   dsv41_mqa.cu dsv41_woa.cu dsv41_router.cu dsv41_kv.cu)

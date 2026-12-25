@@ -280,8 +280,8 @@ __device__ __forceinline__ int32_t qwarp_reduce_sum(int32_t dot, uint32_t qmask)
     return dot;
 }
 
-// Allow more registers for selected SM120 decode and stream tiles.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Allow more registers for selected Hopper/Blackwell decode and stream tiles.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 inline constexpr bool wide_register_budget = true;
 #else
 inline constexpr bool wide_register_budget = false;
@@ -1542,7 +1542,7 @@ __device__ __forceinline__ float4 stream_product(
 
 // SM120 needs the wider single-team budget for both 16-row projections.
 template<unsigned Rows, unsigned WK, class OutT, bool SwiGLU>
-static __global__ __launch_bounds__(256 * WK, (Rows == 16 && WK == 1 && (SwiGLU || wide_register_budget)) ? 3 : 4 / WK)
+static __global__ __launch_bounds__(256 * WK, (Rows == 16 && WK == 1 && (SwiGLU || wide_register_budget)) ? 3 : (Rows == 16 && WK == 2 && SwiGLU && wide_register_budget) ? 1 : 4 / WK)
 void fq4_w4a8_stream_v2_kernel(const __grid_constant__ StreamBatch<OutT> batch,
                                 const int8_t* x, const float* scale, const int32_t* gsum,
                                 uint32_t M, uint32_t K) {
@@ -1707,7 +1707,7 @@ __device__ __forceinline__ Stream32Pair stream32_product(
 }
 
 template<unsigned BN, class OutT, bool SwiGLU>
-static __global__ __launch_bounds__(512, (SwiGLU || (wide_register_budget && BN == 64)) ? 1 : 2)
+static __global__ __launch_bounds__(512, (SwiGLU || wide_register_budget) ? 1 : 2)
 void fq4_w4a8_stream32_kernel(const __grid_constant__ StreamBatch<OutT> batch,
                               const int8_t* x, const float* scale, const int32_t* gsum,
                               unsigned M, unsigned K) {

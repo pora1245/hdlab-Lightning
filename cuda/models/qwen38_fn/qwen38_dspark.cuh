@@ -1375,7 +1375,11 @@ __device__ __forceinline__ void rerank(Sample s,const TopKRow* rows,unsigned cou
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+static __global__ __launch_bounds__(sample_threads, 1)
+#else
 static __global__ __launch_bounds__(sample_threads)
+#endif
 void markov_topk_fused_kernel(Sample s,const TopKRow* rows,unsigned count,FastOptions opt) {
     if (s.params && s.params->skip) return;
     rerank<markov_warps>(s,rows,count,opt);

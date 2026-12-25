@@ -519,7 +519,11 @@ __device__ __forceinline__ int atom_add_acq_rel_gpu(int* p, int v) {
 // order mhc_sinkhorn_24_kernel uses) and runs the Sinkhorn for that tile, so
 // the outputs are bit-identical to the two-launch path.
 template <int BM>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__global__ void __launch_bounds__(256, 1) mhc_mix_gemm_sinkhorn_kernel(
+#else
 __global__ void __launch_bounds__(256) mhc_mix_gemm_sinkhorn_kernel(
+#endif
     const __nv_bfloat16* __restrict__ res_flat,  // [M, K_flat]
     const float* __restrict__ fn_ptr,            // [24, K_flat]
     float* __restrict__ partial_ptr,             // [num_splits, M, 24]

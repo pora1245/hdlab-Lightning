@@ -2312,7 +2312,11 @@ __global__ __launch_bounds__(128) void tp_prob_verify_decide_kernel(
 // ===========================================================================
 // (C.4) [R-2](a) TP-Sharded Residual/Bonus Resample Pack (1 CTA per request)
 // ===========================================================================
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__global__ __launch_bounds__(kThreads, 1) void tp_prob_resample_pack_kernel(
+#else
 __global__ __launch_bounds__(kThreads) void tp_prob_resample_pack_kernel(
+#endif
     const void* __restrict__ target_logits,
     int64_t t_row_stride_bytes,
     int t_dtype_code,

@@ -30,6 +30,15 @@
       "cacheVariables": {
         "HDLAB_WITH_CUDA": "OFF"
       }
+    },
+    {
+      "name": "universal",
+      "inherits": "sm80",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "80-real;86-real;89-real;90-real;100-real;120-real;80-virtual",
+        "HDLAB_FAST_FMAD": "ON",
+        "HDLAB_ENABLE_MODEL_DEEPSEEK_V41": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -40,6 +49,10 @@
     {
       "name": "host",
       "configurePreset": "host"
+    },
+    {
+      "name": "universal",
+      "configurePreset": "universal"
     }
   ],
   "testPresets": [
@@ -56,6 +69,16 @@
     {
       "name": "host",
       "configurePreset": "host",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "universal",
+      "configurePreset": "universal",
       "output": {
         "outputOnFailure": true
       },

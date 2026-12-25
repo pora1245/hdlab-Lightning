@@ -7,7 +7,7 @@
 namespace hdlab::fitq10 {
 // Relax the register cap by one CTA only for tiles that spill with CUDA 13.
 HDLAB_HD constexpr unsigned sm120_min_blocks(unsigned blocks, [[maybe_unused]] bool relax = true) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
     return relax && blocks > 1 ? blocks - 1 : blocks;
 #else
     return blocks;
@@ -1167,7 +1167,13 @@ __global__ void independent_rht(MatrixView input, const __grid_constant__ SegTab
 HDLAB_HD constexpr unsigned mma_min_blocks(unsigned t, Code c, bool three_stage, bool independent) {
     const bool wide = t == 64 && (c == Code::t3 || c == Code::t4);
     const bool packed = (t == 32 || t == 64) && (c == Code::t5 || c == Code::t6);
+    const bool sm90_wide = t == 64;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return sm120_min_blocks(t <= 16 ? 4 : 2, (!three_stage && !independent && (wide || packed)) || sm90_wide);
+#else
+    (void)sm90_wide;
     return sm120_min_blocks(t <= 16 ? 4 : 2, !three_stage && !independent && (wide || packed));
+#endif
 }
 
 template<unsigned T, Code DenseCode = Code::invalid, bool ThreeStage = false, bool Independent = false>
@@ -1261,7 +1267,7 @@ template<unsigned T, Code C, bool Split>
 __global__ __launch_bounds__(Stage<T>::threads,
     T == 128 ? 2 : T <= 16 ? 4 :
     (T == 64 && ((Split && C != Code::plain8) || C == Code::t2 || C == Code::t3 || C == Code::t4)) ? 2 :
-    sm120_min_blocks(3, T == 64 && C == Code::t5))
+    sm120_min_blocks(3, T == 64 && (C == Code::t5 || hdlab::sm90_relax_blocks(2) == 1)))
 void dense_fast_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK split,
                        const uint32_t* skip) {
     if (skip && *skip) return;

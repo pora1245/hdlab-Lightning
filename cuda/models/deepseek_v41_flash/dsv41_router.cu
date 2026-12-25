@@ -1,3 +1,4 @@
+#include "core/sm80_common.hpp"
 // SPDX-License-Identifier: Apache-2.0
 // Clean-Room SM80 (Ampere) Fused MoE Gate GEMM + SqrtSoftplus TopK + Block Align
 //
@@ -580,7 +581,7 @@ union TopkAlignSmem {
 //           + Optional Fused Last-CTA In-SMEM Deterministic Align
 // ---------------------------------------------------------------------------
 template <int ITERS_128, int TOPK_STATIC, int SPLIT_STATIC, bool DO_ALIGN>
-__global__ __launch_bounds__(256, 4) void router_reduce_topk_align_fast_kernel(
+__global__ __launch_bounds__(256, hdlab::sm90_relax_blocks(4, 2)) void router_reduce_topk_align_fast_kernel(
     const float* __restrict__ part_logits,
     const float* __restrict__ bias_ptr,
     const int32_t* __restrict__ expert_map,
@@ -879,7 +880,7 @@ static int ensure_device_state(int dev, cudaStream_t stream, bool need_part) {
 // ALIGN=false is the top-k-only variant: no output initialization, no ticket,
 // no align pass (consumers read topk_ids / topk_weights directly).
 template<int SPLIT,int ROWS,bool ALIGN=true>
-__global__ __launch_bounds__(256,4) void router_warp384_kernel(
+__global__ __launch_bounds__(256,hdlab::sm90_relax_blocks(4)) void router_warp384_kernel(
     const float* part, const float* bias, const int32_t* expert_map,
     const float* bias_vl, const int64_t* input_ids, int32_t* barrier,
     float* weights, int32_t* ids, int32_t* sorted, int32_t* experts, int32_t* padded,

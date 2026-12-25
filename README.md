@@ -1,6 +1,6 @@
 # HDLab Lightning
 
-Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 1.0` mixed-precision trellis (`t2`, `t3`, `t3p5`, `t4`, `t5`, `plain8`), `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, tree-verified speculative decoding (`DFlash-2` v5.3 with exact stochastic `T>0` Top-4 tree, `DSpark`), RAM-streaming multimodal vision (14 pure-Rust image formats, `0 MiB` permanent GPU weights), hardware-agnostic SM/L2/bandwidth auto-tuning (zero single-card overrides), CUDA Graph decode/prefill execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports NVIDIA Ampere (`sm_80`, `sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_120` + PTX forward compatibility); physically verified on Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
+Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 1.0` mixed-precision trellis (`t2`, `t3`, `t3p5`, `t4`, `t5`, `plain8`), `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, tree-verified speculative decoding (`DFlash-2` v5.3 with exact stochastic `T>0` Top-4 tree, `DSpark`), RAM-streaming multimodal vision (14 pure-Rust image formats, `0 MiB` permanent GPU weights), hardware-agnostic SM/L2/bandwidth auto-tuning (zero single-card overrides), CUDA Graph decode/prefill execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports all INT8 Tensor Core-capable NVIDIA GPUs from Ampere through Blackwell and beyond (`sm_80`, `sm_86`, `sm_87`, `sm_89`, `sm_90`, `sm_100`, `sm_103`, `sm_120`, `sm_121` + `compute_80` PTX forward compatibility) with zero register spills across all architectures; physically verified on Ampere (`sm_80`, `sm_86`, native SASS and forced `compute_80` PTX JIT) and Blackwell (`sm_120`).
 
 ## Footprint
 
@@ -37,12 +37,16 @@ The CUDA backend pre-allocates and seals all weight, activation, and paged KV ar
 Requires Linux x86-64, CUDA Toolkit (12.x/13.x), CMake `>= 3.24`, a C++20 compiler, Python `>= 3.10`, and Rust matching [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```bash
-# CUDA backend and tools (Ampere sm_80/86; for a universal 5-arch fatbin + PTX pass:
-#   -DCMAKE_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;120-real;120-virtual")
+# Universal multi-arch fatbin + compute_80 PTX (Ampere/Ada/Hopper/Blackwell + future SM80+ GPUs):
+cmake --preset universal
+cmake --build build/universal -j"$(nproc)"
+ctest --test-dir build/universal --output-on-failure
+
+# Or build a smaller single/dual-arch target (any subset of 80/86/87/89/90/100/103/120/121 + 80-virtual):
 cmake -S . -B build \
   -DHDLAB_WITH_CUDA=ON \
   -DHDLAB_FAST_FMAD=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="80;86" \
+  -DCMAKE_CUDA_ARCHITECTURES="80;86;80-virtual" \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure

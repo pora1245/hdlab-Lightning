@@ -753,8 +753,10 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     cudaDeviceProp prop{};
     if (!cuda_ok(cudaGetDeviceProperties(&prop, impl_->device)))
         return abi::status(2, "cudaGetDeviceProperties failed");
-    if (!((prop.major == 8 && (prop.minor == 0 || prop.minor == 6)) || (prop.major == 12 && prop.minor == 0)))
-        return abi::status(2, "gemma4 currently supports SM80/SM86/SM120");
+    if (prop.major < 8) {
+        const auto sm = std::to_string(prop.major) + "." + std::to_string(prop.minor);
+        return abi::status(2, ("gemma4 requires NVIDIA Ampere (SM 8.0) or newer (detected SM " + sm + ")").c_str());
+    }
     impl_->sms = unsigned(prop.multiProcessorCount);
     if (!cuda_ok(cudaStreamCreate(&impl_->stream))) return abi::status(2, "cudaStreamCreate failed");
     std::string err;

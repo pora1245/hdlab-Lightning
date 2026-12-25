@@ -472,7 +472,7 @@ __device__ __forceinline__ float hc_dot4(float acc,float4 x,float4 y) {
 
 // Each thread owns eight columns across all four streams.
 template<bool FuseNextInject,bool ApplyInject,bool FuseMoeCombine,bool Quantize = false>
-__global__ __launch_bounds__(320, 3) void hc_norm_inject_prefill_320_kernel(
+__global__ __launch_bounds__(320, hdlab::sm90_relax_blocks(3)) void hc_norm_inject_prefill_320_kernel(
         const __grid_constant__ InjectInput<FuseMoeCombine> op,float* out,
         const __grid_constant__ Tensor w,const uint8_t* next_inject,float* inject_out) {
     static_assert(hidden == 2560u && H4 == 10240u && top_k == 10u);

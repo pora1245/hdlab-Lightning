@@ -1,3 +1,4 @@
+#include <filesystem>
 #include "models/deepseek_v41_flash/dsv41_dspark.hpp"
 #include <cassert>
 #include <barrier>
@@ -264,6 +265,7 @@ int main(int argc, char **argv) {
     rollback();
     markov();
     sampling();
-    checkpoint_test(argc > 1 ? argv[1]
-                             : "./deepseek-v41-flash-fitq");
+    const char *ckpt = argc > 1 ? argv[1] : "./deepseek-v41-flash-fitq";
+    if (argc > 1 || std::filesystem::exists(std::filesystem::path(ckpt) / "config.json"))
+        checkpoint_test(ckpt);
 }

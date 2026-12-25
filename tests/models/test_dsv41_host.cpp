@@ -564,9 +564,11 @@ int main(int argc, char** argv) {
     check_positions();
     partitions();
     auto root = argc > 2 ? argv[2] : test::model;
-    check_config_rejection(root);
-    check_embedding(Config(root));
-    int8_test(root);
+    if (argc > 2 || std::filesystem::exists(std::filesystem::path(root) / "config.json")) {
+        check_config_rejection(root);
+        check_embedding(Config(root));
+        int8_test(root);
+    }
     corrupt_marlin();
     corrupt_fitq();
     puts("8 corrupt FITQ shards and 7 invalid Marlin projections rejected");

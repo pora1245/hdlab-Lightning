@@ -429,7 +429,11 @@ __global__ __launch_bounds__(N_CAP == 32 ? 256 : 128, N_CAP == 32 ? 4 : 8) void 
 
 // Scalar n<=2 shared gate+up+router+SwiGLU GEMV (0 Split-K, 32 regs @ N=1).
 template<unsigned N>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__global__ __launch_bounds__(256, 1) void shared_gate_up_swiglu_bf16_kernel(
+#else
 __global__ __launch_bounds__(256) void shared_gate_up_swiglu_bf16_kernel(
+#endif
     const uint4* gate,const uint4* up,const uint4* router,const float* x,
     float* out,float* scale,unsigned count) {
     const unsigned row = blockIdx.x, tid = threadIdx.x;
@@ -561,7 +565,7 @@ bool run_shared_gate_up_swiglu(void* stream,unsigned count,const Tensor& gate,co
 // Paired GDN uses one warp per 16 rows of A or B. All six warps
 // consume the same 32 converted tokens, preserving a full token grid.
 template<unsigned Rows,unsigned Tokens,bool Paired = false,unsigned Stages = 3>
-__global__ __launch_bounds__(Rows*4,2) void exact_prefill_full_kernel(
+__global__ __launch_bounds__(Rows*4,hdlab::sm90_relax_blocks(2)) void exact_prefill_full_kernel(
         const uint8_t* gate,const uint8_t* up,const uint8_t* router,const float* x,
         float* out,float* scale) {
     constexpr bool fused = Rows == 64;

@@ -37,6 +37,16 @@ HDLAB_HD constexpr unsigned warp_id(unsigned thread) { return thread / warp_widt
 HDLAB_HD constexpr bool valid_cta(unsigned threads) {
     return threads && threads <= max_cta_threads && lane_id(threads) == 0;
 }
+// Hopper (sm_90) and Blackwell (sm_100/103/120/121) ptxas in CUDA 13 needs a few
+// extra registers on tight SM80 launch bounds. Relax min-CTA bounds only on sm_90+
+// so sm_80/86/87/89 machine code stays untouched while eliminating sm_90+ spills.
+HDLAB_HD constexpr unsigned sm90_relax_blocks(unsigned blocks, [[maybe_unused]] unsigned delta = 1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return blocks > delta ? blocks - delta : 1u;
+#else
+    return blocks;
+#endif
+}
 #ifdef __CUDACC__
 // Configure once at initialization. Only larger kernels need the dynamic SMEM opt-in.
 inline cudaError_t configure_sm80_kernel_attrs(const void* fn, std::size_t dynamic_smem_bytes) {

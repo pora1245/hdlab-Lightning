@@ -472,7 +472,7 @@ template<class Shape,unsigned T,Code Fixed,bool Bucketed = false,bool TailGu = B
 template<class Shape,unsigned T,Code Fixed,bool Bucketed = false,bool TailGu = Bucketed,bool FastRs = false>
 #endif
 __global__ __launch_bounds__((stream_tail<Shape,T,Fixed,Bucketed> ? 256 : Stage<T>::threads),
-                            (stream_tail<Shape,T,Fixed,Bucketed> ? 4 : T == 8 ? 3 : 512/Stage<T>::threads))
+                            hdlab::sm90_relax_blocks(stream_tail<Shape,T,Fixed,Bucketed> ? 4 : T == 8 ? 3 : 512/Stage<T>::threads, 2))
 void routed_kernel(const ExpertDesc* table,const Route* routes,Queue* queue,
                    unsigned slots,RhtRows rows,MatrixView output,bool gu
 #if HDLAB_FAST_FMAD
@@ -1440,7 +1440,7 @@ template<class Shape,unsigned T, Code Fixed, bool Gu, bool Decode, bool FastRs =
 #endif
 // The four-chunk gate/up fallback needs more than 64 registers per thread
 // on Ampere. Leave the decode and register-streaming occupancy unchanged.
-__global__ __launch_bounds__(256, (Shape::gu_chunks == 4 && T == 16 && Gu && !Decode && !FastRs) ? 3 : 4)
+__global__ __launch_bounds__(256, hdlab::sm90_relax_blocks((Shape::gu_chunks == 4 && T == 16 && Gu && !Decode && !FastRs) ? 3 : 4, 2))
 void routed_stream_kernel(const ExpertDesc* table, const Route* routes, Queue* queue,
                           unsigned slots, RhtRows rows, MatrixView output,unsigned wave
 #if HDLAB_FAST_FMAD

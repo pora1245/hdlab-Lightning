@@ -1268,7 +1268,7 @@ __global__ __launch_bounds__(128,3) void gdn_wy_recur64_kernel(
 // Eight warps share each W/Q/K panel across 64 value columns. Only the
 // panel copy and warp origins change relative to the four-warp recurrence.
 template<class State,bool Compact = false>
-__global__ __launch_bounds__(256,2) void gdn_wy_recur64_v64_kernel(
+__global__ __launch_bounds__(256,hdlab::sm90_relax_blocks(2)) void gdn_wy_recur64_v64_kernel(
         const __grid_constant__ DeviceGdn b,unsigned slots) {
     struct alignas(16) Panel { uint16_t w[32][128], q[32][128], k[32][128]; };
     __shared__ Panel panels[2];
@@ -2404,7 +2404,7 @@ template<unsigned Bc,bool Cache = false
          ,bool Single = false
 #endif
          >
-__global__ __launch_bounds__(4*Bc, Bc == 64 && !Cache ? 3 : 4) void attention_gqa12_sparse_kernel(
+__global__ __launch_bounds__(4*Bc, hdlab::sm90_relax_blocks(Bc == 64 && !Cache ? 3 : 4, 2)) void attention_gqa12_sparse_kernel(
         const BatchRow* rows,unsigned layer,const Selection* groups,const float* q,
         float* out,const float* gate,bool rot) {
 #if !HDLAB_FAST_FMAD || !defined(HDLAB_QWEN38_FIXED_TILES)
@@ -3000,7 +3000,7 @@ __device__ __forceinline__ void sparse_fetch4w(SparseTile4W::Live& s,unsigned sl
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-__global__ __launch_bounds__(128,3) void attention_gqa12_sparse_qreg4w_kernel(
+__global__ __launch_bounds__(128,hdlab::sm90_relax_blocks(3)) void attention_gqa12_sparse_qreg4w_kernel(
         const BatchRow* rows,unsigned layer,const Selection* groups,const float* q,
         float* out,const float* gate,bool rot) {
     extern __shared__ __align__(16) unsigned char sparse_storage[];
@@ -3672,14 +3672,14 @@ __device__ __forceinline__ void attention_4w(Tile& tile,const BatchRow* rows,uns
     }
 }
 template<bool PackSat>
-__global__ __launch_bounds__(128, 4) void attention_gqa12_sparse_qreg4w_occ4_kernel(
+__global__ __launch_bounds__(128, hdlab::sm90_relax_blocks(4)) void attention_gqa12_sparse_qreg4w_occ4_kernel(
         const BatchRow* rows,unsigned layer,const Selection* groups,const float* q,
         float* out,const float* gate,bool rot) {
     extern __shared__ __align__(16) unsigned char sparse_storage[];
     attention_4w<false,PackSat>(*reinterpret_cast<SparseTile4W_Occ4*>(sparse_storage),rows,layer,groups,q,out,gate,rot);
 }
 
-__global__ __launch_bounds__(384,2) void attention_gqa12_dense_qg4_occ2_kernel(
+__global__ __launch_bounds__(384,hdlab::sm90_relax_blocks(2)) void attention_gqa12_dense_qg4_occ2_kernel(
         const BatchRow* rows,unsigned layer,const float* q,float* out,const float* gate,bool rot) {
     extern __shared__ __align__(16) unsigned char sparse_storage[];
     attention_4w<true>(*reinterpret_cast<DenseQG4*>(sparse_storage),rows,layer,nullptr,q,out,gate,rot);

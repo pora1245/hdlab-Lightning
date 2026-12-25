@@ -409,7 +409,7 @@ __device__ __forceinline__ void rht_pair(MatrixView x,const uint8_t* signs,RhtRo
     }
 }
 
-__global__ __launch_bounds__(160, sm120_min_blocks(8))
+__global__ __launch_bounds__(160, hdlab::sm90_relax_blocks(sm120_min_blocks(8)))
 void rht_reg512_pair_kernel(MatrixView input,const uint8_t* signs,RhtRows x,
                             uint32_t* counters,uint64_t count,const uint32_t* skip) {
     if (skip && *skip) return;
@@ -936,7 +936,7 @@ void plain8_wide_gemv(const __grid_constant__ SegTab table, RhtRows x, const uin
 }
 
 template<unsigned N>
-__global__ __launch_bounds__(128, 8)
+__global__ __launch_bounds__(128, hdlab::sm90_relax_blocks(8, 2))
 void plain8_gemv_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK split,
                         const uint32_t* skip) {
     if (skip && *skip) return;

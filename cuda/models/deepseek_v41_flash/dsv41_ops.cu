@@ -36,7 +36,15 @@ __global__ void generate(float* a, float* b, Frequencies freq, int n) {
     if (p >= n) return;
     for (int t = 0; t < 2; t++) {
         float* row = (t ? b : a) + 64 * p;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        double x = double(p * freq.f[t][j]) * 0.318309886183790671537767526745028724;
+        float s, c;
+        sincospif(float(x - rint(x * 0.5) * 2.0), &s, &c);
+        row[j] = c;
+        row[32 + j] = s;
+#else
         sincosf(p * freq.f[t][j], row + 32 + j, row + j);
+#endif
     }
 }
 __global__ void rotation(BFloat* x, int heads, int dim, const int* pos, const float* table, bool inverse,

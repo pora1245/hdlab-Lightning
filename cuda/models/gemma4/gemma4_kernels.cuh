@@ -98,9 +98,12 @@ __global__ void gemma4_qk_norm_rope_store_kv_kernel(B* q, const B* k, const B* v
     x = rounded(x * inv * float(w[i]));
     y = rounded(y * inv * float(w[i + half]));
     if (!Proportional || i < 64) {
-        float freq = 1.f / powf(Proportional ? 1000000.f : 10000.f, float(2 * i) / D);
+        constexpr double log2_base = Proportional ? 19.9315685693241740872226641709767
+                                                  : 13.2877123795494493914817761139845;
+        float freq = float(exp2(-double(float(2 * i) / D) * log2_base));
+        double ax = double(pos * freq) * 0.318309886183790671537767526745028724;
         float s, c;
-        sincosf(pos * freq, &s, &c);
+        sincospif(float(ax - rint(ax * 0.5) * 2.0), &s, &c);
         s = rounded(s);
         c = rounded(c);
         dst[i] = rounded(x * c) - rounded(y * s);

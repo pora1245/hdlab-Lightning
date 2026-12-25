@@ -1,4 +1,5 @@
 #pragma once
+#include "core/sm80_common.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -179,7 +180,7 @@ struct Accum {
 };
 
 template<int BM, int BN, int Threads, class T, bool Fuse>
-static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? 3 : 2)) void prefill(
+static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? hdlab::sm90_relax_blocks(3) : 2)) void prefill(
     const BF* w, const BF* up, const BF* x, unsigned M, unsigned N, unsigned K, T* out, float clamp_limit = 0.0f) {
     constexpr int stride = 4 * (BM + BN * (Fuse ? 2 : 1));
     static_assert(3 * stride * sizeof(uint4) <= 48 * 1024);
