@@ -19,10 +19,16 @@ struct FastOptions {
 
 // The FC is the first sidecar binding. Carry the sidecar's immutable launch
 // options with it, independent of the target's borrowed LM head.
-struct BoundFC : fitq10::Sm80Weight {
+struct Weight : fitq10::Sm80Weight {
+    const uint16_t* bf16_data{};
+    Weight() = default;
+    Weight(const fitq10::Sm80Weight& w) : fitq10::Sm80Weight(w) {}
+    bool is_exact() const { return bf16_data != nullptr; }
+};
+struct BoundFC : Weight {
     FastOptions fast{};
-    BoundFC& operator=(const fitq10::Sm80Weight& w) {
-        static_cast<fitq10::Sm80Weight&>(*this) = w;
+    BoundFC& operator=(const Weight& w) {
+        static_cast<Weight&>(*this) = w;
         fast = {};
         return *this;
     }

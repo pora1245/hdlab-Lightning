@@ -39,6 +39,8 @@ struct Job {
     TokenMask mask;
     SamplingParams params;
     unsigned rows, remaining;
+    const DraftProposal* proposals{};
+    unsigned proposal_count{};
     bool relax, stop_eos, uva;
     SampleInput* dense_input;
     SampleBuffers* dense_buffers;

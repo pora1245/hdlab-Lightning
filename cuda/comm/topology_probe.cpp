@@ -13,7 +13,7 @@
 
 namespace hdlab::comm {
 namespace {
-bool valid_count(size_t n) { return n == 1 || n == 2 || n == max_ranks; }
+bool valid_count(size_t n) { return n >= 1 && n <= max_ranks; }
 } // namespace
 
 ProbeStatus validate_topology(const ProbeTable& t) {
@@ -36,10 +36,10 @@ ProbeStatus validate_topology(const ProbeTable& t) {
                 return ProbeStatus::Asymmetric;
         }
     }
-    // System-scope synchronization uses every directed link.
+    // Every directed link needs access. Native atomic support is informational.
     for (uint32_t i = 0; i < t.count; ++i) {
         const uint32_t others = all ^ (1u << i);
-        if (t.devices[i].peer_mask != others || t.devices[i].atomic_mask != others)
+        if (t.devices[i].peer_mask != others)
             return ProbeStatus::Unsupported;
     }
     return ProbeStatus::Ok;

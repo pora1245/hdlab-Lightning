@@ -437,7 +437,8 @@ __global__ void prepare_rows(const __grid_constant__ Job j) {
     auto params = j.params;
     if (params.temperature) params.rng_offset += min(uint64_t(r), UINT64_MAX - params.rng_offset);
     unsigned stride = vocab/j.rows;
-    j.scratch->inputs[r] = {j.logits[r],vocab,nullptr,j.mask,{},params};
+    j.scratch->inputs[r] = {j.logits[r],vocab,nullptr,j.mask,{},params,0,
+                            r < j.proposal_count ? j.proposals+r : nullptr};
     j.scratch->buffers[r] = {j.candidates+r*stride,stride,nullptr,0};
 }
 
@@ -445,7 +446,8 @@ __global__ void prepare_rows(const __grid_constant__ Job j) {
 __global__ void prepare_dense(const __grid_constant__ Job j,unsigned row) {
     auto params = j.params;
     if (params.temperature) params.rng_offset += min(uint64_t(row), UINT64_MAX - params.rng_offset);
-    *j.dense_input = {j.logits[row],vocab,nullptr,j.mask,{},params};
+    *j.dense_input = {j.logits[row],vocab,nullptr,j.mask,{},params,0,
+                      row < j.proposal_count ? j.proposals+row : nullptr};
     *j.dense_buffers = {j.candidates,vocab,nullptr,0};
 }
 
@@ -464,7 +466,7 @@ cudaError_t launch(const Job& j,cudaStream_t stream) {
         return cudaGetLastError();
     }
     const unsigned k = j.params.top_k;
-    if (!logs && k && k <= max_k) {
+    if (!j.proposal_count && !logs && k && k <= max_k) {
         build<<<dim3(partitions,j.rows),256,0,stream>>>(j,k);
         if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
         draw<<<j.rows,32,0,stream>>>(j,k);

@@ -63,6 +63,8 @@ DispatchStatus integer_mma(MatrixView x, StorageView scales, const WeightView& w
                            MatrixView output, Workspace scratch, Mma mode);
 // Minimum 16-byte aligned, stream-exclusive lease. Fast RHT can borrow
 // surplus space after RhtRows before split partials and counters go live.
+// Fast RHT may also use the tail from workspace_bytes() to scratch.bytes.
+// Callers must keep that tail free of live data.
 // integer_mma initializes split counters on the launch stream.
 uint64_t workspace_bytes(const SegTab& table, LaunchOptions options = {});
 DispatchStatus integer_mma(MatrixView input, const SegTab& table, Workspace scratch,
@@ -120,6 +122,55 @@ HDLAB_HD constexpr unsigned dense_tile(unsigned rows, unsigned chunks) {
     return chunks < 128 && rows >= 17 && rows <= 32 ? 16 : token_tile(rows);
 }
 
+constexpr bool packed_stream_code(Code code) {
+    return code == Code::t2 || code == Code::t3 || code == Code::t4;
+}
+
+// The routed register decoder supports an additional 10-bit step format.
+// Dense dispatch has separate fixed-code specializations.
+constexpr bool stream_code(Code code, bool routed = false) {
+    if (routed && code == Code::t2p5) return true;
+    return packed_stream_code(code) || code == Code::plain8 || code == Code::t5 || code == Code::t6;
+}
+
+// Only masked, single-segment kernels can consume compact packets.
+// Unpackers and Full stream kernels still require full chunks.
+inline Code dense_code(const SegTab& table, bool allow_compact = false) {
+    const unsigned multiple = allow_compact && table.count == 1 ? M_CTA / 2 : M_CTA;
+    const auto code = table.segments[0].weight.layout.code;
+    if (!stream_code(code)) return Code::invalid;
+    for (unsigned i = 0; i < table.count; ++i) {
+        const auto& l = table.segments[i].weight.layout;
+        if (l.code != code || l.rows % multiple) return Code::invalid;
+    }
+    return code;
+}
+
+constexpr bool mixed_stream_weight(const Sm80Weight& w) {
+    return stream_code(w.layout.code) && w.layout.rows % M_CTA == 0 && w.rot_out <= 128;
+}
+
+// A WK team consumes one 256-thread slot. Packed streams only widen
+// a CTA when all teams fit in one wave, including on unsplit grids.
+constexpr unsigned stream_wk(unsigned sms, uint64_t ctas, unsigned kt, unsigned tile, Code code) {
+    if (!sms || code == Code::invalid) return 1;
+    const uint64_t slots = 4ull * sms;
+    if (packed_stream_code(code)) {
+        if (tile == 8 && ctas <= slots / 4 && kt >= 8) return 4;
+        return ctas <= slots / 2 && kt >= 4 ? 2 : 1;
+    }
+    unsigned best = 1;
+    uint64_t cost = ceil_div(ctas, slots) * kt;
+    for (unsigned wk = 2; wk <= (tile == 8 ? 4u : 2u) && kt >= 2 * wk; wk *= 2) {
+        const auto candidate = ceil_div(ctas * wk, slots) * ceil_div(kt, wk);
+        if (candidate < cost) {
+            best = wk;
+            cost = candidate;
+        }
+    }
+    return best;
+}
+
 // Unsplit packed linear groups. Policy 0 keeps the legacy schedule, 1
 // selects by grid width, and explicit tile sizes allow like-for-like timing.
 HDLAB_HD constexpr unsigned packed_linear_tile(unsigned rows, unsigned chunks, unsigned sms,
@@ -162,7 +213,7 @@ PrequantPlan prequant_plan(const SegTab& table, Workspace scratch, LaunchOptions
 #ifdef __CUDACC__
 // False means the shape cannot use the single-pass register path. No work submitted.
 bool rht_hq_swiglu(cudaStream_t stream, const __nv_bfloat16* gate, const __nv_bfloat16* up,
-                   const Sm80Weight& w, const PrequantPlan& plan);
+                   const Sm80Weight& w, const PrequantPlan& plan, float clamp_limit = 0.0f);
 #endif
 
 // Rotations are powers of two, so a window never cuts a butterfly in half.

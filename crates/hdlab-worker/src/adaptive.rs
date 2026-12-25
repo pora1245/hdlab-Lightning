@@ -44,9 +44,20 @@ impl DraftGate {
         self.limit.is_some_and(|limit| active > limit)
     }
 
+    pub fn single_slot_only(self) -> bool {
+        self.enabled() && self.limit.is_some_and(|l| l <= 1)
+    }
+
     pub fn enabled(self) -> bool {
         self.adaptive
     }
+}
+
+pub(crate) fn skip_multi_ingest(p: &Profile) -> bool {
+    p.dspark()
+        && p.draft != "dflash2"
+        && DraftGate::new(p).single_slot_only()
+        && std::env::var("HDLAB_DSPARK_KEEP_MULTI_INGEST").as_deref() != Ok("1")
 }
 
 #[derive(Default)]
@@ -93,9 +104,10 @@ pub(crate) struct AdaptiveDraftController {
     max_k: u32,
     row_budget: u32,
     caps: BTreeMap<u32, u32>,
-    // Keyed by (bucket, is_explicit_cap) so explicit per-concurrency caps never share
-    // depths, skipped counters, or suppression state with automatic buckets.
-    loads: BTreeMap<(u32, bool), Load>,
+    // Separate explicit concurrency caps, automatic buckets and adapter workloads.
+    loads: BTreeMap<(u32, bool, bool), Load>,
+    current_lora: bool,
+    last_single_seq: Option<u64>,
 }
 
 impl AdaptiveDraftController {
@@ -129,23 +141,48 @@ impl AdaptiveDraftController {
                 })
                 .collect(),
             loads: BTreeMap::new(),
+            current_lora: false,
+            last_single_seq: None,
         }
     }
 
-    fn load_key(&self, active: u32) -> (u32, bool) {
+    pub fn select(&mut self, active: u32, seq_id: Option<u64>, has_lora: bool) {
+        self.current_lora = has_lora;
+        if active == 1 {
+            let changed = seq_id.is_some() && seq_id != self.last_single_seq;
+            self.last_single_seq = seq_id;
+            let key = self.load_key(active);
+            if changed && let Some(load) = self.loads.get_mut(&key) {
+                // Acceptance follows the request. Timing samples remain useful across requests.
+                load.suppressed = false;
+                load.skipped = 0;
+                load.probe_cap = None;
+                for d in load.depths.values_mut() {
+                    d.low = 0;
+                    d.accept = Ema::default();
+                }
+            }
+        }
+    }
+
+    fn load_key(&self, active: u32) -> (u32, bool, bool) {
         if self.override_k.is_some() || self.caps.contains_key(&active) {
-            (active, true)
+            (active, true, self.current_lora)
         } else {
-            (load_bucket(active), false)
+            (load_bucket(active), false, self.current_lora)
         }
     }
 
     fn minimum(&self, active: u32, k: u32) -> f64 {
+        self.minimum_for(self.load_key(active), k)
+    }
+
+    fn minimum_for(&self, key: (u32, bool, bool), k: u32) -> f64 {
         if let Some(value) = self.explicit {
             return value;
         }
         if self.empirical
-            && let Some(load) = self.loads.get(&self.load_key(active))
+            && let Some(load) = self.loads.get(&key)
             && let Some(d) = load.depths.get(&k)
             && load.plain.samples >= WARMUP
             && d.cost.samples >= WARMUP
@@ -332,10 +369,10 @@ impl Drop for AdaptiveDraftController {
             return;
         }
         let mut line = String::from("dspark_adaptive_summary");
-        for (&(c, _), l) in &self.loads {
+        for (&(c, explicit, has_lora), l) in &self.loads {
             let _ = write!(
                 line,
-                " active={c} plain={} plain_samples={} ema_plain_us={:.2}",
+                " active={c} lora={has_lora} plain={} plain_samples={} ema_plain_us={:.2}",
                 l.plain_slots,
                 l.plain.samples,
                 l.plain.value * 1e6
@@ -348,7 +385,7 @@ impl Drop for AdaptiveDraftController {
                     d.cost.samples,
                     d.cost.value * 1e6,
                     d.accept.value,
-                    self.minimum(c, k)
+                    self.minimum_for((c, explicit, has_lora), k)
                 );
             }
         }
@@ -384,6 +421,91 @@ mod tests {
             "../../../configs/qwen38_fitq10_tp1_c1_dspark.toml"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn skip_ingest_only_for_single_slot_dspark() {
+        if let Some(expected) = setting::<bool>("HDLAB_TEST_SKIP_INGEST") {
+            let mut p = profile();
+            assert_eq!(skip_multi_ingest(&p), expected);
+            p.draft_auto_max_active = 2;
+            assert!(!skip_multi_ingest(&p));
+            p.draft_auto_max_active = 1;
+            for draft in ["off", "dflash2"] {
+                p.draft = draft.into();
+                assert!(!skip_multi_ingest(&p));
+            }
+            return;
+        }
+        for (gate, keep, expected) in [("1", "0", true), ("0", "0", false), ("1", "1", false)] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "adaptive::tests::skip_ingest_only_for_single_slot_dspark",
+                ])
+                .env_remove("HDLAB_DRAFT_MAX_ACTIVE")
+                .env("HDLAB_DRAFT_AUTO_GATE", gate)
+                .env("HDLAB_DSPARK_KEEP_MULTI_INGEST", keep)
+                .env("HDLAB_TEST_SKIP_INGEST", expected.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    #[test]
+    fn code_after_prose_reuses_costs_but_resets_acceptance() {
+        let mut c = AdaptiveDraftController::new(&profile());
+        c.select(1, Some(10), false);
+        let key = c.load_key(1);
+        for _ in 0..WARMUP {
+            c.plain(1, 1, 1.);
+            for k in [2, 4] {
+                c.observe(1, k, 1, 0, 3.);
+            }
+        }
+        let load = c.loads.get_mut(&key).unwrap();
+        load.suppressed = true;
+        load.skipped = 5;
+        load.probe_cap = Some(4);
+        for d in load.depths.values_mut() {
+            d.low = LOW_LIMIT;
+        }
+        c.select(1, Some(10), false);
+        assert!(c.loads[&key].suppressed);
+        c.select(1, Some(11), false);
+        let load = &c.loads[&key];
+        assert!(!load.suppressed && load.skipped == 0 && load.probe_cap.is_none());
+        assert_eq!((load.plain.samples, load.plain.value), (WARMUP, 1.));
+        for d in load.depths.values() {
+            assert_eq!((d.low, d.accept.samples, d.accept.value), (0, 0, 0.));
+            assert_eq!((d.cost.samples, d.cost.value), (WARMUP, 3.));
+        }
+        assert_eq!(c.depth(1, 4, true), 4);
+    }
+
+    #[test]
+    fn lora_feedback_is_isolated() {
+        let mut c = AdaptiveDraftController::new(&profile());
+        for (lora, plain, cost) in [(false, 1., 2.), (true, 3., 9.)] {
+            c.select(1, Some(42), lora);
+            for _ in 0..WARMUP {
+                c.plain(1, 1, plain);
+                c.observe(1, 4, 1, 4, cost);
+            }
+            let key = c.load_key(1);
+            c.loads.get_mut(&key).unwrap().suppressed = lora;
+        }
+        for (lora, plain, cost) in [(false, 1., 2.), (true, 3., 9.)] {
+            c.select(1, Some(42), lora);
+            let load = &c.loads[&c.load_key(1)];
+            assert_eq!(load.suppressed, lora);
+            assert_eq!(
+                (load.plain.value, load.depths[&4].cost.value),
+                (plain, cost)
+            );
+            assert_eq!(c.minimum(1, 4), cost / plain - 1.);
+        }
     }
 
     #[test]
@@ -756,7 +878,7 @@ mod tests {
             c.observe(16, 2, 16, 16, 16.0 * 0.0042); // accept=1.0 <= 1.625 -> depths[2].low = LIMIT
         }
         assert_eq!(c.depth(16, 2, true), 0);
-        assert!(!c.loads[&(16, false)].suppressed);
+        assert!(!c.loads[&(16, false, false)].suppressed);
         assert_eq!(c.depth(16, 15, true), 7);
 
         // P1-2: when draft_max_k < 4 (e.g. 3), suppression must still probe every 32 rounds.
@@ -792,8 +914,8 @@ mod tests {
             ci.observe(6, 8, 6, 6, 6.0 * 0.007);
         }
         assert_eq!(ci.depth(6, 15, true), 0);
-        let auto_suppressed_before = ci.loads[&(8, false)].suppressed;
-        let auto_skipped_before = ci.loads[&(8, false)].skipped;
+        let auto_suppressed_before = ci.loads[&(8, false, false)].suppressed;
+        let auto_skipped_before = ci.loads[&(8, false, false)].skipped;
         assert!(auto_suppressed_before);
         // Explicit active=5 runs k=4 with winning and losing samples; auto bucket state is untouched.
         assert_eq!(ci.depth(5, 15, true), 4);
@@ -801,8 +923,11 @@ mod tests {
         for _ in 0..(WARMUP + LOW_LIMIT as u64) {
             ci.observe(5, 4, 5, 0, 5.0 * 0.008);
         }
-        assert_eq!(ci.loads[&(8, false)].suppressed, auto_suppressed_before);
-        assert_eq!(ci.loads[&(8, false)].skipped, auto_skipped_before);
-        assert!(!ci.loads[&(8, false)].depths.contains_key(&4));
+        assert_eq!(
+            ci.loads[&(8, false, false)].suppressed,
+            auto_suppressed_before
+        );
+        assert_eq!(ci.loads[&(8, false, false)].skipped, auto_skipped_before);
+        assert!(!ci.loads[&(8, false, false)].depths.contains_key(&4));
     }
 }

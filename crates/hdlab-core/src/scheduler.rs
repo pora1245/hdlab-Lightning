@@ -36,13 +36,13 @@ impl KvWatermarks {
 struct FreeList {
     free: u64,
     next_local: u64,
-    recycled: Vec<u64>,
+    recycled: std::collections::BTreeSet<u64>,
 }
 impl FreeList {
     fn next(&self, owner: u8, degree: u8) -> Option<u64> {
         (self.free > 0).then(|| {
             self.recycled
-                .last()
+                .first()
                 .copied()
                 .unwrap_or_else(|| self.next_local * u64::from(degree) + u64::from(owner))
         })
@@ -50,7 +50,7 @@ impl FreeList {
     fn take(&mut self, owner: u8, degree: u8) -> Option<u64> {
         let id = self.next(owner, degree)?;
         self.free -= 1;
-        if self.recycled.pop().is_none() {
+        if self.recycled.pop_first().is_none() {
             self.next_local += 1;
         }
         Some(id)
@@ -66,6 +66,7 @@ pub struct KvAdmission {
     high: u64,
     low: u64,
     paused: bool,
+    reclaimable_pages: u64,
     layout: PageLayout,
     header: Option<BundleHeader>,
     owners: Vec<FreeList>,
@@ -95,7 +96,7 @@ impl KvAdmission {
             .map(|r| FreeList {
                 free: total / degree + u64::from(r < total % degree),
                 next_local: 0,
-                recycled: Vec::new(),
+                recycled: Default::default(),
             })
             .collect();
         let pages = |pct: u8| (u128::from(total) * u128::from(pct)).div_ceil(100) as u64;
@@ -105,12 +106,137 @@ impl KvAdmission {
             high: pages(limits.min_free_kv_pct_new),
             low: pages(limits.min_free_kv_pct_long_ctx),
             paused: false,
+            reclaimable_pages: 0,
             layout,
             header,
             owners,
             leases: HashMap::new(),
             shared: HashMap::new(),
         })
+    }
+
+    pub fn high(&self) -> u64 {
+        self.high
+    }
+    pub fn low(&self) -> u64 {
+        self.low
+    }
+    pub fn effective_free_pages(&self) -> u64 {
+        self.free
+            .saturating_add(self.reclaimable_pages)
+            .min(self.total)
+    }
+    pub fn effective_free_ratio(&self) -> f64 {
+        self.effective_free_pages() as f64 / self.total as f64
+    }
+    pub fn set_reclaimable_pages(&mut self, n: u64) {
+        self.reclaimable_pages = n;
+    }
+    pub fn refresh_paused(&mut self) {
+        if self.effective_free_pages() >= self.high {
+            self.paused = false
+        }
+    }
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+    pub fn needs_page(&self, id: u64) -> Result<bool> {
+        let l = self.leases.get(&id).context("missing KV lease")?;
+        Ok(l.position == l.pages.len() as u64 * 64)
+    }
+    pub fn page_holder_count(&self, page: u64) -> usize {
+        if let Some(n) = self.shared.get(&page) {
+            return n + 1;
+        }
+        let l = &self.owners[self.layout.page_owner_rank(page) as usize];
+        usize::from(
+            page / u64::from(self.layout.degree()) < l.next_local && !l.recycled.contains(&page),
+        )
+    }
+    pub fn retain_pages(&mut self, pages: &[u64]) {
+        for &p in pages {
+            *self.shared.entry(p).or_default() += 1
+        }
+    }
+    pub fn release_retained_pages(&mut self, pages: &[u64]) {
+        for &p in pages {
+            self.release_page(p)
+        }
+        self.refresh_paused()
+    }
+    /// A temporary contiguous device buffer below the streaming tail.
+    /// Fall back without displacing any text leases or crossing the low watermark.
+    pub fn vision_cache_pages(&mut self, count: usize, limit: u64) -> Result<Vec<u64>> {
+        ensure!(count > 0 && self.layout.degree() == 1);
+        let Some(pages) = self.alloc_exclusive_pages_above_floor(count, 0, self.low)? else {
+            return Ok(Vec::new());
+        };
+        let last = pages[count - 1];
+        if last >= limit || last - pages[0] + 1 != count as u64 {
+            self.release_retained_pages(&pages);
+            return Ok(Vec::new());
+        }
+        Ok(pages)
+    }
+    pub fn alloc_exclusive_pages(&mut self, count: usize, owner: u8) -> Result<Option<Vec<u64>>> {
+        self.alloc_exclusive_pages_above_floor(count, owner, 0)
+    }
+    pub fn alloc_exclusive_pages_above_floor(
+        &mut self,
+        count: usize,
+        owner: u8,
+        floor: u64,
+    ) -> Result<Option<Vec<u64>>> {
+        let list = self
+            .owners
+            .get_mut(owner as usize)
+            .context("invalid owner")?;
+        if count as u64 > list.free || self.free - (count as u64) < floor {
+            return Ok(None);
+        }
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(count)?;
+        for _ in 0..count {
+            pages.push(list.take(owner, self.layout.degree()).unwrap())
+        }
+        self.free -= count as u64;
+        Ok(Some(pages))
+    }
+    /// On success ownership of an optional preallocated private tail transfers to the lease.
+    pub fn reserve_vram_restored(
+        &mut self,
+        id: u64,
+        prompt: u64,
+        output: u64,
+        shared_prefix_pages: &[u64],
+        new_tail: Option<u64>,
+        root_parity: u8,
+    ) -> Result<bool> {
+        let mut pages = shared_prefix_pages.to_vec();
+        pages.extend(new_tail);
+        ensure!(
+            root_parity < self.layout.degree()
+                && shared_prefix_pages.len() as u64 <= prompt / 64
+                && pages.len() as u64 <= prompt.div_ceil(64)
+        );
+        let mut unique = std::collections::HashSet::new();
+        let mut owner = root_parity;
+        for &p in &pages {
+            ensure!(
+                self.layout.page_owner_rank(p) == owner
+                    && unique.insert(p)
+                    && self.page_holder_count(p) > 0
+            );
+            owner = self.layout.child_owner(p);
+        }
+        if let Some(t) = new_tail {
+            ensure!(self.page_holder_count(t) == 1)
+        }
+        let ok = self.reserve_path(id, prompt, output, root_parity, pages)?;
+        if ok && let Some(t) = new_tail {
+            self.release_page(t)
+        }
+        Ok(ok)
     }
     pub fn free_pages(&self) -> u64 {
         self.free
@@ -294,7 +420,7 @@ impl KvAdmission {
             }
         } else {
             let list = &mut self.owners[self.layout.page_owner_rank(page) as usize];
-            list.recycled.push(page);
+            assert!(list.recycled.insert(page));
             list.free += 1;
             self.free += 1;
         }
@@ -304,9 +430,7 @@ impl KvAdmission {
             for page in lease.pages {
                 self.release_page(page);
             }
-            if self.free >= self.high {
-                self.paused = false;
-            }
+            self.refresh_paused();
         }
     }
 }
@@ -592,4 +716,47 @@ impl TokenRecyclingState {
         }
         n
     }
+}
+
+#[test]
+fn retained_tail_atomicity_and_effective_hysteresis() -> Result<()> {
+    let mut kv = KvAdmission::new(1000, Default::default())?;
+    let pages = kv.alloc_exclusive_pages(150, 0)?.unwrap();
+    assert!(kv.reserve(1, 800 * 64, 0)?);
+    assert!(kv.paused());
+    assert_eq!(kv.free_pages(), kv.low());
+    kv.set_reclaimable_pages(149);
+    kv.refresh_paused();
+    assert!(kv.paused());
+    kv.set_reclaimable_pages(150);
+    kv.refresh_paused();
+    assert!(!kv.paused());
+    assert_eq!(kv.effective_free_pages(), kv.high());
+    assert!(!kv.reserve_vram_restored(2, 65, 64, &pages[..1], Some(pages[1]), 0)?);
+    assert_eq!(kv.page_holder_count(pages[0]), 1);
+    assert_eq!(kv.page_holder_count(pages[1]), 1);
+    kv.release(1);
+    kv.set_reclaimable_pages(0);
+    assert!(kv.reserve_vram_restored(2, 65, 64, &pages[..1], Some(pages[1]), 0)?);
+    assert_eq!(kv.page_holder_count(pages[0]), 2);
+    assert_eq!(kv.page_holder_count(pages[1]), 1);
+    kv.release(2);
+    assert_eq!(kv.page_holder_count(pages[1]), 0);
+    kv.release_retained_pages(&pages[..1]);
+    kv.release_retained_pages(&pages[2..]);
+    assert_eq!(kv.free_pages(), 1000);
+    Ok(())
+}
+
+#[test]
+fn recycled_lowest_first() -> Result<()> {
+    let mut kv = KvAdmission::new(100, Default::default())?;
+    let pages = kv.alloc_exclusive_pages(6, 0)?.unwrap();
+    assert_eq!(pages, [0, 1, 2, 3, 4, 5]);
+    kv.release_retained_pages(&[2, 0, 4]);
+    assert!(kv.vision_cache_pages(3, 80)?.is_empty());
+    assert_eq!(kv.alloc_exclusive_pages(4, 0)?.unwrap(), [0, 2, 4, 6]);
+    assert!(kv.vision_cache_pages(3, 9)?.is_empty());
+    assert_eq!(kv.vision_cache_pages(3, 10)?, [7, 8, 9]);
+    Ok(())
 }

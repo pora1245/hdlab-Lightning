@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/sampling_ops.hpp"
+
 #include "models/muse_glimmer15/glimmer15_dflash2.hpp"
 #include "models/muse_glimmer15/glimmer15_driver.hpp"
 #include "models/muse_glimmer15/glimmer15_kernels.cuh"
@@ -8,6 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -263,7 +266,7 @@ void dflash2_attn_kernel(const __nv_bfloat16* __restrict__ q,
     if constexpr (Batched) {
         const auto& b = batch.at(qr);
         first = b.row_start;
-        slot_id = b.slot;
+        slot_id = b.slot_id;
         pos0 = b.pos0;
         M = b.length;
     }
@@ -357,6 +360,75 @@ void dflash2_capture_tap_kernel(const __nv_bfloat16* __restrict__ hidden,
     }
 }
 
+// For the Golden geometry 99 sorted tile lists fit in the dead d_h row.
+struct DraftWinner { float value; int id; };
+constexpr unsigned tile_count = (202048 + 2047) / 2048;
+
+__device__ inline DraftWinner draft_better(DraftWinner a, DraftWinner b) {
+    return b.value > a.value || (b.value == a.value && b.id < a.id) ? b : a;
+}
+__device__ inline DraftWinner draft_warp(DraftWinner a) {
+    #pragma unroll
+    for (int d=16; d; d/=2)
+        a = draft_better(a, {__shfl_xor_sync(~0u,a.value,d), __shfl_xor_sync(~0u,a.id,d)});
+    return a;
+}
+// Each lane owns four values in registers. Only the lane that supplied
+// the winner needs to advance. The v4 floor also excludes NaNs.
+template<bool Merge>
+__global__ void dflash2_topk_tiles(const float* logits, DraftWinner* tiles,
+                                   int* ids, float* vals) {
+    constexpr DraftWinner floor{-1e30f,0};
+    unsigned t = threadIdx.x, row = blockIdx.y;
+    unsigned base = blockIdx.x*2048 + 4*t;
+    auto* lists = tiles + size_t(row)*tile_count*16;
+    DraftWinner local[4];
+    unsigned pos = 0;
+    DraftWinner head = floor;
+    if constexpr (Merge) {
+        if (t < tile_count) head = lists[16*t];
+    } else {
+        if (base < 202048) {
+            float4 f = *reinterpret_cast<const float4*>(logits + size_t(row)*202048 + base);
+            local[0] = {f.x,int(base)};
+            local[1] = {f.y,int(base+1)};
+            local[2] = {f.z,int(base+2)};
+            local[3] = {f.w,int(base+3)};
+        } else {
+            #pragma unroll
+            for (int i=0;i<4;++i) local[i] = floor;
+        }
+    }
+    __shared__ DraftWinner warps[16], picked;
+    for (int k=0;k<16;++k) {
+        if constexpr (!Merge) {
+            head = floor;
+            #pragma unroll
+            for (int i=0;i<4;++i) head = draft_better(head,local[i]);
+        }
+        auto a = draft_warp(head);
+        if (!(t&31)) warps[t/32] = a;
+        __syncthreads();
+        if (t<32) {
+            a = draft_warp(t<blockDim.x/32 ? warps[t] : floor);
+            if (!t) {
+                picked = a;
+                if constexpr (Merge) {
+                    ids[row*16+k] = a.id;
+                    vals[row*16+k] = a.value;
+                } else lists[16*blockIdx.x+k] = a;
+            }
+        }
+        __syncthreads();
+        if constexpr (Merge) {
+            if (t<tile_count && head.id==picked.id && k<15) head = lists[16*t + ++pos];
+        } else {
+            #pragma unroll
+            for (int i=0;i<4;++i) if (local[i].id == picked.id) local[i] = floor;
+        }
+    }
+}
+
 // Each pass selects one more token, keeping the exclusion list in shared memory.
 __global__ __launch_bounds__(512, 2)
 void dflash2_topk_kernel(const float* __restrict__ logits,
@@ -429,7 +501,83 @@ struct DraftPick {
     float log_confidence;
 };
 
-// Greedy walk over the selector logits conditioned on the preceding choice.
+// Exclude terminal children before drawing. Dropping them after sampling
+// would condition the proposal on survival without renormalizing q.
+// One lane per candidate. Each lane accumulates its prefix in the original
+// order so even a draw exactly on a Philox cell boundary is replayable.
+__device__ inline void sample_selector(const DraftBlock& block, unsigned step, unsigned branch,
+                                      const int32_t* ids, double* scores, unsigned k,
+                                      DraftProposal& q, DraftPick& pick) {
+    __shared__ double weights[32], merged[32], upper[32];
+    __shared__ int tokens[32];
+    unsigned t = threadIdx.x;
+    if (t >= 32) return;
+    float v = t < k ? float(scores[t]) : -INFINITY;
+    if (t < k) {
+        for (unsigned j=0;j<block.stop_count;++j)
+            if (ids[t] == block.stops[j]) v = -INFINITY;
+        scores[t] = v;
+    }
+    float peak = v;
+    for (int d=16;d;d/=2) peak = fmaxf(peak,__shfl_xor_sync(~0u,peak,d));
+    if (peak == -INFINITY) {
+        if (!t) scores[0] = v = 0;
+        peak = 0;
+    }
+    weights[t] = exp((double(v)-peak)/block.draft_temp);
+    __syncwarp();
+    double w = 0;
+    bool first = weights[t] != 0;
+    if (first) {
+        for (unsigned i=0;i<k;++i) if (ids[t]==ids[i]) {
+            if (i<t && weights[i]) first = false;
+            w += weights[i];
+        }
+    }
+    unsigned mask = __ballot_sync(~0u,first);
+    unsigned n = __popc(mask);
+    if (first) {
+        unsigned m = __popc(mask & ((1u<<t)-1));
+        tokens[m] = ids[t];
+        merged[m] = w;
+    }
+    __syncwarp();
+    double total = 0, prefix = 0;
+    for (unsigned i=0;i<n;++i) {
+        total += merged[i];
+        if (i==t) prefix = total;
+    }
+    upper[t] = ceil((prefix/total)*0x1p32-0.5)*0x1p-32;
+    __syncwarp();
+    double u = uniform_word(philox_word(block.draft_seed ^ (draft_seed_tag + branch),
+                                         block.draft_rng_offset + step));
+    unsigned hit = __ballot_sync(~0u, t < n && u < upper[t]);
+    unsigned chosen = hit ? __ffs(hit) - 1 : n - 1;
+    if (t<16) {
+        q.ids[t] = t<n ? tokens[t] : 0;
+        q.probs[t] = t<n ? upper[t] - (t ? upper[t-1] : 0.) : 0.;
+    }
+    if (!t) {
+        q.count = n;
+        q.chosen_id = tokens[chosen];
+        q.chosen_prob = upper[chosen] - (chosen ? upper[chosen-1] : 0.);
+        pick = {q.chosen_id, block.confidence ? logf(fmaxf(q.chosen_prob,1e-30f)) : 0.f};
+    }
+}
+
+inline double draft_temperature_scale() {
+    static const double scale = [] {
+        const char* value = std::getenv("HDLAB_GLIMMER_DRAFT_TEMP_SCALE");
+        if (!value) return 1.0;
+        char* end = nullptr;
+        const double x = std::strtod(value, &end);
+        return !*end && x > 0.05 && x <= 4.0 ? x : 1.0;
+    }();
+    return scale;
+}
+
+// A single bidirectional block supplies one shortlist per depth. Each
+// continuation rescored below uses its own preceding token and proposal.
 template<class Rows, bool Batched>
 __global__ __launch_bounds__(256, 1)
 void dflash2_selector_walk_kernel(const int32_t* __restrict__ cand_ids,
@@ -438,68 +586,116 @@ void dflash2_selector_walk_kernel(const int32_t* __restrict__ cand_ids,
                                   Rows pred_cb,
                                   Rows succ_cb,
                                   int32_t anchor_id,
-                                  uint32_t S,
                                   uint32_t K,
                                   uint32_t R,
                                   DraftPick* __restrict__ picks,
                                   bool log_confidence,
-                                  DraftBatch batch) {
+                                  DraftBatch batch, const __grid_constant__ DraftBlock single,
+                                  DraftProposal* proposals, uint32_t max_k) {
+    const auto& block = Batched ? batch.blocks[blockIdx.x] : single;
+    __shared__ double scores[32];
     uint32_t first = 0;
     if constexpr (Batched) {
         const auto& b = batch.blocks[blockIdx.x];
         first = b.row_start - blockIdx.x;
         anchor_id = b.anchor;
-        S = b.length - 1;
+        log_confidence = b.confidence;
     }
     const uint32_t tid = threadIdx.x;
-    __shared__ float sm_red[8];
     __shared__ int32_t sm_prev_tok;
-
-    if (tid == 0) sm_prev_tok = anchor_id;
+    if (!block.output_count) return; // graph padding
+    const uint32_t out = block.output_start;
+    uint32_t step = 0, branch = 0;
+    if (!tid) sm_prev_tok = anchor_id;
     __syncthreads();
-
-    for (uint32_t s = first; s < first + S; ++s) {
+    for (uint32_t j = 0; j < block.output_count; ++j) {
+        if (j && (block.roots & (1u << j))) {
+            // Sibling roots were selected together at depth zero.
+            ++branch;
+            step = 1;
+            if (!tid) sm_prev_tok = picks[out + j].id;
+            __syncthreads();
+            continue;
+        }
+        const uint32_t s = first + step;
         const int32_t ptok = sm_prev_tok;
         const size_t h_off = size_t(s) * R;
-        float best_score = -1e30f;
-        float mass = 0.0f;
-        int32_t best_c = 0;
-        for (uint32_t c = 0; c < K; ++c) {
-            const int32_t ctok = cand_ids[size_t(s) * K + c];
-            float dot = 0.0f;
-            for (uint32_t r = tid; r < R; r += 256u) {
-                const float pv = pred_cb.at(ptok, R, r);
-                const float hv = __bfloat162float(sel_h[h_off + r]);
-                const float sv = succ_cb.at(ctok, R, r);
-                dot += (pv * hv) * sv;
+        const auto* ids = cand_ids + size_t(s) * K;
+        const unsigned lane = tid & 31, warp = tid >> 5;
+        // One warp reproduces the eight old warp partials per candidate.
+        // The second xor tree is evaluated in the same order as before.
+        for (unsigned c=warp;c<K;c+=8) {
+            float parts[8];
+            #pragma unroll
+            for (unsigned g=0;g<8;++g) {
+                float x = 0;
+                for (unsigned r=lane+32*g;r<R;r+=256)
+                    x += (pred_cb.at(ptok,R,r) * __bfloat162float(sel_h[h_off+r]))
+                         * succ_cb.at(ids[c],R,r);
+                parts[g] = x;
             }
             #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
-            const uint32_t warp = tid >> 5;
-            const uint32_t lane = tid & 31u;
-            if (lane == 0) sm_red[warp] = dot;
-            __syncthreads();
-            if (warp == 0) {
-                float val = (lane < 8u) ? sm_red[lane] : 0.0f;
+            for (unsigned g=0;g<8;++g) {
                 #pragma unroll
-                for (int off = 4; off > 0; off >>= 1) val += __shfl_xor_sync(0xffffffffu, val, off);
-                if (lane == 0) {
-                    const float sc = unary_vals[size_t(s) * K + c] + val;
-                    // Optional confidence is normalized over the selector shortlist.
+                for (int d=16;d;d/=2) parts[g] += __shfl_xor_sync(~0u,parts[g],d);
+            }
+            #pragma unroll
+            for (int d=4;d;d/=2)
+                for (int i=0;i<d;++i) parts[i] += parts[i+d];
+            if (!lane) scores[c] = unary_vals[size_t(s)*K+c] + parts[0];
+        }
+        __syncthreads();
+        auto& pick = picks[out+j];
+        if (block.draft_temp > 0) {
+            sample_selector(block,step,branch,ids,scores,K,
+                            proposals[size_t(block.slot_id)*max_k+j],pick);
+            __syncthreads();
+        }
+        if (!tid) {
+            if (!block.draft_temp) {
+                float best_score = -1e30f, mass = 0;
+                unsigned best_c = 0;
+                for (unsigned c=0;c<K;++c) {
+                    float sc = scores[c];
                     if (log_confidence) {
-                        const float peak = fmaxf(sc, best_score);
-                        mass = mass * __expf(best_score - peak) + __expf(sc - peak);
+                        float peak = fmaxf(sc,best_score);
+                        mass = mass * __expf(best_score-peak) + __expf(sc-peak);
                     }
-                    if (sc > best_score) { best_score = sc; best_c = int32_t(c); }
+                    if (sc>best_score) { best_score = sc; best_c = c; }
+                }
+                pick = {ids[best_c], log_confidence ? -__logf(mass) : 0.f};
+            }
+            sm_prev_tok = pick.id;
+            if (!j && block.roots) {
+                // Rank merged proposal masses. Nonterminal zero-mass
+                // candidates can still be useful residual hits.
+                if (block.draft_temp > 0) {
+                    const auto& q = proposals[size_t(block.slot_id) * max_k];
+                    for (uint32_t c = 0; c < K; ++c) {
+                        if (scores[c] == -INFINITY) continue;
+                        scores[c] = 0;
+                        for (unsigned i = 0; i < q.count; ++i)
+                            if (ids[c] == q.ids[i]) scores[c] = q.probs[i];
+                    }
+                }
+                uint32_t remaining = block.roots & ~1u;
+                int32_t used = pick.id;
+                while (remaining) {
+                    const unsigned dst = __ffs(remaining) - 1;
+                    remaining &= remaining - 1;
+                    int best = -1;
+                    for (uint32_t c = 0; c < K; ++c) {
+                        if (ids[c] == used) scores[c] = -INFINITY;
+                        if (scores[c] > -INFINITY && (best < 0 || scores[c] > scores[best])) best = c;
+                    }
+                    // No distinct nonterminal left: duplicate roots are
+                    // discarded by the planner, never used as proposals.
+                    used = best < 0 ? pick.id : ids[best];
+                    picks[out + dst] = {used, 0.f};
                 }
             }
-            __syncthreads();
         }
-        if (tid == 0) {
-            const int32_t chosen = cand_ids[size_t(s) * K + best_c];
-            picks[s] = {chosen, log_confidence ? -__logf(mass) : 0.f};
-            sm_prev_tok = chosen;
-        }
+        ++step;
         __syncthreads();
     }
 }
@@ -635,7 +831,7 @@ struct DraftInput {
 
     DraftInput(int32_t* data, size_t rows)
         : ids(data), owners(reinterpret_cast<uint32_t*>(data + rows)),
-          src(owners + rows), blocks(reinterpret_cast<DraftBlock*>(src + rows)) {}
+          src(owners + rows), blocks(reinterpret_cast<DraftBlock*>(src + align_up(rows, 2))) {}
 };
 
 // The same layout pass sizes the arena in probe and binds its views at init.
@@ -651,6 +847,7 @@ struct DraftScratch {
     int32_t *d_block_toks{}, *d_cand_ids{};
     float* d_cand_vals{};
     DraftPick* d_picks{};
+    DraftProposal* d_proposals{};
 
     void layout(const DFlash2Config& cfg, uint32_t slots, uint32_t rows, uint32_t win_cap,
                 uint32_t verify_slots, uint8_t* base = nullptr) {
@@ -662,6 +859,9 @@ struct DraftScratch {
             ptr = base ? reinterpret_cast<T*>(base + end) : nullptr;
             end += align_up(count * sizeof(T), 256);
         };
+        // Must survive target forward, tap ingest and other slots' proposals.
+        take(d_proposals, uint64_t(slots) * cfg.max_draft_k());
+        const uint64_t transient = end;
         take(d_tap_buf, rows * h * cfg.num_taps());
         take(d_ctx_norm, rows * h);
         take(d_ctx_proj, rows * h);
@@ -669,7 +869,7 @@ struct DraftScratch {
         take(d_ctx_v, rows * kv);
         bytes = end;
 
-        end = ring;
+        end = transient;
         batch_rows = uint32_t(std::min<uint64_t>(rows, uint64_t(verify_slots) * cfg.block_size));
         const uint64_t m = batch_rows;
         // Propose has one input row per slot and may exceed verify capacity.
@@ -677,7 +877,7 @@ struct DraftScratch {
         input_rows = std::min(slots, rows) * cfg.block_size;
         // One upload: IDs, row owners, final-norm indices, blocks, then
         // (for host embeddings only) the gathered BF16 rows in d_norm.
-        header_bytes = align_up(3ull * input_rows * sizeof(uint32_t) + slots * sizeof(DraftBlock), 256);
+        header_bytes = align_up(align_up(3ull * input_rows * sizeof(uint32_t), 8) + slots * sizeof(DraftBlock), 256);
         take(d_block_toks, header_bytes / sizeof(int32_t));
         take(d_norm, input_rows * h);
         take(d_picks, input_rows);
@@ -739,7 +939,20 @@ struct DFlash2Engine : DraftScratch {
     PinnedArray<uint8_t> h_input;
     PinnedArray<DraftPick> h_picks;
 
+    struct ProposalGraph {
+        uint32_t count, length;
+        cudaGraphExec_t exec;
+    };
+    std::vector<ProposalGraph> graphs;
+
+    void destroy_graphs() {
+        for (auto& g : graphs)
+            if (g.exec) cudaGraphExecDestroy(g.exec);
+        graphs.clear();
+    }
+
     void cleanup() {
+        destroy_graphs();
         h_input.reset();
         h_picks.reset();
         if (w_buf) { cudaFree(w_buf); w_buf = nullptr; }
@@ -1063,12 +1276,41 @@ struct DFlash2Engine : DraftScratch {
         return cudaGetLastError() == cudaSuccess;
     }
 
+    DraftBlock proposal_block(const SlotStepDescC& d, int32_t anchor, uint32_t row,
+                              const int32_t* stops, bool exact) const {
+        const auto& a = d.sampler;
+        DraftBlock block{d.slot_id, uint32_t(d.committed_pos), row, 1 + d.draft_k,
+                         anchor, uint32_t(a.logprobs_requested)};
+        block.output_count = d.draft_k;
+        // On proposal only, verify_kind is a bitset of branch starts.
+        block.roots = d.verify_kind;
+        if (block.roots) {
+            uint32_t longest = 0, start = 0;
+            for (uint32_t i = 1; i <= d.draft_k; ++i) {
+                if (i == d.draft_k || (block.roots & (1u << i))) {
+                    longest = std::max(longest, i - start);
+                    start = i;
+                }
+            }
+            block.length = longest + 1;
+        }
+        if (!exact && a.temperature > 0 && cfg.selector_top_k <= 16 && a.stop_count <= 16) {
+            block.draft_temp = double(a.temperature) * draft_temperature_scale();
+            block.draft_seed = a.rng_seed;
+            block.draft_rng_offset = a.rng_offset;
+            block.stop_count = a.stop_count;
+            if (a.stop_count) std::copy_n(stops + a.stop_start, a.stop_count, block.stops);
+        }
+        return block;
+    }
+
     template<class Embed>
     bool propose_block(cudaStream_t st, Embed embed, const qlinear::Weight& target_lm_head,
-                       float* target_logits, uint32_t max_logit_rows, uint32_t slot_id,
-                       int32_t anchor_id, uint32_t pos0, uint32_t draft_k, bool confidence,
+                       float* target_logits, uint32_t max_logit_rows, DraftBlock block,
                        std::string* err, DFlash2Trace* trace) {
-        if (!loaded || slot_id >= max_slots || uint32_t(anchor_id) >= cfg.vocab_size ||
+        const auto anchor_id = block.anchor;
+        const auto draft_k = block.length - 1;
+        if (!loaded || block.slot_id >= max_slots || uint32_t(anchor_id) >= cfg.vocab_size ||
             !draft_k || draft_k > cfg.max_draft_k()) return false;
         const uint32_t M = 1u + draft_k;
         auto* h_blk = reinterpret_cast<int32_t*>(h_input.data());
@@ -1076,36 +1318,109 @@ struct DFlash2Engine : DraftScratch {
         std::fill_n(h_blk + 1, draft_k, int32_t(cfg.mask_token_id));
         if (!embed(h_blk, d_block_toks, M, d_norm, 0)) return false;
         return run_blocks<false>(st, target_lm_head, target_logits, max_logit_rows, M, 1,
-                                 {slot_id, pos0, 0, M, anchor_id}, {}, nullptr, d_norm, d_picks,
-                                 confidence, err, trace) && download(st, draft_k);
+                                 block, {}, nullptr, d_norm, d_picks,
+                                 block.confidence, err, trace) && download(st, block.output_count);
+    }
+
+    // Capture only the device computation. Tokens, gathered embeddings and
+    // all request-dependent fields are staged on the same stream before replay.
+    template<class Note>
+    bool prepare_graphs(cudaStream_t st, const qlinear::Weight& head, float* logits,
+                        uint32_t logit_rows, uint32_t limit, uint64_t headroom, Note note, std::string* err) {
+        const DraftInput device(d_block_toks, input_rows);
+        for (uint32_t len = 2; len <= limit + 1; ++len) {
+            const uint32_t cap = std::min(max_slots, batch_rows / len);
+            for (uint32_t n = 1; n <= cap; n = std::min(n * 2, cap)) {
+                size_t free_bytes, total_bytes;
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                    if (err) *err = "draft graph memory query failed";
+                    return false;
+                }
+                if (free_bytes < (64ull << 20) + headroom) {
+                    std::fprintf(stderr, "glimmer15: low graph headroom, remaining draft shapes use eager\n");
+                    return true;
+                }
+                cudaGraph_t graph{};
+                cudaGraphExec_t exec{};
+                auto status = cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed);
+                if (status == cudaSuccess) {
+                    const bool ok = run_blocks<true>(st, head, logits, logit_rows, n * len, n, {},
+                        {device.blocks, device.owners}, device.src, d_norm, d_picks, false, err, nullptr);
+                    status = cudaStreamEndCapture(st, &graph);
+                    if (ok && status == cudaSuccess) {
+                        note();
+                        status = cudaGraphInstantiate(&exec, graph, 0);
+                    }
+                    if (graph) cudaGraphDestroy(graph);
+                    if (!ok && status == cudaSuccess) return false;
+                    if (status == cudaSuccess) status = cudaGraphUpload(exec, st);
+                    if (status == cudaSuccess) status = cudaStreamSynchronize(st);
+                }
+                if (status != cudaSuccess) {
+                    if (exec) cudaGraphExecDestroy(exec);
+                    if (status == cudaErrorMemoryAllocation) {
+                        cudaGetLastError();
+                        if (err) err->clear();
+                        std::fprintf(stderr, "glimmer15: draft graph OOM, remaining shapes use eager\n");
+                        return true;
+                    }
+                    if (err) *err = std::string("draft graph setup failed: ") + cudaGetErrorString(status);
+                    return false;
+                }
+                graphs.push_back({n, len, exec});
+                if (n == cap) break;
+            }
+        }
+        return true;
     }
 
     // The driver has validated the slot ranges, anchors and draft depths.
     template<class Embed>
     bool propose_blocks(cudaStream_t st, Embed embed, const qlinear::Weight& target_lm_head,
                         float* target_logits, uint32_t max_logit_rows, const SlotStepDescC* slots,
-                        const int32_t* anchors, uint32_t count, std::string* err) {
+                        const int32_t* anchors, uint32_t count, const int32_t* stops, bool exact, std::string* err) {
         if (!loaded || !count || count > std::min(max_slots, max_chunk_rows)) return false;
         const DraftInput host(reinterpret_cast<int32_t*>(h_input.data()), input_rows);
         const DraftInput device(d_block_toks, input_rows);
-        uint32_t M = 0, K = 0, first_row = 0, first_slot = 0;
-        bool confidence = false;
+        uint32_t M = 0, K = 0, outputs = 0, first_row = 0, first_slot = 0;
+        bool uniform = true;
         for (uint32_t s = 0; s < count; ++s) {
             const auto& d = slots[s];
-            const uint32_t len = 1 + d.draft_k;
+            const int32_t anchor = anchors[d.row_start];
+            auto& block = host.blocks[s];
+            block = proposal_block(d, anchor, 0, stops, exact);
+            block.output_start = outputs;
+            outputs += d.draft_k;
+            if (outputs > input_rows) return false;
+            const uint32_t len = block.length;
             if (M - first_row + len > batch_rows) {
                 first_row = M;
                 first_slot = s;
             }
             const uint32_t local = M - first_row;
-            const int32_t anchor = anchors[d.row_start];
-            host.blocks[s] = {d.slot_id, uint32_t(d.committed_pos), local, len, anchor};
-            confidence |= bool(d.sampler.logprobs_requested);
+            block.row_start = local;
+            uniform &= len == host.blocks[0].length;
             host.ids[M] = anchor;
-            std::fill_n(host.ids + M + 1, d.draft_k, int32_t(cfg.mask_token_id));
+            std::fill_n(host.ids + M + 1, len - 1, int32_t(cfg.mask_token_id));
             std::fill_n(host.owners + M, len, s - first_slot);
             for (uint32_t j = 1; j < len; ++j) host.src[K++] = local + j;
             M += len;
+        }
+        if (uniform && !first_row) {
+            for (const auto& g : graphs) {
+                if (g.length != host.blocks[0].length || g.count < count) continue;
+                // Append independent blocks with empty context. Never extend
+                // a real block: attention within each block is bidirectional.
+                for (uint32_t s = count; s < g.count; ++s) {
+                    const uint32_t row = s * g.length;
+                    host.blocks[s] = {0, 0, row, g.length, 0, 0};
+                    std::fill_n(host.ids + row, g.length, 0);
+                    std::fill_n(host.owners + row, g.length, s);
+                    for (uint32_t j = 1; j < g.length; ++j) host.src[row - s + j - 1] = row + j;
+                }
+                return embed(host.ids, device.ids, g.count * g.length, d_norm, header_bytes) &&
+                       cudaGraphLaunch(g.exec, st) == cudaSuccess && download(st, outputs);
+            }
         }
         if (!embed(host.ids, device.ids, M, d_norm, header_bytes)) return false;
 
@@ -1122,10 +1437,10 @@ struct DFlash2Engine : DraftScratch {
             const DraftBatch batch{device.blocks + first_slot, device.owners + first_row};
             if (!run_blocks<true>(st, target_lm_head, target_logits, max_logit_rows, rows, s - first_slot,
                                   {}, batch, device.src + out, d_norm + size_t(first_row) * cfg.hidden_size,
-                                  d_picks + out, confidence, err, nullptr)) return false;
+                                  d_picks, false, err, nullptr)) return false;
             first_row += rows;
         }
-        return download(st, K);
+        return download(st, outputs);
     }
 
     template<bool Batched>
@@ -1166,7 +1481,7 @@ struct DFlash2Engine : DraftScratch {
             bool fused = lctx.legacy && lctx.legacy->try_fused_multi(st, qkv, 3, d_conv_in, M, nullptr, true);
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
             if constexpr (Batched) {
-                if (!lctx.legacy) fused = lctx.fused_qkv(st, qkv, d_conv_in, M);
+                if (count > 1 && !lctx.legacy) fused = lctx.fused_qkv(st, qkv, d_conv_in, M);
             }
 #endif
             if (!fused && (!lctx.linear(st, lw.q_proj, d_conv_in, M, d_q) ||
@@ -1184,12 +1499,12 @@ struct DFlash2Engine : DraftScratch {
                 const RhtAttention a{d_q, nullptr, layer_kv, nullptr, nullptr, nullptr,
                                      cfg.num_attention_heads, cfg.num_key_value_heads, ring_cap, cfg.sliding_window,
                                      kv_layer_stride_elems, kv_slot_stride_elems, attn_scale, nullptr,
-                                     d_k, d_v, single.slot, single.pos0};
+                                     d_k, d_v, single.slot_id, single.pos0};
                 rht_attention_kernel<false, false, __nv_bfloat16, true, Batched><<<attn_grid, 128, 0, st>>>(
                     a, d_attn_out, nullptr, batch);
             } else {
                 dflash2_attn_kernel<Batched><<<attn_grid, 256, 0, st>>>(
-                    d_q, d_k, d_v, layer_kv, d_attn_out, single.slot, single.pos0, M,
+                    d_q, d_k, d_v, layer_kv, d_attn_out, single.slot_id, single.pos0, M,
                     cfg.num_attention_heads, cfg.num_key_value_heads, ring_cap, cfg.sliding_window,
                     kv_slot_stride_elems, kv_layer_stride_elems, attn_scale, batch);
             }
@@ -1254,8 +1569,18 @@ struct DFlash2Engine : DraftScratch {
                 return false;
             }
             const size_t offset = size_t(first) * cfg.selector_top_k;
-            dflash2_topk_kernel<<<n, 512, 0, st>>>(
-                target_logits, d_cand_ids + offset, d_cand_vals + offset, n, V, cfg.selector_top_k);
+            // d_norm is live through sel_proj. d_h died at final norm.
+            if (V == 202048 && cfg.selector_top_k == 16 &&
+                H * sizeof(*d_h) >= tile_count * 16 * sizeof(DraftWinner)) {
+                auto* tiles = reinterpret_cast<DraftWinner*>(d_h);
+                dflash2_topk_tiles<false><<<dim3(tile_count,n),512,0,st>>>(
+                    target_logits,tiles,nullptr,nullptr);
+                dflash2_topk_tiles<true><<<dim3(1,n),128,0,st>>>(
+                    nullptr,tiles,d_cand_ids+offset,d_cand_vals+offset);
+            } else {
+                dflash2_topk_kernel<<<n,512,0,st>>>(
+                    target_logits,d_cand_ids+offset,d_cand_vals+offset,n,V,cfg.selector_top_k);
+            }
             first += n;
         }
         if (!lctx.linear(st, sel_proj, d_norm, total_k, d_sel_h)) {
@@ -1265,9 +1590,10 @@ struct DFlash2Engine : DraftScratch {
         auto walk = [&]<class Rows>(Rows pred, Rows succ) {
             dflash2_selector_walk_kernel<Rows, Batched><<<count, 256, 0, st>>>(
                 d_cand_ids, d_cand_vals, d_sel_h, pred, succ,
-                single.anchor, total_k, cfg.selector_top_k, cfg.selector_rank, picks, confidence, batch);
+                single.anchor, cfg.selector_top_k, cfg.selector_rank, picks, confidence, batch,
+                single, d_proposals, cfg.max_draft_k());
         };
-        if (cfg.fitq) walk(pred_cb8, succ_cb8);
+        if (cfg.quant_kind == qlinear::QuantKind::Fitq10) walk(pred_cb8, succ_cb8);
         else walk(pred_cb, succ_cb);
         if (trace && trace->on_tensor) {
             if (cudaStreamSynchronize(st) != cudaSuccess) return false;

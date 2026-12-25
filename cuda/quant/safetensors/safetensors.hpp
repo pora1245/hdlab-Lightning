@@ -15,10 +15,12 @@
 
 namespace hdlab::safetensors {
 
-enum class Dtype : uint8_t { Unknown, BF16, F16, F32, F64, U8, I8, I16, I32, I64, Bool };
+enum class Dtype : uint8_t { Unknown, BF16, F16, F32, F64, U8, I8, I16, I32, I64, Bool, E4M3, E8M0 };
 
 inline uint64_t dtype_bytes(Dtype dt) {
     switch (dt) {
+    case Dtype::E4M3:
+    case Dtype::E8M0:
     case Dtype::U8:
     case Dtype::I8:
     case Dtype::Bool: return 1;
@@ -34,6 +36,8 @@ inline uint64_t dtype_bytes(Dtype dt) {
 }
 
 inline Dtype parse_dtype(std::string_view s) {
+    if (s == "F8_E4M3") return Dtype::E4M3;
+    if (s == "F8_E8M0") return Dtype::E8M0;
     if (s == "BF16") return Dtype::BF16;
     if (s == "F16") return Dtype::F16;
     if (s == "F32") return Dtype::F32;
@@ -132,13 +136,14 @@ public:
         s_.remove_prefix(static_cast<size_t>(r.ptr - s_.data()));
         return true;
     }
-    bool parse_int64(int64_t& out) {
+    template<class Number> bool parse_number(Number& out) {
         skip_ws();
         auto r = std::from_chars(s_.data(), s_.data() + s_.size(), out);
         if (r.ec != std::errc{}) return false;
         s_.remove_prefix(static_cast<size_t>(r.ptr - s_.data()));
         return true;
     }
+    bool parse_int64(int64_t& out) { return parse_number(out); }
     bool skip_value() {
         skip_ws();
         if (s_.empty()) return false;
@@ -189,6 +194,7 @@ inline bool read_file_bytes(const std::string& path, std::string& out) {
 class MappedShard {
     platform::OsMapping mapping_;
 public:
+    const uint8_t* base() const { return mapping_.data(); }
     void close() { mapping_.close(); }
 
     bool open(const std::string& path,

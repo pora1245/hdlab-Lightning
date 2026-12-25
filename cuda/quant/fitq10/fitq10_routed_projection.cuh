@@ -115,6 +115,7 @@ void grouped_gemv(const ExpertDesc* table,const Route* routes,Queue* queue,unsig
     const unsigned job = blockIdx.y;
     if (queue && job >= queue->size) return;
     const auto task = gather_rows<Shape>(routes,queue,slots,rows,gu,job);
+    if (task.expert >= Shape::local_experts) return;
     const auto& expert = table[task.expert];
     const auto& w = gu ? expert.gate_up : expert.down;
     __shared__ GemvStage<T> stage[2];
@@ -141,7 +142,7 @@ template<class Shape,bool Gu>
 __global__ void finish_gemv(const ExpertDesc* table,const Route* routes,float* raw,float* output) {
     const unsigned slot = blockIdx.y;
     constexpr unsigned width = Gu ? Shape::expert_width : Shape::hidden;
-    if (routes[slot].expert == UINT32_MAX) return;
+    if (routes[slot].expert >= Shape::local_experts) return;
     const auto& expert = table[routes[slot].expert];
     const auto& w = Gu ? expert.gate_up : expert.down;
     const unsigned col = blockIdx.x*M_CTA+threadIdx.x;
@@ -164,7 +165,7 @@ __global__ void finish_gemv(const ExpertDesc* table,const Route* routes,float* r
         }
         if (w.rot_out > 1) z = fneg_if(z,w.data+w.out_offset(),r);
         if (Gu && !pass) gate = z;
-        else output[slot*width+col] = Gu ? SwiGLUEpilogue{}.combine(gate,z) : z;
+        else output[slot*width+col] = Gu ? OptionalSwiGLU{w.clamp_limit}.combine(gate,z) : z;
     }
 }
 
@@ -471,7 +472,7 @@ template<class Shape,unsigned T,Code Fixed,bool Bucketed = false,bool TailGu = B
 template<class Shape,unsigned T,Code Fixed,bool Bucketed = false,bool TailGu = Bucketed,bool FastRs = false>
 #endif
 __global__ __launch_bounds__((stream_tail<Shape,T,Fixed,Bucketed> ? 256 : Stage<T>::threads),
-                            (stream_tail<Shape,T,Fixed,Bucketed> ? 4 : 512/Stage<T>::threads))
+                            (stream_tail<Shape,T,Fixed,Bucketed> ? 4 : T == 8 ? 3 : 512/Stage<T>::threads))
 void routed_kernel(const ExpertDesc* table,const Route* routes,Queue* queue,
                    unsigned slots,RhtRows rows,MatrixView output,bool gu
 #if HDLAB_FAST_FMAD
@@ -524,6 +525,7 @@ void routed_kernel(const ExpertDesc* table,const Route* routes,Queue* queue,
     const auto task = gather_rows<Shape,Bucketed>(routes,queue,slots,rows,gu,job);
     const unsigned n_rows = rows.rows;
     if (!n_rows) return;
+    if (task.expert >= Shape::local_experts) return;
     const auto& expert = table[task.expert];
     const auto& w = gu ? expert.gate_up : expert.down;
     extern __shared__ __align__(16) unsigned char storage[];
@@ -649,10 +651,10 @@ void routed_kernel(const ExpertDesc* table,const Route* routes,Queue* queue,
                                 *h4 = val;
                             } else {
                                 const float4 gv = *h4;
-                                val = {SwiGLUEpilogue{}.combine(gv.x, val.x),
-                                       SwiGLUEpilogue{}.combine(gv.y, val.y),
-                                       SwiGLUEpilogue{}.combine(gv.z, val.z),
-                                       SwiGLUEpilogue{}.combine(gv.w, val.w)};
+                                val = {OptionalSwiGLU{w.clamp_limit}.combine(gv.x, val.x),
+                                       OptionalSwiGLU{w.clamp_limit}.combine(gv.y, val.y),
+                                       OptionalSwiGLU{w.clamp_limit}.combine(gv.z, val.z),
+                                       OptionalSwiGLU{w.clamp_limit}.combine(gv.w, val.w)};
                             }
                         }
                         if (!gu || pass) {
@@ -1118,6 +1120,7 @@ __device__ __forceinline__ void rs_job(const ExpertDesc* table, const Route* rou
     const unsigned chunk = blockIdx.x;
     const unsigned plane = blockIdx.y & (Planes-1);
     const Task task = (Queued || queue) ? queue->tasks(slots)[job] : Task{routes[job].expert, job, 1u};
+    if (task.expert >= Shape::local_experts) return;
     const unsigned n_rows = task.count;
     // Each row reinterpreted as float4 must be aligned independently of the struct.
     using Smem = RoutedStreamSmem<T, Gu, FastRs>;
@@ -1340,16 +1343,16 @@ __device__ __forceinline__ void rs_job(const ExpertDesc* table, const Route* rou
                             } else gv = packet;
 #if HDLAB_FAST_FMAD
                             if constexpr (FastRs && FastSwiglu) {
-                                val = {SwiGLUEpilogue{}.combine_fast(gv.x, val.x),
-                                       SwiGLUEpilogue{}.combine_fast(gv.y, val.y),
-                                       SwiGLUEpilogue{}.combine_fast(gv.z, val.z),
-                                       SwiGLUEpilogue{}.combine_fast(gv.w, val.w)};
+                                val = {OptionalSwiGLU{w.clamp_limit}.combine_fast(gv.x, val.x),
+                                       OptionalSwiGLU{w.clamp_limit}.combine_fast(gv.y, val.y),
+                                       OptionalSwiGLU{w.clamp_limit}.combine_fast(gv.z, val.z),
+                                       OptionalSwiGLU{w.clamp_limit}.combine_fast(gv.w, val.w)};
                             } else
 #endif
-                            val = {SwiGLUEpilogue{}.combine(gv.x, val.x),
-                                   SwiGLUEpilogue{}.combine(gv.y, val.y),
-                                   SwiGLUEpilogue{}.combine(gv.z, val.z),
-                                   SwiGLUEpilogue{}.combine(gv.w, val.w)};
+                            val = {OptionalSwiGLU{w.clamp_limit}.combine(gv.x, val.x),
+                                   OptionalSwiGLU{w.clamp_limit}.combine(gv.y, val.y),
+                                   OptionalSwiGLU{w.clamp_limit}.combine(gv.z, val.z),
+                                   OptionalSwiGLU{w.clamp_limit}.combine(gv.w, val.w)};
                             const uint64_t off4 = (uint64_t(s.target[t_idx]) * Width + chunk * M_CTA) >> 2;
 #if HDLAB_FAST_FMAD
                             if (output.dtype == Dtype::Bf16)

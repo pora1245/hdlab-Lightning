@@ -218,3 +218,22 @@ fn explicit_decode_graphs() {
     p.draft = "external-mtp".into();
     assert!(p.validate().is_err());
 }
+
+#[test]
+fn deepseek_native_stride_and_verify_limits() {
+    let mut p = Profile::load(include_str!(
+        "../../configs/deepseek_v41_fitq_hybrid_tp3.toml"
+    ))
+    .unwrap();
+    for mode in ["hybrid", "nvme-cache", "ram"] {
+        p.table_mode = mode.into();
+        let kv = profile_kv(&p).unwrap();
+        assert_eq!((kv.target, kv.draft, kv.separate_draft), (1130, 0, 0));
+    }
+    let mode = hdlab_worker::dspark::draft_mode_code(&p.draft).unwrap();
+    assert_eq!((mode.draft_mask, mode.max_k, mode.block_rows), (8, 5, 6));
+    assert_eq!(p.throttle(7).unwrap().limits.max_k, 5);
+    p.draft = "off".into();
+    p.n_verify_cap = 0;
+    assert_eq!(profile_kv(&p).unwrap().kv_tok().unwrap(), 1130);
+}

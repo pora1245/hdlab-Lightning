@@ -1,6 +1,7 @@
 #include "../core/check.hpp"
 #include "models/qwen38_fn/qwen38_sm80.cuh"
 #include "models/registry.hpp"
+#include "abi/manifest.hpp"
 #include "models/qwen38_fn/qwen38_live.hpp"
 #include "models/qwen38_fn/qwen38_dspark.cuh"
 #include "models/qwen38_fn/qwen38_dsampler.cuh"
@@ -141,6 +142,8 @@ static void layout() {
     CHECK(resolve_role("lm_head.weight").format == QuantFormatId::Plain8);
     CHECK(resolve_role("mtp.fc_embedding.weight").sidecar);
     CHECK(resolve_role("model.visual.blocks.0.norm1.weight").sidecar);
+    CHECK(resolve_role("DRAFT.in.model.visual.blocks.0.attn.qkv").name=="signs");
+    CHECK(!resolve_role("DRAFT.in.model.language_model.layers.0.attn.qkv"));
     CHECK(!resolve_role("model.language_model.layers.0.self_attn.k_proj.weight"));
     CHECK(!resolve_role("model.language_model.layers.48.mlp.gate.weight"));
     CHECK(!resolve_role("model.language_model.layers.0.bad.weight"));
@@ -579,11 +582,16 @@ static void manifest() {
     CHECK(!abi::create_driver_from_manifest(spec));
     FILE* f = std::tmpfile();
     CHECK(f);
-    const char data[] = R"({"model":"qwen4_exp","ple_table":"int8row","synthetic_fallback":true,"exec_mode":"fast","kv_format":"QSA_RHT_INT8_256_K","v_rot_enabled":false,"draft_window_cap":2048,"draft_sink_tokens":4,"draft_kv_offload":true,"available_bytes":80530636800})";
+    const char data[] = R"({"model":"qwen4_exp","ple_table":"int8row","synthetic_fallback":true,"exec_mode":"fast","kv_format":"QSA_RHT_INT8_256_K","v_rot_enabled":false,"draft_window_cap":2048,"draft_sink_tokens":4,"draft_kv_offload":true,"dspark_skip_multi_ingest":true,"available_bytes":80530636800})";
     CHECK(std::fwrite(data,1,sizeof(data)-1,f) == sizeof(data)-1 && !std::fflush(f));
     auto o = abi::record<OpenC>();
     o.manifest_fd = fileno(f);
     o.manifest_bytes = sizeof(data)-1;
+    abi::ManifestSpec parsed;
+    DriverOptions options;
+    CHECK(!options.dspark_skip_multi_ingest);
+    CHECK(!abi::detail::read_manifest(o,parsed).code);
+    CHECK(configure(parsed,options) && options.dspark_skip_multi_ingest);
     o.bundle_fd = -1;
     o.generation = o.device_count = 1;
     int device = 0;

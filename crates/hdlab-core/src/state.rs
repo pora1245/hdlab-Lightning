@@ -159,7 +159,8 @@ impl Execution {
     pub fn validate_for_ranks(self, ranks: u32) -> Result<()> {
         self.validate()?;
         ensure!(
-            matches!(ranks, 1 | 2 | 4 | 8) && u32::from(self.cp_kv_degree) <= ranks,
+            (hdlab_sys::supported_abi_ranks(ranks) || ranks == 8)
+                && u32::from(self.cp_kv_degree) <= ranks,
             "KV degree exceeds rank group"
         );
         Ok(())
@@ -401,7 +402,10 @@ impl Session {
         tp: u32,
         live: Snapshot,
     ) -> Result<Self> {
-        ensure!(matches!(interval, 512 | 1024 | 2048 | 4096 | 8192) && matches!(tp, 1 | 2 | 4));
+        ensure!(
+            matches!(interval, 512 | 1024 | 2048 | 4096 | 8192)
+                && hdlab_sys::supported_abi_ranks(tp)
+        );
         live.cut.position()?;
         let identity = live
             .cut
@@ -695,4 +699,272 @@ impl PrefixCache {
         t.entries.remove(&n).context("missing entry")?;
         Ok(())
     }
+}
+
+/// Image identity in absolute prompt coordinates, including the entire grid
+/// even when a cached prefix ends partway through the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MediaTag {
+    pub first_token: u32,
+    pub token_count: u32,
+    pub grid: [u32; 3],
+    pub codec: u8, // 1 = glimmer-image-v1, 2 = qwen38-image-v1
+    pub sha256: [u8; 32],
+}
+
+pub fn media_for_prefix(media: &[MediaTag], len: usize) -> Box<[MediaTag]> {
+    media
+        .iter()
+        .copied()
+        .filter(|m| (m.first_token as usize) < len)
+        .collect()
+}
+
+pub fn media_overlapping(media: &[MediaTag], start: usize, end: usize) -> Box<[MediaTag]> {
+    if start >= end {
+        return Box::default();
+    }
+    media
+        .iter()
+        .copied()
+        .filter(|m| {
+            (m.first_token as usize) < end
+                && (m.first_token as usize).saturating_add(m.token_count as usize) > start
+        })
+        .collect()
+}
+
+pub fn media_prefix_matches(
+    prefix_media: &[MediaTag],
+    prefix_len: usize,
+    query_media: &[MediaTag],
+) -> bool {
+    query_media
+        .iter()
+        .filter(|m| (m.first_token as usize) < prefix_len)
+        .eq(prefix_media)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum BlockKey {
+    Text(Box<[u32]>),
+    Media(Box<[u32]>, Box<[MediaTag]>),
+}
+impl BlockKey {
+    fn new(tokens: &[u32], start: usize, media: &[MediaTag]) -> Self {
+        let overlap = media_overlapping(media, start, start + tokens.len());
+        if overlap.is_empty() {
+            Self::Text(tokens.into())
+        } else {
+            Self::Media(tokens.into(), overlap)
+        }
+    }
+    fn tokens(&self) -> &[u32] {
+        match self {
+            Self::Text(t) | Self::Media(t, _) => t,
+        }
+    }
+    fn media(&self) -> &[MediaTag] {
+        match self {
+            Self::Text(_) => &[],
+            Self::Media(_, m) => m,
+        }
+    }
+}
+
+/// A radix of full KV blocks with exact partial-block terminals. Flat node IDs
+/// keep destruction iterative even at maximum context.
+#[derive(Default)]
+pub struct PrefixIndex {
+    roots: HashMap<(Namespace, u64), u64>,
+    nodes: HashMap<u64, PrefixNode>,
+    next: u64,
+}
+#[derive(Default)]
+struct PrefixNode {
+    children: HashMap<BlockKey, u64>,
+    ends: HashMap<BlockKey, u64>,
+}
+impl PrefixIndex {
+    pub fn insert(&mut self, ns: Namespace, layout: u64, tokens: &[u32], value: u64) {
+        self.insert_with_media(ns, layout, tokens, &[], value)
+    }
+    pub fn insert_with_media(
+        &mut self,
+        ns: Namespace,
+        layout: u64,
+        tokens: &[u32],
+        media: &[MediaTag],
+        value: u64,
+    ) {
+        assert!(tokens.len() >= 64);
+        let mut node = *self.roots.entry((ns, layout)).or_insert_with(|| {
+            self.next += 1;
+            self.next
+        });
+        let mut blocks = tokens.chunks_exact(64);
+        let mut pos = 0;
+        for block in &mut blocks {
+            node = *self
+                .nodes
+                .entry(node)
+                .or_default()
+                .children
+                .entry(BlockKey::new(block, pos, media))
+                .or_insert_with(|| {
+                    self.next += 1;
+                    self.next
+                });
+            pos += 64;
+        }
+        self.nodes
+            .entry(node)
+            .or_default()
+            .ends
+            .insert(BlockKey::new(blocks.remainder(), pos, media), value);
+    }
+    pub fn longest(&self, ns: Namespace, layout: u64, tokens: &[u32]) -> Option<u64> {
+        self.longest_with_media(ns, layout, tokens, &[])
+    }
+    pub fn longest_with_media(
+        &self,
+        ns: Namespace,
+        layout: u64,
+        mut tokens: &[u32],
+        media: &[MediaTag],
+    ) -> Option<u64> {
+        let mut pos = 0;
+        let mut node = *self.roots.get(&(ns, layout))?;
+        let mut best = None;
+        while tokens.len() >= 64 {
+            let Some(&next) =
+                self.nodes[&node]
+                    .children
+                    .get(&BlockKey::new(&tokens[..64], pos, media))
+            else {
+                break;
+            };
+            node = next;
+            tokens = &tokens[64..];
+            pos += 64;
+            if let Some((_, &v)) = self.nodes[&node]
+                .ends
+                .iter()
+                .filter(|(end, _)| {
+                    tokens.starts_with(end.tokens())
+                        && media_overlapping(media, pos, pos + end.tokens().len()).as_ref()
+                            == end.media()
+                })
+                .max_by_key(|(end, _)| end.tokens().len())
+            {
+                best = Some(v)
+            }
+        }
+        best
+    }
+    pub fn remove(&mut self, ns: Namespace, layout: u64, tokens: &[u32]) {
+        self.remove_with_media(ns, layout, tokens, &[])
+    }
+    pub fn remove_with_media(
+        &mut self,
+        ns: Namespace,
+        layout: u64,
+        tokens: &[u32],
+        media: &[MediaTag],
+    ) {
+        let Some(&root) = self.roots.get(&(ns, layout)) else {
+            return;
+        };
+        let mut path = vec![root];
+        let mut blocks = tokens.chunks_exact(64);
+        let mut pos = 0;
+        for block in &mut blocks {
+            let Some(&child) = self.nodes[path.last().unwrap()]
+                .children
+                .get(&BlockKey::new(block, pos, media))
+            else {
+                return;
+            };
+            pos += 64;
+            path.push(child)
+        }
+        self.nodes
+            .get_mut(path.last().unwrap())
+            .unwrap()
+            .ends
+            .remove(&BlockKey::new(blocks.remainder(), pos, media));
+        while let Some(id) = path.pop() {
+            let n = &self.nodes[&id];
+            if !n.ends.is_empty() || !n.children.is_empty() {
+                break;
+            }
+            self.nodes.remove(&id);
+            if let Some(parent) = path.last() {
+                let i = (path.len() - 1) * 64;
+                self.nodes
+                    .get_mut(parent)
+                    .unwrap()
+                    .children
+                    .remove(&BlockKey::new(&tokens[i..i + 64], i, media));
+            } else {
+                self.roots.remove(&(ns, layout));
+            }
+        }
+    }
+}
+
+#[test]
+fn media_radix_cuts_and_branches() {
+    let ns = Namespace {
+        cache_salt: 1,
+        namespace_epoch: 1,
+        nonce: 1,
+    };
+    let image = |first_token, digest| MediaTag {
+        first_token,
+        token_count: 112,
+        grid: [1, 16, 28],
+        codec: 2,
+        sha256: [digest; 32],
+    };
+    let tags = [image(80, 1), image(208, 2), image(336, 3)];
+    let tokens = [248056; 460];
+    let mut index = PrefixIndex::default();
+    assert!(media_overlapping(&tags, 128, 128).is_empty());
+    assert!(media_overlapping(&tags, 129, 128).is_empty());
+    for cut in [
+        64, 79, 80, 81, 127, 128, 129, 191, 192, 193, 208, 209, 320, 321,
+    ] {
+        let prefix = &tokens[..cut];
+        let saved = media_for_prefix(&tags, cut);
+        index.insert_with_media(ns, 1, prefix, &saved, 42);
+        assert_eq!(index.longest_with_media(ns, 1, &tokens, &tags), Some(42));
+        let expected = (cut <= 80).then_some(42);
+        assert_eq!(index.longest(ns, 1, &tokens), expected);
+        assert_eq!(
+            index.longest_with_media(ns, 1, &tokens, &[image(80, 9)]),
+            expected
+        );
+        index.remove_with_media(ns, 1, prefix, &tags);
+        assert!(index.nodes.is_empty() && index.roots.is_empty());
+    }
+    index.insert(ns, 1, &tokens[..193], 9);
+    assert_eq!(index.longest_with_media(ns, 1, &tokens, &tags), None);
+    for (cut, n) in [(193, 1), (207, 1), (321, 2)] {
+        index.insert_with_media(ns, 1, &tokens[..cut], &tags[..n], cut as u64);
+        assert_eq!(
+            index.longest_with_media(ns, 1, &tokens, &tags[..n + 1]),
+            Some(cut as u64)
+        );
+    }
+    assert_eq!(
+        index.longest_with_media(ns, 1, &tokens, &[tags[0], image(208, 9)]),
+        Some(207)
+    );
+    assert_eq!(index.longest(ns, 1, &tokens), Some(9));
+    index.remove(ns, 1, &tokens[..193]);
+    for cut in [207, 193, 321] {
+        index.remove_with_media(ns, 1, &tokens[..cut], &tags);
+    }
+    assert!(index.nodes.is_empty() && index.roots.is_empty());
 }

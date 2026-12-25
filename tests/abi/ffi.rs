@@ -468,3 +468,197 @@ fn staging_control_and_decode() {
     println!("32-slot bind p99 {:?}", control[593]);
     assert!(control[593] <= Duration::from_micros(20));
 }
+
+#[test]
+fn vram_header_generation_digest_and_copy() {
+    let (mock, caps) = ChaosMockBackend::with_slots(3001, 1, 2, 1, None, None, 1).unwrap();
+    assert_ne!(caps.feature_bits & (1 << 11), 0);
+    let mut g = mock.group;
+    let page = |id| PageRefC {
+        id,
+        generation: id + 1,
+        ..Default::default()
+    };
+    let control = |g: &mut GroupHandle, d| {
+        submit(
+            g,
+            Step {
+                slots: &[d],
+                ..Default::default()
+            },
+        )
+    };
+    let source = slot(0, 1);
+    control(&mut g, source).unwrap();
+    let rows: Vec<_> = (0..129)
+        .map(|i| RowC {
+            token_index: i,
+            slot_generation: 1,
+            cache_salt: 19,
+            position: i.into(),
+            write_mask: 1,
+            grammar_index: HDLAB_NONE,
+            ..Default::default()
+        })
+        .collect();
+    submit(
+        &mut g,
+        Step {
+            kind: 1,
+            bucket_rows: 129,
+            slots: &[SlotStepDescC {
+                op: 0,
+                row_count: 129,
+                token_count: 129,
+                page_count: 3,
+                ..source
+            }],
+            ids: &[17; 129],
+            rows: &rows,
+            pages: &[page(0), page(1), page(2)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let save = OffloadC {
+        direction: 2,
+        slot_generation: 1,
+        state_generation: 1,
+        cache_salt: 19,
+        namespace_epoch: 7,
+        bundle_id: 4,
+        bundle_generation: 9,
+        anchor_pos: 129,
+        shm_offset: 1,
+        shm_bytes: 384,
+        ..Default::default()
+    };
+    let pages = [page(2), page(3), page(4), page(5)];
+    for bad in [
+        OffloadC {
+            shm_offset: 0,
+            ..save
+        },
+        OffloadC {
+            shm_bytes: 385,
+            ..save
+        },
+        OffloadC {
+            cache_salt: 18,
+            ..save
+        },
+        OffloadC {
+            namespace_epoch: 6,
+            ..save
+        },
+        OffloadC {
+            direction: 4,
+            ..save
+        },
+    ] {
+        assert!(g.enqueue(bad, &pages).is_err());
+    }
+    assert_eq!(transfer(&mut g, save, &pages).state, 1);
+    assert!(g.enqueue(save, &pages).is_err());
+    let dest = slot(1, 2);
+    control(&mut g, dest).unwrap();
+    let restore = OffloadC {
+        slot_id: 1,
+        state_slot_id: 1,
+        slot_generation: 2,
+        state_generation: 2,
+        direction: 3,
+        shm_offset: 3,
+        ..save
+    };
+    let mut refs = [page(0), page(1), page(6), page(3), page(4), page(5)];
+    refs.swap(0, 1);
+    assert_eq!(transfer(&mut g, restore, &refs).state, 3);
+    refs.swap(0, 1);
+    assert_eq!(
+        transfer(
+            &mut g,
+            OffloadC {
+                bundle_generation: 10,
+                ..restore
+            },
+            &refs
+        )
+        .state,
+        3
+    );
+    refs[3].generation += 1;
+    assert!(g.enqueue(restore, &refs).is_err());
+    refs[3] = page(3);
+    assert_eq!(transfer(&mut g, restore, &refs).state, 1);
+    let d = SlotStepDescC {
+        committed_pos: 129,
+        valid_tail_tokens: 1,
+        ..dest
+    };
+    let mut seed = SlotStepDescC { op: 3, ..d };
+    seed.sampler.history_count = 129;
+    submit(
+        &mut g,
+        Step {
+            slots: &[seed],
+            history: &[17; 129],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let copy = CopyBlockOp {
+        slot_generation: 2,
+        cache_salt: 19,
+        src: page(0),
+        dst: page(7),
+        valid_tokens: 64,
+        ..Default::default()
+    };
+    let row = RowC {
+        slot_generation: 2,
+        cache_salt: 19,
+        position: 129,
+        write_mask: 1,
+        grammar_index: HDLAB_NONE,
+        ..Default::default()
+    };
+    submit(
+        &mut g,
+        Step {
+            kind: 1,
+            bucket_rows: 1,
+            slots: &[SlotStepDescC {
+                op: 0,
+                row_count: 1,
+                token_count: 1,
+                ..d
+            }],
+            copies: &[copy],
+            ids: &[18],
+            rows: &[row],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    control(
+        &mut g,
+        SlotStepDescC {
+            op: 2,
+            committed_pos: 130,
+            valid_tail_tokens: 2,
+            ..dest
+        },
+    )
+    .unwrap();
+    control(
+        &mut g,
+        SlotStepDescC {
+            op: 2,
+            committed_pos: 129,
+            valid_tail_tokens: 1,
+            ..source
+        },
+    )
+    .unwrap();
+}

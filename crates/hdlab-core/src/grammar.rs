@@ -49,6 +49,13 @@ impl Vocabulary {
             eos,
         })
     }
+    fn channel_control_tag(&self, id: u32) -> Option<&'static str> {
+        match self.bytes.get(id as usize)?.as_slice() {
+            b"\xff<|channel>" | b"<|channel>" => Some("<|channel>"),
+            b"\xff<channel|>" | b"<channel|>" => Some("<channel|>"),
+            _ => self.glimmer_control_tag(id),
+        }
+    }
     pub fn glimmer_control_tag(&self, id: u32) -> Option<&'static str> {
         let bytes = self.bytes.get(id as usize)?;
         match bytes.as_slice() {
@@ -58,7 +65,7 @@ impl Vocabulary {
             b"\xff<|start|>" => return Some("<|start|>"),
             _ => {}
         }
-        let decoder = self.tokenizer.get_added_tokens_decoder();
+        let decoder = self.tokenizer.get_added_vocabulary().get_added_tokens_decoder();
         let content = decoder.get(&id)?.content.as_str();
         match content {
             "<|message|>" => Some("<|message|>"),
@@ -74,6 +81,7 @@ impl Vocabulary {
             && (bytes.starts_with(&[0xff])
                 || self
                     .tokenizer
+                    .get_added_vocabulary()
                     .get_added_tokens_decoder()
                     .get(&id)
                     .is_some_and(|t| t.special))
@@ -244,19 +252,18 @@ impl IncrementalDecoder {
         self.push_with_specials(vocab, id, false)
     }
 
-    /// Decode a token incrementally, optionally preserving Muse-Glimmer channel
-    /// control tags (`<|message|>`, `<|eom|>`, `<|eot|>`) even when marked `special`.
+    /// Preserve model channel delimiters even when marked as special tokens.
     pub fn push_with_specials(
         &mut self,
         vocab: &Vocabulary,
         id: u32,
-        preserve_glimmer_tags: bool,
+        preserve_channel_tags: bool,
     ) -> Result<Option<String>> {
         ensure!((id as usize) < vocab.bytes.len(), "unknown token");
         if vocab.bytes[id as usize] == b"\xff</think>" {
             return Ok(Some("</think>".into()));
         }
-        if preserve_glimmer_tags && let Some(tag) = vocab.glimmer_control_tag(id) {
+        if preserve_channel_tags && let Some(tag) = vocab.channel_control_tag(id) {
             let mut out = String::new();
             if !self.ids.is_empty() {
                 if let Ok(full) = vocab.tokenizer.decode(&self.ids, true)
@@ -318,5 +325,25 @@ fn ignored_eos_is_excluded_from_cached_guard() {
             vocab.guard_mask(&guard, &mut mask, &[256], ignore).unwrap();
             assert_eq!(crate::sampling::allowed(&mask, 256), !ignore);
         }
+    }
+}
+
+/// Encode untrusted text without interpreting any added token as a control.
+pub struct LiteralEncoder(Tokenizer);
+impl LiteralEncoder {
+    pub fn new(vocab: &Vocabulary) -> Result<Self> {
+        let mut spec = serde_json::to_value(&vocab.tokenizer)?;
+        spec["added_tokens"] = Value::Array(Vec::new());
+        Ok(Self(
+            Tokenizer::from_bytes(serde_json::to_vec(&spec)?).map_err(|e| anyhow!("{e}"))?,
+        ))
+    }
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        Ok(self
+            .0
+            .encode(text, false)
+            .map_err(|e| anyhow!("{e}"))?
+            .get_ids()
+            .to_vec())
     }
 }

@@ -16,13 +16,13 @@ __global__ void sync_phase(const __grid_constant__ Batch b, Phase phase) { barri
 __global__ void push_bank(const __grid_constant__ Batch b, const __grid_constant__ Exchange x) {
     if (failed(b)) return;
     for (uint64_t i = uint64_t(blockIdx.x) * threads + threadIdx.x;
-         i < b.transfer_size(b.send_count); i += uint64_t(gridDim.x) * threads)
+         i < b.send_words(); i += uint64_t(gridDim.x) * threads)
         send_item(b, x, i);
 }
 
 __global__ void unpack_bank(const __grid_constant__ Batch b, const __grid_constant__ Exchange x) {
     if (failed(b)) return;
-    const uint64_t incoming = b.slots[b.rank]->incoming;
+    const uint64_t incoming = b.allgather() ? b.send_count : b.slots[b.rank]->incoming;
     if (x.received && !blockIdx.x && !threadIdx.x) *x.received = incoming;
     for (uint64_t i = uint64_t(blockIdx.x) * threads + threadIdx.x;
          i < b.transfer_size(incoming); i += uint64_t(gridDim.x) * threads)
@@ -71,7 +71,7 @@ __global__ void pack_block64_int8(const __grid_constant__ Batch b) {
         if (lane == 0) packed[k].scale = scale;
         packed[k].codes[lane] = a;
         packed[k].codes[lane + 32] = d;
-        if (b.count == 4) {
+        if (uses_staging(b.count, b.path)) {
             auto& send = b.staging(b.rank)[k];
             if (lane == 0) send.scale = scale;
             send.codes[lane] = a;
@@ -82,9 +82,31 @@ __global__ void pack_block64_int8(const __grid_constant__ Batch b) {
 
 __global__ void gather(const __grid_constant__ Batch b) {
     if (failed(b)) return;
-    for (uint64_t i = uint64_t(blockIdx.x) * threads + threadIdx.x;
-         i < b.elements(); i += uint64_t(gridDim.x) * threads)
-        finish_element(b, i);
+    const uint64_t first = uint64_t(blockIdx.x) * threads + threadIdx.x;
+    const uint64_t step = uint64_t(gridDim.x) * threads;
+    if (b.path == Path::Bf16) {
+        // Consume all four components of each aligned PCIe read. Ready
+        // has already acquired the payload, which is immutable until Done.
+        for (uint64_t i = first; 4 * i < b.elements(); i += step) {
+            float sum[4]{};
+            for (uint32_t src = 0; src < b.count; ++src) {
+                const auto word = b.bank<uint64_t>(src)[i];
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    const float x = widen(static_cast<uint16_t>(word >> (16 * j)));
+                    sum[j] = src ? sum[j] + x : x;
+                }
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                if (4 * i + j >= b.elements()) break;
+                if (finite(sum[j])) b.values[4 * i + j] = sum[j];
+                else fence_group(b);
+            }
+        }
+        return;
+    }
+    for (uint64_t i = first; i < b.elements(); i += step) finish_element(b, i);
 }
 
 uint32_t grid(uint64_t count, uint32_t per_cta, uint32_t sms) {
@@ -106,7 +128,7 @@ bool pull_peers(const Batch& b, const int* ids, const RankBuffers& local, cudaSt
     for (uint32_t src = 0; src < b.count; ++src) {
         if (src == b.rank) continue;
         if (cudaMemcpyPeerAsync(b.staging(src), ids[b.rank], b.payload(src, 2 + src),
-                                ids[src], b.blocks() * sizeof(Block64), copy) != cudaSuccess)
+                                ids[src], b.staging_bytes(), copy) != cudaSuccess)
             return false;
     }
     return handoff(copy, compute, local.copy_done);
@@ -115,17 +137,33 @@ bool pull_peers(const Batch& b, const int* ids, const RankBuffers& local, cudaSt
 bool launched() { return cudaGetLastError() == cudaSuccess; }
 } // namespace
 
+// Lazy kernel loading can synchronize the context while an earlier
+// kernel is waiting for another rank. Resolve every entry before launch.
+bool preload_kernels() {
+    cudaFuncAttributes attr{};
+    return cudaFuncGetAttributes(&attr, acquire_ticket) == cudaSuccess &&
+           cudaFuncGetAttributes(&attr, sync_phase) == cudaSuccess &&
+           cudaFuncGetAttributes(&attr, push_bank) == cudaSuccess &&
+           cudaFuncGetAttributes(&attr, unpack_bank) == cudaSuccess &&
+           cudaFuncGetAttributes(&attr, scatter) == cudaSuccess &&
+           cudaFuncGetAttributes(&attr, local_reduce) == cudaSuccess &&
+           cudaFuncGetAttributes(&attr, pack_block64_int8) == cudaSuccess &&
+           cudaFuncGetAttributes(&attr, gather) == cudaSuccess;
+}
+
 bool launch(const Batch& b, const Exchange& x, const int* ids, const RankBuffers& local, void* stream,
             uint32_t local_sms, uint32_t min_sms) {
     auto compute = static_cast<cudaStream_t>(stream);
     const auto shared_grid = grid(b.elements(), threads, min_sms);
     acquire_ticket<<<1, 1, 0, compute>>>(b);
     if (!launched()) return false;
-    if (b.exchange()) {
+    if (b.allgather()) {
+        push_bank<<<grid(b.send_count, threads, local_sms), threads, 0, compute>>>(b, x);
+    } else if (b.exchange()) {
         if (b.send_count) {
             auto copy = static_cast<cudaStream_t>(local.copy_stream);
             if (!handoff(compute, copy, local.pack_done)) return false;
-            const auto blocks = grid(b.transfer_size(b.send_count), threads, local_sms);
+            const auto blocks = grid(b.send_words(), threads, local_sms);
             push_bank<<<blocks, threads, 0, copy>>>(b, x);
             if (!launched() || !handoff(copy, compute, local.copy_done)) return false;
         }
@@ -136,7 +174,7 @@ bool launch(const Batch& b, const Exchange& x, const int* ids, const RankBuffers
     if (!launched()) return false;
     sync_phase<<<1, 1, 0, compute>>>(b, Phase::Ready);
     if (!launched()) return false;
-    if (b.count == 4) {
+    if (uses_staging(b.count, b.path)) {
         if (!pull_peers(b, ids, local, compute)) return false;
     } else if (b.path == Path::SplitFloat) {
         local_reduce<<<grid(b.elements(), threads, local_sms), threads, 0, compute>>>(b);
@@ -144,12 +182,18 @@ bool launch(const Batch& b, const Exchange& x, const int* ids, const RankBuffers
         sync_phase<<<1, 1, 0, compute>>>(b, Phase::Sums);
         if (!launched()) return false;
     }
-    if (b.exchange()) {
+    if (b.allgather()) {
+        unpack_bank<<<grid(b.send_count, threads, local_sms), threads, 0, compute>>>(b, x);
+    } else if (b.exchange()) {
         // Publish the count even when both lists are empty.
         const auto blocks = grid(b.transfer_size(b.recv_capacity), threads, local_sms);
         unpack_bank<<<std::max(1u, blocks), threads, 0, compute>>>(b, x);
     } else {
-        gather<<<shared_grid, threads, 0, compute>>>(b);
+        // On a three-way PCIe group, too many simultaneous peer reads
+        // congest the links. Four CTAs gave the best latency in the soak.
+        const auto blocks = b.path == Path::Bf16 && b.count == Tp3BlockInt8::rank_count
+            ? std::min(4u, shared_grid) : shared_grid;
+        gather<<<blocks, threads, 0, compute>>>(b);
     }
     if (!launched()) return false;
     sync_phase<<<1, 1, 0, compute>>>(b, Phase::Done);

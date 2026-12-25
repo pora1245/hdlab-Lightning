@@ -78,9 +78,30 @@ struct ClampedSwiGLUEpilogue {
         value = value > limit ? limit : (value < -limit ? -limit : value);
         return SwiGLUEpilogue{}.combine(gate, value);
     }
+#if HDLAB_FAST_FMAD
+    HDLAB_EPILOGUE float combine_fast(float gate, float value) const {
+        gate = gate > limit ? limit : gate;
+        value = value > limit ? limit : (value < -limit ? -limit : value);
+        return SwiGLUEpilogue{}.combine_fast(gate, value);
+    }
+#endif
     HDLAB_EPILOGUE float operator()(float gate, uint32_t r, uint32_t c) const {
         return combine(gate, quant::input_at(up, r, c));
     }
+};
+
+struct OptionalSwiGLU {
+    float clamp_limit = 0.0f;
+    HDLAB_EPILOGUE float combine(float gate, float up) const {
+        return clamp_limit > 0 ? ClampedSwiGLUEpilogue{clamp_limit}.combine(gate, up)
+                               : SwiGLUEpilogue{}.combine(gate, up);
+    }
+#if HDLAB_FAST_FMAD
+    HDLAB_EPILOGUE float combine_fast(float gate, float up) const {
+        return clamp_limit > 0 ? ClampedSwiGLUEpilogue{clamp_limit}.combine_fast(gate, up)
+                               : SwiGLUEpilogue{}.combine_fast(gate, up);
+    }
+#endif
 };
 #undef HDLAB_EPILOGUE
 } // namespace hdlab

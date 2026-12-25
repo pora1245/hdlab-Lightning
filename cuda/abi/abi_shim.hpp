@@ -4,11 +4,44 @@
 #include <string>
 
 namespace hdlab::abi {
+inline constexpr uint64_t HDLAB_FEATURE_VRAM_PREFIX_CACHE = 1ULL << 11;
+
+// VRAM transfers repurpose shm_offset as the number of leading slot pages.
+struct VramLayout {
+    uint64_t full, k, state_start, state_count;
+    bool tail;
+
+    VramLayout(const OffloadC& o,uint64_t page_bytes)
+        : full(o.anchor_pos/64), k(full + (o.anchor_pos%64 != 0)),
+          state_start((o.direction == 3 ? full : 0) + 2*(k != full)),
+          state_count(page_bytes && o.shm_bytes ? 1+(o.shm_bytes-1)/page_bytes : 0),
+          tail(k != full) {}
+
+    bool valid(const OffloadC& o,uint64_t packed) const {
+        return o.anchor_pos >= 64 && o.shm_bytes == packed && state_count &&
+               o.shm_offset == (o.direction == 3 ? k : uint64_t(tail)) &&
+               o.page_count == state_start + state_count;
+    }
+
+    template<class PageId>
+    uint64_t kv_digest(const OffloadC& o,PageId resident) const {
+        uint64_t hash = 0xcbf29ce484222325ULL;
+        for (uint64_t i = 0; i < k; ++i) {
+            uint64_t id = i == full ? o.pages[state_start-1].id :
+                          o.direction == 3 ? o.pages[i].id : uint64_t(resident(i));
+            for (unsigned byte = 0; byte < 8; ++byte, id >>= 8)
+                hash = (hash ^ (id & 255))*0x100000001b3ULL;
+        }
+        return hash;
+    }
+};
+
 // The registry interprets format names and validates model-specific options.
 // All strings are owned, including the exact manifest bytes used for identity.
 struct ManifestSpec {
     std::string raw_manifest, model, checkpoint_dir, ple_table_path, drafter_path, vision_path;
     std::string ple_table; // Rust's table format (e.g. int8row), separate from the asset path.
+    std::string quant, table_mode, draft;
     std::string exec_mode{"strict"};
     std::string linear_state_dtype{"fp32"};
     bool hw_fp8{false};
@@ -21,6 +54,9 @@ struct ManifestSpec {
     uint32_t draft_window_cap{4096};
     uint32_t draft_sink_tokens{16};
     bool draft_kv_offload{false};
+    bool dspark_skip_multi_ingest{false};
+    uint32_t draft_max_active{1};
+    float confidence_threshold{};
     uint32_t cp_kv_degree{1};
     std::string attn_kv_shard_mode{"tp_sharded"};
     uint64_t available_bytes{};

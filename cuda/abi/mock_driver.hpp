@@ -19,8 +19,8 @@ class MockDriver : public IBackendDriver {
         std::array<uint32_t,vocab> counts{};
     };
     struct Page {
-        uint64_t generation{}, owner{}, tentative{};
-        uint32_t slot{}, index{};
+        uint64_t generation{}, tentative{};
+        uint32_t refs{}; bool writable{};
         std::array<int32_t,64> tokens{};
     };
     struct Mapping {
@@ -53,26 +53,79 @@ class MockDriver : public IBackendDriver {
     ArenaConfigC config{};
     std::vector<Lease> slots;
     std::vector<Page> pool;
+    std::vector<std::array<std::byte,256>> mock_p_buf;
+    std::vector<std::vector<uint64_t>> maps;
     Mapping mapping;
     uint64_t prepare_id{}, restore_id{};
     bool available(const PageRefC& ref) {
         if (ref.id >= pool.size() || !ref.generation) return false;
         auto& page = pool[ref.id];
         if (page.tentative == prepare_id || (restore_id && page.tentative == restore_id) || page.generation >= ref.generation) return false;
-        if (page.owner && slots[page.slot].live && slots[page.slot].generation == page.owner)
+        if (page.refs)
             return false;
         page.tentative = prepare_id;
         return true;
     }
     void assign(const PageRefC& ref, uint32_t slot, uint32_t index) {
         auto& page = pool[ref.id];
-        page.generation = ref.generation; page.slot = slot;
-        page.owner = slots[slot].generation; page.index = index;
+        page.generation = ref.generation; page.refs = 1; page.writable = true;
+        maps[slot][index] = ref.id;
         slots[slot].last_page = ref.id;
         page.tokens.fill(0);
     }
     // Mock bundle directory and payload use only little-endian values. Validate
     // all rank images before touching any destination. Poll simulates one delay.
+    bool copy_vram() {
+        const auto& o = transfer;
+        const bool save = o.direction == 2;
+        const auto full = o.anchor_pos/64, tail = uint64_t(o.anchor_pos%64 != 0);
+        auto& map = maps[o.slot_id];
+        auto& slot = slots[o.slot_id];
+        const auto* state = o.pages + o.page_count - 2;
+        uint64_t digest = 0xcbf29ce484222325ULL;
+        auto mix = [&](uint64_t id) {
+            for (unsigned j=0; j<8; ++j) digest = (digest ^ ((id >> (8*j)) & 255))*0x100000001b3ULL;
+        };
+        for (unsigned i=0; i<full; ++i) mix(save ? map[i] : o.pages[i].id);
+        if (tail) mix(save ? o.pages[1].id : o.pages[full+1].id);
+        std::array<uint64_t,32> header{0x5652414d,1,last_generation,layout,o.bundle_id,
+            o.bundle_generation,o.cache_salt,o.namespace_epoch,o.anchor_pos,o.shm_bytes,digest,state[1].id};
+        static_assert(sizeof(header)==256);
+        for (unsigned i=0; i<header.size()-1; ++i) mix(header[i]);
+        header.back() = digest;
+        auto& image = mock_p_buf[state[0].id];
+        if (save) {
+            for (unsigned i=0; i<full; ++i) pool[map[i]].writable = false;
+            for (unsigned i=tail; i<o.page_count; ++i) {
+                auto& page = pool[o.pages[i].id];
+                page.generation = o.pages[i].generation;
+                page.writable = false;
+            }
+            if (tail) {
+                auto& dst = pool[o.pages[1].id].tokens;
+                dst.fill(0);
+                std::copy_n(pool[o.pages[0].id].tokens.begin(),o.anchor_pos%64,dst.begin());
+            }
+            std::memcpy(image.data(),header.data(),256);
+            // The fixture reconstructs sampler counts from KV token IDs.
+            std::memcpy(mock_p_buf[state[1].id].data(),header.data(),128);
+        } else {
+            if (std::memcmp(image.data(),header.data(),256) ||
+                std::memcmp(mock_p_buf[state[1].id].data(),header.data(),128)) return false;
+            for (unsigned i=0; i<full; ++i) {
+                auto& page = pool[map[i] = o.pages[i].id];
+                ++page.refs; page.writable = false;
+            }
+            if (tail) {
+                assign(o.pages[full],o.slot_id,full);
+                pool[map[full]].tokens = pool[o.pages[full+1].id].tokens;
+            }
+            slot.position = o.anchor_pos;
+            slot.counts.fill(0);
+            for (unsigned i=0; i<slot.position; ++i) ++slot.counts[pool[map[i/64]].tokens[i%64]];
+        }
+        return true;
+    }
     bool copy_bundle() {
         const auto& o = transfer;
         auto& slot = slots[o.slot_id];
@@ -160,13 +213,13 @@ public:
     size_t staged_bytes{};
     StatusC probe(const OpenC& o, GroupC& g, ProbeC& p) override {
         if (ranks || o.generation <= last_generation) return status(5);
-        if (!(o.device_count == 1 || o.device_count == 2 || o.device_count == 4) ||
+        if (o.device_count < 1 || o.device_count > 4 ||
             !array(o.device_ids, o.device_count, 4) || p.device_capacity < o.device_count ||
             !records(p.devices, p.device_capacity, 4)) return status(1);
         for (unsigned i = 0; i < o.device_count; ++i)
             if (o.device_ids[i] < 0 || std::find(o.device_ids, o.device_ids+i, o.device_ids[i]) != o.device_ids+i)
                 return status(1);
-        if (o.required_features & ~uint64_t{64}) return status(2);
+        if (o.required_features & ~(64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE)) return status(2);
         if (!manifest.take(o.manifest_fd, o.manifest_bytes) || !bundle.take(o.bundle_fd, o.bundle_bytes)) {
             manifest.clear(); bundle.clear(); return status(7);
         }
@@ -176,7 +229,7 @@ public:
         extent = o.bundle_bytes;
         g.generation = last_generation = o.generation;
         g.id = ++group_id;
-        p.feature_bits = 64;
+        p.feature_bits = 64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE;
         ranks = p.device_count = o.device_count;
         for (unsigned i = 0; i < ranks; ++i) {
             auto& d = p.devices[i];
@@ -198,7 +251,7 @@ public:
             a.max_image_tiles || a.graph_count || a.graph_rows[0] || a.graph_rows[1]) return status(2);
         config = a;
         c.layout_id = ++layout; c.generation = g.generation; c.vocab = vocab;
-        c.context_tokens = 1 << 20; c.rank_count = ranks; c.feature_bits = 64;
+        c.context_tokens = 1 << 20; c.rank_count = ranks; c.feature_bits = 64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE;
         for (unsigned i = 0; i < ranks; ++i) {
             c.ranks[i] = caps(i);
             c.bundle_align[i] = 64; c.bundle_state_bytes[i] = 128; c.bundle_page_bytes[i] = 256;
@@ -213,12 +266,14 @@ public:
         slots.assign(a.n_active + a.n_pm + a.n_transit, Lease{});
         pool.assign(a.pages,Page{});
         staging.resize(caps(0).input_bytes);
-        transfer_pages.resize(std::min<uint64_t>(a.pages, (1 << 20) / 64));
+        transfer_pages.resize(std::min<uint64_t>(a.pages, (1 << 20) / 64 + 256));
         initialized = true;
         return stats(g, l);
     }
     StatusC seal(const GroupC& g) override {
         if (!owns(g) || !initialized || sealed) return status(5);
+        mock_p_buf.resize(pool.size());
+        maps.assign(slots.size(), std::vector<uint64_t>(transfer_pages.size()));
         sealed = true; return status();
     }
     StatusC stats(const GroupC& g, ArenaLayoutC& l) override {
@@ -233,32 +288,43 @@ public:
     StatusC enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) override {
         if (!owns(g) || !sealed || o.layout_id != layout) return status(5);
         if (op.op_id) return status(4);
-        if (o.direction > 1 || o.slot_id >= slots.size() || o.state_slot_id != o.slot_id ||
+        const bool vram = o.direction >= 2, restore = o.direction & 1;
+        if (o.direction > 3 || o.slot_id >= slots.size() || o.state_slot_id != o.slot_id ||
             !o.bundle_generation || !o.bundle_id || o.anchor_pos > (1 << 20) ||
-            o.page_count != (o.anchor_pos + 63) / 64 ||
-            !records(o.pages, o.page_count, transfer_pages.size()) || o.shm_offset % 64 ||
-            o.shm_bytes != ranks * (128ULL + 256ULL * o.page_count) ||
+            !records(o.pages, o.page_count, transfer_pages.size())) return status(1);
+        const auto full = o.anchor_pos/64, tail = uint64_t(o.anchor_pos%64 != 0), k = full+tail;
+        if (vram) {
+            if (ranks != 1 || !full || o.shm_offset != (restore ? k : tail) ||
+                o.shm_bytes != 384 || o.page_count != (restore ? k+tail : 2*tail)+2)
+                return status(1);
+        } else if (!mapping.data || o.page_count != k || o.shm_offset % 64 ||
+            o.shm_bytes != ranks * (128ULL + 256ULL * k) ||
             o.shm_offset > extent || o.shm_bytes > extent - o.shm_offset) return status(1);
         auto& l = slots[o.slot_id];
         if (!l.live || l.salt != o.cache_salt || l.epoch != o.namespace_epoch ||
             l.generation != o.slot_generation || l.state != o.state_generation ||
-            (!o.direction && o.anchor_pos != l.position)) return status(5);
-        if (o.direction && l.position) return status(5);
+            l.position != (restore ? 0 : o.anchor_pos)) return status(5);
         ++prepare_id;
         for (unsigned i = 0; i < o.page_count; ++i) {
             const auto& ref = o.pages[i];
-            if (ref.id >= pool.size()) return status(5);
-            const auto& page = pool[ref.id];
-            if (o.direction) {
+            if (ref.id >= pool.size() || !ref.generation) return status(5);
+            auto& page = pool[ref.id];
+            bool fresh = restore ? (!vram || (tail && i == full)) : (vram && i >= tail);
+            if (fresh) {
                 if (!available(ref)) return status(5);
-            } else if (page.generation != ref.generation || page.slot != o.slot_id ||
-                       page.owner != l.generation || page.index != i) return status(5);
+                continue;
+            }
+            if (page.tentative == prepare_id || page.generation != ref.generation) return status(5);
+            page.tentative = prepare_id;
+            if (!restore) {
+                if (maps[o.slot_id][vram ? full : i] != ref.id || !page.refs) return status(5);
+            } else if (page.refs && (page.writable || i >= k+tail)) return status(5);
         }
         if (o.page_count) std::copy_n(o.pages, o.page_count, transfer_pages.begin());
         transfer = o; transfer.pages = o.page_count ? transfer_pages.data() : nullptr;
         id = op = {HDLAB_ABI_VERSION, sizeof(id), g.generation, ++next_op,
                    o.slot_generation, o.namespace_epoch};
-        restore_id = o.direction ? prepare_id : 0;
+        restore_id = (restore || vram) ? prepare_id : 0;
         canceled = false; pending = true; return status();
     }
     bool current(const GroupC& g, const TransferIdC& id) const {
@@ -272,7 +338,7 @@ public:
         c.state = canceled ? 2 : 1;
         c.completed_rank_mask = (1u << ranks) - 1;
         if (canceled) c.result = status(6);
-        else if (!copy_bundle()) { c.state = 3; c.result = status(7, "invalid bundle image"); }
+        else if (!(transfer.direction >= 2 ? copy_vram() : copy_bundle())) { c.state = 3; c.result = status(7, "invalid bundle image"); }
         else c.bytes_done = transfer.shm_bytes;
         op = {}; restore_id = 0; return status();
     }
@@ -284,7 +350,7 @@ public:
         if (!owns(g)) return status(5);
         ranks = 0; initialized = sealed = false; op = {}; restore_id = 0;
         manifest.clear(); bundle.clear();
-        mapping.clear(); pool.clear(); slots.clear(); transfer_pages.clear(); staging.clear();
+        mapping.clear(); mock_p_buf.clear(); maps.clear(); pool.clear(); slots.clear(); transfer_pages.clear(); staging.clear();
         return status();
     }
 };
@@ -299,7 +365,7 @@ inline StatusC MockDriver::step(const GroupC& g, const StepPlanC& p, StepResultC
         return status(5, "stale submission");
     submitted = p.step_epoch;
     if (p.step_kind > 2 || p.draft_strategy || p.tap_enabled || p.tap || p.num_vision_spans ||
-        p.vision_spans || p.verify_words_len || p.verify_words || p.num_copies || p.copies)
+        p.vision_spans || p.verify_words_len || p.verify_words || !records(p.copies,p.num_copies))
         return status(2);
     if (!p.num_slots || p.active_rows != p.num_rows || p.num_rows > p.bucket_rows ||
         p.bucket_rows > config.bucket_rows || (!p.step_kind != !p.num_rows) ||
@@ -317,6 +383,17 @@ inline StatusC MockDriver::step(const GroupC& g, const StepPlanC& p, StepResultC
     for (unsigned i = 0; i < p.flat_page_ids_len; ++i)
         if (!available(p.flat_page_ids[i])) return status(5);
 
+    for (unsigned i=0; i<p.num_copies; ++i) {
+        const auto& c = p.copies[i];
+        if (c.slot_index >= p.num_slots || c.valid_tokens > 64 || !header(&c.src) || !header(&c.dst)) return status(1);
+        const auto& d = p.slots[c.slot_index];
+        if (d.slot_id >= slots.size() || d.op || c.slot_generation != d.slot_generation ||
+            c.cache_salt != d.cache_salt || c.page_index >= (slots[d.slot_id].position+63)/64 ||
+            c.src.id != maps[d.slot_id][c.page_index] || pool[c.src.id].generation != c.src.generation ||
+            !pool[c.src.id].refs || !available(c.dst)) return status(5);
+        for (unsigned j=0;j<i;++j) if (p.copies[j].slot_index==c.slot_index &&
+            p.copies[j].page_index==c.page_index) return status(1);
+    }
     // Check all writable ranges, including overlap with each other, before any output.
     struct Range {
         uintptr_t lo, hi;
@@ -338,7 +415,7 @@ inline StatusC MockDriver::step(const GroupC& g, const StepPlanC& p, StepResultC
     StepPlanC staged = p;
     staged.slots = nullptr; staged.rows = nullptr; staged.flat_page_ids = nullptr;
     staged.input_token_ids = staged.tail_ids = staged.history = staged.stop_ids = nullptr;
-    staged.grammar_masks = nullptr;
+    staged.grammar_masks = nullptr; staged.copies = nullptr;
     std::memcpy(staging.data(), &staged, sizeof(staged));
     auto pack = [&](auto* ptr, size_t n) {
         size_t bytes = sizeof(*ptr) * n;
@@ -347,7 +424,7 @@ inline StatusC MockDriver::step(const GroupC& g, const StepPlanC& p, StepResultC
         staged_bytes += bytes;
         return true;
     };
-    if (!pack(p.slots,p.num_slots) || !pack(p.rows,p.num_rows) ||
+    if (!pack(p.copies,p.num_copies) || !pack(p.slots,p.num_slots) || !pack(p.rows,p.num_rows) ||
         !pack(p.input_token_ids,p.input_tokens_len) || !pack(p.flat_page_ids,p.flat_page_ids_len) ||
         !pack(p.tail_ids,p.tail_ids_len) || !pack(p.history,p.history_len) ||
         !pack(p.stop_ids,p.stop_ids_len) || !disjoint(range(p.grammar_masks,p.num_grammar_masks))) return status(1);
@@ -393,7 +470,9 @@ inline StatusC MockDriver::step(const GroupC& g, const StepPlanC& p, StepResultC
             (d.op != 3 && s.history_count) || (d.op == 3 && !s.history_count) ||
             (d.page_count && d.page_start != pages)) return status(1);
         for (unsigned k = 0; k < s.history_count; ++k)
-            if (uint32_t(p.history[s.history_start+k]) >= vocab) return status(1);
+            if (uint32_t(p.history[s.history_start+k]) >= vocab ||
+                p.history[s.history_start+k] != pool[maps[d.slot_id][(l.seed_cursor+k)/64]].tokens[(l.seed_cursor+k)%64])
+                return status(1, "seed differs from committed KV");
         for (unsigned k = 0; k < s.stop_count; ++k)
             if (uint32_t(p.stop_ids[s.stop_start+k]) >= vocab) return status(1);
         uint32_t writes_in_slot = 0;
@@ -429,6 +508,14 @@ inline StatusC MockDriver::step(const GroupC& g, const StepPlanC& p, StepResultC
     if (rows != p.num_rows || pages != p.flat_page_ids_len) return status(1);
     if (draws > out.token_capacity || top > out.topk_capacity) return status(3);
 
+    for (unsigned i=0;i<p.num_copies;++i) {
+        const auto& c=p.copies[i];
+        auto slot=p.slots[c.slot_index].slot_id;
+        --pool[c.src.id].refs;
+        assign(c.dst,slot,c.page_index);
+        std::copy_n(pool[c.src.id].tokens.begin(),c.valid_tokens,pool[c.dst.id].tokens.begin());
+        slots[slot].last_page=maps[slot][(slots[slot].position-1)/64];
+    }
     out.generation = g.generation; out.group_epoch = 1; out.step_epoch = submitted;
     out.num_results = p.num_slots; out.num_tokens = out.num_topk = 0;
     if (ranks > 1 && rows) ++seq;
@@ -437,7 +524,14 @@ inline StatusC MockDriver::step(const GroupC& g, const StepPlanC& p, StepResultC
         const auto& d = p.slots[i];
         auto& l = slots[d.slot_id];
         if (d.op == 1) l = {d.slot_generation,d.seq_id,d.cache_salt,d.namespace_epoch,0,d.state_generation,true};
-        if (d.op == 2) l.live = false;
+        if (d.op == 2) {
+            for (unsigned j=0;j<(l.position+63)/64;++j) {
+                auto& page=pool[maps[d.slot_id][j]];
+                if (!page.refs) return status(5);
+                --page.refs;
+            }
+            l.live = false;
+        }
         if (d.op == 3) {
             if (!l.seed_cursor) l.counts.fill(0);
             for (unsigned j = 0; j < d.sampler.history_count; ++j)

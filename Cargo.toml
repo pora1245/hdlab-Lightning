@@ -11,8 +11,9 @@ version = "0.1.0"
 model_qwen38_fn = true
 model_qwen4_35b = true
 model_glm53_flash = false
-model_deepseek_v41_flash = false
+model_deepseek_v41_flash = true
 model_muse_glimmer15 = true
+model_gemma4 = true
 quant_fitq10 = true
 quant_gguf_compat = false
 capability_vision = true
@@ -26,8 +27,13 @@ anyhow = "1.0.105"
 axum = "0.8.9"
 base64 = "0.22.1"
 cc = "1.13.0"
+exr = { version = "1.74.3", default-features = false }
+tiff = { version = "0.11.3", default-features = false }
 futures = "0.3.34"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = [
+    "png", "jpeg", "webp", "gif", "bmp", "ico", "pnm", "tga", "hdr", "ff", "dds",
+    "tiff", "qoi", "exr",
+] }
 libc = "0.2.191"
 llguidance = "0.7.30"
 memmap2 = "0.9.12"

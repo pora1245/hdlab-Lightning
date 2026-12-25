@@ -85,14 +85,18 @@ HDLAB_HD float epi_fitq_rne(int acc, int xsum, float xamax, const Sm80Weight& w,
 #endif
 }
 
-HDLAB_HD float rht_swiglu_value(uint16_t gate, uint16_t up) {
-    const float g = quant::from_bf16(gate);
+HDLAB_HD float rht_swiglu_value(uint16_t gate, uint16_t up, float clamp_limit = 0.0f) {
+    float g = quant::from_bf16(gate), u = quant::from_bf16(up);
+    if (clamp_limit > 0.0f) {
+        g = g > clamp_limit ? clamp_limit : g;
+        u = u > clamp_limit ? clamp_limit : u < -clamp_limit ? -clamp_limit : u;
+    }
 #ifdef __CUDA_ARCH__
     const float e = __expf(-g);
 #else
     const float e = std::exp(-g);
 #endif
-    return (g / (1.f + e)) * quant::from_bf16(up);
+    return (g / (1.f + e)) * u;
 }
 
 HDLAB_HD float centered_value(float x, float inv, float weight) {

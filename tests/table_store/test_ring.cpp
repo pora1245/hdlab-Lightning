@@ -23,6 +23,7 @@ int setup_error{};
 std::atomic<bool> hold{}, inside{};
 bool interrupt_after_issue{}, retry{}, corrupt{};
 unsigned submissions{};
+bool partial_batch{}, interrupt_forever{};
 
 template<class T>
 T read_at(int fd, off_t pos) {
@@ -49,7 +50,7 @@ long setup(unsigned n, io_uring_params& p) {
         errno = setup_error;
         return -1;
     }
-    assert(n == 2);
+    assert(n == 64);
     int fd = memfd_create("ring", MFD_CLOEXEC);
     assert(fd >= 0 && !ftruncate(fd, IORING_OFF_SQES + 4096));
     p.features = IORING_FEAT_SINGLE_MMAP;
@@ -57,26 +58,47 @@ long setup(unsigned n, io_uring_params& p) {
     p.sq_off.head = 0;
     p.sq_off.tail = 4;
     p.sq_off.array = 8;
-    p.cq_off.head = 16;
-    p.cq_off.tail = 20;
-    p.cq_off.cqes = 24;
+    p.cq_off.head = 272;
+    p.cq_off.tail = 276;
+    p.cq_off.cqes = 280;
     return fd;
 }
 
 long enter(int fd, unsigned submit) {
-    const auto index = read_at<unsigned>(fd, 20);
-    assert(read_at<unsigned>(fd, 16) == index);
+    const auto index = read_at<unsigned>(fd, 276);
+    assert(read_at<unsigned>(fd, 272) == index);
+    if (partial_batch) {
+        // Accept two requests on the first enter, then complete the whole
+        // batch in reverse order. Retry only the transient failure.
+        assert(!index && read_at<unsigned>(fd, 4) == 4 && submit == 4 - read_at<unsigned>(fd, 0));
+        if (submit == 4) {
+            write_at(fd, 0, 2u);
+            return 2;
+        }
+        assert(submit == 2);
+        write_at(fd, 0, 4u);
+        for (unsigned i = 0; i < 4; ++i) {
+            auto sqe = read_at<io_uring_sqe>(fd, IORING_OFF_SQES + sizeof(io_uring_sqe) * (3-i));
+            io_uring_cqe cqe{};
+            cqe.user_data = sqe.user_data;
+            cqe.res = i == 2 ? -EAGAIN : pread(sqe.fd, reinterpret_cast<void*>(sqe.addr), sqe.len, sqe.off);
+            write_at(fd, 280 + sizeof(cqe) * i, cqe);
+        }
+        write_at(fd, 276, 4u);
+        partial_batch = false;
+        return 2;
+    }
     assert(read_at<unsigned>(fd, 4) == index + 1);
     assert(read_at<unsigned>(fd, 0) == index + 1 - submit);
-    assert(read_at<unsigned>(fd, 8 + 4 * (index % 2)) == index % 2);
-    auto sqe = read_at<io_uring_sqe>(fd, IORING_OFF_SQES + sizeof(io_uring_sqe) * (index % 2));
+    assert(read_at<unsigned>(fd, 8 + 4 * (index % 64)) == index % 64);
+    auto sqe = read_at<io_uring_sqe>(fd, IORING_OFF_SQES + sizeof(io_uring_sqe) * (index % 64));
     assert(sqe.opcode == IORING_OP_READ && (fcntl(sqe.fd, F_GETFL) & O_DIRECT));
     assert(sqe.user_data == index + 1 && !(sqe.addr % 4096) && !(sqe.off % 4096));
     if (submit) {
         ++submissions;
         write_at(fd, 0, index + 1);
     }
-    if (interrupt_after_issue) {
+    if (interrupt_after_issue || interrupt_forever) {
         interrupt_after_issue = false;
         errno = EINTR;
         return -1;
@@ -92,8 +114,8 @@ long enter(int fd, unsigned submit) {
         retry = false;
         cqe.res = -EAGAIN;
     } else cqe.res = pread(sqe.fd, reinterpret_cast<void*>(sqe.addr), sqe.len, sqe.off);
-    write_at(fd, 24 + sizeof(cqe) * (index % 2), cqe);
-    write_at(fd, 20, index + 1);
+    write_at(fd, 280 + sizeof(cqe) * (index % 64), cqe);
+    write_at(fd, 276, index + 1);
     return submit;
 }
 
@@ -120,9 +142,8 @@ extern "C" long __wrap_syscall(long number, ...) {
 }
 
 int main() {
-    char path[] = "/tmp/w5_test/ring.XXXXXX";
-    int fd = mkstemp(path);
-    assert(fd >= 0 && !unlink(path));
+    int fd = open("/tmp", O_TMPFILE | O_RDWR, 0600);
+    assert(fd >= 0);
     std::array<uint8_t, 4096> file{};
     file[1] = 123;
     file[2] = 42;
@@ -145,7 +166,33 @@ int main() {
         corrupt = true;
         assert(!reader.read({&request, 1}));
         assert(!reader.read({&request, 1}) && submissions == 3);
+        assert(reader.stats().last_errno == EIO);
         corrupt = false;
+    }
+    {
+        IoUringReader reader(fd);
+        interrupt_forever = true;
+        target[0] = std::byte{};
+        assert(reader.read({&request, 1}) && target[0] == std::byte{123});
+        assert(!reader.stats().using_ring && reader.stats().failures == 0);
+        target[0] = std::byte{};
+        assert(reader.read({&request, 1}) && target[0] == std::byte{123});
+        interrupt_forever = false;
+    }
+    {
+        ReadExtent batch[4];
+        std::byte out[4]{};
+        for (unsigned i = 0; i < 4; ++i) {
+            file[0] = 10 + i;
+            write_at(fd, 8192*i, file);
+            batch[i] = {8192*i, {out+i, 1}};
+        }
+        assert(!fsync(fd));
+        IoUringReader reader(fd, 4096, 4096);
+        partial_batch = true;
+        assert(reader.read(batch) && !partial_batch && reader.stats().reads == 5);
+        for (unsigned i = 0; i < 4; ++i) assert(unsigned(out[i]) == 10 + i);
+        assert(!ftruncate(fd, file.size()));
     }
     TablePart part{0, file.size(), 1, 1, 1, Dtype::U8, PinKind::EvictableCache};
     TableDescriptor desc{};
@@ -182,5 +229,5 @@ int main() {
     assert(!value && table.stats().stale == 1);
     assert(table.lookup(second, 2, out, {}) == DispatchStatus::Ok && value == 42);
     assert(table.stats().io.reads == 3);
-    std::puts("Simulated ring: fallback, retry, CQE validation, in-flight dedup and generation fence passed");
+    std::puts("Simulated ring: partial submit, reversed batch, fallback, retry, CQE validation, in-flight dedup and generation fence passed");
 }

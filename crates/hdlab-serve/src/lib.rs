@@ -1,6 +1,8 @@
 #![deny(warnings)]
 //! OpenAI gateway. The offline deployment uses a byte-level mock model and
 //! supervises separate CPU workers. No CUDA ownership in the HTTP process.
+mod deepseek;
+pub mod lora;
 mod model;
 mod request;
 mod response;
@@ -16,10 +18,13 @@ use axum::{
     routing::{get, post},
 };
 use hdlab_core::{
-    launch::Launch, planner::Profile, scheduler::ConfidenceThrottle, state::Namespace,
+    launch::{Launch, PrefixCacheMode},
+    planner::Profile,
+    scheduler::ConfidenceThrottle,
+    state::Namespace,
 };
 use hdlab_worker::{
-    Admission, BatchStats, Checkpoint, Worker,
+    Admission, BatchStats, Checkpoint, HostMemoryStatus, Worker,
     profile::{QWEN_DRAFT_K, profile_kv},
     timetable,
 };
@@ -45,6 +50,8 @@ fn hash(bytes: &[u8]) -> Key {
     Sha256::digest(bytes).into()
 }
 struct Entry {
+    vram_ref: Option<(u64, u64)>,
+    cut_ref: Option<(u64, u64)>,
     ns: Arc<Namespace>,
     checkpoint: Option<Arc<Checkpoint>>,
     pin: Option<Instant>,
@@ -54,7 +61,7 @@ struct Tenant {
     ns: Namespace,
     entries: HashMap<String, Entry>,
     // Only in-flight work and retained entries keep a scoped salt alive.
-    scopes: HashMap<Key, Weak<Namespace>>,
+    scopes: HashMap<Key, (Option<Key>, Weak<Namespace>)>,
 }
 #[derive(Clone)]
 struct Owner {
@@ -69,10 +76,141 @@ impl Tenant {
             Some(scope) => self
                 .scopes
                 .get(&scope)
-                .is_some_and(|w| w.ptr_eq(&Arc::downgrade(&owner.ns))),
+                .is_some_and(|(_, w)| w.ptr_eq(&Arc::downgrade(&owner.ns))),
         }
     }
 }
+const DEFAULT_CHECKPOINT_IDLE_TTL_SECS: u64 = 300;
+const DEFAULT_CHECKPOINT_ANCESTOR_TTL_SECS: u64 = 60;
+const DEFAULT_CHECKPOINT_PRESSURE_MIN_FREE_MIB: u64 = 16384;
+const DEFAULT_CHECKPOINT_PRESSURE_MIN_FREE_PCT: u64 = 15;
+
+#[derive(Clone, Copy, Debug)]
+struct CheckpointReclaimPolicy {
+    idle_ttl: Option<Duration>,
+    ancestor_ttl: Option<Duration>,
+    pressure_min_free_bytes: u64,
+    pressure_min_free_pct: u64,
+}
+
+impl CheckpointReclaimPolicy {
+    fn from_env(profile: Option<&Profile>, live: bool) -> Self {
+        let env_u64 = |name: &str| -> Option<u64> {
+            let raw = std::env::var(name).ok()?;
+            match raw.trim().parse::<u64>() {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    eprintln!("hdlab-serve: ignoring invalid {name}={raw:?}");
+                    None
+                }
+            }
+        };
+        let to_ttl = |secs: u64| -> Option<Duration> {
+            if secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(secs))
+            }
+        };
+        let idle_secs = env_u64("HDLAB_CHECKPOINT_IDLE_TTL_SECS")
+            .or_else(|| profile.and_then(|p| p.checkpoint_idle_ttl_secs))
+            .unwrap_or(DEFAULT_CHECKPOINT_IDLE_TTL_SECS);
+        let ancestor_secs = env_u64("HDLAB_CHECKPOINT_ANCESTOR_TTL_SECS")
+            .or_else(|| profile.and_then(|p| p.checkpoint_ancestor_ttl_secs))
+            .unwrap_or(DEFAULT_CHECKPOINT_ANCESTOR_TTL_SECS);
+        let min_free_mib = env_u64("HDLAB_CHECKPOINT_PRESSURE_MIN_FREE_MIB");
+        let min_free_pct = env_u64("HDLAB_CHECKPOINT_PRESSURE_MIN_FREE_PCT");
+        let pressure_min_free_bytes = min_free_mib
+            .unwrap_or(if live {
+                DEFAULT_CHECKPOINT_PRESSURE_MIN_FREE_MIB
+            } else {
+                0
+            })
+            .saturating_mul(1 << 20);
+        let pressure_min_free_pct = min_free_pct
+            .unwrap_or(if live {
+                DEFAULT_CHECKPOINT_PRESSURE_MIN_FREE_PCT
+            } else {
+                0
+            })
+            .min(95);
+        Self {
+            idle_ttl: to_ttl(idle_secs),
+            ancestor_ttl: to_ttl(ancestor_secs),
+            pressure_min_free_bytes,
+            pressure_min_free_pct,
+        }
+    }
+
+    fn pressure_deficit(&self, status: HostMemoryStatus) -> u64 {
+        self.shortfall(status, false)
+    }
+
+    fn is_recovered(&self, status: HostMemoryStatus) -> bool {
+        self.shortfall(status, true) == 0
+    }
+
+    fn shortfall(&self, status: HostMemoryStatus, recovery: bool) -> u64 {
+        if self.pressure_min_free_bytes == 0 && self.pressure_min_free_pct == 0 {
+            return 0;
+        }
+        let mut deficit = 0;
+        if let Some(avail) = status.host_available_bytes {
+            let total = status.host_total_bytes.unwrap_or(0);
+            let mut threshold = self
+                .pressure_min_free_bytes
+                .max(total.saturating_mul(self.pressure_min_free_pct) / 100);
+            if recovery {
+                let margin = (2u64 << 30).max(total.saturating_mul(2) / 100);
+                threshold = threshold
+                    .saturating_add(margin)
+                    .min(status.host_total_bytes.unwrap_or(u64::MAX));
+            }
+            deficit = threshold.saturating_sub(avail);
+        }
+        if let (Some(avail), Some(limit)) =
+            (status.cgroup_available_bytes, status.cgroup_limit_bytes)
+            && limit > 0
+        {
+            let mut threshold = self
+                .pressure_min_free_bytes
+                .min(limit / 2)
+                .max(limit.saturating_mul(self.pressure_min_free_pct) / 100);
+            if recovery {
+                let margin = (2u64 << 30)
+                    .min(limit / 10)
+                    .max(limit.saturating_mul(2) / 100);
+                threshold = threshold.saturating_add(margin).min(limit);
+            }
+            deficit = deficit.max(threshold.saturating_sub(avail));
+        }
+        deficit
+    }
+}
+
+fn is_linear_ancestor(
+    cp: &Arc<Checkpoint>,
+    groups: &HashMap<*const Checkpoint, (usize, Instant, Arc<Checkpoint>)>,
+) -> bool {
+    let mut maximal: Option<&Arc<Checkpoint>> = None;
+    for (_, _, other) in groups.values() {
+        if !Arc::ptr_eq(cp, other) && cp.is_strict_prefix_of(other) {
+            if maximal.is_none_or(|m| other.len_tokens() > m.len_tokens()) {
+                maximal = Some(other);
+            }
+        }
+    }
+    let Some(m) = maximal else {
+        return false;
+    };
+    groups.values().all(|(_, _, other)| {
+        Arc::ptr_eq(cp, other)
+            || !cp.is_strict_prefix_of(other)
+            || Arc::ptr_eq(other, m)
+            || other.is_strict_prefix_of(m)
+    })
+}
+
 #[derive(Default)]
 struct Metrics {
     waiting_queue_depth: AtomicUsize,
@@ -85,6 +223,8 @@ struct Metrics {
     draft_accepted: AtomicU64,
     pressure: AtomicU64,
     faults: AtomicU64,
+    checkpoint_ttl_reclaims: AtomicU64,
+    checkpoint_pressure_reclaims: AtomicU64,
     finish: [AtomicU64; 5],
 }
 struct DraftControl {
@@ -101,12 +241,16 @@ struct ReplicaSnapshot {
     last_ok_epoch_ms: u64,
     active: u32,
     free_ratio: f64,
+    effective_free_ratio: f64,
+    vram: hdlab_worker::VramStats,
+    mode: PrefixCacheMode,
     failure_reason: Option<String>,
     batch_stats: BatchStats,
+    checkpoint_stats: hdlab_worker::CheckpointStats,
 }
 
 impl ReplicaSnapshot {
-    // Only atomic loads here. Exit probes and all IPC run outside the snapshot lock.
+    // Exit probes and all IPC run outside the snapshot lock.
     fn sample(worker: &Worker, restarting: bool) -> Self {
         let ready = !restarting && worker.is_live();
         Self {
@@ -116,6 +260,9 @@ impl ReplicaSnapshot {
             last_ok_epoch_ms: worker.last_ok_epoch_ms(),
             active: worker.active(),
             free_ratio: worker.free_ratio(),
+            effective_free_ratio: worker.effective_free_ratio(),
+            vram: worker.vram_stats(),
+            mode: worker.prefix_cache_mode(),
             failure_reason: if restarting {
                 Some("restarting".into())
             } else if !ready {
@@ -124,6 +271,7 @@ impl ReplicaSnapshot {
                 None
             },
             batch_stats: worker.batch_stats(),
+            checkpoint_stats: worker.checkpoint_stats(),
         }
     }
 }
@@ -171,6 +319,7 @@ struct Inner {
     public: bool,
     pm_enabled: bool,
     capabilities: Value,
+    loras: Vec<lora::Adapter>,
     slots_per_worker: u32,
     start_epoch: u64,
     bounds: vision::Bounds,
@@ -180,6 +329,8 @@ struct Inner {
     metrics: Metrics,
     start: Instant,
     capacity: usize,
+    pressure_active: AtomicBool,
+    reclaim_policy: CheckpointReclaimPolicy,
     preprocessing: tokio::sync::Semaphore,
 }
 #[derive(Clone)]
@@ -231,6 +382,68 @@ fn pressure() -> ApiError {
         "capacity exhausted".into(),
     )
 }
+fn vision_bounds(profile: &Profile) -> vision::Bounds {
+    let mut bounds = vision::Bounds {
+        max_pixels: u64::from(profile.max_vision_pixels),
+        max_tiles: u64::from(profile.max_image_tiles),
+        ..Default::default()
+    };
+    if profile.model == "qwen38-fn" && !hdlab_worker::profile::qwen38_vision(profile) {
+        bounds.max_tiles = 0;
+    }
+    if profile.glimmer() {
+        let defaults = vision::Bounds::default();
+        if bounds.max_pixels == 0 {
+            bounds.max_pixels = defaults.max_pixels;
+        }
+        // Match Glimmer's plan_vision even when only the sidecar path enables it.
+        bounds.max_tiles = if !hdlab_worker::profile::glimmer_vision(profile) {
+            0
+        } else if bounds.max_tiles == 0 {
+            defaults.max_tiles
+        } else {
+            bounds.max_tiles.min(defaults.max_tiles)
+        };
+    }
+    bounds
+}
+
+#[cfg(all(test, feature = "capability-vision", any(target_os = "linux", windows)))]
+#[test]
+fn glimmer_sidecar_limits() -> Result<()> {
+    // Isolate the environment override from concurrent gateway tests.
+    if std::env::var_os("HDLAB_TEST_SIDECAR_LIMITS").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "glimmer_sidecar_limits"])
+            .env("HDLAB_TEST_SIDECAR_LIMITS", "1")
+            .env("HDLAB_GLIMMER_VISION_DIR", "test-sidecar")
+            .status()?;
+        ensure!(status.success());
+        return Ok(());
+    }
+    let mut profile = Profile::load(include_str!(
+        "../../../configs/glimmer15_bf16_dflash2_tp1_e1.toml"
+    ))?;
+    for enabled in [false, true] {
+        profile.vision = enabled;
+        for (tiles, pixels, expected_tiles, expected_pixels) in [
+            (0, 0, 4096, 16_777_216),
+            (128, 0, 128, 16_777_216),
+            (8192, 123456, 4096, 123456),
+        ] {
+            profile.max_image_tiles = tiles;
+            profile.max_vision_pixels = pixels;
+            profile.validate()?;
+            let bounds = vision_bounds(&profile);
+            assert_eq!(
+                (bounds.max_tiles, bounds.max_pixels),
+                (expected_tiles, expected_pixels)
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Gateway {
     pub fn mock(
         path: &Path,
@@ -239,13 +452,23 @@ impl Gateway {
         slots: u32,
         bounds: vision::Bounds,
     ) -> Result<Self> {
+        Self::mock_with_mode(path, keys, replicas, slots, bounds, PrefixCacheMode::Vram)
+    }
+    pub fn mock_with_mode(
+        path: &Path,
+        keys: &[&str],
+        replicas: usize,
+        slots: u32,
+        bounds: vision::Bounds,
+        mode: PrefixCacheMode,
+    ) -> Result<Self> {
         Self::configured(
             path,
             keys,
             replicas,
             slots,
             bounds,
-            Launch::Mock(Default::default()),
+            Launch::MockWithMode(Default::default(), mode),
             Model::mock()?,
         )
     }
@@ -288,6 +511,8 @@ impl Gateway {
             profile.validate_build()?;
             ensure!(
                 (profile.model == "qwen4-35b-a3b" && cfg!(feature = "model-qwen4-35b"))
+                    || (profile.deepseek_v41() && cfg!(feature = "model-deepseek-v41-flash"))
+                    || (profile.gemma4() && cfg!(feature = "model-gemma4"))
                     || (profile.model == "qwen38-fn" && cfg!(feature = "model-qwen38-fn"))
                     || matches!(
                         profile.model.as_str(),
@@ -295,14 +520,11 @@ impl Gateway {
                     )
             );
             profile_kv(profile)?;
-            (
-                profile.n_active,
-                vision::Bounds {
-                    max_pixels: u64::from(profile.max_vision_pixels),
-                    max_tiles: u64::from(profile.max_image_tiles),
-                    ..Default::default()
-                },
-            )
+            if profile.deepseek_v41() {
+                model.bind_deepseek()?;
+            }
+            model.qwen38 = profile.model == "qwen38-fn";
+            (profile.n_active, vision_bounds(profile))
         } else {
             (16, vision::Bounds::default())
         };
@@ -317,6 +539,16 @@ impl Gateway {
         launch: Launch,
         mut model: Model,
     ) -> Result<Self> {
+        let loras = match std::env::var_os("HDLAB_LORA_REGISTRY") {
+            None => Vec::new(),
+            Some(spec) => {
+                ensure!(
+                    launch.live() && launch.profile().is_some_and(|p| p.model == "qwen38-fn"),
+                    "LoRA requires live Qwen 3.8"
+                );
+                lora::registry(spec.to_str().context("invalid registry encoding")?)?
+            }
+        };
         let profile = launch.profile();
         let public = keys.is_empty() && launch.live();
         let keys = if public { &[""][..] } else { keys };
@@ -368,8 +600,27 @@ impl Gateway {
                     worker.set_cached_mask_shared(Arc::clone(&model.valid_ids))?;
                 }
             }
+            if replicas > 1 {
+                let total = worker.checkpoint_stats().budget_bytes;
+                if total != u64::MAX {
+                    let per = total / replicas as u64;
+                    worker.set_checkpoint_budget(per);
+                    eprintln!(
+                        "hdlab-serve: per-replica checkpoint_budget_mib={} ({replicas} replicas)",
+                        per >> 20
+                    );
+                }
+            }
             context = context.min(worker.context() as usize);
             workers.push(Arc::new(Replica::new(worker)));
+        }
+        let mut capabilities = model_capabilities(&model, &launch);
+        capabilities["loras"] = json!(&loras);
+        if workers
+            .iter()
+            .all(|r| r.observe().mode == PrefixCacheMode::Off)
+        {
+            capabilities["prefix_cache"] = json!(false);
         }
         Ok(Self(Arc::new(Inner {
             workers,
@@ -378,7 +629,8 @@ impl Gateway {
             tenants: Mutex::new(tenants),
             next: AtomicU64::new(now + keys.len() as u64 + 1),
             req_seq: AtomicU64::new(1),
-            capabilities: model_capabilities(&model, &launch),
+            capabilities,
+            loras,
             model,
             context,
             public,
@@ -416,6 +668,8 @@ impl Gateway {
             metrics: Metrics::default(),
             start: Instant::now(),
             capacity: slots as usize * replicas,
+            pressure_active: AtomicBool::new(false),
+            reclaim_policy: CheckpointReclaimPolicy::from_env(profile, launch.live()),
             preprocessing: tokio::sync::Semaphore::new(
                 replicas * (slots + profile.map_or(1, |p| p.n_pm)) as usize,
             ),
@@ -431,6 +685,7 @@ impl Gateway {
         Router::new()
             .route("/v1/chat/completions", post(chat))
             .route("/v1/completions", post(completion))
+            .route("/v1/loras", get(list_loras))
             .route("/v1/models", get(models))
             .route("/v1/admin/kv/stats", get(stats))
             .route("/v1/admin/kv/pin", post(pin))
@@ -469,20 +724,36 @@ impl Gateway {
             scope: None,
         })
     }
-    fn scoped(&self, mut owner: Owner, salt: &str) -> ApiResult<Owner> {
-        if salt.is_empty() || salt.len() > 4096 {
-            return Err(bad("invalid cache_salt"));
-        }
+    fn scoped(&self, mut owner: Owner, salt: Option<&str>, lora: Option<&str>) -> ApiResult<Owner> {
+        let user_salt = salt.map(|s| hash(s.as_bytes()));
+        let key = if let Some(adapter) = lora {
+            // Invalid UTF-8 domain byte prevents collisions with any user salt.
+            hash(
+                &[
+                    &[0xff][..],
+                    adapter.as_bytes(),
+                    &[0],
+                    salt.unwrap_or_default().as_bytes(),
+                ]
+                .concat(),
+            )
+        } else if let Some(key) = user_salt {
+            key
+        } else {
+            return Ok(owner);
+        };
         let mut tenants = self.0.tenants.lock().unwrap();
         let t = tenants.get_mut(&owner.key).unwrap();
         if !t.current(&owner) {
             return Err(unavailable());
         }
-        let key = hash(salt.as_bytes());
         if t.scopes.len() > self.0.capacity * 3 {
-            t.scopes.retain(|_, w| w.strong_count() != 0);
+            t.scopes.retain(|_, (_, w)| w.strong_count() != 0);
         }
-        let scope = t.scopes.entry(key).or_default();
+        let (_, scope) = t
+            .scopes
+            .entry(key)
+            .or_insert_with(|| (user_salt, Weak::new()));
         owner.ns = if let Some(ns) = scope.upgrade() {
             ns
         } else {
@@ -531,6 +802,7 @@ impl Gateway {
                 return;
             }
             let worker = Arc::clone(&w.worker.read().unwrap());
+            worker.vram_refresh_expired_pins();
             let generation = worker.generation();
             if worker.is_ready() && worker.ping().is_ok() {
                 w.refresh(&worker);
@@ -551,8 +823,21 @@ impl Gateway {
             *w.snapshot.lock().unwrap() = ReplicaSnapshot::sample(&worker, true);
             match worker.replacement(next) {
                 Ok(replacement) => {
+                    let n = self.0.workers.len().max(1) as u64;
+                    if n > 1 {
+                        let total = replacement.checkpoint_stats().budget_bytes;
+                        if total != u64::MAX {
+                            let per = total / n;
+                            replacement.set_checkpoint_budget(per);
+                            eprintln!(
+                                "hdlab-serve: per-replica checkpoint_budget_mib={} ({n} replicas)",
+                                per >> 20
+                            );
+                        }
+                    }
                     let mut current = w.worker.write().unwrap();
                     *current = Arc::new(replacement);
+                    current.set_checkpoint_pressure_paused(self.0.pressure_active.load(Relaxed));
                     *w.snapshot.lock().unwrap() = ReplicaSnapshot::sample(&current, false);
                 }
                 Err(_) => {
@@ -560,42 +845,215 @@ impl Gateway {
                 }
             }
         }
+        if !self.0.draining.load(std::sync::atomic::Ordering::Acquire) {
+            self.reclaim_checkpoints_at(Instant::now(), hdlab_worker::host_memory_status());
+        }
     }
-    fn evict_checkpoint(&self, generation: u64) {
+    /// Evaluate idle TTL, linear ancestor short TTL, and dynamic host/cgroup
+    /// memory pressure, dropping eligible unpinned checkpoints and returning
+    /// freed backing pages to the OS immediately.
+    #[doc(hidden)]
+    pub fn reclaim_checkpoints_at(&self, now: Instant, mem: HostMemoryStatus) -> (u64, u64) {
+        self.reclaim_checkpoints_with(
+            now,
+            mem,
+            self.0.reclaim_policy.idle_ttl,
+            self.0.reclaim_policy.ancestor_ttl,
+            self.0.reclaim_policy.pressure_min_free_bytes,
+            self.0.reclaim_policy.pressure_min_free_pct,
+        )
+    }
+    #[doc(hidden)]
+    pub fn reclaim_checkpoints_with(
+        &self,
+        now: Instant,
+        mem: HostMemoryStatus,
+        idle_ttl: Option<Duration>,
+        ancestor_ttl: Option<Duration>,
+        pressure_min_free_bytes: u64,
+        pressure_min_free_pct: u64,
+    ) -> (u64, u64) {
+        let policy = CheckpointReclaimPolicy {
+            idle_ttl,
+            ancestor_ttl,
+            pressure_min_free_bytes,
+            pressure_min_free_pct,
+        };
+        let deficit = policy.pressure_deficit(mem);
+        if deficit > 0 {
+            self.0.pressure_active.store(true, Relaxed);
+        } else if policy.is_recovered(mem) {
+            self.0.pressure_active.store(false, Relaxed);
+        }
+        let (ttl_reclaimed, pressure_reclaimed) = {
+            let mut tenants = self.0.tenants.lock().unwrap();
+            let mut groups: HashMap<*const Checkpoint, (usize, Instant, Arc<Checkpoint>)> =
+                HashMap::new();
+            // Fenced generations cannot restore or release backing in a live worker.
+            let generations: Vec<_> = self
+                .0
+                .workers
+                .iter()
+                .map(|r| r.worker.read().unwrap().generation())
+                .collect();
+            for e in tenants.values_mut().flat_map(|t| t.entries.values_mut()) {
+                if e.checkpoint
+                    .as_ref()
+                    .is_some_and(|p| !generations.contains(&p.generation()))
+                {
+                    e.checkpoint = None;
+                }
+                if let Some(p) = &e.checkpoint {
+                    let ptr = Arc::as_ptr(p);
+                    let base_count = Arc::strong_count(p);
+                    let entry = groups
+                        .entry(ptr)
+                        .or_insert_with(|| (base_count, e.used, Arc::clone(p)));
+                    if e.pin.is_none_or(|until| until <= now) {
+                        entry.0 -= 1;
+                    }
+                    entry.1 = entry.1.max(e.used);
+                }
+            }
+            let mut drop_ptrs: Vec<*const Checkpoint> = Vec::new();
+            let eligible = groups.values().filter(|(remaining, _, _)| *remaining == 0);
+            if deficit > 0 {
+                let mut victims: Vec<_> = eligible.collect();
+                victims
+                    .sort_by_cached_key(|(_, used, cp)| (!is_linear_ancestor(cp, &groups), *used));
+                let mut evicted_bytes = 0u64;
+                for (_, _, cp) in victims {
+                    drop_ptrs.push(Arc::as_ptr(cp));
+                    evicted_bytes = evicted_bytes.saturating_add(cp.shm_bytes());
+                    if evicted_bytes >= deficit {
+                        break;
+                    }
+                }
+            } else {
+                for (_, last_used, cp) in eligible {
+                    let idle = now.saturating_duration_since(*last_used);
+                    if policy.idle_ttl.is_some_and(|ttl| idle >= ttl)
+                        || (policy.ancestor_ttl.is_some_and(|ttl| idle >= ttl)
+                            && is_linear_ancestor(cp, &groups))
+                    {
+                        drop_ptrs.push(Arc::as_ptr(cp));
+                    }
+                }
+            }
+            if !drop_ptrs.is_empty() {
+                for e in tenants.values_mut().flat_map(|t| t.entries.values_mut()) {
+                    if e.checkpoint
+                        .as_ref()
+                        .is_some_and(|p| drop_ptrs.contains(&Arc::as_ptr(p)))
+                    {
+                        e.checkpoint = None;
+                    }
+                }
+            }
+            let count = drop_ptrs.len() as u64;
+            if deficit > 0 { (0, count) } else { (count, 0) }
+        };
+        if ttl_reclaimed > 0 {
+            self.0
+                .metrics
+                .checkpoint_ttl_reclaims
+                .fetch_add(ttl_reclaimed, Relaxed);
+        }
+        if pressure_reclaimed > 0 {
+            self.0
+                .metrics
+                .checkpoint_pressure_reclaims
+                .fetch_add(pressure_reclaimed, Relaxed);
+        }
+        for r in &self.0.workers {
+            let worker = Arc::clone(&r.worker.read().unwrap());
+            if worker.is_ready() {
+                worker.set_checkpoint_pressure_paused(self.0.pressure_active.load(Relaxed));
+                let freed = worker.reclaim_dead_checkpoints().unwrap_or_else(|e| {
+                    eprintln!("hdlab-serve: checkpoint reclaim failed: {e}");
+                    0
+                });
+                if ttl_reclaimed > 0 || pressure_reclaimed > 0 || freed > 0 {
+                    r.refresh(&worker);
+                }
+            }
+        }
+        (ttl_reclaimed, pressure_reclaimed)
+    }
+    fn evict_checkpoint(&self, generation: u64, deficit: u64) -> bool {
         let mut tenants = self.0.tenants.lock().unwrap();
         let now = Instant::now();
         // Hits create aliases. Evict only if all references are idle,
         // unpinned catalog entries, using the most recent access of any alias.
-        let mut groups = HashMap::new();
+        let mut groups: HashMap<*const Checkpoint, (usize, Instant, Arc<Checkpoint>)> =
+            HashMap::new();
         for e in tenants.values().flat_map(|t| t.entries.values()) {
             if let Some(p) = &e.checkpoint
                 && p.generation() == generation
             {
-                let (remaining, used) = groups
-                    .entry(Arc::as_ptr(p))
-                    .or_insert((Arc::strong_count(p), e.used));
+                let ptr = Arc::as_ptr(p);
+                let base_count = Arc::strong_count(p);
+                let entry = groups
+                    .entry(ptr)
+                    .or_insert_with(|| (base_count, e.used, Arc::clone(p)));
                 if e.pin.is_none_or(|until| until <= now) {
-                    *remaining -= 1;
+                    entry.0 -= 1;
                 }
-                *used = (*used).max(e.used);
+                entry.1 = entry.1.max(e.used);
             }
         }
-        if let Some((ptr, _)) = groups
-            .into_iter()
-            .filter(|(_, (remaining, _))| *remaining == 0)
-            .min_by_key(|(_, (_, used))| *used)
-        {
+        // P1-1: never wipe the cache if even evicting every idle checkpoint cannot fit.
+        if deficit > 0 {
+            let evictable_bytes: u64 = groups
+                .values()
+                .filter(|(remaining, _, _)| *remaining == 0)
+                .map(|(_, _, cp)| cp.shm_bytes())
+                .fold(0u64, u64::saturating_add);
+            if evictable_bytes < deficit {
+                return false;
+            }
+        }
+        // Prefer linear ancestors (all descendants lie on one chain) over tips or shared roots; break ties by LRU.
+        let target = groups
+            .iter()
+            .filter(|(_, (remaining, _, _))| *remaining == 0)
+            .min_by_key(|(_, (_, used, cp))| (!is_linear_ancestor(cp, &groups), *used))
+            .map(|(ptr, _)| *ptr);
+        if let Some(ptr) = target {
             for e in tenants.values_mut().flat_map(|t| t.entries.values_mut()) {
                 if e.checkpoint.as_ref().is_some_and(|p| Arc::as_ptr(p) == ptr) {
                     e.checkpoint = None;
                 }
             }
+            true
+        } else {
+            false
+        }
+    }
+    fn schedule_reclaim(&self) {
+        let workers: Vec<Arc<Worker>> = self
+            .0
+            .workers
+            .iter()
+            .map(|r| Arc::clone(&r.worker.read().unwrap()))
+            .collect();
+        let run = move || {
+            for w in workers {
+                if w.is_ready() {
+                    let _ = w.reclaim_dead_checkpoints();
+                }
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(run);
+        } else {
+            run();
         }
     }
     fn admit(
         &self,
         owner: Owner,
-        r: request::Prepared,
+        mut r: request::Prepared,
         received: u64,
         req_start: Instant,
         cancel: &AtomicBool,
@@ -612,6 +1070,11 @@ impl Gateway {
             u64::from_le_bytes(hash(s.as_bytes())[..8].try_into().unwrap())
         }) as usize;
         let mut busy = false;
+        let media: Vec<hdlab_worker::MediaTag> = r
+            .images
+            .iter()
+            .map(hdlab_worker::ImageSpan::media_tag)
+            .collect();
 
         for offset in 0..self.0.workers.len() {
             let i = index.wrapping_add(offset) % self.0.workers.len();
@@ -632,7 +1095,7 @@ impl Gateway {
                     .filter(|e| {
                         e.checkpoint
                             .as_ref()
-                            .is_some_and(|p| p.matches(&w, *owner.ns, &r.prompt))
+                            .is_some_and(|p| p.matches(&w, *owner.ns, &r.prompt, &media))
                     })
                     .max_by_key(|e| e.checkpoint.as_ref().unwrap().len_tokens())
                     .and_then(|e| {
@@ -641,7 +1104,9 @@ impl Gateway {
                     })
             };
             let prefill_start = Instant::now();
-            let result = w.begin_request_cancellable(
+            let result = w.begin_media_request(
+                &r.images,
+                r.lora_pack,
                 id,
                 *owner.ns,
                 &r.prompt,
@@ -649,13 +1114,14 @@ impl Gateway {
                 r.sampler.remaining_tokens,
                 r.priority && self.0.pm_enabled,
                 cancel,
-                || {
-                    self.evict_checkpoint(w.generation());
-                },
+                |deficit| self.evict_checkpoint(w.generation(), deficit),
             );
             replica.refresh(&w);
             match result {
                 Ok(Some(admission)) => {
+                    // The worker has consumed all patch rows. Do not keep
+                    // image payloads alive for the duration of a slow stream.
+                    r.images.clear();
                     let prefill = prefill_start.elapsed();
                     timetable::record("gw_req_recv", received, admission.leased, 0, id, 1, "");
                     let lease = Generation::new(
@@ -706,10 +1172,13 @@ async fn inference(g: Gateway, h: HeaderMap, body: Bytes, chat: bool) -> ApiResu
             format!("unknown model: {}", r.model),
         ));
     }
-    let owner = match r.cache_salt.as_deref() {
-        Some(salt) => g.scoped(owner, salt)?,
-        None => owner,
-    };
+    let salt = r.cache_salt.clone();
+    if salt
+        .as_ref()
+        .is_some_and(|s| s.is_empty() || s.len() > 4096)
+    {
+        return Err(bad("invalid cache_salt"));
+    }
     struct CancelAdmission(Arc<AtomicBool>);
     impl Drop for CancelAdmission {
         fn drop(&mut self) {
@@ -739,8 +1208,10 @@ async fn inference(g: Gateway, h: HeaderMap, body: Bytes, chat: bool) -> ApiResu
             pressure()
         })?;
         let prepared =
-            request::prepare(r, chat, &g.0.model, g.0.bounds, g.0.context).map_err(bad)?;
+            request::prepare_with_loras(&g.0.loras, r, chat, &g.0.model, g.0.bounds, g.0.context)
+                .map_err(bad)?;
         drop(permit);
+        let owner = g.scoped(owner, salt.as_deref(), prepared.lora_key.as_deref())?;
         g.admit(owner, prepared, received, req_start, &cancel)
     })
     .await
@@ -786,17 +1257,48 @@ async fn cors_and_request_id(State(g): State<Gateway>, req: AxumRequest, next: N
     resp
 }
 fn model_capabilities(m: &Model, launch: &Launch) -> Value {
-    let vision_enabled =
-        launch.profile().is_some_and(|p| p.vision) && cfg!(feature = "capability-vision");
+    let vision_enabled = if m.live {
+        launch.profile().is_some_and(|p| {
+            (m.muse_glimmer && hdlab_worker::profile::glimmer_vision(p))
+                || hdlab_worker::profile::qwen38_vision(p)
+        })
+    } else {
+        launch.profile().is_some_and(|p| p.vision) && cfg!(feature = "capability-vision")
+    };
     let reasoning = m.supports_chat() && m.thinking_template;
     json!({
-        "vision": !m.live && vision_enabled,
+        "vision": vision_enabled,
         "tools": m.supports_chat(),
         "reasoning": reasoning,
         "reasoning_efforts": if reasoning { m.reasoning_efforts.as_slice() } else { &[] },
         "structured_outputs": true,
         "prefix_cache": launch.supports_checkpoint_offload()
     })
+}
+
+#[cfg(all(test, feature = "capability-vision", any(target_os = "linux", windows)))]
+#[test]
+fn qwen38_live_vision_capabilities() -> Result<()> {
+    let mut model = Model::mock()?;
+    model.live = true;
+    model.name = "qwen38-fn".into();
+    for enabled in [true, false] {
+        let mut profile = Profile::load(include_str!(
+            "../../../configs/qwen38_fitq10_tp1_p3_vision.toml"
+        ))?;
+        if !enabled {
+            profile.vision = false;
+            profile.max_image_tiles = 0;
+            profile.max_vision_pixels = 0;
+        }
+        assert_eq!(vision_bounds(&profile).max_tiles > 0, enabled);
+        let launch = Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: Some("/model".into()),
+        };
+        assert_eq!(model_capabilities(&model, &launch)["vision"], enabled);
+    }
+    Ok(())
 }
 
 #[test]
@@ -846,6 +1348,10 @@ fn template_capabilities_match_chat_requests() -> Result<()> {
     Ok(())
 }
 
+async fn list_loras(State(g): State<Gateway>, h: HeaderMap) -> ApiResult<Json<Value>> {
+    g.auth(&h)?;
+    Ok(Json(json!(&g.0.loras)))
+}
 async fn models(State(g): State<Gateway>, h: HeaderMap) -> ApiResult<Json<Value>> {
     g.auth(&h)?;
     let data = if g.available() {
@@ -948,7 +1454,7 @@ async fn metrics(State(g): State<Gateway>) -> String {
     let m = &g.0.metrics;
     let tokens = m.tokens.load(Relaxed);
     let mut result = format!(
-        "hdlab_queue_depth {}\nhdlab_admitted_rows_total {}\nhdlab_tokens_total {tokens}\nhdlab_tokens_per_second {}\nhdlab_ttft_us_sum {}\nhdlab_itl_us_sum {}\nhdlab_cache_hits_total {}\nhdlab_pressure_total {}\nhdlab_faults_total {}\nhdlab_dma_bytes_total 0\nhdlab_draft_accepted_total {}\n",
+        "hdlab_queue_depth {}\nhdlab_admitted_rows_total {}\nhdlab_tokens_total {tokens}\nhdlab_tokens_per_second {}\nhdlab_ttft_us_sum {}\nhdlab_itl_us_sum {}\nhdlab_cache_hits_total {}\nhdlab_pressure_total {}\nhdlab_faults_total {}\nhdlab_dma_bytes_total 0\nhdlab_draft_accepted_total {}\nhdlab_checkpoint_ttl_reclaims_total {}\nhdlab_checkpoint_pressure_reclaims_total {}\nhdlab_checkpoint_pressure_paused {}\n",
         m.waiting_queue_depth.load(Relaxed),
         m.rows.load(Relaxed),
         tokens as f64 / g.0.start.elapsed().as_secs_f64().max(0.001),
@@ -957,15 +1463,31 @@ async fn metrics(State(g): State<Gateway>) -> String {
         m.hits.load(Relaxed),
         m.pressure.load(Relaxed),
         m.faults.load(Relaxed),
-        m.draft_accepted.load(Relaxed)
+        m.draft_accepted.load(Relaxed),
+        m.checkpoint_ttl_reclaims.load(Relaxed),
+        m.checkpoint_pressure_reclaims.load(Relaxed),
+        u8::from(g.0.pressure_active.load(Relaxed))
     );
     let mut free_slots = 0usize;
     for (i, worker) in g.0.workers.iter().enumerate() {
         let worker = worker.observe();
+        let v = worker.vram;
+        result.push_str(&format!("hdlab_kv_effective_free_ratio{{replica=\"{i}\"}} {}\nhdlab_prefix_cache_mode{{replica=\"{i}\",mode=\"{}\"}} 1\n",worker.effective_free_ratio,worker.mode.as_str()));
+        for (name, value) in [
+            ("pages", v.pages),
+            ("entries", v.entries),
+            ("hits_total", v.hits),
+            ("evictions_total", v.evictions),
+        ] {
+            result.push_str(&format!(
+                "hdlab_vram_prefix_{name}{{replica=\"{i}\"}} {value}\n"
+            ));
+        }
         if worker.ready {
             free_slots += (g.0.slots_per_worker as usize).saturating_sub(worker.active as usize);
         }
         let stats = worker.batch_stats;
+        let ckpt = worker.checkpoint_stats;
         result.push_str(&format!(
             "hdlab_kv_free_ratio{{replica=\"{i}\"}} {}\n",
             worker.free_ratio
@@ -982,6 +1504,11 @@ async fn metrics(State(g): State<Gateway>) -> String {
                 "decode_collect_timeouts_total",
                 stats.decode_collect_timeouts,
             ),
+            ("checkpoint_bytes", ckpt.live_bytes),
+            ("checkpoint_budget_bytes", ckpt.budget_bytes),
+            ("checkpoint_slots_used", ckpt.slots_used),
+            ("checkpoint_evictions_total", ckpt.evictions),
+            ("checkpoint_skipped_budget_total", ckpt.skipped_budget),
         ] {
             result.push_str(&format!("hdlab_{name}{{replica=\"{i}\"}} {value}\n"));
         }
@@ -1009,10 +1536,33 @@ impl Admin {
     fn matches(&self, t: &Tenant, id: &str, e: &Entry) -> bool {
         self.id.as_ref().is_none_or(|wanted| wanted == id)
             && self.cache_salt.as_ref().is_none_or(|salt| {
-                t.scopes
-                    .get(&hash(salt.as_bytes()))
-                    .is_some_and(|w| w.ptr_eq(&Arc::downgrade(&e.ns)))
+                let key = hash(salt.as_bytes());
+                t.scopes.values().any(|(user, w)| {
+                    *user == Some(key) && std::ptr::eq(w.as_ptr(), Arc::as_ptr(&e.ns))
+                })
             })
+    }
+}
+impl Entry {
+    fn refs(&self) -> impl Iterator<Item = (u64, u64)> {
+        self.vram_ref.into_iter().chain(self.cut_ref)
+    }
+}
+impl Gateway {
+    fn reset_vram(&self, ns: Namespace) {
+        for r in &self.0.workers {
+            r.worker.read().unwrap().vram_reset_ns(ns);
+        }
+    }
+    fn drop_vram(&self, e: &Entry) {
+        for (generation, id) in e.refs() {
+            for r in &self.0.workers {
+                let w = r.worker.read().unwrap();
+                if w.generation() == generation {
+                    w.vram_drop(generation, id, *e.ns);
+                }
+            }
+        }
     }
 }
 async fn stats(
@@ -1031,15 +1581,26 @@ async fn stats(
     let t = &lock[&o.key];
     let mut ids = Vec::new();
     let mut pinned = 0;
+    let mut vram = 0;
+    let mut ram = 0;
     let now = Instant::now();
     for (id, e) in &t.entries {
         if filter.matches(t, id, e) {
             ids.push(id);
+            ram += usize::from(e.checkpoint.is_some());
+            vram += usize::from(e.refs().any(|(generation, id)| {
+                g.0.workers.iter().any(|r| {
+                    r.worker
+                        .read()
+                        .unwrap()
+                        .vram_contains(generation, id, *e.ns)
+                })
+            }));
             pinned += usize::from(e.pin.is_some_and(|p| p > now));
         }
     }
     Ok(Json(
-        json!({"namespace_epoch":t.ns.namespace_epoch,"entries":ids.len(),"pinned":pinned,"ids":ids}),
+        json!({"namespace_epoch":t.ns.namespace_epoch,"entries":ids.len(),"vram_entries":vram,"ram_entries":ram,"pinned":pinned,"ids":ids}),
     ))
 }
 async fn pin(State(g): State<Gateway>, h: HeaderMap, b: Bytes) -> ApiResult<Json<Value>> {
@@ -1071,8 +1632,28 @@ async fn pin(State(g): State<Gateway>, h: HeaderMap, b: Bytes) -> ApiResult<Json
     if pinned > g.0.capacity {
         return Err(pressure());
     }
+    let until = now + Duration::from_secs(ttl);
+    let mut changed: Vec<(Arc<Worker>, u64, Namespace, Instant)> = Vec::new();
+    for key in &ids {
+        let e = &t.entries[key];
+        for (generation, id) in e.refs() {
+            for r in &g.0.workers {
+                let w = r.worker.read().unwrap().clone();
+                if !w.vram_contains(generation, id, *e.ns) {
+                    continue;
+                }
+                if !w.vram_pin(generation, id, *e.ns, until) {
+                    for (worker, id, ns, prev) in changed.into_iter().rev() {
+                        worker.vram_pin(worker.generation(), id, ns, prev);
+                    }
+                    return Err(pressure());
+                }
+                changed.push((w, id, *e.ns, e.pin.unwrap_or(now)));
+            }
+        }
+    }
     for id in &ids {
-        t.entries.get_mut(id).unwrap().pin = Some(now + Duration::from_secs(ttl));
+        t.entries.get_mut(id).unwrap().pin = Some(until);
     }
     Ok(Json(json!({"pinned":true,"count":ids.len()})))
 }
@@ -1086,41 +1667,66 @@ fn revoke(g: &Gateway, h: &HeaderMap, b: &[u8], tombstone: bool) -> ApiResult<Js
     } else {
         serde_json::from_slice(b).map_err(bad)?
     };
-    let mut lock = g.0.tenants.lock().unwrap();
-    let t = lock.get_mut(&o.key).unwrap();
-    let before = t.entries.len();
-    if let Some(id) = &a.id {
-        let e = t
-            .entries
-            .get(id)
-            .filter(|e| a.matches(t, id, e))
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "unknown entry".into()))?;
-        t.scopes.retain(|_, w| !w.ptr_eq(&Arc::downgrade(&e.ns)));
-        t.ns.namespace_epoch =
-            t.ns.namespace_epoch
-                .checked_add(1)
-                .ok_or_else(unavailable)?;
-        t.entries.remove(id);
-    } else if let Some(salt) = &a.cache_salt {
-        if let Some(ns) = t
-            .scopes
-            .remove(&hash(salt.as_bytes()))
-            .and_then(|w| w.upgrade())
+    let (removed, epoch) = {
+        let mut lock = g.0.tenants.lock().unwrap();
+        let t = lock.get_mut(&o.key).unwrap();
+        let before = t.entries.len();
+        if let Some(id) = &a.id {
+            let e = t
+                .entries
+                .get(id)
+                .filter(|e| a.matches(t, id, e))
+                .ok_or_else(|| {
+                    ApiError(StatusCode::NOT_FOUND, "not_found", "unknown entry".into())
+                })?;
+            g.drop_vram(e);
+            t.scopes
+                .retain(|_, (_, w)| !w.ptr_eq(&Arc::downgrade(&e.ns)));
+            t.ns.namespace_epoch =
+                t.ns.namespace_epoch
+                    .checked_add(1)
+                    .ok_or_else(unavailable)?;
+            t.entries.remove(id);
+        } else if let Some(salt) = &a.cache_salt {
+            let key = hash(salt.as_bytes());
+            let mut revoked = std::collections::HashSet::new();
+            t.scopes.retain(|_, (user, w)| {
+                if *user != Some(key) {
+                    return true;
+                }
+                if let Some(ns) = w.upgrade() {
+                    g.reset_vram(*ns);
+                    revoked.insert(*ns);
+                }
+                false
+            });
+            t.entries.retain(|_, e| !revoked.contains(e.ns.as_ref()));
+        } else if tombstone
+            && (b.is_empty() || serde_json::from_slice::<Value>(b).map_err(bad)? == json!({}))
         {
-            t.entries.retain(|_, e| !Arc::ptr_eq(&ns, &e.ns));
+            reset_tenant(g, t)?;
+        } else {
+            return Err(bad("expected id or cache_salt"));
         }
-    } else if tombstone
-        && (b.is_empty() || serde_json::from_slice::<Value>(b).map_err(bad)? == json!({}))
-    {
-        reset_tenant(t)?;
-    } else {
-        return Err(bad("expected id or cache_salt"));
+        (before - t.entries.len(), t.ns.namespace_epoch)
+    };
+    if removed > 0 {
+        g.schedule_reclaim();
     }
     Ok(Json(
-        json!({"tombstoned":true,"dropped":true,"count":before - t.entries.len(),"namespace_epoch":t.ns.namespace_epoch}),
+        json!({"tombstoned":true,"dropped":true,"count":removed,"namespace_epoch":epoch}),
     ))
 }
-fn reset_tenant(t: &mut Tenant) -> ApiResult<()> {
+fn reset_tenant(g: &Gateway, t: &mut Tenant) -> ApiResult<()> {
+    g.reset_vram(t.ns);
+    for ns in t.scopes.values().filter_map(|(_, w)| w.upgrade()) {
+        g.reset_vram(*ns)
+    }
+    for e in t.entries.values() {
+        if *e.ns != t.ns {
+            g.reset_vram(*e.ns)
+        }
+    }
     t.ns.namespace_epoch =
         t.ns.namespace_epoch
             .checked_add(1)
@@ -1132,10 +1738,243 @@ fn reset_tenant(t: &mut Tenant) -> ApiResult<()> {
 async fn reset(State(g): State<Gateway>, h: HeaderMap, b: Bytes) -> ApiResult<Json<Value>> {
     if b.is_empty() {
         let o = g.auth(&h)?;
-        let mut lock = g.0.tenants.lock().unwrap();
-        let t = lock.get_mut(&o.key).unwrap();
-        reset_tenant(t)?;
-        return Ok(Json(json!({"namespace_epoch":t.ns.namespace_epoch})));
+        let epoch = {
+            let mut lock = g.0.tenants.lock().unwrap();
+            let t = lock.get_mut(&o.key).unwrap();
+            reset_tenant(&g, t)?;
+            t.ns.namespace_epoch
+        };
+        g.schedule_reclaim();
+        return Ok(Json(json!({"namespace_epoch":epoch})));
     }
     revoke(&g, &h, &b, true)
+}
+
+#[cfg(test)]
+mod stage1_reclaim_tests {
+    use super::*;
+
+    #[test]
+    fn pressure_policy_checks_host_and_cgroup_thresholds() {
+        let policy = CheckpointReclaimPolicy {
+            idle_ttl: Some(Duration::from_secs(300)),
+            ancestor_ttl: Some(Duration::from_secs(60)),
+            pressure_min_free_bytes: 16 << 30,
+            pressure_min_free_pct: 15,
+        };
+        let gib = 1u64 << 30;
+        // 300 GiB total, 15% = 45 GiB > 16 GiB floor.
+        assert_eq!(
+            policy.pressure_deficit(HostMemoryStatus {
+                host_available_bytes: Some(40 * gib),
+                host_total_bytes: Some(300 * gib),
+                cgroup_available_bytes: None,
+                cgroup_limit_bytes: None,
+            }),
+            5 * gib
+        );
+        assert_eq!(
+            policy.pressure_deficit(HostMemoryStatus {
+                host_available_bytes: Some(50 * gib),
+                host_total_bytes: Some(300 * gib),
+                cgroup_available_bytes: None,
+                cgroup_limit_bytes: None,
+            }),
+            0
+        );
+        // 64 GiB total, 15% = 9.6 GiB < 16 GiB floor -> 16 GiB floor triggers.
+        assert_eq!(
+            policy.pressure_deficit(HostMemoryStatus {
+                host_available_bytes: Some(15 * gib),
+                host_total_bytes: Some(64 * gib),
+                cgroup_available_bytes: None,
+                cgroup_limit_bytes: None,
+            }),
+            gib
+        );
+        // Cgroup pressure triggers even when host RAM is abundant.
+        assert_eq!(
+            policy.pressure_deficit(HostMemoryStatus {
+                host_available_bytes: Some(200 * gib),
+                host_total_bytes: Some(300 * gib),
+                cgroup_available_bytes: Some(2 * gib),
+                cgroup_limit_bytes: Some(20 * gib),
+            }),
+            8 * gib
+        );
+        // Both zero disables pressure check completely.
+        let off = CheckpointReclaimPolicy {
+            pressure_min_free_bytes: 0,
+            pressure_min_free_pct: 0,
+            ..policy
+        };
+        assert_eq!(
+            off.pressure_deficit(HostMemoryStatus {
+                host_available_bytes: Some(1),
+                host_total_bytes: Some(300 * gib),
+                cgroup_available_bytes: Some(1),
+                cgroup_limit_bytes: Some(20 * gib),
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn reclaim_policy_defaults_are_sensible() {
+        let p = CheckpointReclaimPolicy::from_env(None, true);
+        assert!(p.idle_ttl.is_some());
+        assert!(p.ancestor_ttl.is_some());
+        assert!(p.pressure_min_free_bytes > 0 || p.pressure_min_free_pct > 0);
+        let m = CheckpointReclaimPolicy::from_env(None, false);
+        assert!(m.idle_ttl.is_some());
+        assert!(m.ancestor_ttl.is_some());
+    }
+}
+
+#[cfg(test)]
+mod lora_admin_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn salt_selects_base_images_and_all_adapter_scales() {
+        // Exercise the handlers with metadata-only entries and no worker RPCs.
+        let tenant = Tenant {
+            ns: Namespace {
+                cache_salt: 1,
+                namespace_epoch: 1,
+                nonce: 1,
+            },
+            scopes: HashMap::new(),
+            entries: HashMap::new(),
+        };
+        let g = Gateway(Arc::new(Inner {
+            tenants: Mutex::new(HashMap::from([(hash(b""), tenant)])),
+            workers: vec![],
+            supervising: Mutex::new(()),
+            draining: AtomicBool::new(false),
+            model: Model::mock().unwrap(),
+            context: 4096,
+            public: true,
+            pm_enabled: true,
+            capabilities: Value::Null,
+            loras: vec![],
+            slots_per_worker: 8,
+            start_epoch: 0,
+            bounds: vision::Bounds::default(),
+            drafter: None,
+            next: AtomicU64::new(2),
+            req_seq: AtomicU64::new(1),
+            metrics: Metrics::default(),
+            start: Instant::now(),
+            capacity: 8,
+            pressure_active: AtomicBool::new(false),
+            reclaim_policy: CheckpointReclaimPolicy::from_env(None, false),
+            preprocessing: tokio::sync::Semaphore::new(1),
+        }));
+        let image = |offset, digest| {
+            hdlab_worker::ImageSpan {
+                first_token: offset,
+                token_count: 1,
+                grid: [1, 2, 2],
+                sha256: [digest; 32],
+                patches: vec![],
+            }
+            .media_tag()
+        };
+        for salt in [None, Some("images")] {
+            let owner = g
+                .scoped(g.auth(&HeaderMap::new()).ok().unwrap(), salt, None)
+                .ok()
+                .unwrap();
+            let ns = *owner.ns;
+            let mut index = hdlab_core::state::PrefixIndex::default();
+            let tokens = [200092; 65];
+            index.insert_with_media(ns, 1, &tokens[..64], &[image(4, 1)], 99);
+            assert_eq!(
+                index.longest_with_media(ns, 1, &tokens, &[image(4, 2)]),
+                None
+            );
+            assert_eq!(
+                index.longest_with_media(ns, 1, &tokens, &[image(5, 1)]),
+                None
+            );
+            assert_eq!(
+                index.longest_with_media(ns, 1, &tokens, &[image(4, 1), image(64, 2)]),
+                Some(99)
+            );
+            let tenants = g.0.tenants.lock().unwrap();
+            let tenant = &tenants[&owner.key];
+            let e = Entry {
+                vram_ref: None,
+                cut_ref: None,
+                ns: owner.ns,
+                checkpoint: None,
+                pin: None,
+                used: Instant::now(),
+            };
+            for (salt, expected) in [("images", salt.is_some()), ("other", false)] {
+                let admin = Admin {
+                    cache_salt: Some(salt.into()),
+                    ..Default::default()
+                };
+                assert_eq!(admin.matches(tenant, "image", &e), expected);
+            }
+        }
+        let insert = |salt| {
+            [None, Some("__lora:a:500"), Some("__lora:a:1000")].map(|adapter| {
+                let owner = g.auth(&HeaderMap::new()).ok().unwrap();
+                let owner = g.scoped(owner, Some(salt), adapter).ok().unwrap();
+                g.0.tenants
+                    .lock()
+                    .unwrap()
+                    .get_mut(&owner.key)
+                    .unwrap()
+                    .entries
+                    .insert(
+                        format!("{salt}{adapter:?}"),
+                        Entry {
+                            vram_ref: None,
+                            cut_ref: None,
+                            ns: owner.ns.clone(),
+                            checkpoint: None,
+                            pin: None,
+                            used: Instant::now(),
+                        },
+                    );
+                owner
+            })
+        };
+        let y = insert("Y");
+        let state = || State(g.clone());
+        let query = |salt| {
+            stats(
+                state(),
+                HeaderMap::new(),
+                Query(Admin::default()),
+                Bytes::from(json!({"cache_salt":salt}).to_string()),
+            )
+        };
+        let body = || Bytes::from_static(br#"{"cache_salt":"X"}"#);
+        for reset_salt in [false, true] {
+            let x = insert("X");
+            assert_eq!(query("X").await.ok().unwrap().0["entries"], 3);
+            assert_eq!(
+                pin(state(), HeaderMap::new(), body()).await.ok().unwrap().0["count"],
+                3
+            );
+            assert_eq!(query("X").await.ok().unwrap().0["pinned"], 3);
+            let result = if reset_salt {
+                reset(state(), HeaderMap::new(), body()).await
+            } else {
+                drop_entry(state(), HeaderMap::new(), body()).await
+            };
+            assert_eq!(result.ok().unwrap().0["count"], 3);
+            assert!(x.iter().all(|o| !g.current(o)));
+            assert!(y.iter().all(|o| g.current(o)));
+            assert_eq!(query("X").await.ok().unwrap().0["entries"], 0);
+            let other = query("Y").await.ok().unwrap().0;
+            assert_eq!(other["entries"], 3);
+            assert_eq!(other["pinned"], 0);
+        }
+    }
 }

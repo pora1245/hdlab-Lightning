@@ -103,21 +103,42 @@ HDLAB_HD SampleStatus sample_impl(const SampleInput& in, SampleBuffers b, Sample
             }
         }
     }
-    const double u = (double(philox_word(p.rng_seed, p.rng_offset)) + 0.5) * 0x1p-32;
-    double cumulative = 0;
+    const auto rng = philox_pair(p.rng_seed, p.rng_offset);
+    const auto* q = in.proposal;
     uint32_t chosen = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        cumulative += ::exp(items[i].score);
-        if (u * mass < cumulative) {
-            chosen = i;
-            break;
+    double total = mass;
+    bool accepted = false;
+    if (q) {
+        total = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const double pv = ::exp(items[i].score) / mass;
+            if (items[i].token == uint32_t(q->chosen_id) && q->accepts(pv, uniform_word(rng.x))) {
+                chosen = i;
+                accepted = true;
+                break;
+            }
+            total += q->residual(items[i].token, pv);
+        }
+    }
+    if (!accepted && q && total <= 1e-15) {
+        chosen = n > 1 && items[0].token == uint32_t(q->chosen_id) ? 1 : 0;
+    } else if (!accepted) {
+        double cumulative = 0;
+        const double target = uniform_word(q ? rng.y : rng.x) * total;
+        for (uint32_t i = 0; i < n; ++i) {
+            const double weight = ::exp(items[i].score);
+            cumulative += q ? q->residual(items[i].token, weight / mass) : weight;
+            if (target < cumulative) {
+                chosen = i;
+                break;
+            }
         }
     }
     const double log_mass = ::log(mass);
     const uint32_t k = p.logprobs_k < n ? p.logprobs_k : n;
     for (uint32_t i = 0; i < k; ++i)
         b.top[i] = {items[i].token, finite_logprob(items[i].score - log_mass)};
-    out = {{items[chosen].token, p.logprobs_requested ?
+    out = {{items[chosen].token, (q || p.logprobs_requested) ?
              finite_logprob(items[chosen].score - log_mass) : 0.f}, k, p.rng_offset + 1};
     return SampleStatus::Ok;
 }

@@ -479,6 +479,18 @@ __device__ __forceinline__ RhtVector load_rht(const __nv_bfloat16* pool, KvAddre
     return v;
 }
 
+struct VerifyRow {
+    uint32_t base;    // Global index of this slot's root in the packed step.
+    uint32_t word;    // Bits start at the root, independent of other slots.
+    uint32_t kv_pos;  // Contiguous physical KV storage position during verify (= committed_pos + j).
+};
+
+// Keep all split boundaries, tiles and reduction lanes in logical
+// sequence order. Only the KV lookup and mask use the flattened row.
+__device__ __forceinline__ unsigned branch_kv(unsigned logical, unsigned root, unsigned gap) {
+    return logical > root ? logical + gap : logical;
+}
+
 // Fused per-head weight-less QK-Norm (+ qk_scale_factor on Q) + optional half-split RoPE + KV cache store
 template<bool Decode, bool Rht = false>
 __global__ __launch_bounds__(Decode ? 32 : 256, Rht ? 2 : 4)
@@ -499,7 +511,8 @@ void qk_norm_rope_store_kv_kernel(__nv_bfloat16* __restrict__ q,
                                   uint32_t is_sliding,
                                   uint32_t window_or_pages,
                                   uint64_t layer_stride_elems,
-                                  uint64_t slot_or_page_stride_elems) {
+                                  uint64_t slot_or_page_stride_elems,
+                                  const VerifyRow* __restrict__ verify = nullptr) {
     const uint32_t warp_gid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t total_heads = q_heads + kv_heads;
@@ -564,22 +577,24 @@ void qk_norm_rope_store_kv_kernel(__nv_bfloat16* __restrict__ q,
             key[key_index(lane + 32)] = r1;
             key[key_index(lane + 64)] = r2;
             key[key_index(lane + 96)] = r3;
-            const auto addr = target_address(slot, pos, head, kv_heads, window_or_pages,
+            const uint32_t store_pos = verify ? verify[row].kv_pos : pos;
+            const auto addr = target_address(slot, store_pos, head, kv_heads, window_or_pages,
                                              slot_or_page_stride_elems, page_tables);
             store_rht_pair<TargetPage, false>(kv_pool, addr, layer_stride_elems, key,
                                               v_in + (size_t(row) * kv_heads + head) * head_dim);
         } else {
+            const uint32_t store_pos = verify ? verify[row].kv_pos : pos;
             __nv_bfloat16* k_dst = nullptr;
             __nv_bfloat16* v_dst = nullptr;
             if (is_sliding) {
-                const uint32_t rpos = pos % window_or_pages;
+                const uint32_t rpos = store_pos % window_or_pages;
                 __nv_bfloat16* base = kv_pool + size_t(slot) * slot_or_page_stride_elems;
                 const size_t off = (size_t(rpos) * kv_heads + head) * head_dim;
                 k_dst = base + off;
                 v_dst = base + layer_stride_elems + off;
             } else {
-                const uint32_t pg = pos >> 6;
-                const uint32_t po = pos & 63u;
+                const uint32_t pg = store_pos >> 6;
+                const uint32_t po = store_pos & 63u;
                 const int32_t phys = page_tables[size_t(slot) * window_or_pages + pg];
                 __nv_bfloat16* base = kv_pool + size_t(phys) * slot_or_page_stride_elems;
                 const size_t off = (size_t(po) * kv_heads + head) * head_dim;
@@ -606,10 +621,6 @@ void qk_norm_rope_store_kv_kernel(__nv_bfloat16* __restrict__ q,
 // Four contiguous elements per lane in this vectorized head specialization.
 // The target F arena covers decode and the largest supported verify batch.
 constexpr uint32_t decode_head_dim = 4u * 32u;
-struct VerifyRow {
-    uint32_t base;  // Global index of this slot's root in the packed step.
-    uint32_t word;  // Bits start at the root, independent of other slots.
-};
 
 struct alignas(16) AttentionPartial {
     float4 out[decode_head_dim / 4u];
@@ -623,7 +634,10 @@ __device__ __forceinline__ uint32_t active_splits(uint32_t length, uint32_t limi
     return min(limit, 1u + (length - 1u) / 64u);
 }
 
-// Decode and verify must partition tokens identically to preserve reduction order.
+// FP32 decode and verify (HDLAB_RHT_VERIFY_TC=0 or ExecMode::Strict) share
+// decode_split_limit and identical token partitions for bit-exact reduction order.
+// Fast TC verify (HDLAB_RHT_VERIFY_TC=1 by default) matches prefill's BF16 MMA
+// precision and uses verify_tc_split_limit for bandwidth-efficient Split-K.
 __device__ __forceinline__ unsigned rht_splits(unsigned length, unsigned limit) {
     return min(limit, 1u + (length - 1u) / 32u);
 }
@@ -631,8 +645,14 @@ __device__ __forceinline__ unsigned rht_splits(unsigned length, unsigned limit) 
 // Packed query rows include one anchor per block. The selector omits
 // anchors, so block s starts at row_start - s in its output.
 struct DraftBlock {
-    uint32_t slot, pos0, row_start, length;
+    uint32_t slot_id, pos0, row_start, length;
     int32_t anchor;
+    uint32_t confidence;
+    double draft_temp{};
+    uint32_t stop_count{};
+    uint64_t draft_seed{}, draft_rng_offset{};
+    int32_t stops[16]{};
+    uint32_t roots{}, output_start{}, output_count{};
 };
 
 struct DraftBatch {
@@ -687,7 +707,29 @@ __device__ __forceinline__ void finish_rht(RhtVector& acc, float mass, const __n
     }
 }
 
-template<bool Split, bool Masked, class Out, bool Draft = false, bool Batched = false>
+// Form groups relative to the slot anchor, independent of graph padding.
+// Both launches use this predicate so each real partial has exactly one writer.
+__device__ __forceinline__ unsigned verify_group(const RhtAttention& a, unsigned first,
+                                                 unsigned rows, unsigned limit) {
+    if (a.verify[first].kv_pos != a.positions[first]) return 0;
+    const unsigned end = a.positions[first] + 1;
+    if (!end) return 0;
+    const unsigned length = a.window ? min(end, a.window) : end;
+    const unsigned splits = rht_splits(length, limit);
+    unsigned n = 1;
+    #pragma unroll 1
+    for (; n < 4 && first + n < rows; ++n) {
+        const unsigned row = first + n;
+        if (a.positions[row] == UINT32_MAX || a.slots[row] != a.slots[first] ||
+            a.verify[row].base != a.verify[first].base) break;
+        if (a.verify[row].kv_pos != a.positions[row] || a.positions[row] + 1 != end + n ||
+            (a.window && end <= a.window && end + n > a.window) ||
+            rht_splits(a.window ? min(end + n, a.window) : end + n, limit) != splits) return 0;
+    }
+    return n > 1 ? n : 0;
+}
+
+template<bool Split, bool Masked, class Out, bool Draft = false, bool Batched = false, bool Fallback = false>
 __global__ __launch_bounds__(128, Draft ? 3 : 6)
 void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, DraftBatch batch = {}) {
     static_assert(!Batched || Draft);
@@ -701,18 +743,23 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, 
         first = b.row_start;
         length = b.length;
         a.pos0 = b.pos0;
-        a.slot = b.slot;
+        a.slot = b.slot_id;
     }
     const unsigned pos = Draft ? a.pos0 + (row - first) : a.positions[row];
     if (!Draft && pos == UINT32_MAX) {
         if constexpr (!Split) zero_attention(out, head);
         return;
     }
+    if constexpr (Fallback) {
+        const unsigned base = row - (row - a.verify[row].base) % 4;
+        if (verify_group(a, base, gridDim.y, gridDim.z)) return;
+    }
     const unsigned slot = Draft ? a.slot : a.slots[row];
     const unsigned start = a.window && pos + 1 > a.window ? pos + 1 - a.window : 0;
     const unsigned end = Draft ? a.pos0 + length : pos + 1;
     const unsigned root = Masked ? a.positions[a.verify[row].base] : end;
     const unsigned word = Masked ? a.verify[row].word : 0;
+    const unsigned gap = Masked ? a.verify[row].kv_pos - pos : 0;
     const unsigned splits = Split ? rht_splits(end - start, gridDim.z) : 1;
     if (blockIdx.z >= splits) return;
 
@@ -730,7 +777,9 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, 
     #pragma unroll
     for (unsigned j = 0; j < 16; ++j) q.values[j] = query[j][lane];
     float m = -1e30f, mass = 0.f;
-    for (unsigned t = start + blockIdx.z * groups + group; t < end; t += groups * splits) {
+    const KvSpans spans(start, a.capacity, a.tables);
+    for (unsigned i = start + blockIdx.z * groups + group; i < end; i += groups * splits) {
+        const unsigned t = branch_kv(i, root, gap);
         if constexpr (Masked) {
             if (t >= root && !(word & (1u << (t - root)))) continue;
         }
@@ -745,12 +794,12 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, 
                 k = rotate_bf16(a.block_k + off);
                 v = rotate_bf16(a.block_v + off);
             } else {
-                const auto addr = ring_address<DraftPage>(slot, t, a.capacity, kvh, a.kv_heads, a.stride);
+                const auto addr = linear_address<DraftPage>(slot, spans.physical(t), kvh, a.kv_heads, a.stride);
                 k = load_rht<DraftPage>(a.pool, addr);
                 v = load_rht<DraftPage>(a.pool + a.v_stride, addr);
             }
         } else {
-            const auto addr = target_address(slot, t, kvh, a.kv_heads, a.capacity, a.stride, a.tables);
+            const auto addr = target_linear_address(slot, spans.physical(t), kvh, a.kv_heads, a.capacity, a.stride, a.tables);
             const auto* base = a.pool + addr.offset;
             const auto key = RhtVector::load_codes(*reinterpret_cast<const TargetPage*>(base), addr.row);
             value = RhtVector::load_codes(*reinterpret_cast<const TargetPage*>(base + a.v_stride), addr.row);
@@ -815,7 +864,7 @@ struct RhtTile {
 
     __device__ __forceinline__ void load(const RhtAttention& a, unsigned slot, unsigned t,
                                          unsigned kvh, unsigned stream) {
-        const auto addr = target_address(slot, t, kvh, a.kv_heads, a.capacity, a.stride, a.tables);
+        const auto addr = target_linear_address(slot, t, kvh, a.kv_heads, a.capacity, a.stride, a.tables);
         const auto* base = a.pool + addr.offset;
         const auto key = RhtVector::load_codes(*reinterpret_cast<const TargetPage*>(base), addr.row);
         const auto value = RhtVector::load_codes(*reinterpret_cast<const TargetPage*>(base + a.v_stride), addr.row);
@@ -858,6 +907,66 @@ struct RhtSum {
     }
 };
 
+// One 128-thread team per row. Only the cache reads are shared. A
+// shifted window needs up to three more tokens at the end of each tile.
+__global__ __launch_bounds__(512, 1)
+void rht_verify4_kernel(RhtAttention a, AttentionPartial* partials) {
+    const unsigned first = blockIdx.y, h = blockIdx.x;
+    if (a.positions[first] == UINT32_MAX || (first - a.verify[first].base) % 4) return;
+    const unsigned count = verify_group(a, first, gridDim.y, gridDim.z);
+    if (!count) return;
+    const unsigned end = a.positions[first] + 1;
+    const unsigned start = a.window && end > a.window ? end - a.window : 0;
+    const unsigned splits = rht_splits(end - start, gridDim.z);
+    if (blockIdx.z >= splits) return;
+    const unsigned team = threadIdx.x / 128, i = threadIdx.x % 128;
+    const unsigned stream = i / 8, lane = i % 8;
+    const unsigned row = first + min(team, count - 1);
+    const unsigned root = a.positions[a.verify[row].base], word = a.verify[row].word;
+    const unsigned shift = start ? team : 0;
+    const unsigned kvh = h / (a.heads / a.kv_heads);
+    const KvSpans spans(start, a.capacity, a.tables);
+    __shared__ union {
+        RhtTile<19> kv;
+        struct {
+            float numer[4][16][136], maxima[4][16], masses[4][16], weights[4][16];
+        } reduce;
+    } sm;
+    const auto q = rotate_bf16(a.q + (size_t(row) * a.heads + h) * 128);
+    RhtSum sum{};
+    for (unsigned base = start + blockIdx.z * 16; base < end + count - 1; base += 16 * splits) {
+        const unsigned load = threadIdx.x / 8;
+        __syncthreads();
+        if (load < 16 + (start ? count - 1 : 0) && base + load < end + count - 1)
+            sm.kv.load(a, a.slots[first], spans.physical(base + load), kvh, load);
+        __syncthreads();
+        const unsigned t = base + stream + shift;
+        if (team < count && t < end + team && (t < root || (word & (1u << (t - root)))))
+            sum.update(q, sm.kv, stream + shift, a.scale);
+    }
+    __syncthreads();
+    auto& r = sm.reduce;
+    if (!lane) { r.maxima[team][stream] = sum.m; r.masses[team][stream] = sum.mass; }
+    #pragma unroll
+    for (unsigned j = 0; j < 16; ++j) r.numer[team][stream][8 * j + lane] = sum.acc.values[j];
+    __syncthreads();
+    float gm = r.maxima[team][i % 16];
+    #pragma unroll
+    for (int d = 8; d; d >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, d));
+    if (i < 16) r.weights[team][i] = r.masses[team][i] > 0.f ? __expf(r.maxima[team][i] - gm) : 0.f;
+    __syncthreads();
+    if (team >= count) return;
+    float value = 0.f, total = 0.f;
+    #pragma unroll
+    for (unsigned w = 0; w < 16; ++w) {
+        value = __fmaf_rn(r.weights[team][w], r.numer[team][w][i], value);
+        total += r.weights[team][w] * r.masses[team][w];
+    }
+    auto& part = partials[(size_t(row) * gridDim.z + blockIdx.z) * a.heads + h];
+    reinterpret_cast<float*>(part.out)[i] = value;
+    if (!i) { part.max_logit = gm; part.mass = total; }
+}
+
 // Each four-warp team handles two heads. Keep the original 16 independent
 // token streams per head so verify, decode and the per-head fallback round
 // identically. Recycle the K/V tile for two passes of four reductions.
@@ -869,12 +978,14 @@ void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
         if constexpr (!Split) zero_attention(out, size_t(row) * a.heads + h0, 8);
         return;
     }
-    const unsigned end = a.positions[row] + 1, slot = a.slots[row];
-    const unsigned start = a.window && end > a.window ? end - a.window : 0;
+    const unsigned pos = a.positions[row], slot = a.slots[row];
+    const unsigned end = pos + 1;
+    const unsigned start = a.window && pos + 1 > a.window ? pos + 1 - a.window : 0;
     const unsigned splits = Split ? rht_splits(end - start, gridDim.z) : 1;
     if (blockIdx.z >= splits) return;
     const unsigned root = Masked ? a.positions[a.verify[row].base] : end;
     const unsigned word = Masked ? a.verify[row].word : 0;
+    const unsigned gap = Masked ? a.verify[row].kv_pos - pos : 0;
     const unsigned tid = threadIdx.x, team = tid / 128, i = tid % 128;
     const unsigned stream = i / 8, lane = i % 8;
     const size_t first = size_t(row) * a.heads + h0;
@@ -898,11 +1009,12 @@ void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
         #pragma unroll
         for (unsigned j = 0; j < 16; ++j) q[b].values[j] = sm.query[team + b * 4][8 * j + lane];
 
+    const KvSpans spans(start, a.capacity, a.tables);
     for (unsigned base = start + blockIdx.z * 16; base < end; base += 16 * splits) {
-        const unsigned t = base + stream;
-        const bool valid = t < end && (!Masked || t < root || (word & (1u << (t - root))));
+        const unsigned t = branch_kv(base + stream, root, gap);
+        const bool valid = base + stream < end && (!Masked || t < root || (word & (1u << (t - root))));
         __syncthreads();
-        if (!team && valid) sm.kv.load(a, slot, t, h0 / 16, stream);
+        if (!team && valid) sm.kv.load(a, slot, spans.physical(t), h0 / 16, stream);
         __syncthreads();
         if (valid) {
             #pragma unroll
@@ -959,9 +1071,10 @@ void rht_single_kernel(RhtAttention a, AttentionPartial* partials) {
     const auto q = rotate_bf16(a.q + h * 128);
     __shared__ RhtTile<1> tile;
     RhtSum s{};
+    const KvSpans spans(start, a.capacity, a.tables);
     for (unsigned t = start + blockIdx.z * 16 + blockIdx.y; t < end; t += 16 * splits) {
         __syncthreads();
-        if (threadIdx.x < 8) tile.load(a, slot, t, h / 16, 0);
+        if (threadIdx.x < 8) tile.load(a, slot, spans.physical(t), h / 16, 0);
         __syncthreads();
         s.update(q, tile, 0, a.scale);
     }
@@ -1025,8 +1138,10 @@ void merge_rht_kernel(const AttentionPartial* partials, RhtAttention a, Out* out
     if (h >= a.heads) return;
     if (a.positions[blockIdx.y] == UINT32_MAX)
         return zero_attention(out, size_t(blockIdx.y) * a.heads + h, 1, 8);
-    const unsigned row = blockIdx.y, length = a.positions[row] + 1;
-    const unsigned splits = rht_splits(a.window ? min(a.window, length) : length, limit);
+    const unsigned row = blockIdx.y, pos = a.positions[row];
+    const unsigned end = pos + 1u;
+    const unsigned start = a.window && pos + 1u > a.window ? pos + 1u - a.window : 0u;
+    const unsigned splits = rht_splits(end - start, limit);
     const auto* base = partials + size_t(row) * limit * a.heads + h;
     RhtVector acc{};
     float mass = 0.f, m = -1e30f;
@@ -1076,11 +1191,13 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     const uint32_t slot = slot_ids[row];
     const uint32_t start = (is_sliding && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     const uint32_t end = pos + 1u;
+    const uint32_t gap = Masked ? verify[row].kv_pos - pos : 0;
     // Earlier positions are committed prefix. The host validates contiguous
     // chains of at most 16 rows, so the causal bound also bounds the bit index.
     const uint32_t root = Masked ? positions[verify[row].base] : end;
     const uint32_t word = Masked ? verify[row].word : 0u;
-    const uint32_t splits = Split ? active_splits(end - start, gridDim.z) : 1u;
+    // The BF16 merge selects splits by logical length, even across physical gaps.
+    const uint32_t splits = Split ? active_splits(pos + 1u - start, gridDim.z) : 1u;
     if (Split && blockIdx.z >= splits) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1106,7 +1223,8 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     const uint32_t ring_base = Split && is_sliding && start >= window_or_pages
         ? (start / window_or_pages) * window_or_pages : 0u;
     const uint32_t first = start + (Split ? blockIdx.z * WARPS : 0u) + warp;
-    for (uint32_t t = first; t < end; t += WARPS * splits) {
+    for (uint32_t logical = first; logical < end; logical += WARPS * splits) {
+        const uint32_t t = branch_kv(logical, root, gap);
         if constexpr (Masked) {
             if (t >= root && !(word & (1u << (t - root)))) continue;
         }
@@ -1304,6 +1422,249 @@ struct PrefillTile {
     }
 };
 
+// One warp updates 16 heads. A finite initial maximum and explicitly zero masked
+// probabilities leave mass and numerator zero even for a completely empty split.
+template<bool RoundMass = false, bool Rht, class Valid>
+__device__ __forceinline__ void attention_tc_tile(
+    PrefillTile<Rht, 0>& sm_q, PrefillTile<Rht, 8>& sm_k, PrefillTile<Rht, 8>& sm_v,
+    unsigned kv_base, float attn_scale, Valid valid, float (&o_acc)[16][4],
+    float& m0, float& m1, float& l0, float& l1) {
+    const unsigned row_t = (threadIdx.x & 31u) >> 2, col_t = threadIdx.x & 3u;
+    // 1) S = Q * K^T : [16, 128] x [16, 128]^T -> [16, 16] (2 m16n8 tiles)
+    float s0[4] = {0.f, 0.f, 0.f, 0.f};
+    float s1[4] = {0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (uint32_t kt = 0; kt < 8u; ++kt) {
+        const uint32_t kc = kt * 16u + col_t * 2u;
+        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm_q.at(row_t, kc));
+        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm_q.at(row_t + 8u, kc));
+        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm_q.at(row_t, kc + 8u));
+        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_q.at(row_t + 8u, kc + 8u));
+
+        const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&sm_k.at(row_t, kc));
+        const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&sm_k.at(row_t, kc + 8u));
+        mma_bf16_m16n8k16(s0[0], s0[1], s0[2], s0[3], a0, a1, a2, a3, b00, b01);
+
+        const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&sm_k.at(row_t + 8u, kc));
+        const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&sm_k.at(row_t + 8u, kc + 8u));
+        mma_bf16_m16n8k16(s1[0], s1[1], s1[2], s1[3], a0, a1, a2, a3, b10, b11);
+    }
+
+    // 2) Scale & causal/sliding mask
+    const uint32_t c0 = kv_base + col_t * 2u;
+    const uint32_t c1 = c0 + 1u;
+    const uint32_t c2 = c0 + 8u;
+    const uint32_t c3 = c0 + 9u;
+    const bool v0 = valid(c0);
+    const bool v1 = valid(c1);
+    const bool v2 = valid(c2);
+    const bool v3 = valid(c3);
+
+    s0[0] = v0 ? (s0[0] * attn_scale) : -1e30f;
+    s0[1] = v1 ? (s0[1] * attn_scale) : -1e30f;
+    s0[2] = v0 ? (s0[2] * attn_scale) : -1e30f;
+    s0[3] = v1 ? (s0[3] * attn_scale) : -1e30f;
+    s1[0] = v2 ? (s1[0] * attn_scale) : -1e30f;
+    s1[1] = v3 ? (s1[1] * attn_scale) : -1e30f;
+    s1[2] = v2 ? (s1[2] * attn_scale) : -1e30f;
+    s1[3] = v3 ? (s1[3] * attn_scale) : -1e30f;
+
+    // 3) Online softmax row max & rescale across the 4 lanes sharing row_t
+    float rmax0 = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1]));
+    float rmax1 = fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3]));
+    rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
+    rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1));
+    rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
+    rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1));
+
+    const float m0_new = fmaxf(m0, rmax0);
+    const float m1_new = fmaxf(m1, rmax1);
+    const float alpha0 = __expf(m0 - m0_new);
+    const float alpha1 = __expf(m1 - m1_new);
+    m0 = m0_new;
+    m1 = m1_new;
+
+    const float p00 = v0 ? __expf(s0[0] - m0_new) : 0.0f;
+    const float p01 = v1 ? __expf(s0[1] - m0_new) : 0.0f;
+    const float p02 = v0 ? __expf(s0[2] - m1_new) : 0.0f;
+    const float p03 = v1 ? __expf(s0[3] - m1_new) : 0.0f;
+    const float p10 = v2 ? __expf(s1[0] - m0_new) : 0.0f;
+    const float p11 = v3 ? __expf(s1[1] - m0_new) : 0.0f;
+    const float p12 = v2 ? __expf(s1[2] - m1_new) : 0.0f;
+    const float p13 = v3 ? __expf(s1[3] - m1_new) : 0.0f;
+
+    // Verify normalizes by the same BF16 weights packed for P * V below.
+    auto weight = [](float p) {
+        if constexpr (RoundMass) return __bfloat162float(__float2bfloat16_rn(p));
+        return p;
+    };
+    float rsum0 = (weight(p00) + weight(p01)) + (weight(p10) + weight(p11));
+    float rsum1 = (weight(p02) + weight(p03)) + (weight(p12) + weight(p13));
+    rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 2);
+    rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 1);
+    rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 2);
+    rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 1);
+    l0 = l0 * alpha0 + rsum0;
+    l1 = l1 * alpha1 + rsum1;
+
+    #pragma unroll
+    for (uint32_t dt = 0; dt < 16u; ++dt) {
+        o_acc[dt][0] *= alpha0;
+        o_acc[dt][1] *= alpha0;
+        o_acc[dt][2] *= alpha1;
+        o_acc[dt][3] *= alpha1;
+    }
+
+    // 4) Pack P directly into m16n8k16 A fragment (zero shuffles!) and run O += P * V
+    const uint32_t pa0 = pack_bf16x2(p00, p01);
+    const uint32_t pa1 = pack_bf16x2(p02, p03);
+    const uint32_t pa2 = pack_bf16x2(p10, p11);
+    const uint32_t pa3 = pack_bf16x2(p12, p13);
+
+    const uint32_t k0 = col_t * 2u;
+    const uint32_t k1 = k0 + 1u;
+    const uint32_t k2 = k0 + 8u;
+    const uint32_t k3 = k0 + 9u;
+    #pragma unroll
+    for (uint32_t dt = 0; dt < 16u; ++dt) {
+        const uint32_t dn = dt * 8u + row_t;
+        const __nv_bfloat162 bv0{sm_v.at(k0, dn), sm_v.at(k1, dn)};
+        const __nv_bfloat162 bv1{sm_v.at(k2, dn), sm_v.at(k3, dn)};
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bv0);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bv1);
+        mma_bf16_m16n8k16(o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3],
+                          pa0, pa1, pa2, pa3, b0, b1);
+    }
+}
+
+__device__ __forceinline__ unsigned tc_verify_splits(const RhtAttention& a, unsigned row, unsigned limit) {
+    const unsigned pos = a.positions[row];
+    const unsigned end = pos + 1u;
+    const unsigned start = a.window && pos + 1u > a.window ? pos + 1u - a.window : 0u;
+    return rht_splits(end - start, limit);
+}
+
+__device__ __forceinline__ bool tc_verify_compatible(const RhtAttention& a, unsigned r0, unsigned r1,
+                                                     unsigned limit) {
+    return a.positions[r0] != UINT32_MAX && a.positions[r1] != UINT32_MAX &&
+           a.slots[r0] == a.slots[r1] && a.verify[r0].base == a.verify[r1].base &&
+           a.verify[r0].kv_pos - a.positions[r0] == a.verify[r1].kv_pos - a.positions[r1] &&
+           tc_verify_splits(a, r0, limit) == tc_verify_splits(a, r1, limit);
+}
+
+// Restart the four-row grouping at every split boundary, slot change or padding gap.
+// Only leaders return a nonzero count, including runs ending in a singleton.
+__device__ __forceinline__ unsigned tc_verify_group(const RhtAttention& a, unsigned first,
+                                                    unsigned rows, unsigned limit) {
+    unsigned run_start = first;
+    while (run_start && tc_verify_compatible(a, run_start - 1, run_start, limit)) --run_start;
+    if ((first - run_start) % 4) return 0;
+    unsigned count = 1;
+    #pragma unroll 1
+    while (count < 4 && first + count < rows && tc_verify_compatible(a, first, first + count, limit))
+        ++count;
+    return count;
+}
+
+__global__ __launch_bounds__(128, 4)
+void rht_verify_tc_kernel(RhtAttention a, AttentionPartial* partials) {
+    constexpr unsigned TK = 16;
+    const unsigned first = blockIdx.y;
+    if (a.positions[first] == UINT32_MAX) return;
+    const uint32_t live_splits = tc_verify_splits(a, first, gridDim.z);
+    if (blockIdx.z >= live_splits) return;
+    const unsigned count = tc_verify_group(a, first, gridDim.y, gridDim.z);
+    if (!count) return;
+
+    const unsigned tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const unsigned qh_base = blockIdx.x * 16, kvh = qh_base / (a.heads / a.kv_heads);
+    const unsigned ref_slot = a.slots[first], my_row = first + warp;
+    __shared__ __align__(16) PrefillTile<true, 8> sm_k, sm_v;
+    __shared__ __align__(16) PrefillTile<true, 0> sm_q[4];
+    __shared__ unsigned sm_min_s, sm_max_e;
+    if (!tid) {
+        unsigned mins = UINT32_MAX, maxe = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned p_i = a.positions[first + i];
+            const unsigned end = p_i + 1u;
+            mins = min(mins, a.window && p_i + 1u > a.window ? p_i + 1u - a.window : 0u);
+            maxe = max(maxe, end);
+        }
+        sm_min_s = mins;
+        sm_max_e = maxe;
+    }
+
+    unsigned my_start = 0, my_end = 0, my_root = 0, my_word = 0;
+    if (warp < count) {
+        const unsigned my_pos = a.positions[my_row];
+        my_end = my_pos + 1u;
+        my_start = a.window && my_pos + 1u > a.window ? my_pos + 1u - a.window : 0u;
+        my_root = a.positions[a.verify[my_row].base];
+        my_word = a.verify[my_row].word;
+        #pragma unroll 1
+        for (unsigned h = lane / 8; h < 16; h += 4)
+            sm_q[warp].store(h, rotate_bf16(a.q + (size_t(my_row) * a.heads + qh_base + h) * 128));
+    }
+    __syncthreads();
+
+    const unsigned root = a.positions[a.verify[first].base];
+    const unsigned gap = a.verify[first].kv_pos - a.positions[first];
+    const unsigned kv_start_all = (sm_min_s / TK) * TK;
+    const KvSpans spans(kv_start_all, a.capacity, a.tables);
+    float o_acc[16][4]{};
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
+    for (unsigned kv_base = kv_start_all + blockIdx.z * TK; kv_base < sm_max_e; kv_base += TK * live_splits) {
+        // Even warps without a query own four KV rows and participate in both barriers.
+        const unsigned t = kv_base + tid / 8;
+        RhtVector k{}, v{};
+        if (t < sm_max_e) {
+            const auto addr = target_linear_address(ref_slot, spans.physical(branch_kv(t, root, gap)), kvh, a.kv_heads,
+                                                    a.capacity, a.stride, a.tables);
+            k = load_rht<TargetPage>(a.pool, addr);
+            v = load_rht<TargetPage>(a.pool + a.v_stride, addr);
+        }
+        sm_k.store(tid / 8, k);
+        sm_v.store(tid / 8, v);
+        __syncthreads();
+        if (warp < count && kv_base < my_end && kv_base + TK > my_start) {
+            auto valid = [=](unsigned c) {
+                const unsigned t = branch_kv(c, my_root, gap);
+                return c >= my_start && c < my_end &&
+                       (t < my_root || (t - my_root < 32u && (my_word & (1u << (t - my_root)))));
+            };
+            attention_tc_tile<true>(sm_q[warp], sm_k, sm_v, kv_base, a.scale, valid, o_acc, m0, m1, l0, l1);
+        }
+        __syncthreads();
+    }
+    if (warp >= count) return;
+
+    // Keep the rotated numerator unnormalized. The merge consumes eight lanes per head.
+    auto* tmp = reinterpret_cast<float*>(sm_q[warp].data);
+    #pragma unroll
+    for (unsigned half = 0; half < 2; ++half) {
+        #pragma unroll
+        for (unsigned dt = 0; dt < 16; ++dt) {
+            tmp[dt * 64 + (lane ^ tile_swizzle(dt / 2))] = o_acc[dt][half * 2];
+            tmp[dt * 64 + 32 + (lane ^ tile_swizzle(dt / 2))] = o_acc[dt][half * 2 + 1];
+        }
+        __syncwarp();
+        #pragma unroll 1
+        for (unsigned h = lane / 8; h < 8; h += 4) {
+            const float mh = __shfl_sync(0xffffffffu, half ? m1 : m0, int(h * 4));
+            const float lh = __shfl_sync(0xffffffffu, half ? l1 : l0, int(h * 4));
+            auto& part = partials[(size_t(my_row) * gridDim.z + blockIdx.z) * a.heads + qh_base + half * 8 + h];
+            #pragma unroll
+            for (unsigned j = 0; j < 16; ++j) {
+                const unsigned d = RhtVector::lane() * 16 + j;
+                reinterpret_cast<float*>(part.out)[j * 8 + RhtVector::lane()] =
+                    tmp[(d / 8) * 64 + (d % 2) * 32 + ((h * 4 + (d % 8) / 2) ^ tile_swizzle(d / 16))];
+            }
+            if (!RhtVector::lane()) { part.max_logit = mh; part.mass = lh; }
+        }
+        __syncwarp();
+    }
+}
+
 // Tensor-Core FlashAttention-2 Prefill kernel for GQA (head_dim == 128, q_per_kv % 16 == 0).
 // Each CTA (4 warps = 128 threads) handles 4 query rows x 16 Q-heads sharing 1 KV head.
 // Cooperatively loads TK=16 K/V tiles into shared memory and reuses them across all 64 Q vectors.
@@ -1418,13 +1779,14 @@ void gqa_attn_prefill_tc_kernel(const __nv_bfloat16* __restrict__ q,
     const uint32_t load_k_row = tid >> 3;        // 0..15
     const uint32_t load_k_col = (tid & 7u) * 16u; // 0..112 (16 bf16 = 2 uint4 per thread)
 
+    const KvSpans spans(kv_start_all, window_or_pages, page_tables);
     for (uint32_t kv_base = kv_start_all; kv_base < kv_end_all; kv_base += TK) {
         // Load TK=16 K and V tokens into shared memory (128 threads -> 2 uint4 per thread)
         const uint32_t t_kv = kv_base + load_k_row;
         if constexpr (Rht) {
             RhtVector k{}, v{};
             if (t_kv < kv_end_all) {
-                const auto addr = target_address(ref_slot, t_kv, kvh, kv_heads, window_or_pages,
+                const auto addr = target_linear_address(ref_slot, spans.physical(t_kv), kvh, kv_heads, window_or_pages,
                                                  slot_or_page_stride_elems, page_tables);
                 k = load_rht<TargetPage>(kv_pool, addr);
                 v = load_rht<TargetPage>(kv_pool + layer_stride_elems, addr);
@@ -1465,106 +1827,8 @@ void gqa_attn_prefill_tc_kernel(const __nv_bfloat16* __restrict__ q,
 
         if (valid_row && kv_base < my_end && (kv_base + TK) > my_start) {
             (void)my_slot;
-            // 1) S = Q * K^T : [16, 128] x [16, 128]^T -> [16, 16] (2 m16n8 tiles)
-            float s0[4] = {0.f, 0.f, 0.f, 0.f};
-            float s1[4] = {0.f, 0.f, 0.f, 0.f};
-            #pragma unroll
-            for (uint32_t kt = 0; kt < 8u; ++kt) {
-                const uint32_t kc = kt * 16u + col_t * 2u;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm_q[warp].at(row_t, kc));
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm_q[warp].at(row_t + 8u, kc));
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm_q[warp].at(row_t, kc + 8u));
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_q[warp].at(row_t + 8u, kc + 8u));
-
-                const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&sm_k.at(row_t, kc));
-                const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&sm_k.at(row_t, kc + 8u));
-                mma_bf16_m16n8k16(s0[0], s0[1], s0[2], s0[3], a0, a1, a2, a3, b00, b01);
-
-                const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&sm_k.at(row_t + 8u, kc));
-                const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&sm_k.at(row_t + 8u, kc + 8u));
-                mma_bf16_m16n8k16(s1[0], s1[1], s1[2], s1[3], a0, a1, a2, a3, b10, b11);
-            }
-
-            // 2) Scale & causal/sliding mask
-            const uint32_t c0 = kv_base + col_t * 2u;
-            const uint32_t c1 = c0 + 1u;
-            const uint32_t c2 = c0 + 8u;
-            const uint32_t c3 = c0 + 9u;
-            const bool v0 = (c0 >= my_start && c0 < my_end);
-            const bool v1 = (c1 >= my_start && c1 < my_end);
-            const bool v2 = (c2 >= my_start && c2 < my_end);
-            const bool v3 = (c3 >= my_start && c3 < my_end);
-
-            s0[0] = v0 ? (s0[0] * attn_scale) : -1e30f;
-            s0[1] = v1 ? (s0[1] * attn_scale) : -1e30f;
-            s0[2] = v0 ? (s0[2] * attn_scale) : -1e30f;
-            s0[3] = v1 ? (s0[3] * attn_scale) : -1e30f;
-            s1[0] = v2 ? (s1[0] * attn_scale) : -1e30f;
-            s1[1] = v3 ? (s1[1] * attn_scale) : -1e30f;
-            s1[2] = v2 ? (s1[2] * attn_scale) : -1e30f;
-            s1[3] = v3 ? (s1[3] * attn_scale) : -1e30f;
-
-            // 3) Online softmax row max & rescale across the 4 lanes sharing row_t
-            float rmax0 = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1]));
-            float rmax1 = fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3]));
-            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
-            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1));
-            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
-            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1));
-
-            const float m0_new = fmaxf(m0, rmax0);
-            const float m1_new = fmaxf(m1, rmax1);
-            const float alpha0 = __expf(m0 - m0_new);
-            const float alpha1 = __expf(m1 - m1_new);
-            m0 = m0_new;
-            m1 = m1_new;
-
-            const float p00 = v0 ? __expf(s0[0] - m0_new) : 0.0f;
-            const float p01 = v1 ? __expf(s0[1] - m0_new) : 0.0f;
-            const float p02 = v0 ? __expf(s0[2] - m1_new) : 0.0f;
-            const float p03 = v1 ? __expf(s0[3] - m1_new) : 0.0f;
-            const float p10 = v2 ? __expf(s1[0] - m0_new) : 0.0f;
-            const float p11 = v3 ? __expf(s1[1] - m0_new) : 0.0f;
-            const float p12 = v2 ? __expf(s1[2] - m1_new) : 0.0f;
-            const float p13 = v3 ? __expf(s1[3] - m1_new) : 0.0f;
-
-            float rsum0 = (p00 + p01) + (p10 + p11);
-            float rsum1 = (p02 + p03) + (p12 + p13);
-            rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 2);
-            rsum0 += __shfl_xor_sync(0xffffffffu, rsum0, 1);
-            rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 2);
-            rsum1 += __shfl_xor_sync(0xffffffffu, rsum1, 1);
-            l0 = l0 * alpha0 + rsum0;
-            l1 = l1 * alpha1 + rsum1;
-
-            #pragma unroll
-            for (uint32_t dt = 0; dt < 16u; ++dt) {
-                o_acc[dt][0] *= alpha0;
-                o_acc[dt][1] *= alpha0;
-                o_acc[dt][2] *= alpha1;
-                o_acc[dt][3] *= alpha1;
-            }
-
-            // 4) Pack P directly into m16n8k16 A fragment (zero shuffles!) and run O += P * V
-            const uint32_t pa0 = pack_bf16x2(p00, p01);
-            const uint32_t pa1 = pack_bf16x2(p02, p03);
-            const uint32_t pa2 = pack_bf16x2(p10, p11);
-            const uint32_t pa3 = pack_bf16x2(p12, p13);
-
-            const uint32_t k0 = col_t * 2u;
-            const uint32_t k1 = k0 + 1u;
-            const uint32_t k2 = k0 + 8u;
-            const uint32_t k3 = k0 + 9u;
-            #pragma unroll
-            for (uint32_t dt = 0; dt < 16u; ++dt) {
-                const uint32_t dn = dt * 8u + row_t;
-                const __nv_bfloat162 bv0{sm_v.at(k0, dn), sm_v.at(k1, dn)};
-                const __nv_bfloat162 bv1{sm_v.at(k2, dn), sm_v.at(k3, dn)};
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bv0);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bv1);
-                mma_bf16_m16n8k16(o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3],
-                                  pa0, pa1, pa2, pa3, b0, b1);
-            }
+            auto valid = [=](unsigned c) { return c >= my_start && c < my_end; };
+            attention_tc_tile(sm_q[warp], sm_k, sm_v, kv_base, attn_scale, valid, o_acc, m0, m1, l0, l1);
         }
         __syncthreads();
     }
@@ -2028,7 +2292,8 @@ void split_attention_kernel(const __nv_bfloat16* __restrict__ q,
                            uint32_t sliding_window,
                            uint64_t layer_stride_elems,
                            uint64_t slot_or_page_stride_elems,
-                           float attn_scale, AttentionPartial* __restrict__ partials) {
+                           float attn_scale, AttentionPartial* __restrict__ partials,
+                           const VerifyRow* verify) {
     constexpr uint32_t WARPS = 16u;
     const uint32_t row = blockIdx.y;
     const uint32_t qh = blockIdx.x;
@@ -2065,7 +2330,12 @@ void split_attention_kernel(const __nv_bfloat16* __restrict__ q,
     const uint32_t ring_base = is_sliding && start >= window_or_pages
         ? (start / window_or_pages) * window_or_pages : 0u;
     const uint32_t first = start + blockIdx.z * WARPS + warp;
-    for (uint32_t t = first; t < end; t += WARPS * splits) {
+    // The host validates contiguous branches. The anchor stays in
+    // place and every later ancestor is shifted by the same physical gap.
+    const uint32_t root = verify ? positions[verify[row].base] : end;
+    const uint32_t gap = verify ? verify[row].kv_pos - pos : 0;
+    for (uint32_t logical = first; logical < end; logical += WARPS * splits) {
+        const uint32_t t = branch_kv(logical, root, gap);
         const __nv_bfloat16* base = nullptr;
         size_t off = 0;
         if (is_sliding) {
@@ -2207,7 +2477,7 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
                            uint32_t sliding_window,
                            uint64_t layer_stride_elems,
                            uint64_t slot_or_page_stride_elems,
-                           float attn_scale) {
+                           float attn_scale, const VerifyRow* verify) {
     const uint32_t row = blockIdx.y;
     const uint32_t qh = blockIdx.x;
     if (row >= rows || qh >= q_heads) return;
@@ -2233,7 +2503,12 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
     const uint32_t kv_head_off = kvh * 128u;
-    for (uint32_t t = start + warp; t < end; t += 4u) {
+    // The host validates contiguous branches. The anchor stays in
+    // place and every later ancestor is shifted by the same physical gap.
+    const uint32_t root = verify ? positions[verify[row].base] : end;
+    const uint32_t gap = verify ? verify[row].kv_pos - pos : 0;
+    for (uint32_t logical = start + warp; logical < end; logical += 4u) {
+        const uint32_t t = branch_kv(logical, root, gap);
         const __nv_bfloat16* base = nullptr;
         size_t off = 0;
         if (is_sliding) {
@@ -2658,4 +2933,71 @@ void swiglu_kernel(const __nv_bfloat16* __restrict__ gate,
 } // namespace fitq_kernels
 
 #endif // __CUDACC__
+
+// Host schedules disjoint spans in forward order for overlapping moves.
+template<bool Rht>
+__global__ void compact_tree_kv_kernel(
+    __nv_bfloat16* __restrict__ kv_base,
+    const int32_t* __restrict__ page_tables,
+    uint32_t slot,
+    uint32_t src_pos0,
+    uint32_t dst_pos0,
+    uint32_t count,
+    uint32_t num_layers,
+    uint32_t kv_heads,
+    uint32_t head_dim,
+    uint32_t is_sliding,
+    uint32_t window_or_pages,
+    uint64_t layer_stride_elems,
+    uint64_t slot_or_page_stride_elems) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lane = tid & 7u;
+    const uint32_t item = tid >> 3;
+    const uint32_t total = count * num_layers * kv_heads;
+    if (item >= total) return;
+    const uint32_t head = item % kv_heads;
+    const uint32_t rem = item / kv_heads;
+    const uint32_t layer = rem % num_layers;
+    const uint32_t idx = rem / num_layers;
+    const uint32_t s_pos = src_pos0 + idx;
+    const uint32_t d_pos = dst_pos0 + idx;
+    __nv_bfloat16* layer_kv = kv_base + size_t(layer) * 2ull * layer_stride_elems;
+    if constexpr (Rht) {
+        const auto sa = target_address(slot, s_pos, head, kv_heads, window_or_pages,
+                                       slot_or_page_stride_elems, is_sliding ? nullptr : page_tables);
+        const auto da = target_address(slot, d_pos, head, kv_heads, window_or_pages,
+                                       slot_or_page_stride_elems, is_sliding ? nullptr : page_tables);
+        const auto* sk = reinterpret_cast<const TargetPage*>(layer_kv + sa.offset);
+        auto* dk = reinterpret_cast<TargetPage*>(layer_kv + da.offset);
+        const auto* sv = reinterpret_cast<const TargetPage*>(layer_kv + layer_stride_elems + sa.offset);
+        auto* dv = reinterpret_cast<TargetPage*>(layer_kv + layer_stride_elems + da.offset);
+        reinterpret_cast<int4*>(dk->data[da.row])[lane] = reinterpret_cast<const int4*>(sk->data[sa.row])[lane];
+        reinterpret_cast<int4*>(dv->data[da.row])[lane] = reinterpret_cast<const int4*>(sv->data[sa.row])[lane];
+        if (lane == 0u) {
+            dk->scale[da.row] = sk->scale[sa.row];
+            dv->scale[da.row] = sv->scale[sa.row];
+        }
+    } else {
+        auto ptrs = [&](uint32_t p, __nv_bfloat16*& kp, __nv_bfloat16*& vp) {
+            if (is_sliding) {
+                __nv_bfloat16* base = layer_kv + size_t(slot) * slot_or_page_stride_elems;
+                const size_t off = (size_t(p % window_or_pages) * kv_heads + head) * head_dim;
+                kp = base + off; vp = base + layer_stride_elems + off;
+            } else {
+                const int32_t phys = page_tables[size_t(slot) * window_or_pages + (p >> 6)];
+                __nv_bfloat16* base = layer_kv + size_t(phys) * slot_or_page_stride_elems;
+                const size_t off = (size_t(p & 63u) * kv_heads + head) * head_dim;
+                kp = base + off; vp = base + layer_stride_elems + off;
+            }
+        };
+        __nv_bfloat16 *sk, *sv, *dk, *dv;
+        ptrs(s_pos, sk, sv);
+        ptrs(d_pos, dk, dv);
+        reinterpret_cast<int4*>(dk)[lane]     = reinterpret_cast<const int4*>(sk)[lane];
+        reinterpret_cast<int4*>(dk)[lane + 8] = reinterpret_cast<const int4*>(sk)[lane + 8];
+        reinterpret_cast<int4*>(dv)[lane]     = reinterpret_cast<const int4*>(sv)[lane];
+        reinterpret_cast<int4*>(dv)[lane + 8] = reinterpret_cast<const int4*>(sv)[lane + 8];
+    }
+}
+
 } // namespace hdlab::glimmer15

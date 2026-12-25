@@ -10,3 +10,10 @@ if(HDLAB_WITH_CUDA)
 else()
   set_source_files_properties(collective_sm80.cu PROPERTIES LANGUAGE CXX)
 endif()
+
+if(BUILD_TESTING AND HDLAB_WITH_CUDA)
+  # Opt in manually. This test requires a specific masked PCIe group.
+  find_package(Threads REQUIRED)
+  add_executable(test_comm_tp3_soak ../../tests/comm/test_comm_tp3_soak.cu)
+  target_link_libraries(test_comm_tp3_soak PRIVATE hdlab::comm Threads::Threads)
+endif()

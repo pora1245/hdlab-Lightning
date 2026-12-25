@@ -45,3 +45,22 @@ if(BUILD_TESTING AND HDLAB_WITH_CUDA AND HDLAB_ENABLE_MODEL_QWEN4_35B AND TARGET
   add_test(NAME qwen4_35b.bf16_moe COMMAND test_qwen4_bf16_moe)
   set_tests_properties(qwen4_35b.bf16_moe PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+if(BUILD_TESTING AND HDLAB_WITH_CUDA AND HDLAB_ENABLE_MODEL_QWEN38 AND TARGET hdlab::quant_fitq10)
+  add_executable(test_qwen38_dspark_reject_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_qwen38_dspark_reject_gpu.cu")
+  target_link_libraries(test_qwen38_dspark_reject_gpu PRIVATE hdlab::quant_fitq10 hdlab::core)
+  add_test(NAME qwen38.dspark_reject_gpu COMMAND test_qwen38_dspark_reject_gpu)
+  set_tests_properties(qwen38.dspark_reject_gpu PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(test_qwen38_lora_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_qwen38_lora_gpu.cu")
+  target_link_libraries(test_qwen38_lora_gpu PRIVATE hdlab::core)
+  add_test(NAME qwen38.lora_gpu COMMAND test_qwen38_lora_gpu)
+  set_tests_properties(qwen38.lora_gpu PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+if(BUILD_TESTING AND HDLAB_WITH_CUDA AND HDLAB_ENABLE_MODEL_QWEN38 AND HDLAB_ENABLE_VISION AND TARGET hdlab::quant_fitq10)
+  add_executable(test_qwen38_vision_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_qwen38_vision_gpu.cu")
+  target_link_libraries(test_qwen38_vision_gpu PRIVATE hdlab::quant_fitq10 hdlab::core)
+  add_test(NAME qwen38.vision_gpu COMMAND test_qwen38_vision_gpu)
+  set_tests_properties(qwen38.vision_gpu PROPERTIES SKIP_RETURN_CODE 77)
+endif()

@@ -12,6 +12,7 @@ struct TableStoreOptions {
     uint32_t max_rows{256}, io_alignment{4096}, io_window{1 << 20};
     bool (*bind_io_thread)(void*) noexcept{};
     void* context{};
+    bool lock_row_cache{true};
 };
 
 struct TableBacking {
@@ -51,7 +52,7 @@ public:
     DispatchStatus prefetch(std::span<const uint64_t> rows, uint64_t generation);
     void drain();
     TableResidency residency() const noexcept;
-    // File ranges for cross-store admission. RowCache is private and locked.
+    // File ranges for cross-store admission. RowCache is private and locked by default.
     std::span<const TableBacking> backings() const noexcept;
     TableStats stats() const noexcept;
 private:

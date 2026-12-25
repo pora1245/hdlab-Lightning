@@ -1,5 +1,12 @@
 #include "qwen38_timing.hpp"
 #include "qwen38_live.hpp"
+#if HDLAB_ENABLE_VISION && defined(HDLAB_QWEN38_FIXED_TILES) && defined(__CUDACC__)
+#include "qwen38_vision.cuh"
+#include "qwen38_sha256.hpp"
+#endif
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+#include "qwen38_lora.cuh"
+#endif
 #include "quant/fitq10/plain8_rows.hpp"
 #include "qwen38_decode_graph.hpp"
 #include "quant/fitq10/fitq10_gpu_loader.cuh"
@@ -1012,12 +1019,17 @@ struct ExactSplit {
 #endif
 };
 struct Scratch {
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+    lora::Rows adapters;
+#endif
     ExactSplit split, router_split{};
     Workspace router_work{};
     BatchRow* meta;
     uint8_t **pages, *branches, *draft_state;
     DSparkScratch draft{};
     uint16_t *images, *capture;
+    uint16_t *vision_work{}, *vision_result{};
+    unsigned vision_tokens{};
     float *hyper, *normalized, *mix, *low, *inject, *x, *block, *z, *recur;
     float *qg, *q, *gate, *k, *v, *index, *attn, *pooled;
     float *previous, *scores, *shared_gate, *up, *shared, *shared_scale;
@@ -1049,6 +1061,12 @@ struct Scratch {
         branches = a.take<uint8_t>(d.plan.shadows*d.plan.page_bytes);
         draft_state = a.take<uint8_t>(d.loader.mtp ? ring_bytes+sizeof(MtpHidden) : 0);
         images = a.take<uint16_t>(c.vision ? n*hidden : 0);
+#if HDLAB_ENABLE_VISION && defined(HDLAB_QWEN38_FIXED_TILES) && defined(__CUDACC__)
+        if (c.vision) {
+            vision_tokens=std::min({vit::max_tokens,c.max_image_tiles,c.max_vision_pixels/1024});
+            vision_result=a.take<uint16_t>(uint64_t(vision_tokens)*vit::output);
+        }
+#endif
         capture = a.take<uint16_t>(c.draft_mask == 8 ? (d.dspark ? dspark::packed : hidden)*n : 0);
         if (c.draft_mask == 8 && d.dspark) {
             const auto bytes = dspark_scratch_bytes();
@@ -1125,11 +1143,26 @@ struct Scratch {
             router_work = {a.take<uint8_t>(bytes),bytes,stream};
         }
         max_end = std::max(max_end,a.bytes);
+        // Encoding completes on the forward stream before layer work.
+        // Only the last merged result persists across prefill chunks.
+        if (vision_tokens) {
+            a.bytes = phase_base;
+            vision_work = a.take<uint16_t>(vit::scratch_bytes(vision_tokens)/2);
+            max_end = std::max(max_end,a.bytes);
+        }
         a.bytes = max_end;
         // Outside both routed work and the overlaid layer phases. Query and
         // bind reserve the same stream-private counters before sealing.
         split.counters = a.take<unsigned>(exact_counters);
         if (d.exec_mode == ExecMode::Fast) router_split.counters = a.take<unsigned>(exact_counters);
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+        if (d.adapters.slots) {
+            adapters.pitch = (d.adapters.max_rank + 3u) & ~3u;
+            adapters.slots = a.take<uint16_t>(n);
+            adapters.scales = a.take<float>(n);
+            adapters.tmp = a.take<float>(uint64_t(lora::Group::capacity)*n*adapters.pitch);
+        }
+#endif
         bytes = a.bytes;
     }
 };
@@ -1210,7 +1243,7 @@ struct Embed {
         }
 #endif
         auto s = quant::from_fp16(quant::load16(bytes+2*token));
-        out.store(r*stride+j,meta[r].image ? quant::from_bf16(images[r*hidden+j%hidden]) :
+        out.store(r*stride+j,meta[r].image ? quant::from_bf16(images[meta[r].input*hidden+j%hidden]) :
             s*(int(bytes[2*vocab+token*hidden+j%hidden])-128));
     }
 };
@@ -2996,6 +3029,61 @@ __device__ __forceinline__ uint32_t gdn_pack_quant4_mul(float4 v, float inv_m) {
         return uint32_t(int8_t(iv)) & 0xffu;
     };
     return q(v.x) | (q(v.y) << 8) | (q(v.z) << 16) | (q(v.w) << 24);
+}
+
+// Each head is one complete rotation. Only the row statistics cross warps.
+// Match norm_kernel and FITQ's division-based RNE, including at half steps.
+template<bool Decode,bool SharedGain = false,bool Compact = false,bool PackedZ = false,bool WriteRecur = false>
+__global__ __launch_bounds__(Decode ? 768 : 384,Decode ? 2 : 3)
+void gdn_norm_rht128_fast_kernel(float* recur,const float* gate_z,
+                                 const __grid_constant__ Tensor gain,
+                                 const __grid_constant__ fitq10::Sm80Weight w,
+                                 fitq10::sm80::RhtRows out,uint32_t* counters,uint64_t count) {
+    static_assert(!WriteRecur || !Compact);
+    constexpr unsigned heads = Decode ? 2u : 4u, warps = 48 / heads;
+    __shared__ float maxima[warps];
+    __shared__ int sums[warps];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, row = blockIdx.x;
+    if (!row && count)
+        for (uint64_t i = tid; i < count; i += warps*32u) counters[i] = 0;
+    const auto* signs = w.data + w.in_offset();
+    const bool shared = SharedGain || gain.cols == 128u;
+    float4 g = {1.f,1.f,1.f,1.f};
+    if (shared && gain.raw) g = weight4(gain,lane*4);
+    float4 values[heads];
+    float peak = 0.f;
+#pragma unroll
+    for (unsigned j = 0; j < heads; ++j) {
+        const unsigned q = tid + j*warps*32u;
+        const size_t i = size_t(row)*(G/4) + q;
+        auto* r = reinterpret_cast<float4*>(recur) + i;
+        const float4 x = Compact ? dense_bf16_load(recur,i) : *r;
+        const float4 z = PackedZ ? dense_bf16_load(gate_z,i) : reinterpret_cast<const float4*>(gate_z)[i];
+        const float inv = 1.f / ::sqrtf(gdn_norm128_distributed(x) / 128.f + 1.e-6f);
+        if (!shared && gain.raw) g = weight4(gain,q*4);
+        const float4 v{(x.x*inv)*g.x*sigmoid(z.x),(x.y*inv)*g.y*sigmoid(z.y),
+                       (x.z*inv)*g.z*sigmoid(z.z),(x.w*inv)*g.w*sigmoid(z.w)};
+        // One owner per FP32 vector. Out LoRA consumes the pre-sign, unrotated gate product.
+        if constexpr (WriteRecur) *r = v;
+        values[j] = gdn_warp_hadamard_128<false>(gdn_rht_signs4(v,signs,q));
+        peak = fmaxf(peak,gdn_rht_amax4(values[j]));
+    }
+    const float m = fitq10::sm80::rht_decode_max(peak,maxima,warps);
+    auto* dst = reinterpret_cast<uint32_t*>(out.xq + size_t(row)*out.stride);
+    int sum = 0;
+#pragma unroll
+    for (unsigned j = 0; j < heads; ++j)
+        dst[tid + j*warps*32u] = gdn_pack_quant4(values[j],m,sum);
+    sum = __reduce_add_sync(0xffffffffu,sum);
+    if (!lane) sums[warp] = sum;
+    __syncthreads();
+    if (!warp) {
+        sum = __reduce_add_sync(0xffffffffu,lane < warps ? sums[lane] : 0);
+        if (!lane) {
+            out.xsum[row] = sum;
+            out.xamax[row] = m;
+        }
+    }
 }
 
 template<bool Decode,bool SharedGain = false,bool Compact = false,bool PackedZ = false>
@@ -6051,6 +6139,16 @@ template<class... Ops> bool configure_forward() {
         reinterpret_cast<const void*>(exact_bf16_tc_64x64_kernel<false>),
 #if HDLAB_FAST_FMAD
         reinterpret_cast<const void*>(conv_prefill_vec_kernel<true,true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<true,true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<false,true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<false>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<false,true,true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<false,true,true,true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<false,true,false,true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<false,false,false,true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<true,false,false,false,true>),
+        reinterpret_cast<const void*>(gdn_norm_rht128_fast_kernel<false,false,false,false,true>),
         reinterpret_cast<const void*>(gdn_norm_rht2048_fast_kernel<false,true,true,true>),
         reinterpret_cast<const void*>(gdn_norm_rht2048_fast_kernel<false,true,false,true>),
         reinterpret_cast<const void*>(gdn_norm_rht2048_fast_kernel<false,false,false,true>),
@@ -6785,6 +6883,18 @@ bool test_packed_conv(unsigned n,BatchRow* rows,float* qkv,Tensor w,float* out) 
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool test_gdn_rht128(unsigned n,float* ref,float* recur,const float* gate,Tensor gain,
+                     fitq10::Sm80Weight w,fitq10::sm80::RhtRows out,bool compact) {
+    if (!run_norm(nullptr,n,48,{ref,ref,128,G,gain,gate})) return false;
+    if (compact)
+        gdn_norm_rht128_fast_kernel<false,true,true><<<n,384>>>(recur,gate,gain,w,out,nullptr,0);
+    else if (n == 1)
+        gdn_norm_rht128_fast_kernel<true,false,false,false,true><<<n,768>>>(recur,gate,gain,w,out,nullptr,0);
+    else
+        gdn_norm_rht128_fast_kernel<false,false,false,false,true><<<n,384>>>(recur,gate,gain,w,out,nullptr,0);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool test_gdn_rht_pair(unsigned n,const float* recur,const float* gate,Tensor gain,
                        fitq10::Sm80Weight w,fitq10::sm80::RhtRows ref,fitq10::sm80::RhtRows fast,
                        bool decode) {
@@ -7324,6 +7434,9 @@ bool test_indexer(const BatchRow* meta,const float* queries,float* scores,Select
 }
 #endif
 struct LiveBatch {
+    uint16_t* lora_slots{};
+    float* lora_scales{};
+    bool active_lora{};
     struct Sequence {
         uint8_t *state{}, *shadow{}, *branches{};
         unsigned cut{}, first{}, count{}, page_start{}, pages{};
@@ -7541,19 +7654,20 @@ static bool capture_graph(cudaStream_t st,void*& target,Submit submit) {
     return cudaGraphUpload(exec,st) == cudaSuccess;
 }
 #endif
-Live::Live() = default;
+Live::Live(bool skip_multi_ingest) : dspark_skip_multi_ingest_(skip_multi_ingest) {}
 void Live::reset_graphs() {
+    auto reset = [](DecodeGraph& g) {
 #ifdef __CUDACC__
-    if (prefill_graph_.exec) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(prefill_graph_.exec));
-    for (auto& g : verify_graphs_)
-        if (g.exec) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(g.exec));
-    if (propose_graph_) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(propose_graph_));
-    for (auto& g : graphs_)
         if (g.exec) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(g.exec));
 #endif
-    prefill_graph_ = {};
-    graphs_ = {};
-    verify_graphs_ = {};
+        g = {};
+    };
+    reset(prefill_graph_);
+    for (auto& g : graphs_) reset(g);
+    for (auto& g : verify_graphs_) reset(g);
+#ifdef __CUDACC__
+    if (propose_graph_) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(propose_graph_));
+#endif
     propose_graph_ = nullptr;
     capture_propose_ = false;
     graph_exec_bytes_ = 0;
@@ -7633,7 +7747,10 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
 #endif
 #endif
     const bool count_experts = enable_expert_counts();
-    if (pinned_main_.allocate(defer_ingest ? sizeof(uint32_t) : 0) != cudaSuccess ||
+    const size_t status_bytes = defer_ingest ? sizeof(uint32_t) : 0;
+    const size_t adapter_host_bytes = d.adapters.slots ?
+        size_t(std::max(c.bucket_rows,c.chunk_tokens))*(sizeof(float)+sizeof(uint16_t)) : 0;
+    if (pinned_main_.allocate(status_bytes+adapter_host_bytes) != cudaSuccess ||
         pinned_io_.allocate(count_experts ? layers*sizeof(unsigned) : 0) != cudaSuccess ||
         cudaStreamCreateWithFlags(&io_stream_,cudaStreamNonBlocking) != cudaSuccess)
         throw std::runtime_error("CUDA host staging setup failed");
@@ -7678,6 +7795,7 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
     std::vector<RamShard*> ram_shards;
     std::vector<const HostShard*> ram_meta;
     std::unordered_set<FileNameKey, FileNameHash> ram_ple_keys;
+    ram_shards_.clear();
     {
         uint64_t first = 0;
         for (const auto& shard : shards_) {
@@ -7700,10 +7818,12 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
             if (t.mode == TableMode::Ram) {
                 auto ptr = std::make_unique<RamShard>(t,fd,/*defer_populate=*/true);
                 ram_shards.push_back(ptr.get());
+                ram_shards_.push_back(ptr.get());
                 ram_meta.push_back(&shard);
                 if (!shard.tensor_name.empty()) ram_ple_keys.insert({shard.container, shard.tensor_name});
                 tables_.push_back(std::move(ptr));
             } else {
+                ram_shards_.push_back(nullptr);
                 tables_.push_back(std::make_unique<TieredTableStore>(t,TableStoreOptions{fd,max_rows}));
             }
             first += shard.rows;
@@ -7878,12 +7998,12 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
             const auto& dw = dspark_plan_;
             if (!sidecar_ || dw.bytes > d.request.W)
                 throw std::runtime_error("missing DSpark weights or shared target tensors");
-            dspark_base = weights_.data + (d.request.W - dw.bytes);
+            dspark_base = weights_.data + (d.request.W - d.adapters.bytes - dw.bytes);
             if (sidecar_->is_streamed()) {
                 stage_dspark_here = true;
                 for (const auto& rec : sidecar_->records()) {
                     const auto& t = sidecar_->container().tensors.at(rec.name);
-                    const uint64_t bytes = (t.format == QuantFormatId::FitqPacked)
+                    const uint64_t bytes = (t.format != QuantFormatId::Exact)
                         ? sidecar_->container().sm80_plan(rec.name, sidecar_->options()).bytes()
                         : t.parts.at("data").byte_size();
                     if (!fits(rec.offset, bytes, dw.bytes))
@@ -8038,7 +8158,7 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
                             const auto& t = *m.tensor;
                             desc.dst_ptr = dspark_base + db.offset;
                             desc.format = static_cast<uint8_t>(t.format);
-                            if (t.format == QuantFormatId::FitqPacked) {
+                            if (t.format != QuantFormatId::Exact) {
                                 auto plan = cf.sm80_plan(m.name, sidecar_->options());
                                 if (plan.bytes() != db.bytes || !fits(db.offset, plan.bytes(), dspark_plan_.bytes))
                                     throw std::runtime_error("DSpark repack size changed");
@@ -8046,7 +8166,7 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
                                 desc.rows = t.weight->rows;
                                 desc.cols = t.weight->columns;
                                 desc.stride_bytes = static_cast<uint32_t>(t.weight->data.stride_bytes);
-                                desc.code = static_cast<uint8_t>(t.code);
+                                desc.code = static_cast<uint8_t>(plan.layout.code);
                                 desc.has_row_sum = plan.has_row_sum ? 1u : 0u;
                                 desc.input_signs_bytes = static_cast<uint32_t>(t.weight->input_signs.bytes);
                                 desc.input_signs_off = intern_signs(t.weight->input_signs);
@@ -8202,14 +8322,14 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
                     return sp;
                 }
                 auto& db = it->second;
-                const uint64_t bytes = (t.format == QuantFormatId::FitqPacked)
+                const uint64_t bytes = (t.format != QuantFormatId::Exact)
                     ? sidecar_->container().sm80_plan(name, sidecar_->options()).bytes()
                     : t.parts.at("data").byte_size();
                 if (bytes != db.bytes || !fits(db.offset, bytes, dspark_plan_.bytes))
                     throw std::runtime_error("DSpark streamed size mismatch");
                 cpu_targets.push_back({dspark_base + db.offset, db.bytes, nullptr, nullptr, &db, 0});
                 sp.user = &cpu_targets.back();
-                if (t.format == QuantFormatId::FitqPacked) {
+                if (t.format != QuantFormatId::Exact) {
                     sp.action = fitq10::Container::StreamAction::RepackSm80;
                     sp.repack_options = sidecar_->options();
                 } else {
@@ -8424,7 +8544,7 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
         timetable::Span sidecar("cb_dspark_load","kind=bind");
         if (!sidecar_ || !embed_.raw || !head_.matrix.data || w.bytes > d.request.W)
             throw std::runtime_error("missing DSpark weights or shared target tensors");
-        auto* base = weights_.data+(d.request.W-w.bytes);
+        auto* base = weights_.data+(d.request.W-d.adapters.bytes-w.bytes);
         if (!dspark_uploaded_in_pool) {
             std::vector<uint8_t> strip(fitq10::min_strip_bytes);
             sidecar_->stage(strip,[&](uint64_t pos,fitq10::Bytes bytes) {
@@ -8456,12 +8576,21 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
     pages_.allocate(d.rank.page_count*d.plan.page_bytes);
     scratch_.allocate(scratch_bytes(c,d));
     batch_ = std::make_unique<LiveBatch>(scratch_.data,c,d,stream);
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+    if (d.adapters.slots) {
+        batch_->s.adapters.table = lora::load(d.adapters,weights_.data+d.request.W-d.adapters.bytes);
+        auto* tail = static_cast<uint8_t*>(pinned_main_.data)+PinnedStage::capacity+status_bytes;
+        batch_->lora_scales = reinterpret_cast<float*>(tail);
+        batch_->lora_slots = reinterpret_cast<uint16_t*>(batch_->lora_scales+batch_->s.capacity);
+    }
+#endif
     auto& b = *batch_;
     b.draft = bound;
     if (d.dspark) {
         // Validate every actual projection against the stream's fixed MMA
         // lease, including the borrowed target head, before sealing.
         auto check = [&](const dspark::Weight& w,unsigned n) {
+            if (w.is_exact()) return;
             const auto width = w.layout.rows;
             MatrixView out{b.s.draft.base_logits,4ULL*n*width,4ULL*width,n,width,4,Dtype::F32};
             fitq10::SegTab table{};
@@ -8561,9 +8690,9 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
     if (d.exec_mode != ExecMode::Fast || !c.graph_count || d.loader.mtp) return;
     (void)decode_graph_pad(); // Cache the runtime switch before seal.
     const bool expand = !d.dspark && c.graph_count == 2 && c.graph_rows[0] == 1 && c.graph_rows[1] >= 32 &&
-        !d.loader.vision && !c.draft_mask;
+        !c.draft_mask;
     const bool expand_dspark = d.dspark && c.graph_count == 2 && c.graph_rows[0] == 1 && c.graph_rows[1] >= 32 &&
-        !d.loader.vision && !d.loader.mtp && c.draft_mask == uint32_t(DraftStrategy::BlockTapDrafter);
+        !d.loader.mtp && c.draft_mask == uint32_t(DraftStrategy::BlockTapDrafter);
     const bool expanded = expand || expand_dspark;
     constexpr unsigned short_count = std::size(decode_buckets);
     const unsigned captures = expanded ? short_count+(long_ctx_multi_graph() ? short_count : 1)
@@ -8572,6 +8701,12 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
     const unsigned graph_count = captures+verify_graphs_.size()+1;
     if (captures > graphs_.size()) throw std::runtime_error("decode graph executable budget exceeded");
     graph_exec_bytes_ = c.graph_count*graph_pool_bytes;
+    auto capture = [&](DecodeGraph& g,unsigned rows,bool long_context) {
+        g = {rows,nullptr,long_context,!b.tap.tap_layers.empty()};
+        return capture_graph(st,g.exec,[&] {
+            return forward_body(b.s.ple,nullptr,nullptr,true,Untimed{});
+        }) && finish();
+    };
     unsigned slot = 0;
     for (unsigned gi = 0; gi < captures; ++gi) {
         const unsigned B = expanded ? decode_buckets[gi%short_count] : c.graph_rows[gi];
@@ -8597,12 +8732,11 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
         if (!copy(b.s.meta,b.rows.data(),B*sizeof(BatchRow),Copy::Upload) ||
             !copy(b.s.pages,b.maps.data(),sizeof(uint8_t*),Copy::Upload) || !finish())
             throw std::runtime_error("decode graph metadata upload failed");
-        if (d.dspark) b.tap.tap_layers = DSparkWeights::target_layer_ids;
-        auto& g = graphs_[slot++];
-        g = {B,nullptr,long_context};
-        if (!capture_graph(st,g.exec,[&] {
-                return forward_body(b.s.ple,nullptr,nullptr,true,Untimed{});
-            }) || !finish()) throw std::runtime_error("decode graph setup failed");
+        if (d.dspark && (!dspark_skip_multi_ingest_ || B == 1))
+            b.tap.tap_layers = DSparkWeights::target_layer_ids;
+        if (!capture(graphs_[slot],B,long_context))
+            throw std::runtime_error("decode graph setup failed");
+        ++slot;
     }
     capture_propose_ = d.dspark && c.graph_count == 2;
     const unsigned max_rows = std::min({c.max_k+1,b.s.capacity,b.s.verifying,b.s.logits_cap,verify_rows});
@@ -8623,15 +8757,12 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
             if (!add(0,r,0,r,r ? r-1 : HDLAB_NONE,true,input))
                 throw std::runtime_error("verify graph row setup failed");
         if (long_context) b.longest = context;
-        auto& g = verify_graphs_[captured++];
-        g.rows = rows;
-        g.long_context = long_context;
-        if (!finish() || !capture_graph(st,g.exec,[&] {
-                return forward_body(b.s.ple,nullptr,nullptr,true,Untimed{});
-            }) || !finish()) throw std::runtime_error("verify graph setup failed");
+        if (!finish() || !capture(verify_graphs_[captured],rows,long_context))
+            throw std::runtime_error("verify graph setup failed");
+        ++captured;
     }
 #if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
-    // One executable in the existing graph pool. Require full score tiles
+    // Prefill graphs share the existing pool. Require full score tiles
     // and a single slice even at the largest captured stride. OuterK changes
     // only the number of independent 64-group iterations per CTA. Selection
     // preserves group order, including ties, across stripe counts.
@@ -8649,10 +8780,8 @@ void Live::bind(Descriptor& d,const ArenaConfigC& c,void* stream) {
         std::fill_n(b.rows.begin(),chunk,BatchRow{});
         b.rows[0].count = chunk;
         if (d.dspark) b.tap.tap_layers = DSparkWeights::target_layer_ids;
-        prefill_graph_.rows = chunk;
-        if (!finish() || !capture_graph(st,prefill_graph_.exec,[&] {
-                return forward_body(b.s.ple,nullptr,nullptr,true,Untimed{});
-            }) || !finish()) throw std::runtime_error("prefill graph setup failed");
+        if (!finish() || !capture(prefill_graph_,chunk,false))
+            throw std::runtime_error("prefill graph setup failed");
     }
 #endif
     reset_batch();
@@ -8838,7 +8967,7 @@ bool Live::eligible_dspark(const drafter::DraftRing& ring,drafter::DraftLayout l
     return root < dspark::V && dspark::valid_proposal_ring(ring,layout);
 }
 
-bool Live::submit_dspark(const drafter::DraftRing& ring,unsigned root) {
+bool Live::submit_dspark(const drafter::DraftRing& ring,unsigned root,const DraftSampleParams& draft) {
     timetable::Span propose_time("drv_sample_submit","kind=dspark");
     auto& s = dspark_scratch();
     const auto& p = desc_->policy;
@@ -8850,23 +8979,39 @@ bool Live::submit_dspark(const drafter::DraftRing& ring,unsigned root) {
     const auto& work = batch_->s.work;
     const Workspace mma_ws = work.data && work.bytes >= s.mma.bytes ?
         Workspace{work.data,work.bytes,stream_} : s.mma;
+    if (draft.stop_count > 16 || !std::isfinite(draft.temp) || draft.temp < 0) return false;
+    const auto& layout = ring.layout();
 #ifdef __CUDACC__
     const ProposeConfig config{options_.mode,dspark_query_rows_,dspark_sample_off_,mma_ws.data,mma_ws.bytes};
-    if (propose_graph_ && !prof_ && config == propose_config_) {
-        const auto& layout = ring.layout();
+    const bool graph = propose_graph_ && !prof_ && config == propose_config_;
+    if (graph || draft.temp > 0) {
         const auto codes = ring.codes(0,0);
         const auto scales = reinterpret_cast<const float*>(codes+layout.planes*layout.physical()*dspark::D);
-        const ProposeParams params{codes,scales,ring.committed(),root,0};
+        ProposeParams params{codes,scales,ring.committed(),root,0};
+        params.draft_temp = draft.temp;
+        params.draft_seed = draft.seed;
+        params.draft_rng_offset = draft.rng_offset;
+        params.stop_count = draft.stop_count;
+        std::copy_n(draft.stops,draft.stop_count,params.stops);
         // The result DMA reuses this slot on the same stream, then fences it.
         auto st = static_cast<cudaStream_t>(stream_);
         std::memcpy(pinned_main_.data,&params,sizeof(params));
-        if (cudaMemcpyAsync(s.params,pinned_main_.data,sizeof(params),cudaMemcpyHostToDevice,st) != cudaSuccess ||
-            cudaGraphLaunch(static_cast<cudaGraphExec_t>(propose_graph_),st) != cudaSuccess) return false;
-        ++propose_graph_launches;
-        return true;
+        if (cudaMemcpyAsync(s.params,pinned_main_.data,sizeof(params),cudaMemcpyHostToDevice,st) != cudaSuccess)
+            return false;
+        if (graph) {
+            if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(propose_graph_),st) != cudaSuccess) return false;
+            ++propose_graph_launches;
+            return true;
+        }
     }
     ++propose_graph_misses;
+#else
+    *s.params = {nullptr,nullptr,ring.committed(),root,0,draft.temp,draft.stop_count,draft.seed,draft.rng_offset};
+    std::copy_n(draft.stops,draft.stop_count,s.params->stops);
 #endif
+    if (draft.temp > 0)
+        return dspark::propose_block(batch_->draft,s,ring,layout,root,dspark_query_rows_,dspark_sample_off_,
+                                     dspark::ProjectFused{s.sms},mma_ws,options_.mode,s.params);
     return dspark::propose_block_fast(batch_->draft,mma_ws,options_.mode,s,ring,
         {p.draft_window_cap,p.draft_sink_tokens},root,dspark_query_rows_,dspark_sample_off_);
 }
@@ -8975,11 +9120,16 @@ bool Live::collect_dspark(std::span<int32_t> ids,std::span<float> scores) {
 }
 
 bool Live::propose_dspark(const drafter::DraftRing& ring,unsigned root,
-                          std::span<int32_t> ids,std::span<float> scores) {
+                          std::span<int32_t> ids,std::span<float> scores,
+                          const DraftSampleParams& draft,DraftProposal* dst_proposals) {
     auto& s = dspark_scratch();
     constexpr unsigned count = dspark::B-1;
     if (ids.size() > count || ids.size() != scores.size()) return false;
-    auto submit = [&] { return submit_dspark(ring,root); };
+    if (draft.temp > 0 && !dst_proposals) return false;
+    auto submit = [&] {
+        return submit_dspark(ring,root,draft) && (!draft.temp ||
+            copy(dst_proposals,s.proposals,ids.size()*sizeof(DraftProposal),Copy::Local));
+    };
     auto download = [&] {
         std::array<uint32_t,2*count> result;
         if (!copy(result.data(),s.candidates,sizeof(result),Copy::Download) || !ingest_ok()) return false;
@@ -9004,10 +9154,36 @@ uint64_t Live::scratch_bytes(const ArenaConfigC& c,const Descriptor& d) {
 uint64_t Live::allocated_bytes() const {
     return weights_.size+pages_.size+states_.size+scratch_.size+draft_pages_.size+graph_exec_bytes_;
 }
+#if HDLAB_ENABLE_VISION && defined(HDLAB_QWEN38_FIXED_TILES) && defined(__CUDACC__)
+bool Live::encode_image(const VisionSpanC& v) {
+    auto& s=batch_->s;
+    const auto st=static_cast<cudaStream_t>(stream_);
+    if (!vision_ || !s.vision_work || uint64_t(v.grid_h)*v.grid_w>4ull*s.vision_tokens ||
+        !fits(v.first_row,v.token_count,s.capacity)) return false;
+    // A prefill or prefix checkpoint can cut through an image. Keep the
+    // last complete projection in scratch, independent of slot ownership.
+    Sha256 hash;
+    hash.update(&v.grid_h,sizeof(v.grid_h));
+    hash.update(&v.grid_w,sizeof(v.grid_w));
+    hash.update(v.data.ptr,v.data.bytes);
+    const auto key=hash.finish();
+    auto result=reinterpret_cast<vit::B*>(s.vision_result);
+    if (!image_valid_ || cached_image_!=key) {
+        image_valid_=false;
+        if (!vit::encode(st,s.split.sms,options_.mode,*vision_,{v.grid_h,v.grid_w},v.data.ptr,
+                         reinterpret_cast<vit::B*>(s.vision_work),result)) return false;
+        cached_image_=key;
+        image_valid_=true;
+    }
+    return cudaMemcpyAsync(s.images+v.first_row*hidden,result+v.data.lease*hidden,
+                           2ull*v.token_count*hidden,cudaMemcpyDeviceToDevice,st)==cudaSuccess;
+}
+#endif
 void Live::reset_batch() {
     auto& b = *batch_;
     b.n = b.seqs = b.page_count = b.sampled = b.longest = 0;
     b.compact = false;
+    b.active_lora = false;
     b.tap = {};
 }
 bool Live::begin(unsigned slot,unsigned tx,uint64_t cut,VerifyKind kind,std::span<const PageRef> resident,
@@ -9061,8 +9237,8 @@ bool Live::add(unsigned tx,unsigned row,unsigned token,unsigned pos,unsigned par
     m.pos = pos;
     m.token = token;
     m.input = row;
-    m.image = input.image != nullptr;
-    if (m.image && !copy(b.s.images+b.n*hidden,input.image,2*hidden,Copy::Upload)) return false;
+    m.image = input.device_image || input.image != nullptr;
+    if (input.image && !copy(b.s.images+row*hidden,input.image,2*hidden,Copy::Upload)) return false;
     m.rotation = b.rotation(int32_t(coordinate),input.axes);
     if (pos%pool_ratio == pool_ratio-1)
         m.pool = b.rotation(int32_t(coordinate)-int(pool_ratio-1),input.pool_axes);
@@ -9075,6 +9251,13 @@ bool Live::add(unsigned tx,unsigned row,unsigned token,unsigned pos,unsigned par
     if (row != b.n) b.compact = true;
     if (!input.tap_layers.empty() && !b.n) b.tap = input;
     b.longest = std::max(b.longest,pos+1);
+    if (b.lora_slots) {
+        const uint16_t slot = input.lora_pack & 0xffffu;
+        const unsigned milli = input.lora_pack >> 16;
+        b.lora_slots[b.n] = milli ? slot : 0;
+        b.lora_scales[b.n] = milli/1000.f;
+        b.active_lora |= slot && milli;
+    }
     b.row_index[row] = b.n++;
     b.rows[seq.first].count = ++seq.count;
     return true;
@@ -9121,6 +9304,92 @@ bool Live::warmup_io() {
 #endif
 }
 
+bool Live::vram_copy(void* dst,const void* src,size_t bytes,Copy kind) {
+#ifdef __CUDACC__
+    auto dir = kind == Copy::Local ? cudaMemcpyDeviceToDevice :
+               kind == Copy::Upload ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost;
+    return cudaMemcpyAsync(dst,src,bytes,dir,io_stream_) == cudaSuccess;
+#else
+    (void)kind;
+    std::memcpy(dst,src,bytes);
+    return true;
+#endif
+}
+
+bool Live::finish_vram(bool ok) {
+#ifdef __CUDACC__
+    return cudaStreamSynchronize(io_stream_) == cudaSuccess && ok;
+#else
+    return ok;
+#endif
+}
+
+bool Live::write_vram_header(uint64_t page,const void* hdr,size_t bytes) {
+    return finish_vram(vram_copy(pages_.data+page*desc_->plan.page_bytes,hdr,bytes,Copy::Upload));
+}
+
+bool Live::read_vram_header(uint64_t page,void* hdr,size_t bytes) {
+    return finish_vram(vram_copy(hdr,pages_.data+page*desc_->plan.page_bytes,bytes,Copy::Download));
+}
+
+bool Live::exchange_vram(const PageRefC* refs,uint32_t count,uint64_t offset,
+                         void* data,uint64_t bytes,bool load,bool host) {
+    const auto stride = desc_->plan.page_bytes;
+    auto* ptr = static_cast<uint8_t*>(data);
+    while (bytes) {
+        if (offset/stride >= count) return finish_vram(false);
+        auto* page = pages_.data+refs[offset/stride].id*stride+offset%stride;
+        const auto n = std::min<uint64_t>(bytes,stride-offset%stride);
+        if (!vram_copy(load ? ptr : page,load ? page : ptr,n,
+                       !host ? Copy::Local : load ? Copy::Download : Copy::Upload))
+            return finish_vram(false);
+        ptr += n;
+        offset += n;
+        bytes -= n;
+    }
+    return finish_vram(true);
+}
+
+bool Live::copy_state_to_pages(unsigned slot,const PageRefC* refs,uint32_t count,
+                               uint64_t offset,uint64_t bytes) {
+    return exchange_vram(refs,count,offset,current_[slot],bytes,false,false);
+}
+
+bool Live::copy_state_from_pages(unsigned slot,const PageRefC* refs,uint32_t count,
+                                 uint64_t offset,uint64_t bytes) {
+    return exchange_vram(refs,count,offset,current_[slot],bytes,true,false);
+}
+
+bool Live::copy_page_d2d(uint64_t dst,uint64_t src,unsigned valid) {
+    const auto bytes = desc_->plan.page_bytes;
+    auto* data = pages_.data+dst*bytes;
+    bool ok = vram_copy(data,pages_.data+src*bytes,bytes,Copy::Local);
+    auto zero = [&](void* start,size_t n) {
+#ifdef __CUDACC__
+        if (ok) ok = cudaMemsetAsync(start,0,n,io_stream_) == cudaSuccess;
+#else
+        std::memset(start,0,n);
+#endif
+    };
+    auto trim = [&](auto* p) {
+        for (unsigned l = 0; l < qsa_layers+desc_->loader.mtp; ++l) {
+            for (unsigned h = 0; h < kv_heads; ++h)
+                for (auto plane : {&p[l].k[h],&p[l].v[h]}) {
+                    zero(&plane->data[valid],(page_tokens-valid)*sizeof(plane->data[0]));
+                    if constexpr (requires { plane->scale[valid]; })
+                        zero(&plane->scale[valid],(page_tokens-valid)*sizeof(plane->scale[0]));
+                }
+            zero(&p[l].pooled[valid/pool_ratio],
+                 (page_tokens/pool_ratio-valid/pool_ratio)*sizeof(p[l].pooled[0]));
+        }
+    };
+    if (valid < page_tokens) {
+        if (desc_->policy.kv_format == KvFormat::Bf16) trim(reinterpret_cast<Bf16Page*>(data));
+        else trim(reinterpret_cast<QsaPage*>(data));
+    }
+    return finish_vram(ok);
+}
+
 bool Live::exchange_state(unsigned slot,const StateSection& section,std::byte* data,bool load) {
     auto start = current_[slot]+section.offset;
     return load ? copy(start,data,section.bytes,Copy::Upload,true) :
@@ -9158,6 +9427,17 @@ bool Live::forward(float* ple,bool (*wait)(void*),void* owner) {
     const unsigned n = b.n;
     b.tap_stride_rows = n;
     if (!n) return true;
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+    auto upload_adapters = [&](unsigned count) {
+        // Shared graphs read every captured row, even on a base-only replay.
+        const unsigned live = b.active_lora ? n : 0;
+        std::fill(b.lora_slots+live,b.lora_slots+count,0);
+        std::fill(b.lora_scales+live,b.lora_scales+count,0.f);
+        auto st = static_cast<cudaStream_t>(stream_);
+        return cudaMemcpyAsync(s.adapters.slots,b.lora_slots,count*sizeof(uint16_t),cudaMemcpyHostToDevice,st) == cudaSuccess &&
+               cudaMemcpyAsync(s.adapters.scales,b.lora_scales,count*sizeof(float),cudaMemcpyHostToDevice,st) == cudaSuccess;
+    };
+#endif
     auto upload = [&] {
         timetable::Span transfer("drv_h2d_upload","kind=copy");
         return copy(s.meta,b.rows.data(),n*sizeof(BatchRow),Copy::Upload) &&
@@ -9168,6 +9448,9 @@ bool Live::forward(float* ple,bool (*wait)(void*),void* owner) {
         if (b.rows[0].shadow && !b.rows[0].branches) ++verify_graph_misses;
         const auto entry = prof_now_ns();
         const double gap = prof_has_prev_ ? (entry-prof_last_return_ns_)*1e-6 : 0.;
+#ifdef HDLAB_QWEN38_FIXED_TILES
+        if (b.active_lora && !upload_adapters(n)) return false;
+#endif
         if (!upload()) return false;
         const double up = (prof_now_ns()-entry)*1e-6;
         ProfAccum p{};
@@ -9225,7 +9508,7 @@ bool Live::forward(float* ple,bool (*wait)(void*),void* owner) {
     ) {
         const bool long_context = b.longest/pool_ratio > index_top_k;
         hit = decode_graph(graphs_,n,long_context,s.capacity,s.logits_cap,b.rows.size(),
-                           b.page_count,PinnedStage::capacity);
+                           b.page_count,PinnedStage::capacity,!taps.empty());
     }
     if (prefill_graph_.exec && n == prefill_graph_.rows && b.seqs == 1 &&
         !verify && !proposing && !b.compact && graph_taps && !prof_ &&
@@ -9244,6 +9527,9 @@ bool Live::forward(float* ple,bool (*wait)(void*),void* owner) {
         for (const auto& g : verify_graphs_)
             if (g.exec && g.rows == n && g.long_context == long_context) hit = &g;
     }
+#ifdef HDLAB_QWEN38_FIXED_TILES
+    if (s.adapters.table && (hit || b.active_lora) && !upload_adapters(hit ? hit->rows : n)) return false;
+#endif
     // Audited invariant: forward_body() writes/reads Live::pinned_main_ ONLY for
     // scaled-test trace downloads (!trace.empty()) or non-DSpark host tap downloads
     // (!desc_->dspark && !taps.empty()). Driver::Impl::sample_batch() uses its own
@@ -9339,6 +9625,10 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
     const bool dspark_overlap_ingest = fast && !prof_ && desc_->dspark && verify && !proposing &&
         b.seqs == 1 && !b.rows[0].branches && n <= dspark::VerifyStage::rows && b.dspark_stream_ &&
         tap_mode_ == TapMode::Mean && b.tap.tap_layers.size() == dspark::L && b.tap.tap_layers.back() == DSparkWeights::target_layer_ids.back();
+#endif
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+    const auto* adapter_mask = s.adapters.table && (in_graph || b.active_lora) ?
+        desc_->adapters.mask.data() : nullptr;
 #endif
     struct Projection { const Tensor& w; float* y; bool precise = false; };
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
@@ -9545,8 +9835,12 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                     if (!run_bf16(st,s.split.sms,count,w,input,y)) return false;
                     continue;
                 }
+                // The single-token MoE batch also has a one-row shared router.
+                // warp1 resolves each output row independently, including the tail.
                 const bool batchable = fast && count <= 32u && !precise && packed_bf16(w) && !(uintptr_t(w.raw) & 15u) &&
-                    !(uintptr_t(x)&15) && !(w.cols&63) && w.rows >= 16u && !(w.rows&15) &&
+                    !(uintptr_t(x)&15) && !(w.cols&63) &&
+                    ((w.rows >= 16u && !(w.rows&15)) ||
+                     (count == 1 && list.size() == 4 && y == s.shared_scale && w.rows == 1)) &&
                     (count <= 2u ? (w.cols >= 1024u && w.cols <= 4096u) : (w.cols > 0u));
                 if (batchable) {
                     if (exact_batch.count &&
@@ -10195,6 +10489,19 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             if (!observe(&TraceRow::ple,s.hyper)) return false;
 #endif
         }
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+        const unsigned mask = adapter_mask && i < layers ? adapter_mask[i] : 0;
+        const bool qsa_in_lora = mask & ((1u << lora::Output)-1);
+        const bool qsa_out_lora = mask & (1u << lora::Output);
+        const bool gdn_in_lora = mask & ((1u << lora::Out)-(1u << lora::QKV));
+        const bool gdn_out_lora = mask & (1u << lora::Out);
+        const bool shared_lora = mask >> lora::Gate;
+        auto adapt = [&](lora::Module m,const float* x,float* y) {
+            return !(mask & (1u << m)) || lora::apply(st,s.adapters,n,i,m,x,y);
+        };
+#else
+        [[maybe_unused]] constexpr bool qsa_out_lora=false,gdn_in_lora=false,gdn_out_lora=false,shared_lora=false;
+#endif
         const void* packed_x = nullptr;
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         // Packed HC leaves routed scratch free for input unpacking.
@@ -10224,15 +10531,16 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             const Gdn v = verify ? s.journal.layer(g,s.verifying) : s.ordinary;
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             fitq10::SegTab packed_in, packed_out;
-            const bool can_pack_out = pack_output && packed_group(packed_out,s.recur,{{l.out,s.block}});
+            const bool can_pack_out = !gdn_out_lora && pack_output && packed_group(packed_out,s.recur,{{l.out,s.block}});
             const uint64_t conv_bytes_needed = uint64_t(n)*channels*sizeof(uint16_t) +
                 uint64_t(gdn_heads)*ceil_div(n,32u)*wy_chunk_bytes;
             bool packed_gdn = false;
-            if (dense_bf16 && gdn_bf16_conv_fast() && gdn_rht_fast() && b.seqs == 1 &&
+            if (!gdn_in_lora && !gdn_out_lora && dense_bf16 && gdn_bf16_conv_fast() && gdn_rht_fast() && b.seqs == 1 &&
                 n <= context && ceil_div(n,32u) <= 65535u && !(channels%512) &&
                 s.work.bytes >= conv_bytes_needed && !((uintptr_t(s.work.data)|uintptr_t(v.qkv)|
                 uintptr_t(s.recur)|uintptr_t(s.z))&15u) && state_dim == 128 && gdn_heads == 48 &&
-                G == 6144 && !l.out.raw && l.out.matrix.layout.columns == G && l.out.matrix.rot_in == 2048 &&
+                G == 6144 && !l.out.raw && l.out.matrix.layout.columns == G &&
+                (l.out.matrix.rot_in == 2048 || l.out.matrix.rot_in == 128) &&
                 std::none_of(b.rows.begin(),b.rows.begin()+n,[](const BatchRow& r) { return r.shadow || r.branches; }) &&
                 packed_group(packed_in,s.x,{{l.qkv,v.qkv},{l.z,s.z}})) {
                 fitq10::SegTab output;
@@ -10301,9 +10609,17 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             })) return false;
 #ifdef __CUDACC__
             // Resolve the consumer before choosing the recurrent output format.
+#ifdef HDLAB_QWEN38_FIXED_TILES
+            if (gdn_in_lora && !lora::apply_group(st,s.adapters,n,i,mask,s.x,
+                {{lora::QKV,v.qkv},{lora::Z,s.z},{lora::A,v.a},{lora::B,v.b}})) return false;
+#endif
             const bool fuse_gdn_no = options_.mode == fitq10::Mode::Fast && !l.out.raw && state_dim == 128 &&
                 gdn_heads == 48 && G == 6144 && l.out.matrix.layout.columns == G &&
-                l.out.matrix.rot_in == 2048u &&
+                ((!gdn_out_lora && l.out.matrix.rot_in == 2048u)
+#if HDLAB_FAST_FMAD
+                 || (l.out.matrix.rot_in == 128u && gdn_rht_fast())
+#endif
+                ) &&
                 !(uintptr_t(s.recur) & 15u) && !(uintptr_t(s.z) & 15u)
 #ifdef HDLAB_QWEN38_SCALED_TEST
                 && trace.empty()
@@ -10436,7 +10752,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                     if (pending_weights) scan.work_bytes = unpack_offset-scan_offset;
 #endif
 #if HDLAB_FAST_FMAD
-                    if (fast && !proposing && pq.ok && pq.x.stride == G && l.gdn_norm.cols == 128)
+                    if (!gdn_out_lora && fast && !proposing && pq.ok && pq.x.stride == G && l.gdn_norm.cols == 128)
                         return launch_gdn(scan,st,false,&compact_recur,bf16_conv) == cudaSuccess;
                     if (bf16_conv) return launch_gdn(scan,st,false,nullptr,true) == cudaSuccess;
 #endif
@@ -10458,6 +10774,28 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #if HDLAB_FAST_FMAD
                     if (gdn_rht_fast()) {
                         auto launch = [&]<bool Decode,bool SharedGain = false,bool Compact = false>() {
+                            constexpr unsigned threads = Decode ? 768 : 384;
+                            if (l.out.matrix.rot_in == 128u) {
+#ifdef HDLAB_QWEN38_FIXED_TILES
+                                if constexpr (!Decode) {
+                                    if (packed_gdn) {
+                                        gdn_norm_rht128_fast_kernel<false,SharedGain,Compact,true><<<n,384,0,st>>>(
+                                            s.recur,s.z,l.gdn_norm,l.out.matrix,pq.x,pq.split_cnt,pq.num_cnt);
+                                        return;
+                                    }
+                                }
+                                if constexpr (!Compact) {
+                                    if (gdn_out_lora) {
+                                        gdn_norm_rht128_fast_kernel<Decode,false,false,false,true><<<n,threads,0,st>>>(
+                                            s.recur,s.z,l.gdn_norm,l.out.matrix,pq.x,pq.split_cnt,pq.num_cnt);
+                                        return;
+                                    }
+                                }
+#endif
+                                gdn_norm_rht128_fast_kernel<Decode,SharedGain,Compact><<<n,threads,0,st>>>(
+                                    s.recur,s.z,l.gdn_norm,l.out.matrix,pq.x,pq.split_cnt,pq.num_cnt);
+                                return;
+                            }
 #ifdef HDLAB_QWEN38_FIXED_TILES
                             if constexpr (!Decode) {
                                 if (packed_gdn) {
@@ -10507,6 +10845,9 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 return run_norm(stream_,n,gdn_heads,Norm{s.recur,s.recur,state_dim,G,l.gdn_norm,s.z}) &&
                     project(s.recur,{{l.out,s.block}});
             })) return false;
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+            if (gdn_out_lora && !adapt(lora::Out,s.recur,s.block)) return false;
+#endif
 #ifdef HDLAB_QWEN38_SCALED_TEST
             if (!log(&TraceLayer::qkv,v.qkv) || !log(&TraceLayer::decay,v.a) ||
                 !log(&TraceLayer::beta,v.b) || !log(&TraceLayer::recurrent,s.recur)) return false;
@@ -10514,7 +10855,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         } else {
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             fitq10::SegTab packed_q;
-            const bool packed_qsa = dense_bf16 && fitq10::qsa_norm_rope_fuse() &&
+            const bool packed_qsa = !(mask & (1u << lora::Query)) && dense_bf16 && fitq10::qsa_norm_rope_fuse() &&
                 can_use_qsa_warp({s.meta,s.qg,s.q,s.gate,s.k,s.index},l.q_norm,l.k_norm,l.iq_norm) &&
                 n <= 65535 && l.q.rows == 2*Q && packed_group(packed_q,s.x,{{l.q,s.qg}});
 #endif
@@ -10526,6 +10867,10 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
                 return project(s.x,{{l.q,s.qg},{l.k,s.k},{l.v,s.v},{l.index,s.index}},n,{},packed_x);
             })) return false;
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+            if (qsa_in_lora && !lora::apply_group(st,s.adapters,n,i,mask,s.x,
+                {{lora::Query,s.qg},{lora::Key,s.k},{lora::Value,s.v}},desc_->adapters.has_full_qg)) return false;
+#endif
             const bool any_shadow_qsa = std::any_of(b.rows.begin(),b.rows.begin()+n,
                                                     [](const BatchRow& row) { return row.shadow != nullptr; });
             const bool parallel_pool = !verify && !proposing && !any_shadow_qsa && n > b.seqs;
@@ -10614,7 +10959,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             fitq10::SegTab out_table;
             fitq10::LaunchOptions out_opt{options_.mode,1};
             const auto& w = l.out.matrix;
-            if (qsa_combine_epi_v1() && fast && n <= 16 && !pending_weights && !pack_output &&
+            if (!qsa_out_lora && qsa_combine_epi_v1() && fast && n <= 16 && !pending_weights && !pack_output &&
                 !l.out.raw && w.layout.columns == Q && w.rot_in == 2048 &&
                 !(uintptr_t(s.gate)&15u) && !(uintptr_t(s.attn)&15u) &&
                 out_table.append(w.group(uintptr_t(s.attn),0,0),
@@ -10638,7 +10983,7 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #endif
 #if defined(__CUDACC__) && HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
             fitq10::SegTab packed_out;
-            packed_block = pack_output && packed_group(packed_out,s.attn,{{l.out,s.block}});
+            packed_block = !qsa_out_lora && pack_output && packed_group(packed_out,s.attn,{{l.out,s.block}});
             if (epi.produced) {
                 out_opt.splits = epi.plan.splits;
                 out_opt.prequantized = true;
@@ -10650,6 +10995,9 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             } else
 #endif
             if (!tick(&ProfAccum::qsa_o,[&] { return project(s.attn,{{l.out,s.block}}); })) return false;
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+            if (qsa_out_lora && !adapt(lora::Output,s.attn,s.block)) return false;
+#endif
 #ifdef HDLAB_QWEN38_SCALED_TEST
             if (!log(&TraceLayer::q,s.q) || !log(&TraceLayer::k,s.k) || !log(&TraceLayer::index,s.index) ||
                 !log(&TraceLayer::pool,s.pooled) || !log(&TraceLayer::gated,s.attn)) return false;
@@ -10668,31 +11016,35 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
 #else
         constexpr bool exact_moe = false;
 #endif
-        const bool overlap = !exact_moe && b.aux_stream_ && l.router.raw;
+        const bool overlap = !exact_moe && b.aux_stream_ && l.router.raw &&
+            (!shared_lora || l.shared_gate.type != Dtype::I8);
         const bool fuse_post = false;
 #if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         auto bf16 = [](const Tensor& w,unsigned rows,unsigned cols) {
             return w.raw && packed_bf16(w) && w.rows == rows && w.cols == cols;
         };
-        const bool tiny_mlp = !exact_moe && fast && n <= 4 && decode_bf16_fuse() &&
+        const bool tiny_weights = !exact_moe && fast && n <= 4 && decode_bf16_fuse() &&
             bf16(l.shared_gate,shared_width,hidden) && bf16(l.shared_up,shared_width,hidden) &&
             bf16(l.shared_down,hidden,shared_width) && bf16(l.shared_router,1,hidden) &&
             bf16(l.router,experts,hidden) && !(uintptr_t(s.x)&15);
+        const bool tiny_mlp = tiny_weights && !shared_lora;
+        const bool tiny_mlp_lora = tiny_weights && shared_lora && n == 1 && route_small_input_fuse();
 #else
         constexpr bool tiny_mlp = false;
 #endif
         const bool shared_i8 = l.shared_gate.type == Dtype::I8 && l.shared_gate.raw &&
             l.shared_up.raw && l.shared_down.raw && l.shared_router.raw && packed_bf16(l.shared_router);
-        const bool packed_mlp = !exact_moe && fast && n >= 8 && !(hidden&15) && !(shared_width&15) &&
-            bf16_eligible(l.router) && l.shared_router.raw &&
-            (shared_i8 || (bf16_eligible(l.shared_down) &&
-             bf16_eligible(l.shared_gate) && bf16_eligible(l.shared_up) &&
-             can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,
-                                           s.x,s.shared_gate,s.shared_scale)));
+        const bool can_pack_mlp = fast && !(hidden&15) && !(shared_width&15) && l.shared_router.raw;
+        const bool shared_bf16 = can_pack_mlp && n >= 3 &&
+            bf16_eligible(l.shared_down) && bf16_eligible(l.shared_gate) && bf16_eligible(l.shared_up) &&
+            can_run_shared_gate_up_swiglu(l.shared_gate,l.shared_up,l.shared_router,s.x,s.shared_gate,s.shared_scale);
+        const bool packed_mlp = can_pack_mlp && !exact_moe && n >= 8 && bf16_eligible(l.router) &&
+            (shared_bf16 || (!shared_lora && shared_i8));
 #if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         if (packed_mlp) {
             mlp.router = l.shared_router.raw;
-            mlp.bf16 = overlap && !fuse_post && !verify && !proposing && i < layers &&
+            // BF16-only mix omits s.x. LoRA needs the FP32 copy alongside mlp.input.
+            mlp.bf16 = !shared_lora && overlap && !fuse_post && !verify && !proposing && i < layers &&
                        hidden%fitq10::sm80::M_CTA == 0 && expert_width%fitq10::sm80::M_CTA == 0;
         }
 #endif
@@ -10727,19 +11079,22 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
         }
         if (mlp.input && mlp.bf16) routed_input = packed_mlp_view(mlp.input,n);
 #endif
-        if (packed_mlp && !mlp.input) {
-            exact_pack_mlp_kernel<<<ceil_div(n,4u),128,0,st>>>(reinterpret_cast<const float4*>(s.x),
-                reinterpret_cast<const uint2*>(l.shared_router.raw),reinterpret_cast<uint2*>(s.normalized),
+        auto pack_mlp = [&](cudaStream_t stream,float* dst) {
+            exact_pack_mlp_kernel<<<ceil_div(n,4u),128,0,stream>>>(reinterpret_cast<const float4*>(s.x),
+                reinterpret_cast<const uint2*>(l.shared_router.raw),reinterpret_cast<uint2*>(dst),
                 s.shared_scale,n,hidden/4);
+            return cudaGetLastError() == cudaSuccess;
+        };
+        if (packed_mlp && !mlp.input) {
+            if (!pack_mlp(st,s.normalized)) return false;
             mlp.input = s.normalized;
-            if (cudaGetLastError() != cudaSuccess) return false;
         }
         // Publish scores and shared activations before any optional fork.
 #if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const auto& tc = packed_decode_flags();
         auto decode_tile = [&](bool enabled,const Tensor& w,unsigned rows,unsigned cols,
                                const void* input,const void* output) {
-            if (!enabled || n < 9 || !bf16(w,rows,cols) || !input || !output ||
+            if (!enabled || n < (shared_lora ? 3u : 9u) || !bf16(w,rows,cols) || !input || !output ||
                 ((uintptr_t(w.raw)|uintptr_t(input)|uintptr_t(output))&15)) return 0u;
             return packed_decode_tile(n,rows,cols,s.split.sms);
         };
@@ -10758,12 +11113,71 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             return run_bf16(stream,s.split.sms,n,l.router,mlp.input,s.scores);
         };
 #endif
+#if defined(__CUDACC__) && defined(HDLAB_QWEN38_FIXED_TILES)
+        auto adapt_gate_up = [&](cudaStream_t stream) {
+            return lora::apply_group(stream,s.adapters,n,i,mask,s.x,
+                                     {{lora::Gate,s.shared_gate},{lora::Up,s.up}});
+        };
+#endif
         auto shared_expert = [&](Workspace work) {
 #ifdef __CUDACC__
             const auto shared_st = static_cast<cudaStream_t>(work.stream);
+#ifdef HDLAB_QWEN38_FIXED_TILES
+            if (shared_lora && l.shared_gate.type != Dtype::I8) {
+                auto gemm = [&](const Tensor& w,const void* x,float* y) {
+#if HDLAB_FAST_FMAD
+                    const bool down = &w == &l.shared_down;
+                    if (unsigned m = decode_tile(down ? tc.down : tc.shared,w,down ? hidden : shared_width,
+                                                 down ? shared_width : hidden,x,y))
+                        return bf16_gemv::launch_packed<false>(shared_st,m,n,w.rows,w.cols,x,w.raw,nullptr,y);
+#endif
+                    return run_bf16(shared_st,s.split.sms,n,w,x,y);
+                };
+                if (shared_bf16) {
+                    // Without a packed mixer, borrow the idle down output for BF16 X.
+                    if (!mlp.input && !pack_mlp(shared_st,s.shared)) return false;
+                    const void* input = mlp.input ? mlp.input : s.shared;
+                    if (!gemm(l.shared_gate,input,s.shared_gate) || !gemm(l.shared_up,input,s.up)) return false;
+                } else if (!project(s.x,{{l.shared_router,s.shared_scale},{l.shared_gate,s.shared_gate},
+                                         {l.shared_up,s.up}},n,work)) return false;
+                if (!adapt_gate_up(shared_st) ||
+                    !run(work.stream,n,shared_width,Activate{s.shared_gate,s.up,shared_width,1.f})) return false;
+                if (shared_bf16) {
+                    // SwiGLU retired up. Keep the FP32 product for the Down adapter.
+                    bf16_pack(shared_st,s.shared_gate,s.up,n*shared_width);
+                    if (cudaGetLastError() != cudaSuccess || !gemm(l.shared_down,s.up,s.shared)) return false;
+                } else if (!project(s.shared_gate,{{l.shared_down,s.shared}},n,work)) return false;
+                return !(mask & (1u << lora::Down)) ||
+                       lora::apply(shared_st,s.adapters,n,i,lora::Down,s.shared_gate,s.shared);
+            }
+#endif
             if (l.shared_gate.type==Dtype::I8) {
                 if (!l.shared_gate.raw || !l.shared_up.raw || !l.shared_down.raw ||
                     !l.shared_router.raw || !packed_bf16(l.shared_router)) return false;
+                auto rows=[](const Tensor& w) {
+                    auto* data=reinterpret_cast<const int8_t*>(w.raw);
+                    return plain8_tc::Rows{data,reinterpret_cast<const float*>(data+w.rows*w.cols)};
+                };
+#ifdef HDLAB_QWEN38_FIXED_TILES
+                if (shared_lora) {
+                    // LoRA disables overlap. Borrow shared until down, then reuse up
+                    // after SwiGLU. Keep the FP32 activation live through Down.
+                    static_assert(hidden + sizeof(float) <= sizeof(float)*hidden);
+                    auto* input = reinterpret_cast<int8_t*>(s.shared);
+                    auto* input_scale = reinterpret_cast<float*>(input+n*hidden);
+                    auto* product = reinterpret_cast<int8_t*>(s.up);
+                    auto* product_scale = reinterpret_cast<float*>(product+n*shared_width);
+                    return shared_st == st && project(s.x,{{l.shared_router,s.shared_scale}},n,work) &&
+                        plain8_tc::launch_quantize_rows_i8(st,s.x,n,hidden,input,input_scale) &&
+                        plain8_tc::launch_gemm_i8(st,{input,input_scale},rows(l.shared_gate),n,shared_width,hidden,s.shared_gate) &&
+                        plain8_tc::launch_gemm_i8(st,{input,input_scale},rows(l.shared_up),n,shared_width,hidden,s.up) &&
+                        adapt_gate_up(shared_st) &&
+                        run(st,n,shared_width,Activate{s.shared_gate,s.up,shared_width,1.f}) &&
+                        plain8_tc::launch_quantize_rows_i8(st,s.shared_gate,n,shared_width,product,product_scale) &&
+                        plain8_tc::launch_gemm_i8(st,{product,product_scale},rows(l.shared_down),n,hidden,shared_width,s.shared) &&
+                        adapt(lora::Down,s.shared_gate,s.shared);
+                }
+#endif
                 // Dedicated shared-stream storage. Reuse up for input bytes,
                 // shared_gate for product bytes and both scales, and shared
                 // for the FP32 product until down overwrites it on this stream.
@@ -10773,10 +11187,6 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 auto* y=reinterpret_cast<int8_t*>(s.shared_gate);
                 auto* xs=reinterpret_cast<float*>(y+n*shared_width);
                 auto* ys=xs+n;
-                auto rows=[](const Tensor& w) {
-                    auto* data=reinterpret_cast<const int8_t*>(w.raw);
-                    return plain8_tc::Rows{data,reinterpret_cast<const float*>(data+w.rows*w.cols)};
-                };
                 const bool quant_ok = mlp.input
                     ? plain8_tc::launch_quantize_rows_i8(shared_st,bf16_data(mlp.input),n,hidden,x,xs)
                     : plain8_tc::launch_quantize_rows_i8(shared_st,s.x,n,hidden,x,xs);
@@ -10860,19 +11270,26 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
             const auto& next = layers_[i+1].attn;
             retain = n <= 32 || (next.inject.raw && packed_hc(next));
         }
-        if (n == 1 && tiny_mlp && route_small_input_fuse()) {
-            // All three consumers of decode_gate_router run on the main stream.
+        if (tiny_mlp_lora || (n == 1 && tiny_mlp && route_small_input_fuse())) {
+            // Preserve the FP32 SwiGLU product through shared Down and its adapter.
+            if (tiny_mlp_lora &&
+                (!project(s.x,{{l.router,s.scores},{l.shared_router,s.shared_scale},
+                               {l.shared_gate,s.shared_gate},{l.shared_up,s.up}}) ||
+                 !adapt_gate_up(st) ||
+                 !run(stream_,n,shared_width,Activate{s.shared_gate,s.up,shared_width,1.f}))) return false;
             if (!routed::small_moe(1,s.x,s.block,s.experts_device+i*experts,s.routes,s.queues,s.work,
                     retain ? &down : nullptr,st,st,[] { return true; },active,routed::c1_gu_parts5_fast(),
                     routed::c1_expdown_fused_fast(),routed::small_decode_p5_fits_wave_cache(),
                     {s.scores,s.routes,reinterpret_cast<const uint4*>(l.shared_down.raw),s.shared_gate,s.shared}))
                 return false;
+            if (tiny_mlp_lora && !adapt(lora::Down,s.shared_gate,s.shared)) return false;
         } else
 #endif
         if (overlap) {
-            // Fast decode forks after x is ready. Main owns router_work,
-            // router_split, scores/routes/queues and the routed scratch prefix.
-            // Aux owns shared_gate/shared_scale/shared and split until Inject.
+            // Fork after mix. Routing owns router_work, router_split, scores,
+            // routes, queues and the work prefix. Packed shared LoRA reads X
+            // and uses only shared_gate, up, shared and adapters.tmp. The
+            // mixer or routed prep supplies shared_scale when mlp.input is live.
             auto shared_work = s.work;
             const bool packed = packed_bf16(l.shared_down) && packed_bf16(l.shared_gate) &&
                 packed_bf16(l.shared_up) && packed_bf16(l.shared_router);
@@ -10887,10 +11304,11 @@ bool Live::forward_body(float* ple,bool (*wait)(void*),void* owner,bool in_graph
                 // HC input until the next norm,
                 // only if the gate's original split reductions are unchanged.
                 Workspace retired{s.normalized,uint64_t(s.capacity)*H4*sizeof(float),b.aux_stream_};
-                late_join = packed_mlp || spare_work ||
+                // Packed LoRA uses only its own buffers. Legacy projections need a disjoint tail.
+                late_join = shared_lora ? (shared_bf16 || spare_work) : packed_mlp || spare_work ||
                     shared_gate_splits(n,shared_width,hidden,true,retired,s.split) ==
                     shared_gate_splits(n,shared_width,hidden,true,s.work,s.split);
-                if (late_join && !spare_work) shared_work = retired;
+                if (late_join && !spare_work && !shared_lora) shared_work = retired;
             }
 #endif
 #if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)

@@ -33,18 +33,42 @@ struct KvAddress {
 };
 
 template<class Page>
-HDLAB_HD KvAddress ring_address(uint32_t slot, uint32_t pos, uint32_t capacity,
+HDLAB_HD KvAddress linear_address(uint32_t slot, uint32_t t,
                                uint32_t head, uint32_t heads, uint64_t slot_stride) {
-    const uint32_t t = pos % capacity;
     const uint64_t page = uint64_t(t / Page::slots) * heads + head;
     return {slot * slot_stride + page * (sizeof(Page) / 2), t % Page::slots};
 }
 
-HDLAB_HD KvAddress target_address(uint32_t slot, uint32_t pos, uint32_t head, uint32_t heads,
+template<class Page>
+HDLAB_HD KvAddress ring_address(uint32_t slot, uint32_t pos, uint32_t capacity,
+                               uint32_t head, uint32_t heads, uint64_t slot_stride) {
+    return linear_address<Page>(slot, pos % capacity, head, heads, slot_stride);
+}
+
+// The visible window fits in one ring. Keep logical token order (including
+// the split/stream phase) across the two physical spans. Pages use identity.
+struct KvSpans {
+    uint32_t origin, capacity;
+
+    HDLAB_HD KvSpans(uint32_t start, uint32_t cap, const int32_t* tables)
+        : origin(tables ? 0 : start - start % cap), capacity(tables ? UINT32_MAX : cap) {}
+
+    HDLAB_HD uint32_t physical(uint32_t pos) const {
+        const auto t = pos - origin;
+        return t < capacity ? t : t - capacity;
+    }
+};
+
+HDLAB_HD KvAddress target_linear_address(uint32_t slot, uint32_t pos, uint32_t head, uint32_t heads,
                                    uint32_t capacity, uint64_t stride, const int32_t* tables) {
-    if (!tables) return ring_address<TargetPage>(slot, pos, capacity, head, heads, stride);
+    if (!tables) return linear_address<TargetPage>(slot, pos, head, heads, stride);
     const uint32_t phys = tables[uint64_t(slot) * capacity + pos / page_tokens];
     return {phys * stride + head * (sizeof(TargetPage) / 2), pos % page_tokens};
+}
+
+HDLAB_HD KvAddress target_address(uint32_t slot, uint32_t pos, uint32_t head, uint32_t heads,
+                                   uint32_t capacity, uint64_t stride, const int32_t* tables) {
+    return target_linear_address(slot, tables ? pos : pos % capacity, head, heads, capacity, stride, tables);
 }
 
 } // namespace hdlab::glimmer15

@@ -10,6 +10,7 @@ pub mod dspark;
 mod guard;
 pub mod profile;
 mod ring;
+mod vram;
 #[cfg(windows)]
 mod win32;
 mod wire;
@@ -17,8 +18,10 @@ use anyhow::{Context, Result, bail, ensure};
 use batch::{Delivery, Input};
 use bundles::Bundles;
 use connection::Connection;
+pub use hdlab_core::state::MediaTag;
+use hdlab_core::state::{media_for_prefix, media_prefix_matches};
 use hdlab_core::{
-    launch::Launch,
+    launch::{HDLAB_FEATURE_VRAM_PREFIX_CACHE, Launch, PrefixCacheMode},
     sampling::Draw,
     scheduler::{KvAdmission, KvWatermarks, Lane, Scheduler, Work},
     state::{BundleHeader, Execution, Identity, Namespace},
@@ -29,26 +32,27 @@ use hdlab_sys::{
 };
 pub use ring::BatchStats;
 use ring::{Endpoint, MAX_BYTES, Message};
+use std::fs::File;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(unix)]
+use std::os::{
+    fd::{AsFd, AsRawFd},
+    unix::process::CommandExt,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-#[cfg(unix)]
-use std::{
-    fs::File,
-    os::{
-        fd::{AsFd, AsRawFd},
-        unix::process::CommandExt,
-    },
-};
+pub use vram::VramStats;
+use vram::{VramEntry, VramPrefixCache};
+pub use wire::ImageSpan;
 
 const READY: u64 = 1;
 const HEARTBEAT: u64 = 2;
@@ -67,6 +71,12 @@ const CHAIN: u64 = 14;
 const CACHE_MASK: u64 = 15;
 const PIPE: u64 = 16;
 const CREDIT: u64 = 17;
+const RECLAIM: u64 = 18;
+const VRAM_SAVE: u64 = 19;
+const VRAM_RESTORE: u64 = 20;
+const VRAM_INFO: u64 = 21;
+const POSITION: u64 = 22;
+const DEFAULT_CHECKPOINT_BUDGET_BYTES: u64 = 8 << 30;
 fn operation(op: u64) -> &'static str {
     match op {
         TOKEN | PIPE | CREDIT => "op=TOKEN",
@@ -76,9 +86,274 @@ fn operation(op: u64) -> &'static str {
         ABORT => "op=ABORT",
         SHUTDOWN => "op=SHUTDOWN",
         SAVE => "op=SAVE",
+        VRAM_SAVE => "op=VRAM_SAVE",
+        VRAM_RESTORE => "op=VRAM_RESTORE",
         RESTORE => "op=RESTORE",
         SEED => "op=SEED",
+        RECLAIM => "op=RECLAIM",
         _ => "op=CONTROL",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckpointStats {
+    pub live_bytes: u64,
+    pub budget_bytes: u64,
+    pub slots_used: u64,
+    pub evictions: u64,
+    pub skipped_budget: u64,
+}
+
+#[derive(Clone)]
+struct CheckpointSlot {
+    /// `None` while reserved by an in-flight `SAVE` or `RECLAIM` RPC.
+    weak: Option<Weak<Checkpoint>>,
+    /// Backing bytes currently allocated (or reserved) in the memfd for this slot.
+    bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostMemoryStatus {
+    pub host_available_bytes: Option<u64>,
+    pub host_total_bytes: Option<u64>,
+    pub cgroup_available_bytes: Option<u64>,
+    pub cgroup_limit_bytes: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_mem_status() -> Option<(u64, u64)> {
+    let read_u64 = |path: &str| -> Option<u64> {
+        let s = std::fs::read_to_string(path).ok()?;
+        let t = s.trim();
+        if t == "max" {
+            return None;
+        }
+        t.parse::<u64>().ok()
+    };
+    let read_stat_key = |path: &str, key: &str| -> u64 {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return 0;
+        };
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if it.next() == Some(key) {
+                return it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            }
+        }
+        0
+    };
+    if let Some(limit) = read_u64("/sys/fs/cgroup/memory.max") {
+        let cur = read_u64("/sys/fs/cgroup/memory.current").unwrap_or(0);
+        let reclaimable = read_stat_key("/sys/fs/cgroup/memory.stat", "inactive_file");
+        let avail = limit
+            .saturating_sub(cur)
+            .saturating_add(reclaimable)
+            .min(limit);
+        return Some((avail, limit));
+    }
+    if let Some(limit) = read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
+        if limit < (1u64 << 60) {
+            let cur = read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes").unwrap_or(0);
+            let reclaimable =
+                read_stat_key("/sys/fs/cgroup/memory/memory.stat", "total_inactive_file");
+            let avail = limit
+                .saturating_sub(cur)
+                .saturating_add(reclaimable)
+                .min(limit);
+            return Some((avail, limit));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn host_memory_status() -> HostMemoryStatus {
+    let mut host_available_bytes = None;
+    let mut host_total_bytes = None;
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    host_total_bytes = kb.checked_mul(1024);
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    host_available_bytes = kb.checked_mul(1024);
+                }
+            }
+            if host_total_bytes.is_some() && host_available_bytes.is_some() {
+                break;
+            }
+        }
+    }
+    let (cgroup_available_bytes, cgroup_limit_bytes) = match cgroup_mem_status() {
+        Some((avail, limit)) => (Some(avail), Some(limit)),
+        None => (None, None),
+    };
+    HostMemoryStatus {
+        host_available_bytes,
+        host_total_bytes,
+        cgroup_available_bytes,
+        cgroup_limit_bytes,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn host_memory_status() -> HostMemoryStatus {
+    HostMemoryStatus::default()
+}
+
+fn host_mem_available_bytes() -> Option<u64> {
+    let st = host_memory_status();
+    match (st.host_available_bytes, st.cgroup_available_bytes) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn resolve_checkpoint_budget(launch: &Launch) -> u64 {
+    if !launch.ram_checkpoint_offload_enabled() {
+        return 0;
+    }
+    if let Ok(raw) = std::env::var("HDLAB_CHECKPOINT_BUDGET_MIB") {
+        match raw.trim().parse::<u64>() {
+            Ok(mib) => {
+                let budget = mib.saturating_mul(1 << 20);
+                eprintln!(
+                    "hdlab-worker: checkpoint_budget_mib={} (env override)",
+                    budget >> 20
+                );
+                return budget;
+            }
+            Err(_) => {
+                eprintln!("hdlab-worker: ignoring invalid HDLAB_CHECKPOINT_BUDGET_MIB={raw:?}");
+            }
+        }
+    }
+    if !launch.live() {
+        return u64::MAX;
+    }
+    let base = launch
+        .profile()
+        .and_then(|p| p.checkpoint_budget_bytes)
+        .unwrap_or(DEFAULT_CHECKPOINT_BUDGET_BYTES);
+    let mem_avail = host_mem_available_bytes();
+    let budget = match mem_avail {
+        Some(avail) if avail < (2 << 30) => 0,
+        Some(avail) => base.min(avail / 4),
+        None => base,
+    };
+    eprintln!(
+        "hdlab-worker: checkpoint_budget_mib={} mem_avail_mib={}",
+        budget >> 20,
+        mem_avail.map_or(0, |v| v >> 20)
+    );
+    budget
+}
+
+const PUNCH_CHUNK_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Copy)]
+struct PunchJob {
+    req_id: u64,
+    slot: u64,
+    offset: u64,
+    len: u64,
+    prev_bytes: u64,
+    last: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PunchDone {
+    req_id: u64,
+    slot: u64,
+    ok: bool,
+    freed: u64,
+    last: bool,
+}
+
+struct Puncher {
+    tx: std::sync::mpsc::SyncSender<PunchJob>,
+    rx: std::sync::mpsc::Receiver<PunchDone>,
+    reply_freed: u64,
+    failed_slots: Vec<u64>,
+}
+
+impl Puncher {
+    fn start(file: File, cap: usize) -> Self {
+        let cap = cap.max(16);
+        let (tx, job_rx) = std::sync::mpsc::sync_channel::<PunchJob>(cap);
+        let (done_tx, rx) = std::sync::mpsc::sync_channel::<PunchDone>(cap);
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let mut ok = true;
+                let mut pos = 0u64;
+                while pos < job.len {
+                    let span = (job.len - pos).min(PUNCH_CHUNK_BYTES);
+                    if let Err(err) = hdlab_sys::files::punch_hole(&file, job.offset + pos, span) {
+                        eprintln!(
+                            "hdlab-worker: async punch_hole failed (slot={}, off={}, len={}): {err}",
+                            job.slot,
+                            job.offset + pos,
+                            span
+                        );
+                        ok = false;
+                        break;
+                    }
+                    pos += span;
+                }
+                let freed = if ok { job.prev_bytes } else { 0 };
+                let _ = done_tx.send(PunchDone {
+                    req_id: job.req_id,
+                    slot: job.slot,
+                    ok,
+                    freed,
+                    last: job.last,
+                });
+            }
+        });
+        Self {
+            tx,
+            rx,
+            reply_freed: 0,
+            failed_slots: Vec::new(),
+        }
+    }
+
+    fn drain(&mut self, bundles: &mut Bundles, ep: &mut Endpoint) -> Result<()> {
+        while let Ok(done) = self.rx.try_recv() {
+            if done.slot != u64::MAX {
+                bundles.finish_reclaim(done.slot, done.ok);
+                if done.ok {
+                    self.reply_freed = self.reply_freed.saturating_add(done.freed);
+                } else {
+                    self.failed_slots.push(done.slot);
+                }
+            }
+            if done.last {
+                let freed = self.reply_freed;
+                self.reply_freed = 0;
+                if self.failed_slots.is_empty() {
+                    ep.respond(done.req_id, RECLAIM, &freed.to_le_bytes())?;
+                } else {
+                    let mut reply = Vec::with_capacity((1 + self.failed_slots.len()) * 8);
+                    reply.extend_from_slice(&freed.to_le_bytes());
+                    for slot in self.failed_slots.drain(..) {
+                        reply.extend_from_slice(&slot.to_le_bytes());
+                    }
+                    ep.respond(done.req_id, RECLAIM, &reply)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 const CONTEXT: u64 = 262144;
@@ -91,6 +366,7 @@ pub struct Checkpoint {
     index: usize,
     version: u64,
     prefix: Box<[u32]>,
+    media: Box<[MediaTag]>,
     shm_bytes: u64,
 }
 impl Checkpoint {
@@ -106,12 +382,27 @@ impl Checkpoint {
     pub fn len_tokens(&self) -> usize {
         self.prefix.len()
     }
-    pub fn matches(&self, worker: &Worker, ns: Namespace, prompt: &[u32]) -> bool {
+    pub fn matches(
+        &self,
+        worker: &Worker,
+        ns: Namespace,
+        prompt: &[u32],
+        media: &[MediaTag],
+    ) -> bool {
         self.generation == worker.generation
             && self.header.same_layout(worker.header)
             && self.owner == ns
             && self.prefix.len() < prompt.len()
             && prompt.starts_with(&self.prefix)
+            && media_prefix_matches(&self.media, self.prefix.len(), media)
+    }
+    pub fn is_strict_prefix_of(&self, other: &Checkpoint) -> bool {
+        self.generation == other.generation
+            && self.owner == other.owner
+            && self.header.same_layout(other.header)
+            && self.prefix.len() < other.prefix.len()
+            && other.prefix.starts_with(&self.prefix)
+            && media_prefix_matches(&self.media, self.prefix.len(), &other.media)
     }
     fn wire(&self) -> [u8; 33] {
         let mut dst = [0u8; 33];
@@ -168,7 +459,43 @@ fn reap_failed(process: &mut Child) {
     let _ = process.wait();
 }
 
+fn apply_ready_features(launch: &mut Launch, ready: &[u8]) -> Result<()> {
+    let features = match ready.len() {
+        48 => 0,
+        56 => u64::from_le_bytes(ready[48..].try_into()?),
+        _ => bail!("invalid ready length"),
+    };
+    if launch.vram_prefix_cache_enabled() && features & HDLAB_FEATURE_VRAM_PREFIX_CACHE == 0 {
+        launch.set_mode(if launch.prefix_cache_mode() == PrefixCacheMode::VramRam {
+            PrefixCacheMode::Ram
+        } else {
+            PrefixCacheMode::Off
+        })
+    }
+    Ok(())
+}
+#[test]
+fn legacy_ready_preserves_requested_ram() -> Result<()> {
+    for n in [48, 56] {
+        let mut launch = Launch::Mock(Default::default());
+        apply_ready_features(&mut launch, &vec![0; n])?;
+        assert_eq!(launch.prefix_cache_mode(), PrefixCacheMode::Off);
+        launch.set_mode(PrefixCacheMode::VramRam);
+        apply_ready_features(&mut launch, &vec![0; n])?;
+        assert_eq!(launch.prefix_cache_mode(), PrefixCacheMode::Ram);
+    }
+    let mut launch = Launch::Mock(Default::default());
+    let mut ready = [0; 56];
+    ready[48..].copy_from_slice(&HDLAB_FEATURE_VRAM_PREFIX_CACHE.to_le_bytes());
+    apply_ready_features(&mut launch, &ready)?;
+    assert!(launch.vram_prefix_cache_enabled());
+    assert!(apply_ready_features(&mut launch, &ready[..52]).is_err());
+    Ok(())
+}
+
 pub struct Worker {
+    tail_pages: u64,
+    vision_page_bytes: u64,
     connection: Connection,
     path: PathBuf,
     generation: u64,
@@ -179,12 +506,22 @@ pub struct Worker {
     vocab: u32,
     context: u32,
     watermarks: KvWatermarks,
+    vram_cache: Mutex<VramPrefixCache>,
+    state_count: usize,
     admission: Mutex<KvAdmission>,
     active_count: AtomicU32,
     free_pages: AtomicU32,
     total_pages: AtomicU32,
     header: BundleHeader,
-    checkpoints: Mutex<Vec<Option<Weak<Checkpoint>>>>,
+    checkpoints: Mutex<Vec<CheckpointSlot>>,
+    checkpoint_base_bytes: u64,
+    checkpoint_page_bytes: u64,
+    checkpoint_budget_bytes: AtomicU64,
+    checkpoint_pressure_paused: AtomicBool,
+    checkpoint_evictions: AtomicU64,
+    checkpoint_skipped_budget: AtomicU64,
+    reclaim_lock: Mutex<()>,
+    reclaim_seq: AtomicU64,
     cached_mask: Arc<[u32]>,
 }
 impl Worker {
@@ -223,6 +560,12 @@ impl Worker {
         launch: Launch,
         watermarks: KvWatermarks,
     ) -> Result<Self> {
+        let mut launch = launch;
+        launch.set_mode(
+            launch
+                .prefix_cache_mode()
+                .for_topology(tp, launch.execution().cp_kv_degree),
+        );
         launch.validate(tp.try_into()?, capacity)?;
         #[cfg(windows)]
         ensure!(
@@ -271,32 +614,72 @@ impl Worker {
             ensure!(
                 msg.id == 0
                     && msg.opcode == READY
-                    && msg.data.len() == 32
+                    && matches!(msg.data.len(), 48 | 56 | 64)
                     && msg.data[..8] == generation.to_le_bytes(),
                 "invalid ready handshake"
             );
+            apply_ready_features(&mut launch, &msg.data[..msg.data.len().min(56)])?;
+            let (tail_pages, vision_page_bytes) = if msg.data.len() == 64 {
+                (
+                    u64::from(u32::from_le_bytes(msg.data[56..60].try_into()?)),
+                    u64::from(u32::from_le_bytes(msg.data[60..64].try_into()?)),
+                )
+            } else {
+                (0, 0)
+            };
             let layout = u64::from_le_bytes(msg.data[8..16].try_into()?);
             let pages = u64::from_le_bytes(msg.data[16..24].try_into()?);
             let vocab = u32::from_le_bytes(msg.data[24..28].try_into()?);
             let context = u32::from_le_bytes(msg.data[28..32].try_into()?);
-            ensure!(vocab > 0 && context > 0);
+            let ckpt_base = u64::from_le_bytes(msg.data[32..40].try_into()?);
+            let ckpt_page = u64::from_le_bytes(msg.data[40..48].try_into()?);
+            ensure!(
+                vocab > 0
+                    && context > 0
+                    && tail_pages <= pages
+                    && (tail_pages == 0 || vision_page_bytes > 0)
+            );
             ensure!(layout != 0);
             let header = BundleHeader::new(layout, generation, tp as u32, execution);
             Ok((
                 header,
                 KvAdmission::for_layout(pages, watermarks, header)?,
+                tail_pages,
+                vision_page_bytes,
                 vocab,
                 context,
+                ckpt_base,
+                ckpt_page,
             ))
         });
-        let (header, admission, vocab, context) =
-            handshake.inspect_err(|_| reap_failed(&mut process))?;
+        let (
+            header,
+            admission,
+            tail_pages,
+            vision_page_bytes,
+            vocab,
+            context,
+            checkpoint_base_bytes,
+            checkpoint_page_bytes,
+        ) = handshake.inspect_err(|_| reap_failed(&mut process))?;
+        let checkpoint_budget = resolve_checkpoint_budget(&launch);
+        let connection = Connection::new(
+            endpoint,
+            process,
+            if launch.live() { LIVE_TIMEOUT } else { TIMEOUT },
+        )?;
+        let state_count = if launch.vram_prefix_cache_enabled() {
+            let reply = connection.call(0, VRAM_INFO, &[])?;
+            usize::try_from(u64::from_le_bytes(reply.data.as_slice().try_into()?))?
+        } else {
+            0
+        };
         Ok(Self {
-            connection: Connection::new(
-                endpoint,
-                process,
-                if launch.live() { LIVE_TIMEOUT } else { TIMEOUT },
-            )?,
+            connection,
+            tail_pages,
+            vision_page_bytes,
+            state_count,
+            vram_cache: Mutex::new(VramPrefixCache::new(header.layout_id())),
             path: path.into(),
             generation,
             tp,
@@ -313,7 +696,21 @@ impl Worker {
             active_count: AtomicU32::new(admission.active()),
             admission: Mutex::new(admission),
             header,
-            checkpoints: Mutex::new(vec![Some(Weak::new()); capacity as usize * 2]),
+            checkpoints: Mutex::new(vec![
+                CheckpointSlot {
+                    weak: Some(Weak::new()),
+                    bytes: 0,
+                };
+                capacity as usize * 2
+            ]),
+            checkpoint_base_bytes,
+            checkpoint_page_bytes,
+            checkpoint_budget_bytes: AtomicU64::new(checkpoint_budget),
+            checkpoint_pressure_paused: AtomicBool::new(false),
+            checkpoint_evictions: AtomicU64::new(0),
+            checkpoint_skipped_budget: AtomicU64::new(0),
+            reclaim_lock: Mutex::new(()),
+            reclaim_seq: AtomicU64::new(1),
             cached_mask: Arc::from([]),
         })
     }
@@ -397,7 +794,7 @@ impl Worker {
         Ok(())
     }
     pub fn begin(&mut self, id: u64, ns: Namespace, prompt: &[u32]) -> Result<bool> {
-        if !self.bind(id, ns, prompt, 0, None, false)? {
+        if !self.bind(0, id, ns, prompt, 0, None, false, None, &Arc::from([]))? {
             return Ok(false);
         }
         let guard = Rollback(Some(|| {
@@ -409,12 +806,15 @@ impl Worker {
     }
     fn bind(
         &self,
+        lora_pack: u32,
         id: u64,
         ns: Namespace,
         prompt: &[u32],
         output: u32,
         saved: Option<BundleHeader>,
         priority: bool,
+        hit: Option<&VramEntry>,
+        media: &Arc<[MediaTag]>,
     ) -> Result<bool> {
         ensure!(id != 0 && ns.cache_salt > 0 && ns.namespace_epoch > 0);
         ensure!(prompt.len() as u64 + u64::from(output) <= u64::from(self.context));
@@ -423,38 +823,125 @@ impl Worker {
             "input ID out of range"
         );
         let prompt = prompt.len();
+        let mut cache = self.vram_cache.lock().unwrap();
         let mut kv = self.admission.lock().unwrap();
-        let reserved = match saved {
-            Some(header) => kv.reserve_restored(id, prompt as u64, u64::from(output), header)?,
-            None => kv.reserve(id, prompt as u64, u64::from(output))?,
+        let shared = hit.map_or(&[][..], VramEntry::shared);
+        let tokens = prompt as u64 + u64::from(output);
+        let floor = if tokens >= hdlab_core::scheduler::LONG_CONTEXT_TOKENS {
+            kv.low()
+        } else {
+            kv.high()
+        };
+        let required = (tokens.div_ceil(64) - shared.len() as u64).saturating_add(floor);
+        // An eviction converts reclaimable to physical free space. It cannot
+        // increase effective free space enough to clear a remaining pause.
+        if kv.paused() {
+            cache.refresh(&mut kv);
+        }
+        if kv.paused() || !cache.make_room(&mut kv, required) {
+            return Ok(false);
+        }
+        // reserve_path takes every page after the shared blocks atomically,
+        // including a private writable tail for a partial anchor.
+        let reserved = if hit.is_some() {
+            kv.reserve_vram_restored(id, prompt as u64, output.into(), shared, None, 0)?
+        } else {
+            match saved {
+                Some(header) => {
+                    kv.reserve_restored(id, prompt as u64, u64::from(output), header)?
+                }
+                None => kv.reserve(id, prompt as u64, u64::from(output))?,
+            }
         };
         if !reserved {
             return Ok(false);
         }
         self.free_pages
             .store(kv.free_pages() as u32, Ordering::Release);
+        cache.owners.insert(id, (ns, media.clone()));
         self.active_count.fetch_add(1, Ordering::Release);
         // Send allocated IDs once. The child must use the same page map
         // for prefill, decode and restore.
         let pages = kv.page_ids(id)?;
-        let mut data = Vec::with_capacity(16 + 4 * pages.len());
+        let mut data = Vec::with_capacity(wire::BEGIN_BYTES + 4 * pages.len());
         data.extend_from_slice(&ns.cache_salt.to_le_bytes());
         data.extend_from_slice(&ns.namespace_epoch.to_le_bytes());
+        data.extend((shared.len() as u32).to_le_bytes());
+        data.extend(lora_pack.to_le_bytes());
         for &page in pages {
             data.extend_from_slice(&u32::try_from(page)?.to_le_bytes());
         }
         drop(kv);
+        drop(cache);
         let reply = self
             .connection
             .call(id, if priority { BEGIN_PM } else { BEGIN }, &data);
         if !matches!(&reply, Ok(m) if matches!(m.opcode, BEGIN | BEGIN_PM)) {
-            let mut kv = self.admission.lock().unwrap();
-            kv.release(id);
-            self.free_pages
-                .store(kv.free_pages() as u32, Ordering::Release);
+            self.with_cache(|c, kv| {
+                c.release(id, kv);
+            });
             self.active_count.fetch_sub(1, Ordering::Release);
         }
         Ok(reply?.opcode != PRESSURE)
+    }
+    fn validate_images(&self, images: &[ImageSpan], prefill: &[u32]) -> Result<Arc<[MediaTag]>> {
+        ensure!(images.len() <= 16, "too many images");
+        let live = self.launch.live();
+        let qwen = self.launch.profile().is_some_and(profile::qwen38_vision);
+        if live && !images.is_empty() {
+            ensure!(
+                qwen || self.launch.profile().is_some_and(profile::glimmer_vision),
+                "vision unavailable"
+            );
+        }
+        let mut prev = 0;
+        for image in images {
+            let start = image.first_token as usize;
+            let end = image
+                .first_token
+                .checked_add(image.token_count)
+                .context("image end overflow")? as usize;
+            ensure!(
+                start >= prev && image.token_count > 0 && end <= prefill.len(),
+                "invalid image span"
+            );
+            prev = end;
+            let [t, h, w] = image.grid;
+            let patches = image
+                .token_count
+                .checked_mul(4)
+                .context("image grid overflow")?;
+            ensure!(
+                t == 1
+                    && h > 0
+                    && w > 0
+                    && h % 2 == 0
+                    && w % 2 == 0
+                    && h.checked_mul(w) == Some(patches),
+                "invalid image grid"
+            );
+            let len = image.patches.len() as u64;
+            let glimmer_len = u64::from(patches) * 1176;
+            let qwen_len = u64::from(patches) * 1536;
+            if live {
+                let (expected, pad) = if qwen {
+                    (qwen_len, 248056)
+                } else {
+                    (glimmer_len, 200092)
+                };
+                ensure!(len == expected, "image patch length mismatch");
+                ensure!(
+                    prefill[start..end].iter().all(|&id| id == pad),
+                    "image pad mismatch"
+                );
+            } else {
+                ensure!(
+                    len == 0 || len == glimmer_len || len == qwen_len,
+                    "invalid mock image patches"
+                );
+            }
+        }
+        Ok(images.iter().map(ImageSpan::media_tag).collect())
     }
     fn checkpoint_cut(&self, tokens: usize) -> usize {
         let boundary = self.launch.profile().map_or(4096, |p| p.boundary as usize);
@@ -471,17 +958,138 @@ impl Worker {
         }
         Ok(())
     }
+    pub fn set_checkpoint_budget(&self, bytes: u64) {
+        if self.launch.ram_checkpoint_offload_enabled() {
+            self.checkpoint_budget_bytes.store(bytes, Ordering::Relaxed);
+        }
+    }
+    pub fn set_checkpoint_pressure_paused(&self, paused: bool) {
+        self.checkpoint_pressure_paused
+            .store(paused, Ordering::Relaxed);
+    }
+    pub fn estimate_checkpoint_bytes(&self, cut_tokens: usize) -> u64 {
+        let pages = (cut_tokens as u64).div_ceil(64);
+        self.checkpoint_base_bytes
+            .saturating_add(pages.saturating_mul(self.checkpoint_page_bytes))
+    }
+    pub fn checkpoint_stats(&self) -> CheckpointStats {
+        let slots = self.checkpoints.lock().unwrap();
+        let mut live_bytes = 0u64;
+        let mut slots_used = 0u64;
+        for s in slots.iter() {
+            live_bytes = live_bytes.saturating_add(s.bytes);
+            if s.bytes > 0
+                || s.weak.is_none()
+                || s.weak.as_ref().is_some_and(|w| w.strong_count() > 0)
+            {
+                slots_used += 1;
+            }
+        }
+        CheckpointStats {
+            live_bytes,
+            budget_bytes: self.checkpoint_budget_bytes.load(Ordering::Relaxed),
+            slots_used,
+            evictions: self.checkpoint_evictions.load(Ordering::Relaxed),
+            skipped_budget: self.checkpoint_skipped_budget.load(Ordering::Relaxed),
+        }
+    }
+    /// Punch holes in the child worker's memfd for every dead checkpoint slot.
+    pub fn reclaim_dead_checkpoints(&self) -> Result<u64> {
+        if !self.launch.ram_checkpoint_offload_enabled() {
+            return Ok(0);
+        }
+        let _reclaim_guard = self.reclaim_lock.lock().unwrap();
+        let dead: Vec<(usize, u64)> = {
+            let mut slots = self.checkpoints.lock().unwrap();
+            let mut out = Vec::new();
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                if slot.bytes > 0 && slot.weak.as_ref().is_some_and(|w| w.strong_count() == 0) {
+                    slot.weak = None;
+                    out.push((idx, slot.bytes));
+                }
+            }
+            out
+        };
+        if dead.is_empty() {
+            return Ok(0);
+        }
+        let mut payload = Vec::with_capacity(dead.len() * 8);
+        for &(idx, _) in &dead {
+            payload.extend_from_slice(&(idx as u64).to_le_bytes());
+        }
+        let restore = Rollback(Some(|| {
+            let mut slots = self.checkpoints.lock().unwrap();
+            for &(idx, bytes) in &dead {
+                slots[idx].weak = Some(Weak::new());
+                slots[idx].bytes = bytes;
+            }
+        }));
+        let req_id = (1u64 << 63) | self.reclaim_seq.fetch_add(1, Ordering::Relaxed);
+        let reply = self.connection.call(req_id, RECLAIM, &payload)?;
+        ensure!(
+            reply.data.len() >= 8 && reply.data.len().is_multiple_of(8),
+            "invalid RECLAIM reply length"
+        );
+        let freed = u64::from_le_bytes(reply.data[..8].try_into()?);
+        let failed: Vec<usize> = reply.data[8..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .filter_map(|raw| usize::try_from(u64::from_le_bytes(*raw)).ok())
+            .collect();
+        {
+            let mut slots = self.checkpoints.lock().unwrap();
+            for &(idx, orig_bytes) in &dead {
+                slots[idx].weak = Some(Weak::new());
+                slots[idx].bytes = if failed.contains(&idx) { orig_bytes } else { 0 };
+            }
+        }
+        restore.commit();
+        Ok(freed)
+    }
+    #[cfg(test)]
     fn reserve_checkpoint(&self) -> Option<usize> {
-        if !self.launch.supports_checkpoint_offload() {
-            return None;
+        self.reserve_checkpoint_for(0, u64::MAX)
+            .ok()
+            .map(|(idx, _)| idx)
+    }
+    /// Returns `Ok((slot_idx, prev_bytes))` when reserved, or `Err(Some(deficit))`
+    /// with the exact byte shortfall to free (`Err(None)` if disabled).
+    fn reserve_checkpoint_for(
+        &self,
+        needed: u64,
+        budget: u64,
+    ) -> std::result::Result<(usize, u64), Option<u64>> {
+        if !self.launch.ram_checkpoint_offload_enabled() {
+            return Err(None);
         }
         let mut slots = self.checkpoints.lock().unwrap();
-        let index = slots
+        let free_index = slots
             .iter()
-            .position(|slot| slot.as_ref().is_some_and(|w| w.strong_count() == 0))?;
+            .position(|slot| slot.weak.as_ref().is_some_and(|w| w.strong_count() == 0));
+        let Some(index) = free_index else {
+            // No free slot; ask caller to evict at least one idle checkpoint.
+            let total: u64 = slots
+                .iter()
+                .map(|s| s.bytes)
+                .fold(0u64, u64::saturating_add);
+            return Err(Some(total.saturating_add(needed).saturating_sub(budget)));
+        };
+        let other_bytes: u64 = slots
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, s)| s.bytes)
+            .fold(0u64, u64::saturating_add);
+        let projected = other_bytes.saturating_add(needed);
+        if projected > budget {
+            return Err(Some(projected - budget));
+        }
+        let prev_bytes = slots[index].bytes;
         // Reserve across the SAVE RPC without blocking another stream.
-        slots[index] = None;
-        Some(index)
+        slots[index].weak = None;
+        slots[index].bytes = needed;
+        Ok((index, prev_bytes))
     }
     /// Exact-length prefixes without a saved continuation must replay. A
     /// nonempty suffix starts at t, even for a single new input token.
@@ -521,7 +1129,7 @@ impl Worker {
             max_tokens,
             priority,
             &AtomicBool::new(false),
-            || {},
+            |_| false,
         )
     }
     pub fn begin_request_cancellable(
@@ -533,86 +1141,297 @@ impl Worker {
         max_tokens: u32,
         priority: bool,
         cancel: &AtomicBool,
-        evict: impl FnOnce(),
+        evict: impl FnMut(u64) -> bool,
+    ) -> Result<Option<Admission>> {
+        self.begin_lora_request(
+            0, id, ns, prompt, previous, max_tokens, priority, cancel, evict,
+        )
+    }
+    pub fn begin_lora_request(
+        &self,
+        lora_pack: u32,
+        id: u64,
+        ns: Namespace,
+        prompt: &[u32],
+        previous: Option<Arc<Checkpoint>>,
+        max_tokens: u32,
+        priority: bool,
+        cancel: &AtomicBool,
+        evict: impl FnMut(u64) -> bool,
+    ) -> Result<Option<Admission>> {
+        self.begin_media_request(
+            &[],
+            lora_pack,
+            id,
+            ns,
+            prompt,
+            previous,
+            max_tokens,
+            priority,
+            cancel,
+            evict,
+        )
+    }
+    pub fn begin_media_request(
+        &self,
+        images: &[ImageSpan],
+        lora_pack: u32,
+        id: u64,
+        ns: Namespace,
+        prompt: &[u32],
+        previous: Option<Arc<Checkpoint>>,
+        max_tokens: u32,
+        priority: bool,
+        cancel: &AtomicBool,
+        mut evict: impl FnMut(u64) -> bool,
     ) -> Result<Option<Admission>> {
         ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
+        let slot = lora_pack & 0xffff;
+        let scale = lora_pack >> 16;
+        ensure!(slot <= 16 && scale <= 2000, "invalid LoRA selection");
+        let lora_pack = if slot == 0 || scale == 0 {
+            0
+        } else {
+            ensure!(
+                self.launch.live()
+                    && self
+                        .launch
+                        .profile()
+                        .is_some_and(|p| p.model == "qwen38-fn"),
+                "LoRA requires live Qwen 3.8"
+            );
+            lora_pack
+        };
         // A live first draw consumes the final prompt ID exactly once.
         let prefill_len = prompt
             .len()
             .checked_sub(usize::from(self.launch.live()))
             .context("empty live prompt")?;
-        let mut checkpoint = previous.filter(|p| p.matches(self, ns, prompt));
+        let media = self.validate_images(images, &prompt[..prefill_len])?;
+        let mut checkpoint = previous.filter(|p| {
+            self.launch.ram_checkpoint_offload_enabled() && p.matches(self, ns, prompt, &media)
+        });
         let output = max_tokens
             .checked_add(u32::from(self.launch.live()))
             .context("output overflow")?;
         let prompt = &prompt[..prefill_len];
-        if !self.bind(
-            id,
-            ns,
-            prompt,
-            output,
-            checkpoint.as_deref().map(Checkpoint::header),
-            priority,
-        )? {
-            return Ok(None);
-        }
-        let guard = Rollback(Some(|| {
-            let _ = self.finish(id);
-        }));
-        ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
-        let leased = timetable::now();
-        let restored = if let Some(p) = &checkpoint {
-            let reply = self.connection.call(id, RESTORE, &p.wire())?;
-            ensure!(
-                reply.data == p.shm_bytes().to_le_bytes(),
-                "checkpoint extent changed"
-            );
-            if self.launch.live() {
-                let chunk = self.prefill_chunk_tokens();
-                for ids in p.prefix.chunks(chunk) {
+        let mut candidate = self.matching(ns, prompt, &media);
+        let (guard, leased, restored, hit_id) = loop {
+            let hit = candidate.take();
+            let hold = Rollback(Some(|| {
+                if let Some(e) = &hit {
+                    self.unhold(e.id)
+                }
+            }));
+            if !self.bind(
+                lora_pack,
+                id,
+                ns,
+                prompt,
+                output,
+                checkpoint.as_deref().map(Checkpoint::header),
+                priority,
+                hit.as_deref(),
+                &media,
+            )? {
+                return Ok(None);
+            }
+            let guard = Rollback(Some(|| {
+                let _ = self.finish(id);
+            }));
+            ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
+            let leased = timetable::now();
+            let restored = if let Some(e) = &hit {
+                if let Err(err) = self.restore_vram(id, e) {
+                    eprintln!("VRAM restore failed for {id}, retrying cold: {err}");
+                    drop(guard);
+                    drop(hold);
+                    ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
+                    checkpoint = None;
+                    continue;
+                }
+                // Teardown now owns the hold, including on cancellation during SEED.
+                hold.commit();
+                for ids in e.prefix.chunks(self.prefill_chunk_tokens()) {
                     ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
                     self.connection.call(id, SEED, &wire::encode(ids))?;
                 }
-            }
-            p.prefix.len()
-        } else {
-            0
-        };
-        let cut = self.checkpoint_cut(prompt.len());
-        let prefill_start = timetable::now();
-        self.prefill(id, &prompt[restored..cut], cancel)?;
-        if cut > restored
-            && let Some(index) = self.reserve_checkpoint().or_else(|| {
-                evict();
-                self.reserve_checkpoint()
-            })
-        {
-            let reservation = Rollback(Some(|| {
-                self.checkpoints.lock().unwrap()[index] = Some(Weak::new())
-            }));
-            let mut fresh = Checkpoint {
-                generation: self.generation,
-                header: self.admission.lock().unwrap().bundle_header(id)?,
-                owner: ns,
-                index,
-                version: id,
-                prefix: prompt[..cut].into(),
-                shm_bytes: 0,
+                e.prefix.len()
+            } else if let Some(p) = &checkpoint {
+                let reply = self.connection.call(id, RESTORE, &p.wire())?;
+                ensure!(
+                    reply.data == p.shm_bytes().to_le_bytes(),
+                    "checkpoint extent changed"
+                );
+                if self.launch.live() {
+                    let chunk = self.prefill_chunk_tokens();
+                    for ids in p.prefix.chunks(chunk) {
+                        ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
+                        self.connection.call(id, SEED, &wire::encode(ids))?;
+                    }
+                }
+                p.prefix.len()
+            } else {
+                0
             };
-            let reply = self.connection.call(id, SAVE, &fresh.wire())?;
-            fresh.shm_bytes = u64::from_le_bytes(reply.data.as_slice().try_into()?);
-            let fresh = Arc::new(fresh);
-            self.checkpoints.lock().unwrap()[index] = Some(Arc::downgrade(&fresh));
-            reservation.commit();
-            checkpoint = Some(fresh);
+            break (guard, leased, restored, hit.as_ref().map(|e| e.id));
+        };
+        // Images often fit entirely before the first text checkpoint.
+        // VRAM supports a private partial page, so retain the last image
+        // through its final row. RAM bundles use whole 64-token pages.
+        let boundary_cut = if !images.is_empty() && self.launch.ram_checkpoint_offload_enabled() {
+            prompt.len() / 64 * 64
+        } else {
+            self.checkpoint_cut(prompt.len())
+        };
+        let cut = if let Some(image) = images.last()
+            && self.launch.vram_prefix_cache_enabled()
+            && !self.launch.ram_checkpoint_offload_enabled()
+        {
+            let end = image.first_token as usize + image.token_count as usize;
+            ensure!(end <= prompt.len(), "image outside prefill");
+            boundary_cut.max(end.max(64).min(prompt.len()))
+        } else if boundary_cut == 0 && self.launch.vram_prefix_cache_enabled() {
+            prompt.len() / 64 * 64
+        } else {
+            boundary_cut
         }
-        self.prefill(id, &prompt[cut..], cancel)?;
+        .max(restored);
+        let prefill_start = timetable::now();
+        let staging = if self.launch.live()
+            && images
+                .iter()
+                .any(|i| i.first_token as usize + i.token_count as usize > restored)
+        {
+            Some(wire::Staging::new(images)?)
+        } else {
+            None
+        };
+        // A streaming continuation must outlive the scratch lease. Borrow
+        // ordinary low pages just for this request's longest projection.
+        // Fragmented or saturated pools use the host continuation buffer.
+        let cache_pages = if staging.is_some() && self.tail_pages != 0 {
+            let max = images
+                .iter()
+                .map(|i| u64::from(i.token_count))
+                .max()
+                .unwrap();
+            let count = (max * 6656 * 2).div_ceil(self.vision_page_bytes);
+            let limit = u64::from(self.total_pages.load(Ordering::Acquire)) - self.tail_pages;
+            self.with_cache(|_, kv| kv.vision_cache_pages(count as usize, limit))?
+        } else {
+            Vec::new()
+        };
+        let cache_base = cache_pages.first().map_or(0, |p| (*p + 1) as u32);
+        let _release_cache = Rollback((!cache_pages.is_empty()).then_some(|| {
+            self.with_cache(|_, kv| kv.release_retained_pages(&cache_pages));
+        }));
+        let prefill = |start: usize, end: usize| -> Result<()> {
+            let Some(stage) = &staging else {
+                return self.prefill(id, &prompt[start..end], cancel);
+            };
+            let mut pos = start;
+            for chunk in prompt[start..end].chunks(self.prefill_chunk_tokens()) {
+                ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
+                let next = pos + chunk.len();
+                if !images.iter().any(|i| {
+                    (i.first_token as usize) < next
+                        && i.first_token as usize + i.token_count as usize > pos
+                }) {
+                    self.connection.call(id, PREFILL, &wire::encode(chunk))?;
+                } else if self.tail_pages == 0 {
+                    self.connection
+                        .call(id, PREFILL, &stage.frame(chunk, false, 0))?;
+                } else {
+                    // The admission lock leases the band until the synchronous
+                    // prefill reply. The child serializes all device operations.
+                    self.with_cache(|cache, kv| {
+                        let total = u64::from(self.total_pages.load(Ordering::Acquire));
+                        let swap = cache.borrow_tail(kv, total - self.tail_pages..total);
+                        self.connection
+                            .call(id, PREFILL, &stage.frame(chunk, swap, cache_base))
+                    })?;
+                }
+                pos = next;
+            }
+            ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
+            Ok(())
+        };
+        prefill(restored, cut)?;
+        let vram_id = if cut > restored {
+            self.best_effort_save_vram(id, &prompt[..cut])
+        } else {
+            hit_id
+        };
+        if self.launch.ram_checkpoint_offload_enabled()
+            && cut > restored
+            && (vram_id.is_none() || cut == boundary_cut)
+        {
+            let budget = self.checkpoint_budget_bytes.load(Ordering::Relaxed);
+            let pressure_paused = self.checkpoint_pressure_paused.load(Ordering::Relaxed);
+            let needed = self.estimate_checkpoint_bytes(cut);
+            if pressure_paused || budget == 0 || needed > budget {
+                self.checkpoint_skipped_budget
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                let _ = self.reclaim_dead_checkpoints();
+                let reserved = loop {
+                    match self.reserve_checkpoint_for(needed, budget) {
+                        Ok(pair) => break Some(pair),
+                        Err(None) => break None,
+                        Err(Some(deficit)) => {
+                            if !evict(deficit) {
+                                let _ = self.reclaim_dead_checkpoints();
+                                break self.reserve_checkpoint_for(needed, budget).ok();
+                            }
+                            self.checkpoint_evictions.fetch_add(1, Ordering::Relaxed);
+                            let _ = self.reclaim_dead_checkpoints();
+                        }
+                    }
+                };
+                if let Some((index, prev_bytes)) = reserved {
+                    // On failure, conservatively keep max(prev_bytes, needed) so the next
+                    // reclaim_dead_checkpoints punches any partially written pages in the slot.
+                    let rollback_bytes = prev_bytes.max(needed);
+                    let reservation = Rollback(Some(|| {
+                        let mut slots = self.checkpoints.lock().unwrap();
+                        slots[index].weak = Some(Weak::new());
+                        slots[index].bytes = rollback_bytes;
+                    }));
+                    let mut fresh = Checkpoint {
+                        generation: self.generation,
+                        header: self.admission.lock().unwrap().bundle_header(id)?,
+                        owner: ns,
+                        index,
+                        version: id,
+                        prefix: prompt[..cut].into(),
+                        media: media_for_prefix(&media, cut),
+                        shm_bytes: 0,
+                    };
+                    let reply = self.connection.call(id, SAVE, &fresh.wire())?;
+                    fresh.shm_bytes = u64::from_le_bytes(reply.data.as_slice().try_into()?);
+                    let fresh = Arc::new(fresh);
+                    {
+                        let mut slots = self.checkpoints.lock().unwrap();
+                        slots[index].weak = Some(Arc::downgrade(&fresh));
+                        slots[index].bytes = fresh.shm_bytes;
+                    }
+                    reservation.commit();
+                    checkpoint = Some(fresh);
+                } else {
+                    self.checkpoint_skipped_budget
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        prefill(cut, prompt.len())?;
         guard.commit();
         Ok(Some(Admission {
             leased,
             prefill_start,
             checkpoint,
             restored,
+            vram_id,
         }))
     }
     pub fn token(&self, id: u64, input: u32) -> Result<u32> {
@@ -661,13 +1480,7 @@ impl Worker {
                 || mask.is_empty()
                 || (mask.len() == self.vocab.div_ceil(32) as usize && mask.iter().any(|&v| v != 0))
         );
-        let page = {
-            let mut kv = self.admission.lock().unwrap();
-            let page = kv.advance_with_page(id)?.map(u32::try_from).transpose()?;
-            self.free_pages
-                .store(kv.free_pages() as u32, Ordering::Release);
-            page
-        };
+        let page = self.advance_with_page(id)?.map(u32::try_from).transpose()?;
         let m = if use_cached {
             let data = wire::Sample::pack_cached_bytes(input, page, sampler)?;
             self.connection.call_with(id, TOKEN, &data, submitted)?
@@ -713,11 +1526,7 @@ impl Worker {
 
     fn decode_call(&self, id: u64, op: u64, data: &[u8], submitted: impl FnOnce()) -> Result<Draw> {
         ensure!(
-            self.admission
-                .lock()
-                .unwrap()
-                .advance_with_page(id)?
-                .is_none(),
+            self.advance_with_page(id)?.is_none(),
             "decode exceeded reserved pages"
         );
         let reply = self.connection.call_with(id, op, data, submitted)?;
@@ -805,19 +1614,54 @@ impl Worker {
     /// Stop a leased decode without waiting for IPC. The owner must
     /// still call finish once after its last outstanding draw returns.
     pub fn cancel_decode(&self, id: u64) {
-        let kv = self.admission.lock().unwrap();
-        if kv.page_ids(id).is_ok() && self.connection.cancel(id) {
+        let active = self.admission.lock().unwrap().page_ids(id).is_ok();
+        if active && self.connection.cancel(id) {
             self.active_count.fetch_sub(1, Ordering::Release);
         }
     }
     pub fn finish(&self, id: u64) -> Result<()> {
+        self.finish_with_prefix(id, &[], false).map(|_| ())
+    }
+    pub fn finish_with_prefix(
+        &self,
+        id: u64,
+        committed_tokens: &[u32],
+        normal_completion: bool,
+    ) -> Result<Option<u64>> {
+        let mut retained = None;
+        if normal_completion
+            && committed_tokens.len() >= 64
+            && self.launch.vram_prefix_cache_enabled()
+        {
+            match self.connection.call(id, POSITION, &[]) {
+                Ok(reply) => {
+                    let len = committed_tokens.len();
+                    // Live sampling may leave the last accepted token outside KV.
+                    let prefix =
+                        if self.launch.live() && reply.data == ((len - 1) as u64).to_le_bytes() {
+                            &committed_tokens[..len - 1]
+                        } else {
+                            committed_tokens
+                        };
+                    if prefix.len() >= 64 && reply.data == (prefix.len() as u64).to_le_bytes() {
+                        retained = self.best_effort_save_vram(id, prefix);
+                    }
+                }
+                Err(err) => eprintln!("VRAM position failed for {id}: {err}"),
+            }
+        }
+        self.teardown(id)?;
+        Ok(retained)
+    }
+    fn teardown(&self, id: u64) -> Result<()> {
         let (result, cancelled) = self.connection.finish(id);
+        let mut c = self.vram_cache.lock().unwrap();
         let mut kv = self.admission.lock().unwrap();
 
         if !cancelled && kv.page_ids(id).is_ok() {
             self.active_count.fetch_sub(1, Ordering::Release);
         }
-        kv.release(id);
+        c.release(id, &mut kv);
         self.free_pages
             .store(kv.free_pages() as u32, Ordering::Release);
         result
@@ -859,6 +1703,7 @@ pub struct Admission {
     pub prefill_start: u64,
     pub checkpoint: Option<Arc<Checkpoint>>,
     pub restored: usize,
+    pub vram_id: Option<u64>,
 }
 fn prefill_budget(rows: u32, active_decodes: usize) -> u32 {
     if active_decodes == 0 {
@@ -902,10 +1747,69 @@ fn pipeline_ready(
                     .any(|w| pending[&w.id].delivery != Delivery::Ahead)))
 }
 
+struct PageGenerations {
+    page_gen: Vec<u64>,
+    next_page_gen: u64,
+}
+impl PageGenerations {
+    fn reference(&mut self, id: u64, fresh: bool) -> Result<PageRefC> {
+        let g = self
+            .page_gen
+            .get_mut(usize::try_from(id)?)
+            .context("invalid page")?;
+        if fresh {
+            self.next_page_gen = self
+                .next_page_gen
+                .checked_add(1)
+                .context("page generation exhausted")?;
+            *g = self.next_page_gen
+        }
+        ensure!(*g != 0);
+        Ok(PageRefC {
+            id,
+            generation: *g,
+            ..Default::default()
+        })
+    }
+    fn run(
+        &mut self,
+        group: &mut hdlab_sys::GroupHandle,
+        s: hdlab_sys::Step<'_>,
+        out: hdlab_sys::Output<'_>,
+    ) -> Result<(usize, usize, usize)> {
+        if s.pages.is_empty() && s.copies.is_empty() {
+            return Ok(group.run(s, out)?);
+        }
+        let pages = s
+            .pages
+            .iter()
+            .map(|p| self.reference(p.id, true))
+            .collect::<Result<Vec<_>>>()?;
+        let mut copies = s.copies.to_vec();
+        for op in &mut copies {
+            op.src = self.reference(op.src.id, false)?;
+            op.dst = self.reference(op.dst.id, true)?;
+        }
+        Ok(group.run(
+            hdlab_sys::Step {
+                pages: &pages,
+                copies: &copies,
+                ..s
+            },
+            out,
+        )?)
+    }
+}
 struct Coordinator<'a> {
     boundary: u64,
     stream: Option<ring::DeviceRing>,
-    bundles: Bundles,
+    bundles: Option<Bundles>,
+    puncher: Option<Puncher>,
+    gens: PageGenerations,
+    shared: Vec<usize>,
+    lora: Vec<u32>,
+    packed: u64,
+    state_count: usize,
     pages: Vec<Vec<u64>>,
     backend: &'a mut Backend,
     vocab: u32,
@@ -913,6 +1817,8 @@ struct Coordinator<'a> {
     draft: Option<AdaptiveDraftController>,
     legacy_draft: bool,
     batched_draft: bool,
+    dspark_skip_multi_ingest: bool,
+    dspark_ring_stale: Vec<bool>,
     verify_slot_cap: usize,
     verify_row_cap: usize,
     draft_max_k: u32,
@@ -938,13 +1844,107 @@ impl Coordinator<'_> {
     fn now(&self) -> u64 {
         self.clock.elapsed().as_micros() as u64
     }
+    fn vram_transfer(&mut self, d: SlotStepDescC, m: &Message) -> Result<u64> {
+        let save = m.opcode == VRAM_SAVE;
+        let slot = d.slot_id as usize;
+        let b = &m.data;
+        ensure!(b.len() >= 32);
+        let bundle_id = u64::from_le_bytes(b[..8].try_into()?);
+        let version = u64::from_le_bytes(b[8..16].try_into()?);
+        let t = u64::from_le_bytes(b[16..24].try_into()?);
+        ensure!((64..=CONTEXT).contains(&t));
+        if save && d.committed_pos != t {
+            return Ok(0);
+        }
+        let full = (t / 64) as usize;
+        let k = t.div_ceil(64) as usize;
+        let tail = k != full;
+        let n = u32::from_le_bytes(b[24..28].try_into()?) as usize;
+        let extra = u32::from_le_bytes(b[28..32].try_into()?);
+        ensure!(tail == (extra != u32::MAX));
+        let path = self.pages[slot].get(..k).context("short path")?;
+        let mut refs = Vec::new();
+        let words = wire::decode(&b[32..])?;
+        let states = if save {
+            ensure!(n == self.state_count);
+            if tail {
+                refs.push(self.gens.reference(path[full], false)?);
+                refs.push(self.gens.reference(extra.into(), true)?);
+            }
+            &words[..]
+        } else {
+            ensure!(
+                d.committed_pos == 0
+                    && self.shared[slot] == full
+                    && n == k
+                    && words.len() > k
+                    && words[0] as usize == self.state_count
+            );
+            for (i, &id) in path.iter().enumerate() {
+                ensure!(id == u64::from(words[i + 1]));
+                refs.push(self.gens.reference(id, i == full)?);
+            }
+            if tail {
+                refs.push(self.gens.reference(extra.into(), false)?);
+            }
+            &words[k + 1..]
+        };
+        ensure!(states.len() == self.state_count);
+        for &id in states {
+            refs.push(self.gens.reference(id.into(), save)?);
+        }
+        let o = OffloadC {
+            direction: if save { 2 } else { 3 },
+            slot_id: d.slot_id,
+            state_slot_id: d.state_slot_id,
+            slot_generation: d.slot_generation,
+            state_generation: d.state_generation,
+            cache_salt: d.cache_salt,
+            namespace_epoch: d.namespace_epoch,
+            anchor_pos: t,
+            bundle_id,
+            bundle_generation: version,
+            shm_offset: if save { u64::from(tail) } else { k as u64 },
+            shm_bytes: self.packed,
+            ..Default::default()
+        };
+        let op = self.backend.group.enqueue(o, &refs)?;
+        let deadline = Instant::now() + if self.live { LIVE_TIMEOUT } else { TIMEOUT };
+        loop {
+            let c = self.backend.group.poll(&op)?;
+            if c.state == 0 {
+                ensure!(Instant::now() < deadline);
+                std::hint::spin_loop();
+                continue;
+            }
+            ensure!(
+                c.state == 1
+                    && c.result.code == 0
+                    && c.bundle_generation == version
+                    && c.bundle_id == bundle_id
+                    && c.bytes_done == self.packed
+            );
+            break;
+        }
+        if !save {
+            self.dspark_ring_stale[slot] = false;
+            self.slots[slot] = Some(SlotStepDescC {
+                committed_pos: t,
+                rollback_token_cursor: t,
+                state_restore_cursor: t,
+                ..d
+            });
+        }
+        Ok(self.packed)
+    }
     fn transfer(&mut self, d: SlotStepDescC, m: &Message) -> Result<u64> {
         ensure!(m.data.len() == 33);
         let index = u64::from_le_bytes(m.data[..8].try_into()?);
         let version = u64::from_le_bytes(m.data[8..16].try_into()?);
         let t = u64::from_le_bytes(m.data[16..24].try_into()?);
         let bundle_id = u64::from_le_bytes(m.data[24..32].try_into()?);
-        let header = self.bundles.header.with_root_parity(m.data[32])?;
+        let bundles = self.bundles.as_mut().context("RAM disabled")?;
+        let header = bundles.header.with_root_parity(m.data[32])?;
         ensure!(
             index < 2 * self.ordinary as u64
                 && t > 0
@@ -955,14 +1955,10 @@ impl Coordinator<'_> {
             .get(..(t / 64) as usize)
             .context("short KV path")?;
         header.validate_pages(path)?;
-        let pages: Vec<_> = path
+        let pages = path
             .iter()
-            .map(|&id| PageRefC {
-                id,
-                generation: d.slot_generation,
-                ..Default::default()
-            })
-            .collect();
+            .map(|&id| self.gens.reference(id, m.opcode == RESTORE))
+            .collect::<Result<Vec<_>>>()?;
         let mut o = OffloadC {
             direction: u32::from(m.opcode == RESTORE),
             slot_id: d.slot_id,
@@ -976,7 +1972,7 @@ impl Coordinator<'_> {
             bundle_generation: version,
             ..Default::default()
         };
-        let (offset, bytes) = self.bundles.prepare(index, &mut o, path)?;
+        let (offset, bytes) = bundles.prepare(index, &mut o, path)?;
         let op = self.backend.group.enqueue(o, &pages)?;
         let deadline = Instant::now() + if self.live { LIVE_TIMEOUT } else { TIMEOUT };
         loop {
@@ -995,8 +1991,9 @@ impl Coordinator<'_> {
             );
             break;
         }
-        self.bundles.complete(&o, path, offset, bytes)?;
+        bundles.complete(index, &o, path, offset, bytes)?;
         if m.opcode == RESTORE {
+            self.dspark_ring_stale[d.slot_id as usize] = false;
             self.slots[d.slot_id as usize] = Some(SlotStepDescC {
                 committed_pos: t,
                 rollback_token_cursor: t,
@@ -1034,7 +2031,11 @@ impl Coordinator<'_> {
                 return ep.respond(id, CACHE_MASK, &[]);
             }
             BEGIN | BEGIN_PM => {
-                ensure!(m.data.len() >= 16 && m.data.len().is_multiple_of(4) && existing.is_none());
+                ensure!(
+                    m.data.len() >= wire::BEGIN_BYTES
+                        && m.data.len().is_multiple_of(4)
+                        && existing.is_none()
+                );
                 let mut range = if m.opcode == BEGIN_PM {
                     self.ordinary..self.slots.len()
                 } else {
@@ -1043,7 +2044,11 @@ impl Coordinator<'_> {
                 let Some(slot) = range.find(|&i| self.slots[i].is_none()) else {
                     return ep.respond(id, PRESSURE, &[]);
                 };
-                self.pages[slot] = m.data[16..]
+                let shared_prefix_pages = u32::from_le_bytes(m.data[16..20].try_into()?) as usize;
+                ensure!(shared_prefix_pages <= (m.data.len() - wire::BEGIN_BYTES) / 4);
+                self.shared[slot] = shared_prefix_pages;
+                self.lora[slot] = u32::from_le_bytes(m.data[20..wire::BEGIN_BYTES].try_into()?);
+                self.pages[slot] = m.data[wire::BEGIN_BYTES..]
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -1072,6 +2077,7 @@ impl Coordinator<'_> {
                 };
                 // Reserve the slot before draining another BEGIN. Its owner
                 // receives the lease only after the control step succeeds.
+                self.dspark_ring_stale[slot] = false;
                 self.slots[slot] = Some(d);
                 controls.push(Input::new(d));
             }
@@ -1089,14 +2095,68 @@ impl Coordinator<'_> {
                     return ep.respond(id, ABORT, &[]);
                 }
             }
+            POSITION => {
+                return ep.respond(
+                    id,
+                    m.opcode,
+                    &existing
+                        .context("missing lease")?
+                        .committed_pos
+                        .to_le_bytes(),
+                );
+            }
+            VRAM_INFO => return ep.respond(id, m.opcode, &(self.state_count as u64).to_le_bytes()),
+            VRAM_SAVE | VRAM_RESTORE => {
+                let bytes = self
+                    .vram_transfer(existing.context("missing lease")?, m)
+                    .unwrap_or_else(|err| {
+                        eprintln!("VRAM transfer failed: {err}");
+                        u64::MAX
+                    });
+                return ep.respond(id, m.opcode, &bytes.to_le_bytes());
+            }
             RESTORE | SAVE => {
                 let bytes = self.transfer(existing.context("missing checkpoint owner")?, m)?;
                 return ep.respond(id, m.opcode, &bytes.to_le_bytes());
             }
+            RECLAIM => {
+                let (Some(puncher), Some(bundles)) = (&mut self.puncher, &mut self.bundles) else {
+                    return ep.respond(id, RECLAIM, &0u64.to_le_bytes());
+                };
+                ensure!(m.data.len().is_multiple_of(8));
+                let (chunks, _) = m.data.as_chunks::<8>();
+                let mut jobs: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(chunks.len());
+                for raw in chunks {
+                    let idx = u64::from_le_bytes(*raw);
+                    ensure!(idx < 2 * self.ordinary as u64);
+                    if jobs.iter().any(|&(seen, _, _, _)| seen == idx) {
+                        continue;
+                    }
+                    if let Some((offset, len, prev_bytes)) = bundles.reclaim_range(idx)? {
+                        jobs.push((idx, offset, len, prev_bytes));
+                    }
+                }
+                if jobs.is_empty() {
+                    return ep.respond(id, RECLAIM, &0u64.to_le_bytes());
+                }
+                let queued = jobs.len();
+                for (sent, (idx, offset, len, prev_bytes)) in jobs.into_iter().enumerate() {
+                    let job = PunchJob {
+                        req_id: id,
+                        slot: idx,
+                        offset,
+                        len,
+                        prev_bytes,
+                        last: sent + 1 == queued,
+                    };
+                    puncher.tx.send(job).context("puncher stopped")?;
+                }
+                return Ok(());
+            }
             SEED => {
                 let d = existing.context("missing restore lease")?;
                 let ids = wire::decode(&m.data)?;
-                ensure!(self.live && !ids.is_empty() && ids.iter().all(|&id| id < self.vocab));
+                ensure!(!ids.is_empty() && ids.iter().all(|&id| id < self.vocab));
                 let mut seed = Input::new(SlotStepDescC { op: 3, ..d });
                 seed.ids = ids;
                 self.execute(ep, 0, &[seed])?;
@@ -1130,6 +2190,7 @@ impl Coordinator<'_> {
                     }
                     if m.opcode == CHAIN {
                         ensure!(self.draft.is_some() && d.role == 0 && bytes.len() >= 8);
+                        input.chain_reply = true;
                         input.depth = u32::from_le_bytes(bytes[..4].try_into()?);
                         let n = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
                         ensure!(
@@ -1180,6 +2241,9 @@ impl Coordinator<'_> {
                     }
                 } else {
                     input.ids = wire::decode(&m.data)?;
+                    if input.ids.first() == Some(&u32::MAX) {
+                        input.images = Some(Arc::new(wire::Images::parse(&mut input.ids)?));
+                    }
                     ensure!(input.ids.iter().all(|&id| id < self.vocab));
                     if d.role == 1 {
                         Lane::PriorityPrefill
@@ -1276,12 +2340,14 @@ impl Coordinator<'_> {
         let mut inputs = Vec::with_capacity(work.len());
         for w in work {
             let mut input = self.pending.remove(&w.id).context("missing command")?;
+            input.lora_pack = self.lora[input.desc.slot_id as usize];
             let d = self.slots[input.desc.slot_id as usize].context("invalidated lease")?;
             ensure!(d.seq_id == w.id && d.committed_pos == w.position);
             if prefill {
                 input.desc = d;
                 if input.ids.len() > w.remaining as usize {
                     let mut rest = Input::new(d);
+                    rest.images = input.images.clone();
                     rest.ids = input.ids.split_off(w.remaining as usize);
                     self.pending.insert(w.id, rest);
                 }
@@ -1295,15 +2361,52 @@ impl Coordinator<'_> {
         // framing also supports a single draw on a baseline or skipped pass.
         let started = (!prefill && self.draft.is_some()).then(Instant::now);
         let cap = inputs.iter().map(|i| i.depth).min().unwrap_or(0);
+        if !prefill && let Some(draft) = self.draft.as_mut() {
+            let has_lora = inputs
+                .iter()
+                .any(|i| i.lora_pack & 0xffff != 0 && i.lora_pack >> 16 != 0);
+            draft.select(
+                active,
+                (inputs.len() == 1).then_some(inputs[0].desc.seq_id),
+                has_lora,
+            );
+        }
         if cap > 0 {
+            let exact = std::env::var("HDLAB_VERIFY_EXACT").as_deref() == Ok("1");
+            let with_lora = std::env::var("HDLAB_DSPARK_WITH_LORA").as_deref() == Ok("1");
+            for input in &mut inputs {
+                if self.dspark_skip_multi_ingest
+                    && self.dspark_ring_stale[input.desc.slot_id as usize]
+                {
+                    input.depth = 0;
+                }
+                input.configure_draft(self.batched_draft, exact, with_lora);
+            }
+        }
+        if cap > 0 && inputs.iter().any(|i| i.depth > 0) {
             let depth = self
                 .draft
                 .as_mut()
                 .context("missing draft controller")?
                 .depth(active, cap, width == active as usize);
+            let (depth, roots) = if self.batched_draft {
+                dspark::draft_layout(depth)
+            } else {
+                (depth, 0)
+            };
+            for input in &mut inputs {
+                input.tree_roots = roots;
+            }
             if depth > 0 {
+                let mut proposed_total = 0u32;
                 let (chains, accepted) = if self.batched_draft && inputs.len() > 1 {
-                    self.verify_chains_batched(ep, &mut inputs, depth)?
+                    let result = self.verify_chains_batched(ep, &mut inputs, depth)?;
+                    proposed_total = result
+                        .0
+                        .iter()
+                        .map(|(_, reply)| reply.proposed_count())
+                        .sum();
+                    result
                 } else {
                     // Each backend call has tx=0 and one persistent slot_id.
                     // Finish commit and poll the device prefix before reusing
@@ -1311,11 +2414,20 @@ impl Coordinator<'_> {
                     let mut chains = Vec::with_capacity(width);
                     let mut accepted = 0;
                     for input in &mut inputs {
-                        input.depth = depth;
+                        input.depth = input.depth.min(depth);
                         let mut proposed = 0;
-                        let reply = if let Some((reply, n)) =
-                            self.verify_chain(ep, input, &mut proposed)?
-                        {
+                        let verified = if input.depth > 0 {
+                            let verified = self.verify_chain(ep, input, &mut proposed)?;
+                            if proposed > 0 {
+                                proposed_total += proposed;
+                            } else if verified.is_none() && self.dspark_skip_multi_ingest {
+                                self.dspark_ring_stale[input.desc.slot_id as usize] = true;
+                            }
+                            verified
+                        } else {
+                            None
+                        };
+                        let reply = if let Some((reply, n)) = verified {
                             accepted += n;
                             reply
                         } else {
@@ -1335,13 +2447,13 @@ impl Coordinator<'_> {
                     }
                     (chains, accepted)
                 };
-                self.draft.as_mut().unwrap().observe(
-                    active,
-                    depth,
-                    width,
-                    accepted,
-                    started.unwrap().elapsed().as_secs_f64(),
-                );
+                let elapsed = started.unwrap().elapsed().as_secs_f64();
+                let draft = self.draft.as_mut().unwrap();
+                if proposed_total > 0 {
+                    draft.observe(active, depth, width, accepted, elapsed);
+                } else {
+                    draft.plain(active, width, elapsed);
+                }
                 let mut replies = ep.replies();
                 for (id, reply) in chains {
                     replies.push(id, CHAIN, reply.bytes())?;
@@ -1350,6 +2462,11 @@ impl Coordinator<'_> {
             }
         }
         let draws = self.execute(ep, if prefill { 1 } else { 2 }, &inputs)?;
+        if !prefill && self.dspark_skip_multi_ingest && inputs.len() > 1 {
+            for input in &inputs {
+                self.dspark_ring_stale[input.desc.slot_id as usize] = true;
+            }
+        }
         if let Some(start) = started {
             self.draft
                 .as_mut()
@@ -1362,7 +2479,7 @@ impl Coordinator<'_> {
         for input in inputs {
             let id = input.desc.seq_id;
             let draw = draws.next();
-            if input.depth > 0 {
+            if input.chain_reply {
                 let draw = &draw.context("missing chain draw")?;
                 let mut reply = wire::ChainReply::new();
                 reply.push(draw, draw.top.iter().map(|&(id, score)| (id, score as f32)))?;
@@ -1417,6 +2534,9 @@ impl Coordinator<'_> {
             let mut timed_out = false;
             for _ in 0..self.slots.len() {
                 let msg = loop {
+                    if let (Some(p), Some(b)) = (&mut self.puncher, &mut self.bundles) {
+                        p.drain(b, ep)?;
+                    }
                     let recv = timestamp();
                     if let Some(msg) = ep.receive()? {
                         if recv != 0 {
@@ -1609,11 +2729,83 @@ impl Coordinator<'_> {
         }
     }
 }
+// Tiered fallback and image prompts can save short, page-aligned cuts.
+fn coordinator_boundary(launch: &Launch) -> u64 {
+    let p = launch.profile();
+    if launch.vram_prefix_cache_enabled()
+        || p.is_some_and(profile::glimmer_vision)
+        || p.is_some_and(profile::qwen38_vision)
+    {
+        64
+    } else {
+        p.map_or(4096, |p| p.boundary)
+    }
+}
+
 fn needs_device_ring(launch: &Launch) -> bool {
     launch.live()
         && launch
             .profile()
-            .is_some_and(|p| p.dspark() && p.draft != "dflash2")
+            .is_some_and(|p| p.dspark() && p.draft != "dflash2" && !p.deepseek_v41())
+}
+
+fn checkpoint_mapping(
+    launch: &Launch,
+    capacity: u32,
+    device_ring: bool,
+) -> Result<(Option<std::fs::File>, u64)> {
+    let ram = launch.ram_checkpoint_offload_enabled();
+    if !ram && !device_ring {
+        return Ok((None, 0));
+    }
+    let bundles = (ram || device_ring)
+        .then(|| files::temporary(c"hdlab-checkpoints"))
+        .transpose()?;
+    let budget = if !ram {
+        ring::DeviceRing::BYTES
+    } else if launch.live() {
+        bundles::mapping_budget(launch.profile().context("missing live profile")?, capacity)?
+    } else {
+        u64::from(capacity) * (32 << 20)
+    };
+
+    if let Some(bundles) = &bundles {
+        // Only the checkpoint extent is advertised to the offload API.
+        bundles.set_len(
+            budget
+                .checked_add(if device_ring {
+                    ring::DeviceRing::BYTES
+                } else {
+                    0
+                })
+                .context("checkpoint trailer overflow")?,
+        )?;
+        #[cfg(unix)]
+        ensure!(
+            unsafe {
+                libc::fcntl(
+                    bundles.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+                )
+            } == 0
+        );
+    }
+    Ok((bundles, budget))
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn sparse_device_ring_without_checkpoints() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let launch = Launch::Mock(Default::default());
+    let (file, budget) = checkpoint_mapping(&launch, 1, true)?;
+    let file = file.unwrap();
+    assert_eq!(budget, ring::DeviceRing::BYTES);
+    assert_eq!(file.metadata()?.len(), 2 * budget);
+    assert_eq!(file.metadata()?.blocks(), 0);
+    let _ring = ring::DeviceRing::attach(&file, budget, 1)?;
+    assert_eq!(file.metadata()?.blocks() * 512, budget);
+    Ok(())
 }
 
 /// Invoked on the worker's main OS thread, before constructing an async runtime.
@@ -1631,6 +2823,8 @@ pub fn child(args: &[String]) -> Result<()> {
     }
     let trace = timetable::init(true)?;
     ensure!(args.len() == 5);
+    #[cfg(windows)]
+    wire::set_image_parent(args[0].parse()?)?;
     #[cfg(unix)]
     let parent = args[0].parse::<i32>()?;
     #[cfg(unix)]
@@ -1645,7 +2839,8 @@ pub fn child(args: &[String]) -> Result<()> {
     let launch = Launch::decode(&args[4])?;
     launch.validate(u32::try_from(tp)?, capacity)?;
     let execution = launch.execution();
-    let json = launch.manifest()?;
+    let skip_multi_ingest = launch.profile().is_some_and(adaptive::skip_multi_ingest);
+    let json = launch.manifest_with_dspark(skip_multi_ingest)?;
     let manifest = files::temporary(c"hdlab-manifest")?;
     manifest.write_all_at(&json, 0)?;
     #[cfg(unix)]
@@ -1661,39 +2856,15 @@ pub fn child(args: &[String]) -> Result<()> {
     #[cfg(unix)]
     let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     let mut ep = Endpoint::attach(&file, generation)?;
-    let bundles = files::temporary(c"hdlab-checkpoints")?;
-    let budget = if launch.live() {
-        bundles::mapping_budget(launch.profile().context("missing live profile")?, capacity)?
-    } else {
-        u64::from(capacity) * (32 << 20)
-    };
-    let dspark = launch.live() && launch.profile().is_some_and(|p| p.dspark());
+    let ram = launch.ram_checkpoint_offload_enabled();
     let device_ring = needs_device_ring(&launch);
-    // Only the checkpoint extent is advertised to the offload API.
-    bundles.set_len(
-        budget
-            .checked_add(if device_ring {
-                ring::DeviceRing::BYTES
-            } else {
-                0
-            })
-            .context("checkpoint trailer overflow")?,
-    )?;
-    #[cfg(unix)]
-    ensure!(
-        unsafe {
-            libc::fcntl(
-                bundles.as_raw_fd(),
-                libc::F_ADD_SEALS,
-                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
-            )
-        } == 0
-    );
+    let dspark = launch.live() && launch.profile().is_some_and(|p| p.dspark());
+    let (bundles, budget) = checkpoint_mapping(&launch, capacity, device_ring)?;
     let stream = device_ring
-        .then(|| ring::DeviceRing::attach(&bundles, budget, generation))
+        .then(|| ring::DeviceRing::attach(bundles.as_ref().unwrap(), budget, generation))
         .transpose()?;
     let manifest_fd = (files::borrow(&manifest), json.len() as u64);
-    let bundle_fd = (files::borrow(&bundles), budget);
+    let bundle_fd = bundles.as_ref().map(|f| (files::borrow(f), budget));
     let pm = launch.profile().map_or(1, |p| p.n_pm);
     let opening = timetable::now();
     timetable::record("cb_worker_init", trace.start, opening, 0, 0, 0, "");
@@ -1711,7 +2882,7 @@ pub fn child(args: &[String]) -> Result<()> {
             capacity,
             pm,
             Some(manifest_fd),
-            Some(bundle_fd),
+            bundle_fd,
             execution.cp_kv_degree,
         )?;
         (Backend { group: mock.group }, caps)
@@ -1740,6 +2911,26 @@ pub fn child(args: &[String]) -> Result<()> {
     } else {
         ChaosMockBackend::MAX_ROWS
     };
+    // The mock advertises raw state. Live bundle sizes include their own
+    // directory, which reserves at least the VRAM header space.
+    let packed = if launch.live() {
+        caps.bundle_state_bytes[0]
+    } else {
+        caps.bundle_state_bytes[0]
+            .checked_add(256)
+            .context("state overflow")?
+    };
+    ensure!(ranks[0].page_bytes > 0);
+    let state_count = usize::try_from(packed.div_ceil(ranks[0].page_bytes))?;
+    let (puncher, bundles) = if ram {
+        let f = bundles.context("missing mapping")?;
+        (
+            Some(Puncher::start(f.try_clone()?, 2 * capacity as usize)),
+            Some(Bundles::new(f, caps, execution, capacity, pages, budget)?),
+        )
+    } else {
+        (None, None)
+    };
     let mut coordinator = Coordinator {
         backend: &mut backend,
         pending: HashMap::with_capacity(slots),
@@ -1749,6 +2940,8 @@ pub fn child(args: &[String]) -> Result<()> {
         cached_mask: Vec::new(),
         clock: Instant::now(),
         prefill_rows,
+        dspark_skip_multi_ingest: skip_multi_ingest,
+        dspark_ring_stale: vec![false; slots],
         batched_draft: launch.profile().is_some_and(|p| p.draft == "dflash2"),
         verify_slot_cap: launch.profile().map_or(1, |p| {
             if p.draft == "dflash2" && p.n_verify_cap > 0 {
@@ -1762,7 +2955,7 @@ pub fn child(args: &[String]) -> Result<()> {
             .map_or(prefill_rows as usize, |p| p.chunk_tokens as usize)
             .max(dspark::CHAIN_ROWS as usize),
         ordinary: capacity as usize,
-        boundary: launch.profile().map_or(4096, |p| p.boundary),
+        boundary: coordinator_boundary(&launch),
         vocab: caps.vocab,
         live: launch.live(),
         decoding: HashSet::with_capacity(slots),
@@ -1783,8 +2976,21 @@ pub fn child(args: &[String]) -> Result<()> {
             .filter(|_| dspark)
             .map(AdaptiveDraftController::new),
         stream,
-        tails: vec![profile::Tail::default(); slots],
-        bundles: Bundles::new(bundles, caps, execution, capacity, pages, budget)?,
+        tails: {
+            let mut tail = profile::Tail::default();
+            tail.deepseek = launch.profile().is_some_and(|p| p.deepseek_v41());
+            vec![tail; slots]
+        },
+        puncher,
+        bundles,
+        packed,
+        state_count,
+        shared: vec![0; slots],
+        lora: vec![0; slots],
+        gens: PageGenerations {
+            page_gen: vec![0; pages as usize],
+            next_page_gen: 1,
+        },
         pages: vec![Vec::new(); slots],
         slots: vec![None; slots],
         lease: 0,
@@ -1795,7 +3001,24 @@ pub fn child(args: &[String]) -> Result<()> {
             launch.profile().map_or(4096, |p| p.boundary),
         )?,
     };
-    let mut ready = [0u8; 32];
+    let (ckpt_base, ckpt_page) = coordinator
+        .bundles
+        .as_ref()
+        .map(Bundles::base_and_page_bytes)
+        .transpose()?
+        .unwrap_or_default();
+    let mut ready = [0u8; 64];
+    ready[48..56].copy_from_slice(&caps.feature_bits.to_le_bytes());
+    let tail_pages = if launch.profile().is_some_and(profile::glimmer_vision) {
+        caps.host_transit_bytes.div_ceil(ranks[0].page_bytes)
+    } else {
+        0
+    };
+    ensure!(tail_pages <= pages);
+    ready[56..60].copy_from_slice(&u32::try_from(tail_pages)?.to_le_bytes());
+    if tail_pages > 0 {
+        ready[60..64].copy_from_slice(&u32::try_from(ranks[0].page_bytes)?.to_le_bytes());
+    }
     ready[..8].copy_from_slice(&generation.to_le_bytes());
     ready[8..16].copy_from_slice(&caps.layout_id.to_le_bytes());
     ready[16..24].copy_from_slice(&pages.to_le_bytes());
@@ -1804,7 +3027,9 @@ pub fn child(args: &[String]) -> Result<()> {
     let context = CONTEXT
         .min(u64::from(caps.context_tokens))
         .min(pages.saturating_mul(64));
-    ready[28..].copy_from_slice(&(context as u32).to_le_bytes());
+    ready[28..32].copy_from_slice(&(context as u32).to_le_bytes());
+    ready[32..40].copy_from_slice(&ckpt_base.to_le_bytes());
+    ready[40..48].copy_from_slice(&ckpt_page.to_le_bytes());
     ensure!(ep.reply(0, READY, &ready)?);
     if trace.start != 0 {
         let ready = timetable::now();
@@ -1880,12 +3105,16 @@ mod chunk_tests {
         let child = fixture_child(true)?;
         let header = BundleHeader::new(1, 1, 1, Execution::default());
         let worker = Worker {
+            tail_pages: 0,
+            vision_page_bytes: 0,
+            state_count: 2,
+            vram_cache: Mutex::default(),
             connection: Connection::new(endpoint, child, Duration::from_secs(2))?,
             path: Default::default(),
             generation: 1,
             tp: 1,
             capacity: 1,
-            launch: Launch::Mock(Default::default()),
+            launch: Launch::MockWithMode(Default::default(), PrefixCacheMode::Ram),
             lookahead: false,
             vocab: 256,
             context: 8192,
@@ -1895,10 +3124,495 @@ mod chunk_tests {
             free_pages: AtomicU32::new(128),
             total_pages: AtomicU32::new(128),
             header,
-            checkpoints: Mutex::new(vec![Some(Weak::new())]),
+            checkpoints: Mutex::new(vec![CheckpointSlot {
+                weak: Some(Weak::new()),
+                bytes: 0,
+            }]),
+            checkpoint_base_bytes: 0,
+            checkpoint_page_bytes: 0,
+            checkpoint_budget_bytes: AtomicU64::new(u64::MAX),
+            checkpoint_pressure_paused: AtomicBool::new(false),
+            checkpoint_evictions: AtomicU64::new(0),
+            checkpoint_skipped_budget: AtomicU64::new(0),
+            reclaim_lock: Mutex::new(()),
+            reclaim_seq: AtomicU64::new(1),
             cached_mask: Arc::from([]),
         };
         Ok((worker, peer))
+    }
+
+    const IMAGE_NS: Namespace = Namespace {
+        cache_salt: 1,
+        namespace_epoch: 1,
+        nonce: 1,
+    };
+    fn image(first_token: u32, digest: u8) -> ImageSpan {
+        ImageSpan {
+            first_token,
+            token_count: 4,
+            grid: [1, 4, 4],
+            sha256: [digest; 32],
+            patches: vec![],
+        }
+    }
+
+    // Exercise the real parent-side lease, save and retry paths with a scripted peer.
+    fn image_turn(
+        w: &Worker,
+        peer: &mut Endpoint,
+        id: u64,
+        images: &[ImageSpan],
+        prompt: &[u32],
+        fail_restore: bool,
+    ) -> Result<Admission> {
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| -> Result<Admission> {
+                let a = w
+                    .begin_media_request(
+                        images,
+                        0,
+                        id,
+                        IMAGE_NS,
+                        prompt,
+                        None,
+                        1,
+                        false,
+                        &AtomicBool::new(false),
+                        |_| false,
+                    )?
+                    .unwrap();
+                w.finish_with_prefix(id, prompt, true)?;
+                Ok(a)
+            });
+            let start = Instant::now();
+            let mut begins = 0;
+            let mut failed = false;
+            while !job.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(4));
+                let Some(m) = peer.receive()? else {
+                    std::thread::yield_now();
+                    continue;
+                };
+                let data = match m.opcode {
+                    BEGIN => {
+                        begins += 1;
+                        vec![]
+                    }
+                    PREFILL | SEED | ABORT => vec![],
+                    POSITION => (prompt.len() as u64).to_le_bytes().to_vec(),
+                    VRAM_RESTORE if fail_restore => {
+                        failed = true;
+                        u64::MAX.to_le_bytes().to_vec()
+                    }
+                    VRAM_SAVE | VRAM_RESTORE => 384u64.to_le_bytes().to_vec(),
+                    SAVE => {
+                        let cut = u64::from_le_bytes(m.data[16..24].try_into()?);
+                        assert!(cut.is_multiple_of(coordinator_boundary(&w.launch)));
+                        assert!(!cut.is_multiple_of(4096));
+                        740u64.to_le_bytes().to_vec()
+                    }
+                    op => panic!("unexpected opcode {op}"),
+                };
+                peer.respond(m.id, m.opcode, &data)?;
+            }
+            let a = job.join().unwrap()?;
+            assert_eq!(failed, fail_restore);
+            assert_eq!(begins, 1 + usize::from(failed));
+            assert!(w.vram_cache.lock().unwrap().owners.is_empty());
+            Ok(a)
+        })
+    }
+
+    #[test]
+    fn image_restore_retry_rebinds_media() -> Result<()> {
+        let (mut w, mut peer) = test_worker()?;
+        w.launch = Launch::Mock(Default::default());
+        let prompt = [1; 256];
+        for (id, len, images, restored) in [
+            (1, 64, vec![image(4, 1)], 0),
+            (2, 128, vec![image(4, 1)], 0),
+            (3, 128, vec![image(4, 9)], 0),
+            (4, 192, vec![image(4, 1), image(128, 2)], 128),
+            (5, 256, vec![image(4, 1), image(128, 2), image(192, 3)], 192),
+            (6, 128, vec![], 0),
+        ] {
+            let a = image_turn(&w, &mut peer, id, &images, &prompt[..len], id == 2)?;
+            assert_eq!(a.restored, restored, "turn {id}");
+            assert!(a.vram_id.is_some());
+        }
+        w.vram_reset_ns(IMAGE_NS);
+        assert_eq!(w.vram_stats().entries, 0);
+        w.connection.fence();
+        Ok(())
+    }
+
+    #[cfg(all(feature = "capability-vision", any(target_os = "linux", windows)))]
+    fn vision_launch(qwen: bool) -> Result<Launch> {
+        let mut p = hdlab_core::planner::Profile::load(if qwen {
+            include_str!("../../../configs/qwen38_fitq10_tp1_p3_vision.toml")
+        } else {
+            include_str!("../../../configs/glimmer15_bf16_tp1_e1.toml")
+        })?;
+        p.vision = true;
+        p.prefix_cache_mode = Some(PrefixCacheMode::Ram);
+        Ok(Launch::Profile {
+            profile: Box::new(p),
+            checkpoint: Some("test".into()),
+        })
+    }
+
+    #[cfg(all(feature = "capability-vision", any(target_os = "linux", windows)))]
+    #[test]
+    fn qwen_ram_image_checkpoint_alignment_and_identity() -> Result<()> {
+        let (mut w, mut peer) = test_worker()?;
+        w.launch = vision_launch(true)?;
+        w.vocab = 250000;
+        assert!(!w.launch.vram_prefix_cache_enabled());
+        assert_eq!(coordinator_boundary(&w.launch), 64);
+        w.checkpoints.lock().unwrap().push(CheckpointSlot {
+            weak: Some(Weak::new()),
+            bytes: 0,
+        });
+        let prompt = [248056; 210];
+        let images = [62, 130, 198].map(|pos| ImageSpan {
+            patches: vec![0; 4 * 4 * 1536],
+            ..image(pos, pos as u8)
+        });
+        let mut tags = images.each_ref().map(ImageSpan::media_tag);
+        let a = image_turn(&w, &mut peer, 1, &images[..1], &prompt[..75], false)?
+            .checkpoint
+            .unwrap();
+        let b = image_turn(&w, &mut peer, 2, &images, &prompt, false)?
+            .checkpoint
+            .unwrap();
+        assert_eq!((a.len_tokens(), b.len_tokens()), (64, 192));
+        assert_eq!(&*a.media, &tags[..1]);
+        assert_eq!(&*b.media, &tags[..2]);
+        assert!(a.is_strict_prefix_of(&b));
+        assert!(a.matches(&w, IMAGE_NS, &prompt, &tags));
+        assert!(b.matches(&w, IMAGE_NS, &prompt, &tags));
+        assert!(!a.matches(&w, IMAGE_NS, &prompt, &[]));
+        tags[1].sha256 = [0; 32];
+        assert!(a.matches(&w, IMAGE_NS, &prompt, &tags));
+        assert!(!b.matches(&w, IMAGE_NS, &prompt, &tags));
+        tags[0].sha256 = [0; 32];
+        assert!(!a.matches(&w, IMAGE_NS, &prompt, &tags));
+        let mut b = Arc::try_unwrap(b).ok().unwrap();
+        b.media[0] = tags[0];
+        assert!(!a.is_strict_prefix_of(&b));
+        w.connection.fence();
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_images_never_bind() -> Result<()> {
+        let (mut w, mut peer) = test_worker()?;
+        w.vocab = 250000;
+        let mut reject = |w: &Worker, images: &[ImageSpan], prompt: &[u32]| -> Result<()> {
+            assert!(
+                w.begin_media_request(
+                    images,
+                    0,
+                    1,
+                    IMAGE_NS,
+                    prompt,
+                    None,
+                    1,
+                    false,
+                    &AtomicBool::new(false),
+                    |_| false
+                )
+                .is_err()
+            );
+            assert!(peer.receive()?.is_none());
+            assert_eq!(w.active(), 0);
+            assert!(w.vram_cache.lock().unwrap().owners.is_empty());
+            Ok(())
+        };
+        for images in [
+            vec![image(8, 1), image(0, 2)],
+            vec![image(4, 1), image(7, 2)],
+            vec![image(70, 1)],
+            vec![image(u32::MAX, 1)],
+            vec![ImageSpan {
+                token_count: 0,
+                ..image(0, 1)
+            }],
+            vec![ImageSpan {
+                grid: [1, 1, 16],
+                ..image(0, 1)
+            }],
+            vec![ImageSpan {
+                grid: [1, 4, 6],
+                ..image(0, 1)
+            }],
+            vec![ImageSpan {
+                patches: vec![0],
+                ..image(0, 1)
+            }],
+            (0..17).map(|i| image(i * 4, 1)).collect(),
+        ] {
+            reject(&w, &images, &[1; 72])?;
+        }
+        #[cfg(all(feature = "capability-vision", any(target_os = "linux", windows)))]
+        for (qwen, pad, width) in [(true, 248056, 1536), (false, 200092, 1176)] {
+            w.launch = vision_launch(qwen)?;
+            let mut img = ImageSpan {
+                patches: vec![0; 4 * 4 * width],
+                ..image(0, 1)
+            };
+            w.validate_images(std::slice::from_ref(&img), &[pad; 4])?;
+            reject(&w, std::slice::from_ref(&img), &[pad, pad, 0, pad, 1])?;
+            reject(&w, std::slice::from_ref(&img), &[pad; 4])?;
+            if qwen {
+                if let Launch::Profile { profile, .. } = &mut w.launch {
+                    profile.vision = false;
+                }
+                reject(&w, std::slice::from_ref(&img), &[pad; 5])?;
+                w.launch = vision_launch(qwen)?;
+            }
+            img.patches.resize(4 * 4 * (1536 + 1176 - width), 0);
+            reject(&w, &[img], &[pad; 5])?;
+        }
+        w.connection.fence();
+        Ok(())
+    }
+
+    #[test]
+    fn failed_vram_saves_release_pages_and_restore_retries_cold() -> Result<()> {
+        let (mut w, mut peer) = test_worker()?;
+        w.launch = Launch::Mock(Default::default());
+        let ns = Namespace {
+            cache_salt: 1,
+            namespace_epoch: 1,
+            nonce: 1,
+        };
+        for id in 1..=3 {
+            let prompt = vec![1; 65 + usize::from(id == 3)];
+            std::thread::scope(|scope| {
+                let job = scope.spawn(|| -> Result<()> {
+                    if id == 2 {
+                        assert!(w.bind(
+                            0,
+                            id,
+                            ns,
+                            &prompt,
+                            0,
+                            None,
+                            false,
+                            None,
+                            &Arc::from([])
+                        )?);
+                    } else {
+                        let a = w.begin_request(id, ns, &prompt, None, 1, false)?.unwrap();
+                        assert_eq!(a.restored, 0);
+                        assert!(a.vram_id.is_none());
+                        assert_eq!(
+                            w.admission.lock().unwrap().free_pages(),
+                            if id == 1 { 126 } else { 122 }
+                        );
+                    }
+                    assert_eq!(w.finish_with_prefix(id, &prompt, true)?.is_some(), id == 2);
+                    Ok(())
+                });
+                let start = Instant::now();
+                let mut aborted = 0;
+                let mut saves = 0;
+                let mut prefilled = 0;
+                loop {
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    let Some(m) = peer.receive().unwrap() else {
+                        std::thread::yield_now();
+                        continue;
+                    };
+                    let response = match m.opcode {
+                        BEGIN => {
+                            assert_eq!(
+                                u32::from_le_bytes(m.data[16..20].try_into().unwrap()),
+                                u32::from(id == 3 && aborted == 0)
+                            );
+                            vec![]
+                        }
+                        PREFILL => {
+                            prefilled += m.data.len() / 4;
+                            vec![]
+                        }
+                        POSITION => (prompt.len() as u64).to_le_bytes().to_vec(),
+                        VRAM_SAVE => {
+                            saves += 1;
+                            (if id == 2 { 384 } else { u64::MAX })
+                                .to_le_bytes()
+                                .to_vec()
+                        }
+                        VRAM_RESTORE => u64::MAX.to_le_bytes().to_vec(),
+                        ABORT => {
+                            aborted += 1;
+                            vec![]
+                        }
+                        _ => panic!("unexpected opcode {}", m.opcode),
+                    };
+                    peer.respond(id, m.opcode, &response).unwrap();
+                    if aborted == 1 + usize::from(id == 3) {
+                        break;
+                    }
+                }
+                job.join().unwrap().unwrap();
+                assert_eq!(prefilled, if id == 2 { 0 } else { prompt.len() });
+                assert_eq!(saves, if id == 2 { 1 } else { 2 });
+            });
+            assert_eq!(w.active(), 0);
+            assert_eq!(w.kv().free_pages(), if id == 1 { 128 } else { 124 });
+            assert_eq!(w.effective_free_ratio(), 1.);
+        }
+        w.vram_reset_ns(ns);
+        assert_eq!(w.free_ratio(), 1.);
+        w.connection.fence();
+        Ok(())
+    }
+    #[test]
+    fn checkpoint_budget_caps_bytes_and_reclaims_evicted() -> Result<()> {
+        let (mut worker, mut peer) = test_worker()?;
+        worker.checkpoints = Mutex::new(vec![
+            CheckpointSlot {
+                weak: Some(Weak::new()),
+                bytes: 0,
+            };
+            4
+        ]);
+        worker.checkpoint_base_bytes = 100;
+        worker.checkpoint_page_bytes = 10;
+        // Cut=4096 => 64 pages => 740 bytes estimate. Budget fits exactly 2 checkpoints.
+        worker.set_checkpoint_budget(1500);
+        let ns = Namespace {
+            cache_salt: 1,
+            namespace_epoch: 1,
+            nonce: 1,
+        };
+        let mut live_cps: Vec<Arc<Checkpoint>> = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let run_one = |id: u64,
+                       peer: &mut Endpoint,
+                       live_cps: &mut Vec<Arc<Checkpoint>>|
+         -> Result<Option<Arc<Checkpoint>>> {
+            let evicted_ref = Mutex::new(std::mem::take(live_cps));
+            let res = std::thread::scope(|scope| {
+                let evicted_ref = &evicted_ref;
+                let worker = &worker;
+                let cancel = &cancel;
+                let req = scope.spawn(move || {
+                    worker.begin_request_cancellable(
+                        id,
+                        ns,
+                        &[1; 4096],
+                        None,
+                        1,
+                        false,
+                        cancel,
+                        |deficit| {
+                            let mut v = evicted_ref.lock().unwrap();
+                            let avail: u64 = v.iter().map(|c| c.shm_bytes()).sum();
+                            if avail < deficit && deficit > 0 {
+                                return false;
+                            }
+                            if !v.is_empty() {
+                                v.remove(0);
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    )
+                });
+                let start = Instant::now();
+                let mut reclaimed_idx = Vec::new();
+                loop {
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    if req.is_finished() {
+                        break;
+                    }
+                    let Some(m) = peer.receive().unwrap() else {
+                        std::thread::yield_now();
+                        continue;
+                    };
+                    match m.opcode {
+                        BEGIN | PREFILL => {
+                            peer.respond(id, m.opcode, &[]).unwrap();
+                        }
+                        SAVE => {
+                            peer.respond(id, SAVE, &740u64.to_le_bytes()).unwrap();
+                        }
+                        RECLAIM => {
+                            for raw in m.data.as_chunks::<8>().0 {
+                                reclaimed_idx.push(u64::from_le_bytes(*raw));
+                            }
+                            peer.respond(m.id, RECLAIM, &740u64.to_le_bytes()).unwrap();
+                        }
+                        _ => peer.respond(m.id, m.opcode, &[]).unwrap(),
+                    }
+                }
+                let adm = req.join().unwrap()?.unwrap();
+                Ok((adm.checkpoint, reclaimed_idx))
+            })
+            .map(|(cp, _)| cp);
+            *live_cps = evicted_ref.into_inner().unwrap();
+            res
+        };
+        let finish_one = |id: u64, peer: &mut Endpoint| -> Result<()> {
+            std::thread::scope(|scope| {
+                let worker = &worker;
+                let fin = scope.spawn(move || worker.finish(id));
+                let start = Instant::now();
+                while !fin.is_finished() {
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    if let Some(m) = peer.receive().unwrap() {
+                        peer.respond(m.id, m.opcode, &[]).unwrap();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                fin.join().unwrap()
+            })
+        };
+        let cp1 = run_one(1, &mut peer, &mut live_cps)?.expect("first save");
+        finish_one(1, &mut peer)?;
+        live_cps.push(cp1);
+        let cp2 = run_one(2, &mut peer, &mut live_cps)?.expect("second save");
+        finish_one(2, &mut peer)?;
+        live_cps.push(cp2);
+        assert_eq!(worker.checkpoint_stats().live_bytes, 1480);
+        // Third save must evict slot 0, reclaim it, and keep live_bytes == 1480 <= 1500.
+        let cp3 = run_one(3, &mut peer, &mut live_cps)?.expect("third save after eviction");
+        finish_one(3, &mut peer)?;
+        live_cps.push(cp3);
+        let st = worker.checkpoint_stats();
+        assert_eq!(st.live_bytes, 1480);
+        assert!(st.evictions >= 1);
+        // Budget smaller than a single checkpoint gracefully skips SAVE without failing.
+        worker.set_checkpoint_budget(500);
+        let cp4 = run_one(4, &mut peer, &mut live_cps)?;
+        finish_one(4, &mut peer)?;
+        assert!(cp4.is_none());
+        assert_eq!(worker.checkpoint_stats().skipped_budget, 1);
+        // P1-1: when deficit exceeds evictable bytes, do NOT wipe the other checkpoints!
+        worker.set_checkpoint_budget(1500);
+        let ev_before = worker.checkpoint_stats().evictions;
+        assert_eq!(live_cps.len(), 2);
+        // Simulate one 900-byte non-evictable holder so deficit (900+740-1500=140) is smaller than
+        // live_cps total only when evictable >= deficit; set budget=1000 so evict(480) sees 0 evictable
+        // once we make budget=1400 with live_cps empty vs huge needed.
+        worker.set_checkpoint_budget(1000);
+        let _pinned = live_cps.remove(0); // 740 bytes un-evictable, 1x740 evictable (total=1480)
+        // needed=740, other=740+740=1480, deficit=1220 > evictable(740) -> MUST NOT evict live_cps[0]!
+        let cp5 = run_one(5, &mut peer, &mut live_cps)?;
+        finish_one(5, &mut peer)?;
+        assert!(cp5.is_none());
+        assert_eq!(
+            live_cps.len(),
+            1,
+            "un-satisfiable deficit must not wipe cache"
+        );
+        assert_eq!(worker.checkpoint_stats().evictions, ev_before);
+        Ok(())
     }
 
     #[test]
@@ -1911,6 +3625,7 @@ mod chunk_tests {
         for model in ["muse-glimmer-1.5", "muse_glimmer15", "muse-glimmer-1.5-30b"] {
             profile.model = model.into();
             profile.boundary = 1024;
+            profile.prefix_cache_mode = Some(PrefixCacheMode::Ram);
             worker.launch = Launch::Profile {
                 profile: Box::new(profile.clone()),
                 checkpoint: Some("test".into()),
@@ -1918,9 +3633,12 @@ mod chunk_tests {
             assert!(worker.launch.supports_checkpoint_offload(), "{model}");
             assert_eq!(worker.checkpoint_cut(3071), 2048);
             assert_eq!(worker.reserve_checkpoint(), Some(0), "{model}");
-            worker.checkpoints.lock().unwrap()[0] = Some(Weak::new());
+            worker.checkpoints.lock().unwrap()[0] = CheckpointSlot {
+                weak: Some(Weak::new()),
+                bytes: 0,
+            };
         }
-        worker.launch = Launch::Mock(Default::default());
+        worker.launch = Launch::MockWithMode(Default::default(), PrefixCacheMode::Ram);
         assert!(worker.launch.supports_checkpoint_offload());
         assert_eq!(worker.reserve_checkpoint(), Some(0));
         Ok(())
@@ -1946,7 +3664,7 @@ mod chunk_tests {
                         1,
                         false,
                         &cancel,
-                        || {},
+                        |_| false,
                     )
                 });
                 let mut chunks = 0;
@@ -1965,7 +3683,7 @@ mod chunk_tests {
                                 cancel.store(true, Ordering::Release);
                             }
                         }
-                        SAVE => assert!(worker.checkpoints.lock().unwrap()[0].is_none()),
+                        SAVE => assert!(worker.checkpoints.lock().unwrap()[0].weak.is_none()),
                         ABORT => {}
                         _ => panic!("unexpected operation"),
                     }
@@ -1990,6 +3708,7 @@ mod chunk_tests {
             assert_eq!(worker.admission.lock().unwrap().active(), 0);
             assert_eq!(
                 worker.checkpoints.lock().unwrap()[0]
+                    .weak
                     .as_ref()
                     .unwrap()
                     .strong_count(),

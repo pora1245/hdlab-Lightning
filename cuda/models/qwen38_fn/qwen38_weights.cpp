@@ -30,6 +30,7 @@ std::vector<fs::path> discover(const DriverOptions& o) {
     for (auto& path : {o.checkpoint_dir,o.ple_table_path,o.vision_path,o.drafter_path}) {
         if (path.empty()) continue;
         auto add = [&](const fs::path& p) {
+            if (p.filename()=="vision.fitq" && path==o.checkpoint_dir && !o.vision_path.empty()) return;
             if (p.extension() == ".fitq" && fs::is_regular_file(p)) paths.push_back(fs::canonical(p));
         };
         if (fs::is_directory(path)) {
@@ -376,7 +377,21 @@ void Live::open(DriverOptions& o) {
         mtp_bytes_ = w.mtp;
         require(align_up(w.trunk,256,mtp_offset_),"FITQ W extent overflow");
     }
-    if (w.vision) w.vision_digest = w.digest;
+    if (w.vision) {
+        w.vision_digest = w.digest;
+#if HDLAB_ENABLE_VISION && defined(HDLAB_QWEN38_FIXED_TILES)
+        if (o.manifest_vision && !o.encoder) {
+            vision_ = std::make_unique<vit::Weights<Tensor>>();
+            // W holds the trunk, MTP (when active), vision, DSpark and adapters.
+            uint64_t offset{};
+            require(align_up(w.trunk,256,offset),"vision base overflow");
+            if (o.manifest_draft==4)
+                require(checked_add(offset,w.mtp,offset) && align_up(offset,256,offset),"MTP extent overflow");
+            for (auto& [name,r]:index_) if (r.destination==Destination::Vision)
+                require(checked_add(r.offset,offset,r.offset),"vision extent overflow");
+        }
+#endif
+    }
     std::sort(shards_.begin(),shards_.end(),[](auto& a,auto& b){return a.id < b.id;});
     uint64_t rows = 0;
     for (unsigned i = 0; i < shards_.size(); ++i) {
@@ -401,6 +416,7 @@ void Live::open(DriverOptions& o) {
 }
 
 void Live::resolve() {
+    bool bind_vision=false;
     const std::string base = "model.language_model.";
     auto take = [&](Tensor& dst,const std::string& name,unsigned rows,unsigned cols,
                     bool optional = false,bool flatten = false) {
@@ -438,6 +454,44 @@ void Live::resolve() {
         if (r.row8) dst.type = Dtype::I8;
         r.target = &dst;
     };
+#if HDLAB_ENABLE_VISION && defined(HDLAB_QWEN38_FIXED_TILES)
+    if (vision_) {
+        bind_vision=true;
+        auto& v=*vision_;
+        const std::string root="model.visual.";
+        auto bind=[&](Tensor& dst,std::string name,unsigned n,unsigned k=0) {
+            auto& t=*index_.at(root+name).tensor;
+            std::vector<uint64_t> shape{n};
+            if (k) shape.push_back(k);
+            const bool patch=name=="patch_embed.proj.weight";
+            if (patch) shape={vit::width,3,2,16,16};
+            const bool matrix=k && !patch && name!="pos_embed.weight";
+            require(t.shape==shape && ((t.format==Format::Exact && t.dtype=="BF16") ||
+                    (matrix && (t.format==Format::Plain8 || t.format==Format::FitqPacked))),
+                    "invalid visual parameter "+name);
+            take(dst,root+name,k?n:1,k?k:n,false,patch || !k);
+        };
+        auto affine=[&](auto& a,std::string name,unsigned n,unsigned k=0) {
+            bind(a.weight,name+".weight",n,k);
+            bind(a.bias,name+".bias",n);
+        };
+        affine(v.embed,"patch_embed.proj",vit::width,vit::patch);
+        bind(v.position,"pos_embed.weight",48*48,vit::width);
+        for (unsigned i=0;i<vit::depth;++i) {
+            auto& l=v.blocks[i];
+            auto pre="blocks."+std::to_string(i)+".";
+            affine(l.norm1,pre+"norm1",vit::width);
+            affine(l.qkv,pre+"attn.qkv",3*vit::width,vit::width);
+            affine(l.proj,pre+"attn.proj",vit::width,vit::width);
+            affine(l.norm2,pre+"norm2",vit::width);
+            affine(l.fc1,pre+"mlp.linear_fc1",vit::intermediate,vit::width);
+            affine(l.fc2,pre+"mlp.linear_fc2",vit::width,vit::intermediate);
+        }
+        affine(v.norm,"merger.norm",vit::width);
+        affine(v.fc1,"merger.linear_fc1",vit::merged,vit::merged);
+        affine(v.fc2,"merger.linear_fc2",vit::output,vit::merged);
+    }
+#endif
     take(embed_,base+"embed_tokens.weight",vocab,hidden);
     take(head_,"lm_head.weight",vocab,hidden);
     auto vector = [&](Tensor& dst,const std::string& name,unsigned size,bool optional = false) {
@@ -529,7 +583,19 @@ void Live::resolve() {
         }
     }
     for (const auto& [name,r] : index_)
-        require(r.target || r.destination == Destination::HostTable || r.destination == Destination::Vision,"unused Qwen tensor "+name);
+        require(r.target || r.destination == Destination::HostTable ||
+                (!bind_vision && r.destination == Destination::Vision),"unused Qwen tensor "+name);
+}
+
+bool Live::ram_shard_mapping(size_t shard,unsigned part,void*& base,size_t& bytes,
+                             const uint8_t*& data) const noexcept {
+    if (shard >= ram_shards_.size() || part >= 2 || !ram_shards_[shard]) return false;
+    const auto& m = ram_shards_[shard]->map[part];
+    if (!m.base || !m.bytes || !m.data) return false;
+    base = m.base;
+    bytes = m.bytes;
+    data = m.data;
+    return true;
 }
 
 DispatchStatus Live::lookup(std::span<const uint64_t> ids,uint64_t generation,MatrixView output,

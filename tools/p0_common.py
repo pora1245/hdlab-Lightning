@@ -14,7 +14,7 @@ except ModuleNotFoundError:
         from pip._vendor import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-REFS = Path(os.environ.get("HDLAB_REFS", "refs"))
+REFS = Path(os.environ.get("HDLAB_REFS", "./refs"))
 LIMITS = tomllib.loads((ROOT / "tests/tolerances.toml").read_text())
 GIB = 1 << 30
 MIB = 1 << 20

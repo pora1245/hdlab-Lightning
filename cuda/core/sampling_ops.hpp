@@ -16,6 +16,26 @@ struct TokenMask {
     const uint32_t* words{};
     uint32_t count{};
 };
+struct DraftProposal {
+    int32_t ids[16];
+    // Exactly represents every probability on the 32-bit Philox grid.
+    double probs[16];
+    int32_t chosen_id;
+    double chosen_prob;
+    uint32_t count;
+
+    HDLAB_HD double residual(uint32_t id, double probability) const {
+        for (unsigned i = 0; i < count; ++i)
+            if (uint32_t(ids[i]) == id)
+                return probability > probs[i] ? probability - probs[i] : 0.;
+        return probability;
+    }
+    HDLAB_HD bool accepts(double px, double u) const {
+        return px > 0 && (px >= chosen_prob || u * chosen_prob < px);
+    }
+};
+inline constexpr uint64_t draft_seed_tag = 0x44464c3250524f50ULL;
+
 struct SampleInput {
     const float* logits{};
     uint32_t vocab{};
@@ -25,12 +45,14 @@ struct SampleInput {
     const uint32_t* counts{};
     TokenMask grammar{}, lang_guard{};
     SamplingParams params{};
+    const DraftProposal* proposal{};
 
     HDLAB_HD SampleInput(const float* scores = nullptr, uint32_t size = 0,
                          const uint32_t* history = nullptr, TokenMask mask = {},
-                         TokenMask language = {}, SamplingParams sampling = {}, uint32_t chain = 0)
+                         TokenMask language = {}, SamplingParams sampling = {}, uint32_t chain = 0,
+                         const DraftProposal* q = nullptr)
         : logits(scores), vocab(size), extra_count(chain), counts(history),
-          grammar(mask), lang_guard(language), params(sampling) {}
+          grammar(mask), lang_guard(language), params(sampling), proposal(q) {}
 };
 struct Candidate {
     double score{};
@@ -77,7 +99,11 @@ HDLAB_HD unsigned uniform_candidates(const SampleInput& in) {
 }
 HDLAB_HD bool valid(const SampleInput& in) {
     const auto& p = in.params;
-    return in.vocab && in.logits && (!in.extra_count || in.counts) && finite_float(p.temperature) && p.temperature >= 0 &&
+    return (!p.temperature || !in.proposal ||
+            (in.proposal->count && in.proposal->count <= 16 &&
+             uint32_t(in.proposal->chosen_id) < in.vocab &&
+             in.proposal->chosen_prob > 0 && in.proposal->chosen_prob <= 1)) &&
+        in.vocab && in.logits && (!in.extra_count || in.counts) && finite_float(p.temperature) && p.temperature >= 0 &&
         finite_float(p.repetition_penalty) && p.repetition_penalty > 0 &&
         finite_float(p.presence_penalty) && finite_float(p.frequency_penalty) &&
         p.min_p >= 0 && finite_float(p.min_p) && p.top_p >= 0 && p.top_p <= 1 &&
@@ -100,8 +126,10 @@ HDLAB_HD double penalized(const SampleInput& in, uint32_t id, float logit) {
 }
 } // namespace sampling_detail
 
-// Philox4x32-10. One counter per draw, using lane zero of each block.
-HDLAB_HD uint32_t philox_word(uint64_t seed, uint64_t offset) {
+// Philox4x32-10. One counter per draw, with independent acceptance and correction lanes.
+struct PhiloxPair { uint32_t x, y; };
+HDLAB_HD double uniform_word(uint32_t word) { return (double(word) + 0.5) * 0x1p-32; }
+HDLAB_HD PhiloxPair philox_pair(uint64_t seed, uint64_t offset) {
     uint32_t x = uint32_t(offset), y = uint32_t(offset >> 32), z = 0, w = 0;
     uint32_t k0 = uint32_t(seed), k1 = uint32_t(seed >> 32);
     for (unsigned i = 0; i < 10; ++i) {
@@ -113,7 +141,10 @@ HDLAB_HD uint32_t philox_word(uint64_t seed, uint64_t offset) {
         k0 += 0x9e3779b9u;
         k1 += 0xbb67ae85u;
     }
-    return x;
+    return {x, y};
+}
+HDLAB_HD uint32_t philox_word(uint64_t seed, uint64_t offset) {
+    return philox_pair(seed, offset).x;
 }
 
 // Greedy top logprobs use the full penalized distribution at unit temperature.

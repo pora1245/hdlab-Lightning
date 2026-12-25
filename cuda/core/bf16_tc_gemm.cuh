@@ -24,13 +24,17 @@ __device__ __forceinline__ void store(T* dst, float v) {
     else *dst = __float2bfloat16_rn(v);
 }
 
-__device__ __forceinline__ float swiglu(float g, float u) {
+__device__ __forceinline__ float swiglu(float g, float u, float clamp_limit) {
+    if (clamp_limit > 0.0f) {
+        g = isnan(g) ? g : fminf(g, clamp_limit);
+        u = isnan(u) ? u : fminf(fmaxf(u, -clamp_limit), clamp_limit);
+    }
     return (g / (1.0f + __expf(-g))) * u;
 }
 
 template<class T, bool Fuse>
 static __global__ void scalar(const BF* w, const BF* up, const BF* x, unsigned M,
-                              unsigned N, unsigned K, T* y) {
+                              unsigned N, unsigned K, T* y, float clamp_limit) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          i < uint64_t(M) * N; i += uint64_t(gridDim.x) * blockDim.x) {
         const auto a = (i / N) * K;
@@ -41,7 +45,7 @@ static __global__ void scalar(const BF* w, const BF* up, const BF* x, unsigned M
             g = __fmaf_rn(v, __bfloat162float(w[b + k]), g);
             if constexpr (Fuse) u = __fmaf_rn(v, __bfloat162float(up[b + k]), u);
         }
-        store(y + i, Fuse ? swiglu(g, u) : g);
+        store(y + i, Fuse ? swiglu(g, u, clamp_limit) : g);
     }
 }
 
@@ -140,7 +144,7 @@ struct Accum {
     }
 
     template<class T>
-    __device__ __forceinline__ void write(T* out, unsigned M, unsigned N, unsigned r, unsigned c) {
+    __device__ __forceinline__ void write(T* out, unsigned M, unsigned N, unsigned r, unsigned c, float clamp_limit) {
         const unsigned lane = threadIdx.x % 32;
         const bool paired = !(N & 1) && !(reinterpret_cast<uintptr_t>(out) & (2 * sizeof(T) - 1));
         #pragma unroll
@@ -155,8 +159,8 @@ struct Accum {
                     const int idx = (j * R + i) * 8 + t;
                     float v0 = data[idx], v1 = data[idx + 1];
                     if constexpr (Fuse) {
-                        v0 = swiglu(v0, data[idx + R * C * 8]);
-                        v1 = swiglu(v1, data[idx + R * C * 8 + 1]);
+                        v0 = swiglu(v0, data[idx + R * C * 8], clamp_limit);
+                        v1 = swiglu(v1, data[idx + R * C * 8 + 1], clamp_limit);
                     }
                     T* dst = out + uint64_t(m) * N + n;
                     if (paired) { // n and N are even, so both elements are in range.
@@ -176,7 +180,7 @@ struct Accum {
 
 template<int BM, int BN, int Threads, class T, bool Fuse>
 static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? 3 : 2)) void prefill(
-    const BF* w, const BF* up, const BF* x, unsigned M, unsigned N, unsigned K, T* out) {
+    const BF* w, const BF* up, const BF* x, unsigned M, unsigned N, unsigned K, T* out, float clamp_limit = 0.0f) {
     constexpr int stride = 4 * (BM + BN * (Fuse ? 2 : 1));
     static_assert(3 * stride * sizeof(uint4) <= 48 * 1024);
     __shared__ uint4 buf[3][stride];
@@ -232,7 +236,7 @@ static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? 3
     __syncthreads();
     acc.update(buf[cur], BM, BN, r, c);
     if (K >= 64) acc.update(buf[next], BM, BN, r, c);
-    acc.write(out, M, N, m + r, n + c);
+    acc.write(out, M, N, m + r, n + c, clamp_limit);
 }
 
 struct Batch { MultiSeg a, b, c, d; };
@@ -254,7 +258,7 @@ __device__ __forceinline__ void select_segment(MultiSeg s, unsigned& tile, const
 template<class T, bool Fuse, bool Multi>
 static __global__ __launch_bounds__(128) void decode(const BF* w, const BF* up, const BF* x,
                                                      unsigned M, unsigned N, unsigned K,
-                                                     T* out, Batch batch) {
+                                                     T* out, Batch batch, float clamp_limit = 0.0f) {
     unsigned tile = blockIdx.x;
     if constexpr (Multi) {
         select_segment(batch.a, tile, w, out, N);
@@ -313,13 +317,13 @@ static __global__ __launch_bounds__(128) void decode(const BF* w, const BF* up, 
             for (int j = 1; j < 4; ++j)
                 acc.data[i] += reinterpret_cast<float*>(buf[j][0])[i * 32 + lane];
         }
-        acc.write(out, M, N, m, n);
+        acc.write(out, M, N, m, n, clamp_limit);
     }
 }
 
 template<class T, bool Fuse>
 inline bool launch(cudaStream_t st, unsigned sms, const BF* w, const BF* up, const BF* x,
-                   unsigned M, unsigned N, unsigned K, T* out) {
+                   unsigned M, unsigned N, unsigned K, T* out, float clamp_limit = 0.0f) {
     if (!w || !x || !out || (Fuse && !up) || !M || !N || !K) return false;
     const auto tiles = [=](unsigned bm, unsigned bn) {
         return uint64_t((M - 1) / bm + 1) * ((N - 1) / bn + 1);
@@ -334,25 +338,25 @@ inline bool launch(cudaStream_t st, unsigned sms, const BF* w, const BF* up, con
     const bool tc = aligned(w) && aligned(x) && aligned(up);
     if (tc && M <= 32 && K % 16 == 0) {
         const dim3 grid((N - 1) / 32 + 1, (M + 15) / 16);
-        decode<T, Fuse, false><<<grid, 128, 0, st>>>(w, up, x, M, N, K, out, Batch{});
+        decode<T, Fuse, false><<<grid, 128, 0, st>>>(w, up, x, M, N, K, out, Batch{}, clamp_limit);
     } else if (tc && M > 32 && K % 32 == 0 && tiles(64, 64) <= 0x7fffffffU) {
         if constexpr (Fuse) {
             if (M >= 96)
-                prefill<128, 64, 256, T, true><<<unsigned(tiles(128, 64)), 256, 0, st>>>(w, up, x, M, N, K, out);
+                prefill<128, 64, 256, T, true><<<unsigned(tiles(128, 64)), 256, 0, st>>>(w, up, x, M, N, K, out, clamp_limit);
             else
-                prefill<64, 64, 256, T, true><<<unsigned(tiles(64, 64)), 256, 0, st>>>(w, up, x, M, N, K, out);
+                prefill<64, 64, 256, T, true><<<unsigned(tiles(64, 64)), 256, 0, st>>>(w, up, x, M, N, K, out, clamp_limit);
         } else if (N <= 64 && tiles(32, 64) <= 0x7fffffffU) {
-            prefill<32, 64, 128, T, false><<<unsigned(tiles(32, 64)), 128, 0, st>>>(w, up, x, M, N, K, out);
+            prefill<32, 64, 128, T, false><<<unsigned(tiles(32, 64)), 128, 0, st>>>(w, up, x, M, N, K, out, clamp_limit);
         } else if (M < 96) {
-            prefill<64, 64, 256, T, false><<<unsigned(tiles(64, 64)), 256, 0, st>>>(w, up, x, M, N, K, out);
+            prefill<64, 64, 256, T, false><<<unsigned(tiles(64, 64)), 256, 0, st>>>(w, up, x, M, N, K, out, clamp_limit);
         } else if (use_medium()) {
-            prefill<128, 64, 256, T, false><<<unsigned(tiles(128, 64)), 256, 0, st>>>(w, up, x, M, N, K, out);
+            prefill<128, 64, 256, T, false><<<unsigned(tiles(128, 64)), 256, 0, st>>>(w, up, x, M, N, K, out, clamp_limit);
         } else {
-            prefill<128, 128, 256, T, false><<<unsigned(tiles(128, 128)), 256, 0, st>>>(w, up, x, M, N, K, out);
+            prefill<128, 128, 256, T, false><<<unsigned(tiles(128, 128)), 256, 0, st>>>(w, up, x, M, N, K, out, clamp_limit);
         }
     } else {
         const uint64_t blocks = (uint64_t(M) * N - 1) / 256 + 1;
-        scalar<T, Fuse><<<blocks > 65535 ? 65535 : unsigned(blocks), 256, 0, st>>>(w, up, x, M, N, K, out);
+        scalar<T, Fuse><<<blocks > 65535 ? 65535 : unsigned(blocks), 256, 0, st>>>(w, up, x, M, N, K, out, clamp_limit);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -366,8 +370,8 @@ inline bool launch_gemm(cudaStream_t st, unsigned sms, const __nv_bfloat16* w, c
 
 inline bool launch_swiglu_bf16(cudaStream_t st, unsigned sms, const __nv_bfloat16* w_gate,
                                const __nv_bfloat16* w_up, const __nv_bfloat16* x,
-                               uint32_t M, uint32_t N, uint32_t K, __nv_bfloat16* out) {
-    return detail::launch<__nv_bfloat16, true>(st, sms, w_gate, w_up, x, M, N, K, out);
+                               uint32_t M, uint32_t N, uint32_t K, __nv_bfloat16* out, float clamp_limit = 0.0f) {
+    return detail::launch<__nv_bfloat16, true>(st, sms, w_gate, w_up, x, M, N, K, out, clamp_limit);
 }
 
 inline bool launch_multi_bf16(cudaStream_t st, unsigned sms, const MultiSeg* segs, uint32_t seg_count,

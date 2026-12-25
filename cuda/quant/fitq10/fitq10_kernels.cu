@@ -229,19 +229,6 @@ struct Plan {
     bool packed_direct{}; // Tile 64 also serves generic and unpacked projections.
 };
 
-// Only masked, single-segment kernels can consume compact packets.
-// Unpackers and Full stream kernels still require full chunks.
-static Code dense_code(const SegTab& table, bool allow_compact = false) {
-    const unsigned multiple = allow_compact && table.count == 1 ? M_CTA / 2 : M_CTA;
-    const auto code = table.segments[0].weight.layout.code;
-    if (code != Code::plain8 && code != Code::t2 && code != Code::t3 && code != Code::t4 && code != Code::t5 && code != Code::t6) return Code::invalid;
-    for (unsigned i = 0; i < table.count; ++i) {
-        const auto& l = table.segments[i].weight.layout;
-        if (l.code != code || l.rows % multiple) return Code::invalid;
-    }
-    return code;
-}
-
 static unsigned linear_tile(const SegTab& table, unsigned chunks, LaunchOptions options) {
     const auto& dst = table.segments[0].output;
     const bool compact = dst.columns % M_CTA != 0;
@@ -315,34 +302,13 @@ static bool plan(const SegTab& table, LaunchOptions options, Plan& p) {
     return true;
 }
 
-// A WK team consumes one 256-thread slot. Packed streams only widen
-// a CTA when all teams fit in one wave, including on unsplit grids.
-static unsigned stream_wk(unsigned sms, uint64_t ctas, unsigned kt, unsigned tile, Code code) {
-    if (!sms) return 1;
-    const uint64_t slots = 4ull * sms;
-    if (code == Code::t3 || code == Code::t4) {
-        if (tile == 8 && ctas <= slots / 4 && kt >= 8) return 4;
-        return ctas <= slots / 2 && kt >= 4 ? 2 : 1;
-    }
-    unsigned best = 1;
-    uint64_t cost = ceil_div(ctas, slots) * kt;
-    for (unsigned wk = 2; wk <= (tile == 8 ? 4u : 2u) && kt >= 2 * wk; wk *= 2) {
-        const auto candidate = ceil_div(ctas * wk, slots) * ceil_div(kt, wk);
-        if (candidate < cost) {
-            best = wk;
-            cost = candidate;
-        }
-    }
-    return best;
-}
-
 unsigned packed_stream_splits(const SegTab& table, unsigned sms, uint64_t bytes) {
     if (!sms) sms = decode_sms();
     if (!sms || !table.count || table.count > 8) return 0;
     const auto code = dense_code(table);
     const auto& first = table.segments[0];
     const auto rows = first.output.rows;
-    if ((code != Code::t3 && code != Code::t4) || rows > 32) return 0;
+    if (!packed_stream_code(code) || rows > 32) return 0;
     for (unsigned i = 0; i < table.count; ++i) {
         const auto& seg = table.segments[i];
         if (seg.swiglu || seg.weight.rot_out > 128 || seg.output.dtype != first.output.dtype)
@@ -357,10 +323,16 @@ unsigned packed_stream_splits(const SegTab& table, unsigned sms, uint64_t bytes)
         return small_batch_splits(table, sms, bytes);
 #endif
     const unsigned kt = first.weight.layout.k_tiles();
+    // For Glimmer O, one WK=2 CTA per output chunk avoids the
+    // partial-store and join cost of splitting the short K dimension.
+    if (sms == 84 && rows >= 6 && rows <= 16 && table.count == 1 &&
+        first.weight.layout.rows == 6656 && first.weight.layout.columns == 4096 &&
+        first.output.dtype == Dtype::Bf16 && decode_device().arch == 120)
+        return 1;
     // Masked split WK=1 uses three CTAs/SM at T>=16 (stream_min_blocks).
     const bool masked = p.tile >= 16 && (first.output.dtype == Dtype::Bf16 || rows % p.tile);
     const uint64_t resident = (masked ? 3ull : 4ull) * sms;
-    // T3/T4 keep the same tile and counter count for every split count.
+    // T2/T3/T4 keep the same tile and counter count for every split count.
     const uint64_t capacity = (bytes - (p.total - p.partial_bytes)) / (p.partial_bytes / 2);
     // Additional waves pay for partial writes and joins on every split.
     // Fill one resident wave and prefer fewer joins for equal K slices.
@@ -579,11 +551,11 @@ __device__ __forceinline__ void clear_split_counters(uint32_t* split_cnt, uint64
 #include "fitq10_packed_gemv.cuh"
 
 bool rht_hq_swiglu(cudaStream_t stream, const __nv_bfloat16* gate, const __nv_bfloat16* up,
-                   const Sm80Weight& w, const PrequantPlan& plan) {
+                   const Sm80Weight& w, const PrequantPlan& plan, float clamp_limit) {
     const unsigned k = w.layout.columns;
     if (!plan.ok || !gate || !up || ((uintptr_t(gate) | uintptr_t(up)) & 7u) ||
         k != plan.x.stride || k <= 8192 || k > 24576 || (k & 511u) || w.rot_in > 512) return false;
-    const SwigluInput input{gate, up, k};
+    const SwigluInput input{gate, up, k, clamp_limit};
     const unsigned rows = plan.x.rows;
     // Leave registers for the FP32 activation. Two rounds of 24 warps
     // cover the whole wide range without the 32-warp register cap.
@@ -645,6 +617,40 @@ __device__ __forceinline__ void rht_finish_n1(RhtRows x, int sum, float m, int* 
             x.xamax[0] = m;
         }
     }
+}
+
+// One warp per 128 columns, at most three independent rotations per warp.
+// The loader includes 1/sqrt(rot_in) in the dequantization scale.
+__global__ __launch_bounds__(768, 2)
+void rht_reg128_n1_fused_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
+                                RhtRows x, uint32_t* counters, uint64_t count, const uint32_t* skip) {
+    if (skip && *skip) return;
+    __shared__ float maxima[24];
+    __shared__ int sums[24];
+    const unsigned tid = threadIdx.x;
+    for (uint64_t i = tid; i < count; i += blockDim.x) counters[i] = 0;
+
+    const auto* src = static_cast<const float4*>(input.data);
+    const auto* signs = w.data + w.in_offset();
+    float4 v[3];
+    float peak = 0.f;
+#pragma unroll
+    for (unsigned j = 0; j < 3; ++j) {
+        const unsigned q = tid + j * blockDim.x;
+        if (4 * q < input.columns) {
+            v[j] = warp_hadamard_128_full(apply_signs4(__ldcs(src + q), signs, q));
+            peak = fmaxf(peak, amax4(v[j]));
+        }
+    }
+    const float m = rht_decode_max(peak, maxima, blockDim.x >> 5);
+    int sum = 0;
+#pragma unroll
+    for (unsigned j = 0; j < 3; ++j) {
+        const unsigned q = tid + j * blockDim.x;
+        if (4 * q < input.columns) reinterpret_cast<uint32_t*>(x.xq)[q] = pack_quant4(v[j], m, sum);
+    }
+    for (unsigned k = input.columns + tid; k < x.stride; k += blockDim.x) x.xq[k] = 0;
+    rht_finish_n1(x, sum, m, sums);
 }
 
 // Eight warps per rotation. XOR partners stay within each 256-thread
@@ -712,6 +718,7 @@ void rht_hq(MatrixView input, const __grid_constant__ Sm80Weight w, RhtRows rows
     if (skip && *skip) return;
     clear_split_counters(split_cnt, num_cnt);
     __shared__ RhtTile tile;
+    if (experts && routes[blockIdx.x].expert == UINT32_MAX) return;
     const auto& weight = experts ? experts[routes[blockIdx.x].expert].down : w;
     rht_whole_row_i8(tile, input, blockIdx.x, weight, rows);
 }
@@ -849,7 +856,7 @@ __device__ __forceinline__ void finish_slice(Stage<T>& s, const Segment& seg,
                         if (seg.swiglu) {
                             auto& gate = s.h[v * 8u + row][r - part.first];
                             if (!pass) { gate = y; continue; }
-                            y = SwiGLUEpilogue{}.combine(gate, y);
+                            y = OptionalSwiGLU{seg.weight.clamp_limit}.combine(gate, y);
                         }
                         quant::write_output(seg.output, x.target(t), r - (pass ? seg.output.columns : 0u), y);
                     }
@@ -1634,7 +1641,15 @@ void dense_fast_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK s
                     }
                     auto* dst = static_cast<uint8_t*>(seg.output.data) +
                                 uint64_t(token + r_idx) * seg.output.stride_bytes;
-                    reinterpret_cast<float4*>(dst)[chunk * 32u + lane] = val;
+                    if (seg.output.dtype == Dtype::Bf16) {
+                        const __nv_bfloat162 b0 = __floats2bfloat162_rn(val.x, val.y);
+                        const __nv_bfloat162 b1 = __floats2bfloat162_rn(val.z, val.w);
+                        uint2 packed{*reinterpret_cast<const uint32_t*>(&b0),
+                                     *reinterpret_cast<const uint32_t*>(&b1)};
+                        reinterpret_cast<uint2*>(dst)[chunk * 32u + lane] = packed;
+                    } else {
+                        reinterpret_cast<float4*>(dst)[chunk * 32u + lane] = val;
+                    }
                 }
             }
         }
@@ -1676,6 +1691,7 @@ static void rht_hq(MatrixView input, const Sm80Weight& shared, RhtRows x,
                    const ExpertDesc* experts = nullptr, const Selection* routes = nullptr) {
     float y[8192];
     for (unsigned t = 0; t < x.rows; ++t) {
+        if (experts && routes[t].expert == UINT32_MAX) continue;
         const auto& w = experts ? experts[routes[t].expert].down : shared;
         auto* q = x.xq + uint64_t(t) * x.stride;
         float m = 0;
@@ -1723,7 +1739,7 @@ static void replay(const Segment& seg, RhtRows x, LaunchOptions options,
                     float z = w.rot_out == 1 ? y[i] : fneg_if(y[i], w.data + w.out_offset(), r);
                     if (seg.swiglu) {
                         if (!pass) { gate[r - part.first] = z; continue; }
-                        z = SwiGLUEpilogue{}.combine(gate[r - part.first], z);
+                        z = OptionalSwiGLU{seg.weight.clamp_limit}.combine(gate[r - part.first], z);
                     }
                     quant::write_output(seg.output, x.target(t), r - (pass ? seg.output.columns : 0), z);
                 }
@@ -1807,7 +1823,7 @@ static void resolve_mid_batch_splits(const SegTab& table, LaunchOptions& options
         rows < (code == Code::invalid ? 16u : 17u) || rows > 32) return;
     const auto device = decode_device();
     if (!device.sms) return;
-    if (code == Code::t3 || code == Code::t4) {
+    if (packed_stream_code(code)) {
         const unsigned n = packed_stream_splits(table, device.sms, scratch_bytes);
         if (n) {
             Plan candidate{};
@@ -2009,6 +2025,12 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
     if (!options.prequantized) resolve_mid_batch_splits(table, options, scratch.bytes, p);
     const auto ws_layout = layout_workspace(table, p, scratch.data, options.splits);
     const RhtRows x = ws_layout.x;
+    // Use the launch predicate for direct BF16 validation too. SegTab
+    // already checks the common input transform and output dimensions.
+    bool mixed_stream = options.mode == Mode::Fast && !x.slots && gemv_ok &&
+                        code == Code::invalid && table.count > 1 && p.tile <= 16;
+    for (unsigned i = 0; mixed_stream && i < table.count; ++i)
+        mixed_stream = mixed_stream_weight(table.segments[i].weight);
     const bool half_tail = options.mode == Mode::Fast && !x.slots && gemv_ok && table.count == 1 &&
                            p.tile <= 32 && w.layout.rows % M_CTA == M_CTA / 2 &&
                            w.layout.rows == table.segments[0].output.columns;
@@ -2019,7 +2041,7 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
     const unsigned sms = decode_sms();
 #if HDLAB_FAST_FMAD
     const bool all_bf16_aligned = [&] {
-        if (options.mode != Mode::Fast || x.slots || code == Code::invalid) return false;
+        if (options.mode != Mode::Fast || x.slots || (code == Code::invalid && !mixed_stream)) return false;
         for (unsigned i = 0; i < table.count; ++i) {
             const auto& seg = table.segments[i];
             const auto& dst = seg.output;
@@ -2034,8 +2056,8 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
                           table.segments[0].output.dtype == Dtype::Bf16 &&
                           (p.packed_direct || dense_bf16_fits(table, scratch));
     const bool bf16_stream_or_fast = all_bf16_aligned &&
-        ((gemv_ok && input.rows <= 8u && p.tiles == 1u) || (p.tile >= 16u && options.splits == 1u) ||
-         ((code == Code::t3 || code == Code::t4) && gemv_ok && input.rows <= 32u));
+        (mixed_stream || (gemv_ok && input.rows <= 8u && p.tiles == 1u) || (p.tile >= 16u && options.splits == 1u) ||
+         (packed_stream_code(code) && gemv_ok && input.rows <= 32u));
     for (unsigned i = 0; i < table.count; ++i)
         if (!bf16_out && !bf16_stream_or_fast && compact == Code::invalid &&
             table.segments[i].output.dtype == Dtype::Bf16) return Status::Invalid;
@@ -2060,14 +2082,23 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
         const bool exact_two_pass = options.splits == 1 && input.rows <= 16 &&
                                     tiles > 1 && temp_bytes == temp;
         const bool fast_rht_ok = options.mode == Mode::Fast && input.columns > 0u && !exact_two_pass;
+        // On the 84-SM 5080 the 33,280-column draft FC and wide MLP
+        // underfill the GPU with one RHT block per row. Use one block per
+        // 512 columns when the existing lease has room after all counters.
+        const uint64_t tail = (p.total + 15ull) & ~15ull;
+        const bool wide_tiles = fast_rht_ok && input.rows <= 16 && w.rot_in == 512 &&
+                                input.columns > 8192 && input.columns <= 33280 &&
+                                tail <= scratch.bytes && temp <= scratch.bytes - tail &&
+                                decode_device().sms == 84 && decode_device().arch == 120;
         // Borrow only the following MMA's partials, never live split counters.
         // Leave larger batches and exact-size workspaces on their existing paths.
-        const bool tiled = fast_rht_ok && input.rows <= 6 && tiles > 1 && temp + (p.rht_bytes & 8u) <= temp_bytes &&
+        const bool tiled = fast_rht_ok && tiles > 1 &&
                            stride == input.columns && input.columns % width == 0 &&
                            input.dtype == Dtype::F32 && !(uintptr_t(input.data) & 15u) &&
                            !(input.stride_bytes & 15u) &&
-                           ((w.rot_in == 512 && input.columns <= 8192) ||
-                            (w.rot_in == 2048 && input.columns <= 6144));
+                           (wide_tiles || (input.rows <= 6 && temp + (p.rht_bytes & 8u) <= temp_bytes &&
+                            ((w.rot_in == 512 && input.columns <= 8192) ||
+                             (w.rot_in == 2048 && input.columns <= 6144))));
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
         static const bool fuse_n1 = [] {
             const char* v = std::getenv("HDLAB_RHT_N1_FUSED");
@@ -2082,6 +2113,9 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
         if (single && v2 && w.rot_in == 2048 && input.columns <= 6144 && input.columns % 2048 == 0) {
             rht_reg2048_n1_fused_kernel<<<1, input.columns / 8, 0, stream>>>(
                 input, w, x, split_cnt, num_cnt, options.skip);
+        } else if (single && w.rot_in == 128 && input.columns <= 8192 && input.columns % 128 == 0) {
+            rht_reg128_n1_fused_kernel<<<1, std::min(768u, (input.columns / 128u) * 32u), 0, stream>>>(
+                input, w, x, split_cnt, num_cnt, options.skip);
         } else if (single && w.rot_in == 512 && input.columns <= (v2 ? 8192u : 4096u) &&
                    input.columns % 512 == 0) {
             rht_reg512_n1_fused_kernel<<<1, (input.columns / 512) * 32, 0, stream>>>(
@@ -2089,7 +2123,8 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
         } else
 #endif
         if (tiled) {
-            auto* rotated = reinterpret_cast<float*>(ws + (p.rht_bytes & 8u));
+            auto* rotated = reinterpret_cast<float*>(wide_tiles
+                ? static_cast<int8_t*>(scratch.data) + tail : ws + (p.rht_bytes & 8u));
             auto* partial = rotated + size_t(input.rows) * stride;
             const dim3 grid(tiles, input.rows);
             if (width == 512)
@@ -2222,25 +2257,16 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
     // SegTab already validates a common activation transform. Full chunks
     // allow each CTA to select a fixed packet stride independently.
     const unsigned tile = p.tile;
-    if (options.mode == Mode::Fast && !x.slots && gemv_ok && code == Code::invalid &&
-        table.count > 1 && tile <= 16u) {
-        bool supported = true;
-        for (unsigned i = 0; i < table.count; ++i) {
-            const auto& layout = table.segments[i].weight.layout;
-            supported &= layout.rows % M_CTA == 0u &&
-                         (layout.code == Code::plain8 || layout.code == Code::t4 || layout.code == Code::t5 || layout.code == Code::t6);
-        }
-        if (supported) {
-            auto mixed = [&]<unsigned T>() {
-                if (options.splits > 1)
-                    dense_stream_kernel<T, Code::invalid, 1u, true><<<grid, 256, 0, stream>>>(table, x, split, options.skip);
-                else
-                    dense_stream_kernel<T, Code::invalid, 1u, false><<<grid, 256, 0, stream>>>(table, x, split, options.skip);
-            };
-            if (tile == 8u) mixed.template operator()<8u>();
-            else mixed.template operator()<16u>();
-            return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::Invalid;
-        }
+    if (mixed_stream) {
+        auto mixed = [&]<unsigned T>() {
+            if (options.splits > 1)
+                dense_stream_kernel<T, Code::invalid, 1u, true><<<grid, 256, 0, stream>>>(table, x, split, options.skip);
+            else
+                dense_stream_kernel<T, Code::invalid, 1u, false><<<grid, 256, 0, stream>>>(table, x, split, options.skip);
+        };
+        if (tile == 8u) mixed.template operator()<8u>();
+        else mixed.template operator()<16u>();
+        return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::Invalid;
     }
     if (options.mode == Mode::Fast && !x.slots && code != Code::invalid && gemv_ok &&
         input.rows <= 8u && p.tiles == 1u) {
@@ -2671,6 +2697,7 @@ HDLAB_HD void combine_slot(MatrixView dbuf, const Selection* routes, unsigned fa
     float sum = 0;
     for (unsigned k = 0; k < fanout; ++k) {
         const unsigned slot = row * fanout + k;
+        if (routes[slot].expert == UINT32_MAX) continue;
         sum = quant::add(sum, quant::mul(routes[slot].weight, quant::input_at(dbuf, slot, col)));
     }
     quant::write_output(output, row, col, sum);
@@ -2693,13 +2720,15 @@ struct Queues {
     unsigned count{};
 
     void build(std::span<const Selection> selection, std::span<const ExpertDesc> experts) {
-        std::copy(selection.begin(), selection.end(), routes);
+        for (unsigned i = 0; i < selection.size(); ++i)
+            routes[i] = selection[i].expert < experts.size() ? selection[i] : Selection{UINT32_MAX, 0};
         for (unsigned i = 0; i < selection.size(); ++i) indices[i] = i;
         std::sort(indices, indices + selection.size(), [&](unsigned i, unsigned j) {
             return std::tie(routes[i].expert, i) < std::tie(routes[j].expert, j);
         });
         for (unsigned i = 0; i < selection.size();) {
             const unsigned id = routes[indices[i]].expert;
+            if (id == UINT32_MAX) break;
             unsigned end = i + 1;
             while (end < selection.size() && routes[indices[end]].expert == id) ++end;
             for (unsigned t = 0; t < end - i; t += token_tile(end - i)) {
@@ -2751,7 +2780,8 @@ Status routed_moe(MatrixView input, const ExpertTable& experts, std::span<const 
         return Status::Invalid;
     const auto& spec = experts.input;
     for (auto route : selection) {
-        if (route.expert >= experts.host.size() || !quant::finite(route.weight)) return Status::Invalid;
+        if (route.expert >= experts.host.size()) continue;
+        if (!quant::finite(route.weight)) return Status::Invalid;
         const auto& e = experts.host[route.expert];
         if (!valid_weight(e.gate_up) || !valid_weight(e.down) || e.gate_up.layout.columns != hidden ||
             e.gate_up.layout.rows != 2 * ff || ff % e.gate_up.rot_out ||
@@ -2778,11 +2808,11 @@ Status routed_moe(MatrixView input, const ExpertTable& experts, std::span<const 
         return MatrixView{p, uint64_t(slots) * n * 4, n * 4ull, slots, n, 4, Dtype::F32};
     };
     const auto dbuf = make_buffer(d, hidden), h = make_buffer(stats + 2 * slots, ff);
-    const auto& first = experts.host[selection.front().expert].gate_up;
+    const auto& first = experts.host[jobs.count ? jobs.gu_tasks[0].expert : 0].gate_up;
 #ifdef __CUDACC__
     if (!experts.device) return Status::Invalid;
     const auto stream = static_cast<cudaStream_t>(scratch.stream);
-    rht_hq<<<rows, 128, 0, stream>>>(input, first, x, nullptr, nullptr);
+    if (jobs.count) rht_hq<<<rows, 128, 0, stream>>>(input, first, x, nullptr, nullptr);
     if (cudaGetLastError() != cudaSuccess) return Status::Invalid;
     auto project = [&](bool gu, RhtRows a, MatrixView b) {
         const Task* list = gu ? jobs.gu_tasks : jobs.dn_tasks;
@@ -2813,7 +2843,7 @@ Status routed_moe(MatrixView input, const ExpertTable& experts, std::span<const 
     moe_combine<<<grid, 128, 0, stream>>>(dbuf, routes, fanout, output);
     return cudaGetLastError() == cudaSuccess ? Status::Ok : Status::Invalid;
 #else
-    rht_hq(input, first, x);
+    if (jobs.count) rht_hq(input, first, x);
     auto project = [&](bool gu, RhtRows a, MatrixView b) {
         for (unsigned i = 0; i < jobs.count; ++i) {
             const auto task = (gu ? jobs.gu_tasks : jobs.dn_tasks)[i];
@@ -3024,7 +3054,8 @@ Status init_sm80() {
         !configure_max_shared(packed_gemv_kernel<Code::t6, 1, true>) ||
         !configure_max_shared(packed_gemv_kernel<Code::t6, 4, true>)) return Status::Invalid;
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-    if (!configure(rht_reg512_n1_fused_kernel) || !configure(rht_reg2048_n1_fused_kernel)) return Status::Invalid;
+    if (!configure(rht_reg128_n1_fused_kernel) || !configure(rht_reg512_n1_fused_kernel) ||
+        !configure(rht_reg2048_n1_fused_kernel)) return Status::Invalid;
 #endif
     if (!configure(rht_reg_tile_kernel<512>) || !configure(rht_reg_tile_kernel<2048>) ||
 #if HDLAB_FAST_FMAD

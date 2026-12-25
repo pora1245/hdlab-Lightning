@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -30,11 +31,7 @@ struct File {
     std::array<unsigned char, file_bytes> bytes{};
     explicit File(bool tmpfs = false) {
         if (tmpfs) fd = memfd_create("table", MFD_CLOEXEC);
-        else {
-            char path[] = "/tmp/w5_test/table.XXXXXX";
-            fd = mkstemp(path);
-            assert(fd >= 0 && unlink(path) == 0);
-        }
+        else fd = open("/tmp", O_TMPFILE | O_RDWR, 0600);
         assert(fd >= 0);
         bytes.fill(0xdd);
         for (size_t i = 0; i < count; ++i) {
@@ -302,6 +299,65 @@ void codecs() {
     }
 }
 
+// Optional read-only benchmark fixture. Exercise multiple ring wraps and
+// verify scatter order independently of the sorted submission order.
+void batch_test(const char* path) {
+    File fixture;
+    int fd = fixture.fd;
+    constexpr size_t rows = 1376;
+    using Row = std::array<std::byte, 264>;
+    if (path) {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        assert(fd >= 0);
+    } else {
+        Row row{};
+        for (size_t i = 0; i < rows; ++i) {
+            std::memcpy(row.data(), &i, sizeof(i));
+            assert(pwrite(fd, row.data(), row.size(), i * 8192 + 37) == ssize_t(row.size()));
+        }
+        assert(!fsync(fd));
+    }
+    IoUringReader reader(fd, 4096, 4096);
+    std::vector<Row> serial(rows), batch(rows);
+    std::vector<ReadExtent> requests(rows);
+    using Clock = std::chrono::steady_clock;
+    auto run = [&](bool single) {
+        for (size_t i = 0; i < rows; ++i) {
+            auto index = (i * 173) % rows;
+            requests[i] = {index * (path ? 65536 : 8192) + 37, (single ? serial : batch)[i]};
+        }
+        // Both paths issue identical, sorted offsets to the device.
+        if (single) std::sort(requests.begin(), requests.end(),
+                              [](auto a, auto b) { return a.offset < b.offset; });
+        auto begin = Clock::now();
+        if (single) {
+            for (auto& e : requests) assert(reader.read({&e, 1}));
+        } else assert(reader.read(requests));
+        return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+    };
+    std::array<double, 5> a{}, b{};
+    for (unsigned i = 0; i < (path ? a.size() : 1); ++i) {
+        if (i % 2) b[i] = run(false);
+        a[i] = run(true);
+        if (!(i % 2)) b[i] = run(false);
+        assert(serial == batch && reader.stats().reads == 2 * rows * (i + 1));
+        for (auto& row : batch) row.fill(std::byte{0});
+    }
+    std::vector<std::byte> span(70 * 4096);
+    Row nested{}, boundary{};
+    ReadExtent overlap[] = {{64*4096-33, boundary}, {1234, nested}, {0, span}};
+    assert(reader.read(overlap));
+    assert(!std::memcmp(nested.data(), span.data()+1234, nested.size()));
+    assert(!std::memcmp(boundary.data(), span.data()+64*4096-33, boundary.size()));
+    if (path) {
+        assert(reader.stats().using_ring);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        std::printf("O_DIRECT io_uring %zu rows median of 5 QD1 %.3f ms QD64 %.3f ms %.2fx\n",
+                    rows, a[2], b[2], a[2]/b[2]);
+        close(fd);
+    }
+}
 void reader_test() {
     File f;
     IoUringReader reader(f.fd, 4096, 8192);
@@ -328,8 +384,17 @@ void reader_test() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    batch_test(argc > 1 ? argv[1] : nullptr);
     reader_test();
+    {
+        File file;
+        Fixture fix(file.fd, TableMode::NvmeCache);
+        TieredTableStore store(fix.desc, {.lock_row_cache = false});
+        assert(!store.residency().pinned_tables && store.residency().cache_tables == 4096);
+        constexpr uint64_t ids[] = {105, 108};
+        check(store, ids, 1);
+    }
     for (auto mode : {TableMode::Ram, TableMode::PageCache, TableMode::Hybrid, TableMode::NvmeCache})
         mode_test(mode);
     residency_and_bounds();

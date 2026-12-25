@@ -37,6 +37,7 @@ struct Sm80Chunk128x64 {
 };
 
 using SignDigest = std::array<uint8_t, 32>;
+SignDigest sign_digest(std::span<const uint8_t> bits);
 struct SharedRhtGroupSpec {
     uint64_t source_ptr_id{};
     uint32_t K{}, rot_in{};
@@ -54,6 +55,7 @@ struct Sm80Weight {
     bool has_row_sum{};
     SignDigest sign_in_digest{};
     const uint8_t* data{};
+    float clamp_limit = 0.0f; // Only used by fused gate/up projections.
 
     HDLAB_HD constexpr uint64_t in_offset() const { return layout.bytes() + 2ull * layout.rows; }
     HDLAB_HD constexpr uint64_t out_offset() const {

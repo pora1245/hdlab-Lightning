@@ -8,14 +8,16 @@
 
 namespace hdlab {
 
-enum class Topology : uint32_t { Tp1Local = 1, Tp2Selector = 2, Tp4BlockInt8 = 4 };
+enum class Topology : uint32_t { Tp1Local = 1, Tp2Selector = 2, Tp3BlockInt8 = 3, Tp4BlockInt8 = 4 };
 enum class Tp2Mode : uint32_t {
     Unset, Bf16DirectP2P, LosslessReduceScatterAllGather, CompressedInt8
 };
+enum class CollectivePrecision : uint8_t { Default, Bf16, BlockInt8, FullFloat };
 struct Collective {
     uint64_t group_epoch{}, collective_seq{}, op_id{};
     uint32_t rows{}, columns{};
     bool prefill{};
+    CollectivePrecision precision{CollectivePrecision::Default};
 };
 struct Tp1Local {
     static constexpr uint64_t workspace_bytes = 0;
@@ -57,6 +59,10 @@ struct Ep2CombineOp {
     Ep2DispatchPlan dispatch{};
     Collective collective{};
 };
+struct Tp3BlockInt8 {
+    static constexpr unsigned rank_count = 3;
+    static constexpr unsigned block_elements = 64;
+};
 struct Tp4BlockInt8 {
     static constexpr unsigned block_elements = 64;
     static constexpr unsigned rank_count = 4;
@@ -74,7 +80,8 @@ struct DeviceSequence {
     __device__ bool acquire(const Collective& op, uint32_t& bank) {
         uint64_t seq = op.collective_seq;
         if (op.group_epoch != group_epoch || seq == UINT64_MAX ||
-            !Flag(collective_seq).compare_exchange_strong(seq, seq + 1)) {
+            !cuda::atomic_ref<uint64_t, cuda::thread_scope_device>(collective_seq)
+                 .compare_exchange_strong(seq, seq + 1)) {
             error = 1;
             return false;
         }
@@ -91,6 +98,7 @@ struct DeviceSequence {
         return false;
     }
     __device__ static void publish(uint64_t& flag, uint64_t seq) {
+        __threadfence_system();
         Flag(flag).store(seq + 1, cuda::memory_order_release);
     }
 #endif

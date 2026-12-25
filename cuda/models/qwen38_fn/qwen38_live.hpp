@@ -1,5 +1,6 @@
 #pragma once
 #include "qwen38_driver.hpp"
+#include "qwen38_vision.hpp"
 #include "qwen38_timing.hpp"
 #include "qwen38_dspark_weights.hpp"
 #include "capabilities/drafter/draft_ring.hpp"
@@ -8,6 +9,7 @@
 #include <utility>
 #include "qwen38_ops.hpp"
 #include "core/staging_ring.hpp"
+#include "core/sampling_ops.hpp"
 #include "quant/fitq10/fitq10_loader.hpp"
 #ifdef HDLAB_QWEN38_PROD_PARITY
 #include "quant/fitq10/fitq10_sm80.cuh"
@@ -133,12 +135,14 @@ struct DeviceBuffer {
 };
 struct TokenInput {
     const uint16_t* image{};
+    bool device_image{};
     const int32_t* axes{};
     const int32_t* pool_axes{};
     int64_t delta{};
     std::span<const uint32_t> tap_layers{};
     uint16_t* activations{};
     uint64_t tap_stride{};
+    uint32_t lora_pack{};
 };
 struct ShardFile {
     int fd{-1};
@@ -179,6 +183,12 @@ struct DSparkIngestSlot {
 };
 struct LiveBatch;
 namespace dspark { struct Weights; }
+struct DraftSampleParams {
+    float temp{};
+    uint64_t seed{}, rng_offset{};
+    uint32_t stop_count{};
+    int32_t stops[16]{};
+};
 struct RamShard final : HostTableDescriptor {
     struct Mapping {
         void* base{};
@@ -198,13 +208,14 @@ struct RamShard final : HostTableDescriptor {
 // parsing remains on the submit path after the W upload.
 class Live final : public HostTableDescriptor {
 public:
-    Live();
+    explicit Live(bool dspark_skip_multi_ingest = false);
     ~Live() override;
     void open(DriverOptions&);
     static uint64_t scratch_bytes(const ArenaConfigC&,const Descriptor&);
     uint64_t allocated_bytes() const;
     enum class TapMode { Mean, Attention, Final };
     bool has_dspark() const { return dspark_plan_.bytes != 0; }
+    bool ram_shard_mapping(size_t shard, unsigned part, void*& base, size_t& bytes, const uint8_t*& data) const noexcept;
     TapMode tap_mode() const { return tap_mode_; }
     const DSparkWeights& dspark_weights() const { return dspark_plan_; }
     DSparkScratch& dspark_scratch();
@@ -222,7 +233,8 @@ public:
 #endif
     bool queue_dspark(const drafter::DraftRing&,unsigned);
     bool collect_dspark(std::span<int32_t>,std::span<float>);
-    bool propose_dspark(const drafter::DraftRing&,unsigned,std::span<int32_t>,std::span<float>);
+    bool propose_dspark(const drafter::DraftRing&,unsigned,std::span<int32_t>,std::span<float>,
+                        const DraftSampleParams& draft = {},DraftProposal* dst_proposals = nullptr);
     bool has_mtp() const { return mtp_bytes_ != 0; }
     bool draft(unsigned slot,std::span<const PageRef>,unsigned cut,unsigned root,
                std::span<const int32_t> allowed,std::span<int32_t> out,int64_t delta,
@@ -232,6 +244,10 @@ public:
     DispatchStatus lookup(std::span<const uint64_t>, uint64_t, MatrixView, Workspace) override;
     PleConstants constants;
     void reset_batch();
+#if HDLAB_ENABLE_VISION && defined(HDLAB_QWEN38_FIXED_TILES)
+    bool encode_image(const VisionSpanC&);
+    bool has_vision() const { return bool(vision_); }
+#endif
     bool begin(unsigned slot,unsigned transaction,uint64_t cut,VerifyKind,
                std::span<const PageRef>,std::span<const PageRef>,std::span<const PageCopy>);
     bool add(unsigned tx,unsigned row,unsigned token,unsigned pos,unsigned parent,bool sample,
@@ -257,10 +273,17 @@ public:
 #endif
     bool warmup_io();
     bool exchange_state(unsigned slot,const StateSection&,std::byte*,bool load);
+    bool copy_page_d2d(uint64_t,uint64_t,unsigned);
+    bool copy_state_to_pages(unsigned,const PageRefC*,uint32_t,uint64_t,uint64_t);
+    bool copy_state_from_pages(unsigned,const PageRefC*,uint32_t,uint64_t,uint64_t);
+    bool write_vram_header(uint64_t,const void*,size_t);
+    bool read_vram_header(uint64_t,void*,size_t);
+    bool exchange_vram(const PageRefC*,uint32_t,uint64_t,void*,uint64_t,bool load,bool host);
     bool exchange_page(uint64_t page,unsigned valid,std::byte*,bool load);
 private:
-    bool submit_dspark(const drafter::DraftRing&,unsigned);
-    struct DecodeGraph { unsigned rows{}; void* exec{}; bool long_context{}; };
+    bool submit_dspark(const drafter::DraftRing&,unsigned,const DraftSampleParams& draft = {});
+    bool dspark_skip_multi_ingest_;
+    struct DecodeGraph { unsigned rows{}; void* exec{}; bool long_context{}, has_taps{}; };
     DecodeGraph prefill_graph_{};
     std::array<DecodeGraph, 14> graphs_{};
     std::array<DecodeGraph, verify_rows> verify_graphs_{};
@@ -302,12 +325,18 @@ private:
     std::map<std::string,Record,std::less<>> index_;
     std::vector<HostShard> shards_;
     std::vector<std::unique_ptr<HostTableDescriptor>> tables_;
+    std::vector<const RamShard*> ram_shards_;
     std::vector<TableDescriptor> table_descriptors_;
     fitq10::RepackOptions options_;
     std::unique_ptr<DSparkSidecar> sidecar_;
     DSparkWeights dspark_plan_{};
     TapMode tap_mode_{TapMode::Final};
     uint32_t dspark_query_rows_{6}, dspark_sample_off_{0};
+#if HDLAB_ENABLE_VISION && defined(HDLAB_QWEN38_FIXED_TILES)
+    std::unique_ptr<vit::Weights<Tensor>> vision_;
+    std::array<uint8_t,32> cached_image_{};
+    bool image_valid_{};
+#endif
     Tensor embed_, head_, norm_, ple_key_, ple_value_, ple_nk_, ple_nq_, ple_nc_, ple_conv_;
     Mixer final_, mtp_final_;
     Tensor mtp_h_, mtp_e_, norm_h_, norm_e_, mtp_norm_;
@@ -320,6 +349,8 @@ private:
     DeviceBuffer weights_, states_, pages_, scratch_, draft_pages_;
     void* stream_{};
     enum class Copy { Upload, Download, Local };
+    bool finish_vram(bool);
+    bool vram_copy(void*,const void*,size_t,Copy);
     bool copy(void*,const void*,size_t,Copy,bool io = false);
 #if defined(__CUDACC__) || defined(HDLAB_HAS_CUDA)
     PinnedStage pinned_main_, pinned_io_;

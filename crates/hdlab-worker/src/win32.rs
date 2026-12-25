@@ -16,6 +16,9 @@ const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const INVALID_HANDLE_VALUE: RawHandle = -1isize as RawHandle;
 const PAGE_READWRITE: u32 = 4;
+const FILE_MAP_WRITE: u32 = 2;
+const FILE_MAP_READ: u32 = 4;
+const ERROR_ALREADY_EXISTS: i32 = 183;
 const FILE_MAP_ALL_ACCESS: u32 = 0x000f_001f;
 const DUPLICATE_SAME_ACCESS: u32 = 2;
 const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -124,6 +127,7 @@ unsafe extern "system" {
         low: u32,
         name: *const u16,
     ) -> RawHandle;
+    fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> RawHandle;
     fn MapViewOfFile(
         section: RawHandle,
         access: u32,
@@ -257,7 +261,8 @@ impl Resources {
 }
 
 pub struct View(*mut c_void);
-// SAFETY: the mapping is process-wide and accessed only via Shared atomics.
+// SAFETY: the mapping is process-wide. Shared ring access uses atomics.
+// Image writes finish before publication and worker views are read-only.
 // Arc<View> keeps the mapping alive across all endpoint and signal users.
 unsafe impl Send for View {}
 unsafe impl Sync for View {}
@@ -300,6 +305,81 @@ impl Drop for View {
     fn drop(&mut self) {
         // SAFETY: unique owner of a successful MapViewOfFile result.
         unsafe { UnmapViewOfFile(self.0) };
+    }
+}
+
+fn image_name(pid: u32, id: u32) -> Vec<u16> {
+    format!("Local\\hdlab-img-{pid}-{id}\0")
+        .encode_utf16()
+        .collect()
+}
+
+fn image_view(section: &OwnedHandle, access: u32, len: usize) -> io::Result<View> {
+    // SAFETY: the OS checks that the requested extent fits the section.
+    let ptr = unsafe { MapViewOfFile(section.as_raw_handle(), access, 0, 0, len) };
+    if ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(View(ptr))
+}
+
+pub(crate) fn stage_images(
+    images: &[crate::wire::ImageSpan],
+    len: u32,
+) -> Result<(OwnedHandle, u32)> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = image_name(std::process::id(), id);
+    // SAFETY: non-inheritable pagefile section, with a NUL-terminated name.
+    let section = unsafe {
+        owned(CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            null_mut(),
+            PAGE_READWRITE,
+            0,
+            len,
+            name.as_ptr(),
+        ))?
+    };
+    ensure!(
+        io::Error::last_os_error().raw_os_error() != Some(ERROR_ALREADY_EXISTS),
+        "image section already exists"
+    );
+    let view = image_view(&section, FILE_MAP_WRITE, len as usize)?;
+    // SAFETY: this new view is exclusively writable until it is unmapped.
+    let mut dst = unsafe { std::slice::from_raw_parts_mut(view.0.cast::<u16>(), len as usize / 2) };
+    for image in images {
+        let (words, rest) = dst.split_at_mut(image.patches.len());
+        words.copy_from_slice(&image.patches);
+        dst = rest;
+    }
+    drop(view);
+    Ok((section, id))
+}
+
+pub(crate) struct MappedRegion {
+    view: View,
+    len: usize,
+    _section: OwnedHandle,
+}
+impl MappedRegion {
+    pub(crate) fn open(pid: u32, id: u32, len: usize) -> Result<Self> {
+        let name = image_name(pid, id);
+        // SAFETY: valid NUL-terminated name, read-only non-inheritable handle.
+        let section = unsafe { owned(OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()))? };
+        let view = image_view(&section, FILE_MAP_READ, len)?;
+        Ok(Self {
+            view,
+            len,
+            _section: section,
+        })
+    }
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.view.as_ptr()
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 }
 

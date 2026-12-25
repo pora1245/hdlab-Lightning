@@ -13,6 +13,7 @@
 #define COMM_HD inline
 #endif
 #include <cstddef>
+#include <cstring>
 
 namespace hdlab::comm::detail {
 
@@ -41,9 +42,16 @@ struct Batch {
     uint32_t rank, count, polls;
     Path path;
     Tp2Mode mode;
-    // Counts are pairs or heads per batch. Both bounds are equal for heads.
+    // Counts are pairs, heads or 8-byte words per batch. Both bounds are equal for heads.
     uint64_t send_count{}, recv_capacity{};
 
+    const uint64_t* base_seq{};
+
+    COMM_HD bool allgather() const { return path == Path::AllGather || path == Path::AllGatherStaged; }
+    COMM_DEVICE uint64_t* gather_words(uint32_t src) const {
+        return path == Path::AllGatherStaged ? reinterpret_cast<uint64_t*>(payload(rank, 2 + src))
+                                             : bank<uint64_t>(src);
+    }
     COMM_HD uint64_t elements() const { return uint64_t(op.rows) * op.columns; }
     COMM_HD uint64_t blocks_per_row() const { return (uint64_t(op.columns) + 63) / 64; }
     COMM_HD uint64_t blocks() const { return uint64_t(op.rows) * blocks_per_row(); }
@@ -51,14 +59,26 @@ struct Batch {
     COMM_HD bool exchange() const {
         return path == Path::TopkPairs || path == Path::HeadBf16 || path == Path::HeadFloat;
     }
+    COMM_HD uint64_t send_words() const {
+        if (path == Path::TopkPairs || allgather()) return send_count;
+        const uint64_t width = path == Path::HeadBf16 ? 2 : 4;
+        return (send_count * (4 + width * op.columns) + 7) / 8;
+    }
     COMM_HD uint64_t transfer_size(uint64_t count) const {
-        return path == Path::TopkPairs ? count : count * op.columns;
+        return (path == Path::TopkPairs || allgather()) ? count : count * op.columns;
     }
 
-    // Slots 0 and 1 are banks. TP4 additionally has one fixed CE slot per
-    // source: our own send area and three private receive areas.
+    // Slots 0 and 1 are banks. TP3/TP4 also have one fixed CE slot per
+    // source: our own send area and private receive areas.
     COMM_HD unsigned char* payload(uint32_t owner, uint32_t slot) const {
         return reinterpret_cast<unsigned char*>(slots[owner]) + sizeof(Header) + slot * stride;
+    }
+    COMM_HD uint16_t* staging_bf16(uint32_t source) const {
+        return reinterpret_cast<uint16_t*>(payload(rank, 2 + source));
+    }
+    COMM_HD uint64_t staging_bytes() const {
+        if (path == Path::AllGatherStaged) return send_count * 8;
+        return path == Path::Bf16Staged ? elements() * sizeof(uint16_t) : blocks() * sizeof(Block64);
     }
     COMM_HD Block64* staging(uint32_t source) const {
         return reinterpret_cast<Block64*>(payload(rank, 2 + source));
@@ -94,9 +114,20 @@ COMM_DEVICE bool failed(const Batch& b) {
     return load(b.slots[b.rank]->seq.error) != 0;
 }
 
+// Only the owner modifies its sequence via CAS. The sole multi-writer
+// exception is a sticky error word. All writers store the same value and
+// only initialization (after all streams drain) can clear it.
 COMM_DEVICE bool fence_group(const Batch& b) {
-    for (uint32_t i = 0; i < b.count; ++i)
+    for (uint32_t i = 0; i < b.count; ++i) {
+#ifdef __CUDACC__
+        *reinterpret_cast<volatile uint32_t*>(&b.slots[i]->seq.error) = 1;
+#else
         Atomic<uint32_t>(b.slots[i]->seq.error).store(1);
+#endif
+    }
+#ifdef __CUDACC__
+    __threadfence_system();
+#endif
     return false;
 }
 
@@ -114,13 +145,32 @@ COMM_DEVICE bool wait_for(const Batch& b, uint64_t& word, uint64_t expected) {
     return fence_group(b);
 }
 
+// After the acquire, metadata and payloads are immutable until Done.
+// Read subwords through their containing aligned word, including tails
+// (each bank is padded to workspace_alignment).
+template<class T> COMM_DEVICE T read_field(const T& value) {
+#ifdef __CUDA_ARCH__
+    static_assert(sizeof(T) <= 8 && alignof(T) == sizeof(T));
+    const auto address = reinterpret_cast<uintptr_t>(&value);
+    const auto word = *reinterpret_cast<const volatile uint64_t*>(address & ~uintptr_t(7));
+    const uint64_t bits = word >> (8 * (address & 7));
+    T result;
+    memcpy(&result, &bits, sizeof(T));
+    return result;
+#else
+    return value;
+#endif
+}
+
 // One leader per rank. Reuse both metadata and data only after all readers
 // of seq-2 have left. Agreement covers the full operation, without a hash.
 COMM_DEVICE bool begin(const Batch& b) {
     auto& local = *b.slots[b.rank];
     const auto& op = b.op;
     const uint64_t seq = load(local.seq.collective_seq);
-    if (failed(b) || seq == UINT64_MAX || op.collective_seq != seq ||
+    const uint64_t base = b.base_seq ? *b.base_seq : 0;
+    const uint64_t op_seq = base + op.collective_seq;
+    if (failed(b) || seq == UINT64_MAX || base > UINT64_MAX - op.collective_seq || op_seq != seq ||
         op.group_epoch != local.seq.group_epoch)
         return fence_group(b);
     const uint32_t bank = seq & 1;
@@ -130,6 +180,7 @@ COMM_DEVICE bool begin(const Batch& b) {
     }
     auto& mine = local.tickets[bank];
     mine.op = op;
+    mine.op.collective_seq = op_seq;
     mine.path = b.path;
     mine.mode = b.mode;
     mine.rank = b.rank;
@@ -142,20 +193,25 @@ COMM_DEVICE bool begin(const Batch& b) {
         auto& peer = b.slots[i]->tickets[bank];
         if (!wait_for(b, peer.offer, seq + 1)) return false;
         const auto& p = peer.op;
-        if (p.group_epoch != op.group_epoch || p.collective_seq != seq || p.op_id != op.op_id ||
-            p.rows != op.rows || p.columns != op.columns || p.prefill != op.prefill ||
-            peer.rank != i || peer.count != b.count ||
-            peer.path != b.path || peer.mode != b.mode || peer.stride != b.stride)
+        if (read_field(p.group_epoch) != op.group_epoch || read_field(p.collective_seq) != op_seq ||
+            read_field(p.op_id) != op.op_id ||
+            read_field(p.rows) != op.rows || read_field(p.columns) != op.columns ||
+            read_field(p.prefill) != op.prefill ||
+            read_field(p.precision) != op.precision ||
+            read_field(peer.rank) != i || read_field(peer.count) != b.count ||
+            read_field(peer.path) != b.path || read_field(peer.mode) != b.mode ||
+            read_field(peer.stride) != b.stride)
             return fence_group(b);
         if (b.exchange() && i != b.rank) {
-            if (peer.send_count > b.recv_capacity || b.send_count > peer.recv_capacity)
+            if (read_field(peer.send_count) > b.recv_capacity ||
+                b.send_count > read_field(peer.recv_capacity))
                 return fence_group(b);
-            local.incoming = peer.send_count;
+            local.incoming = read_field(peer.send_count);
         }
     }
     if (failed(b)) return false;
 #ifdef __CUDACC__
-    if (!local.seq.acquire(op, local.bank)) return fence_group(b);
+    if (!local.seq.acquire(mine.op, local.bank)) return fence_group(b);
 #else
     uint64_t expected = seq;
     if (!Atomic<uint64_t>(local.seq.collective_seq).compare_exchange_strong(expected, seq + 1))
@@ -178,9 +234,10 @@ COMM_DEVICE uint64_t& signal(Header& h, uint32_t bank, Phase phase) {
 COMM_DEVICE bool barrier(const Batch& b, Phase phase) {
     if (failed(b)) return false;
     auto& local = *b.slots[b.rank];
-    publish(signal(local, local.bank, phase), b.op.collective_seq);
+    const auto seq = local.tickets[local.bank].op.collective_seq;
+    publish(signal(local, local.bank, phase), seq);
     for (uint32_t i = 0; i < b.count; ++i)
-        if (!wait_for(b, signal(*b.slots[i], local.bank, phase), b.op.collective_seq + 1))
+        if (!wait_for(b, signal(*b.slots[i], local.bank, phase), seq + 1))
             return false;
     return !failed(b);
 }
@@ -207,24 +264,57 @@ template<class T> COMM_DEVICE T* head_plane(const Batch& b, uint32_t owner) {
 }
 
 COMM_DEVICE void send_item(const Batch& b, const Exchange& x, uint64_t i) {
-    const uint32_t peer = 1 - b.rank;
-    if (b.path == Path::TopkPairs) {
-        b.bank<ScoredPair>(peer)[i] = static_cast<const ScoredPair*>(x.send)[i];
+    if (b.allgather()) {
+        memcpy(b.gather_words(b.rank) + i, static_cast<const unsigned char*>(x.send) + i * 8, 8);
         return;
     }
-    // Adjacent lanes write adjacent LSEs as well as adjacent components.
-    const uint64_t half = x.half_heads;
-    if (i < b.send_count)
-        b.bank<float>(peer)[i] = x.lse[i + (i / half + peer) * half];
-    const uint64_t span = half * b.op.columns;
-    const uint64_t source = i + (i / span + peer) * span;
-    if (b.path == Path::HeadBf16)
-        head_plane<uint16_t>(b, peer)[i] = static_cast<const uint16_t*>(x.send)[source];
-    else
-        head_plane<float>(b, peer)[i] = static_cast<const float*>(x.send)[source];
+    const uint32_t peer = 1 - b.rank;
+    uint64_t word = 0;
+    if (b.path == Path::TopkPairs) {
+        memcpy(&word, static_cast<const ScoredPair*>(x.send) + i, 8);
+    } else {
+        // Each lane owns a whole wire word, even at a plane boundary.
+        const uint64_t half = x.half_heads;
+        const uint64_t span = half * b.op.columns;
+        const uint64_t width = b.path == Path::HeadBf16 ? 2 : 4;
+        const uint64_t lse_bytes = b.send_count * 4;
+        const uint64_t bytes = lse_bytes + b.send_count * b.op.columns * width;
+        for (unsigned offset = 0; offset < 8;) {
+            const auto pos = i * 8 + offset;
+            if (pos >= bytes) {
+#ifndef __CUDA_ARCH__
+                memcpy(b.bank<uint64_t>(peer) + i, &word, offset);
+                return;
+#else
+                break;
+#endif
+            }
+            const auto shift = offset * 8;
+            if (pos < lse_bytes) {
+                const auto j = pos / 4;
+                word |= uint64_t(bits(x.lse[j + (j / half + peer) * half])) << shift;
+                offset += 4;
+            } else {
+                const auto j = (pos - lse_bytes) / width;
+                const auto src = j + (j / span + peer) * span;
+                const uint32_t part = width == 2 ? static_cast<const uint16_t*>(x.send)[src]
+                                                 : bits(static_cast<const float*>(x.send)[src]);
+                word |= uint64_t(part) << shift;
+                offset += width;
+            }
+        }
+    }
+    b.bank<uint64_t>(peer)[i] = word;
 }
 
 COMM_DEVICE void receive_item(const Batch& b, const Exchange& x, uint64_t i) {
+    if (b.allgather()) {
+        for (uint32_t src = 0; src < b.count; ++src) {
+            const auto word = read_field(b.gather_words(src)[i]);
+            memcpy(static_cast<unsigned char*>(x.recv) + (src * b.send_count + i) * 8, &word, 8);
+        }
+        return;
+    }
     if (b.path == Path::TopkPairs) {
         static_cast<ScoredPair*>(x.recv)[i] = b.bank<ScoredPair>(b.rank)[i];
         return;
@@ -260,13 +350,25 @@ COMM_DEVICE void send_float(const Batch& b, uint64_t i) {
     const float x = b.values[i];
     if (!finite(x)) {
         fence_group(b);
-    } else if (b.path == Path::Bf16) {
+    } else if (b.path == Path::Bf16 || b.path == Path::Bf16Staged) {
         const auto word = bf16(x);
         if (!finite(widen(word))) fence_group(b);
+        else if (b.path == Path::Bf16Staged) b.staging_bf16(b.rank)[i] = word;
         else b.bank<uint16_t>(b.rank)[i] = word;
     } else if (b.path == Path::SplitFloat) {
-        // Scatter only the other owner's rows, directly into its UVA bank.
+        // One lane writes both halves. Padding can fall outside the owned
+        // rows but never outside the bank. Only the owner reads its rows.
+#ifdef __CUDA_ARCH__
+        if (i & 1) return;
+        const auto first = b.rank ? 0 : b.split();
+        const auto end = b.rank ? b.split() : b.elements();
+        if (i >= end || i + 1 < first) return;
+        uint64_t word = i >= first ? bits(x) : 0;
+        if (i + 1 < end) word |= uint64_t(bits(b.values[i + 1])) << 32;
+        b.bank<uint64_t>(1 - b.rank)[i / 2] = word;
+#else
         if ((i < b.split()) != (b.rank == 0)) b.bank<float>(1 - b.rank)[i] = x;
+#endif
     } else {
         b.bank<float>(b.rank)[i] = x;
     }
@@ -286,23 +388,29 @@ COMM_DEVICE void finish_element(const Batch& b, uint64_t i) {
         const auto col = i % b.op.columns;
         const auto block = (i / b.op.columns) * b.blocks_per_row() + col / 64;
         for (uint32_t src = 0; src < b.count; ++src) {
-            // Self always uses the identical codec. Only remote TP4 slots use CE.
-            const auto* data = b.count == 4 && src != b.rank ? b.staging(src) : b.bank<Block64>(src);
+            // Self always uses the identical codec. Remote staging uses CE.
+            const auto* data = uses_staging(b.count, b.path) && src != b.rank ? b.staging(src) : b.bank<Block64>(src);
             const auto& q = data[block];
-            sum += static_cast<float>(q.codes[col % 64]) * q.scale;
+            const bool remote = src != b.rank && !uses_staging(b.count, b.path);
+            const auto code = remote ? read_field(q.codes[col % 64]) : q.codes[col % 64];
+            sum += static_cast<float>(code) * (remote ? read_field(q.scale) : q.scale);
         }
     } else if (b.path == Path::SplitFloat) {
-        sum = b.bank<float>(i < b.split() ? 0 : 1)[i];
-    } else if (b.path == Path::Bf16) {
-        sum = widen(b.bank<uint16_t>(0)[i]) + widen(b.bank<uint16_t>(1)[i]);
+        sum = read_field(b.bank<float>(i < b.split() ? 0 : 1)[i]);
     } else {
-        sum = b.bank<float>(0)[i] + b.bank<float>(1)[i];
+        for (uint32_t src = 0; src < b.count; ++src) {
+            const float x = b.path == Path::Bf16Staged ? widen(b.staging_bf16(src)[i])
+                          : b.path == Path::Bf16 ? widen(read_field(b.bank<uint16_t>(src)[i]))
+                                                : read_field(b.bank<float>(src)[i]);
+            sum = src ? sum + x : x;
+        }
     }
     if (finite(sum)) b.values[i] = sum;
     else fence_group(b);
 }
 
 #ifdef __CUDACC__
+bool preload_kernels();
 bool launch(const Batch&, const Exchange&, const int* ids, const RankBuffers&, void* stream,
             uint32_t local_sms, uint32_t min_sms);
 #endif

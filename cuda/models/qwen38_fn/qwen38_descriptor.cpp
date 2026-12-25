@@ -83,7 +83,7 @@ Role resolve_role(std::string_view tensor) {
         {Scope::Global,"mtp",Format::Exact,std::regex(R"(^mtp\.(layers\.0\.(input_layernorm|post_attention_layernorm|self_attn\.(q|k)_norm|self_attn\.indexer\.(q|k)_layernorm|(attn|mlp)_hyper_connection\.hc_norm)|norm|hyper_connection_mixer\.hc_norm|pre_fc_norm_embedding|pre_fc_norm_hidden)\.weight$)")},
     };
     if (tensor.empty() || tensor.size() > 512) return {};
-    if (tensor.starts_with("HEAD.in.") || tensor.starts_with("MTP."))
+    if (tensor.starts_with("DRAFT.in.model.visual.") || tensor.starts_with("HEAD.in.") || tensor.starts_with("MTP."))
         return {"signs",Format::Signs,HDLAB_NONE,0,false,tensor.starts_with("MTP.")};
     if (tensor.front() == 'L') {
         uint32_t index;
@@ -355,7 +355,7 @@ bool Descriptor::build(const ArenaConfigC& c, uint64_t generation, uint64_t avai
     r.separate_draft_kv = draft_bytes;
     r.metadata_per_page = sizeof(PageLease) + sizeof(PageRef);
     r.penalty_vocab = vocab;
-    if (!add_slice(r.W,1,weights.trunk) ||
+    if (!add_slice(r.W,1,weights.trunk) || !add_slice(r.W,1,adapters.bytes) ||
         (c.vision && !add_slice(r.W,1,enc.weights ? enc.weights : weights.vision)) ||
         (mtp && !add_slice(r.W,1,draft.weights ? draft.weights : weights.mtp)) ||
         (tap && !add_slice(r.W,1,draft.weights ? draft.weights : weights.block_drafter))) return false;
@@ -415,7 +415,7 @@ bool Descriptor::build(const ArenaConfigC& c, uint64_t generation, uint64_t avai
         }
         if (dspark) {
             // The ring append helper persists alongside Live's tiled scratch.
-            if (!add_slice(r.F,1,draft.scratch_bytes)) return false;
+            if (!add_slice(r.F,1,draft.scratch_bytes) || !add_slice(r.F,slots,6*sizeof(DraftProposal))) return false;
         } else if (tap && (!add_slice(r.F,1,draft.scratch_bytes) ||
                     !add_slice(r.decode,1,draft.scratch_bytes) ||
                     !add_slice(r.prefill,1,draft.scratch_bytes))) return false;

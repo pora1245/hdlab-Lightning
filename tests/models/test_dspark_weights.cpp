@@ -30,7 +30,7 @@ static string sha(std::string_view data) {
 
 // Full dimensions with sparse zero streams and BF16 data. Only signs and
 // nonzero FP16 scales need physical storage in the anonymous file.
-static string fixture(int fd) {
+static string fixture(int fd, unsigned bits = 5) {
     struct Entry {
         string before, after, prefix;
         size_t zero_bytes;
@@ -41,16 +41,27 @@ static string fixture(int fd) {
                          R"(,"role":"bf16","shape":[)" + shape + "]", "", 2 * elements};
     };
     auto packed = [&](string stem, unsigned n, unsigned k, unsigned rot = 512) {
+        const auto shape = to_string(n) + "," + to_string(k);
+        if (!bits) return exact(stem + ".weight", shape, size_t(n)*k);
+        if (bits == 8) {
+            entries[stem + ".weight"] = {
+                R"("kind":"plain8","layer":-1,)",
+                R"(,"role":"matrix","rot_in":1,"rot_out":1,"shape":[)" + shape + R"(],"sign_in":null)",
+                string(2*n, '\x3c'), size_t(n)*k};
+            return;
+        }
         const string sign = "DRAFT.in." + stem;
         const auto r = to_string(rot), cols = to_string(k);
         entries[sign] = {R"("block":)" + r + R"(,"kind":"signs","layer":-1,"n":)" + cols + ",",
                          R"(,"role":"signs","shape":[)" + cols + "]",
                          string(k / 8, char(entries.size() + 1)), 0};
         entries[stem + ".weight"] = {
-            R"("L":32,"V":4,"centre":114.5,"code":"t5","effort":"1x","kS":20,"kind":"packed","layer":-1,)",
+            R"("L":32,"V":4,"centre":)" + string(bits == 4 ? "28.5" : bits == 5 ? "114.5" : "112.5") +
+            R"(,"code":"t)" + to_string(bits) + R"(","effort":"1x","kS":)" + to_string(4*bits) +
+            R"(,"kind":"packed","layer":-1,)",
             R"(,"role":"matrix","rot_in":)" + r + R"(,"rot_out":1,"shape":[)" + to_string(n) +
             "," + cols + R"(],"sign_in":")" + sign + R"(","unit":0.125)",
-            string(2 * n, '\x3c'), size_t(n) * k * 5 / 8};
+            string(2 * n, '\x3c'), size_t(n) * k * bits / 8};
     };
     packed("fc", 2560, 12800);
     exact("hidden_norm.weight", "2560", 2560);
@@ -91,7 +102,7 @@ static string fixture(int fd) {
         }
         if (e.zero_bytes) {
             if (parts.empty()) parts = part("data", e.zero_bytes);
-            else parts += "," + part("streams", e.zero_bytes);
+            else parts += "," + part(bits == 8 ? "u8" : "streams", e.zero_bytes);
         }
         auto& digest = cache[{e.prefix, e.zero_bytes}];
         if (digest.empty()) {
@@ -130,7 +141,7 @@ static void rejects(std::string_view reason, auto test) {
     CHECK(false);
 }
 
-static void verify(const DSparkSidecar& file) {
+static void verify(DSparkSidecar& file) {
     const auto& w = file.weights();
     CHECK(file.tensor_count() == 98 && w.bytes == 590552064 && w.bytes % 256 == 0);
     static_assert(DSparkWeights::borrow_embed_tokens && DSparkWeights::borrow_lm_head);
@@ -265,7 +276,7 @@ int main(int argc, char** argv) {
         dspark_detail::plan(file, {}, records);
     };
     auto node = file.tensors.extract("norm.weight");
-    rejects("98 tensors", plan);
+    rejects("missing norm.weight", plan);
     node.key() = "lm_head.weight";
     file.tensors.insert(std::move(node));
     rejects("missing norm.weight", plan);
@@ -273,10 +284,10 @@ int main(int argc, char** argv) {
     node.key() = "norm.weight";
     file.tensors.insert(std::move(node));
     file.tensors.emplace("extra", fitq10::Tensor{});
-    rejects("98 tensors", plan);
+    rejects("unexpected tensor count", plan);
     file.tensors.erase("extra");
     file.tensors.at("fc.weight").shape = {12800, 2560};
-    rejects("shape for fc.weight", plan);
+    rejects("shape or rotation for fc.weight", plan);
     file.tensors.at("fc.weight").shape = {2560, 12800};
     file.tensors.at("layers.0.self_attn.k_proj.weight").sign_in = "DRAFT.in.layers.0.self_attn.v_proj";
     rejects("signs for layers.0.self_attn.k_proj", plan);
@@ -291,6 +302,42 @@ int main(int argc, char** argv) {
     CHECK(duplicate.size() <= 48);
     std::memcpy(malformed.data() + 16, duplicate.data(), duplicate.size());
     rejects("duplicate", [&] { fitq10::Container::parse(malformed); });
+    if (argc == 2) {
+        auto external = DSparkSidecar::open(argv[1]);
+        verify(external);
+    }
+    for (unsigned bits : {4,6,8,0}) {
+        const int tmp = memfd_create("dspark-codec", MFD_CLOEXEC);
+        CHECK(tmp >= 0);
+        const auto name = "/proc/self/fd/" + to_string(tmp);
+        const auto pin = fixture(tmp,bits);
+        auto draft = DSparkSidecar::open_pinned(name,pin);
+        auto streamed = DSparkSidecar::open_pinned(name,pin,{},fitq10::VerifyMode::Streamed);
+        CHECK(close(tmp) == 0);
+        CHECK(draft.tensor_count() == (bits && bits < 8 ? 98 : 62));
+        const auto& fc = draft.weights().fc;
+        uint16_t base{};
+        auto bound = fc.bind(reinterpret_cast<const uint8_t*>(&base));
+        CHECK(bound.is_exact() == !bits);
+        if (!bits) CHECK(bound.bf16_data == &base);
+        else CHECK(bound.layout.code == (bits == 4 ? fitq10::Code::t4 :
+                                        bits == 6 ? fitq10::Code::t6 : fitq10::Code::plain8));
+        std::vector<uint8_t> strip(fitq10::min_strip_bytes);
+        uint64_t end = 0;
+        draft.stage(strip,[&](uint64_t offset,fitq10::Bytes bytes) {
+            CHECK(offset >= end && offset < end+16);
+            end = offset+bytes.size();
+            return true;
+        });
+        CHECK(end == draft.weights().confidence_bias.offset+2);
+        CHECK(streamed.weights().bytes == draft.weights().bytes);
+        uint64_t total = 0;
+        streamed.stage(strip,[&](uint64_t offset,fitq10::Bytes bytes) {
+            CHECK(offset+bytes.size() <= end);
+            total += bytes.size();
+            return true;
+        });
+        CHECK(total == end);
+    }
     std::puts("Synthetic DSpark checks passed");
-    if (argc == 2) verify(DSparkSidecar::open(argv[1]));
 }

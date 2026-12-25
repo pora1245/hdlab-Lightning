@@ -7,7 +7,7 @@ blocks the applicable release.
 
 ## Review and host checks
 
-- [ ] Verify that branch protection and independent review rules are active
+- [ ] Verify that `@hdlab/opus` and `@hdlab/w1` in [CODEOWNERS](../../.github/CODEOWNERS)
   resolve to independent teams with write access. Keep w4 out of both teams.
   Require PRs, code-owner approval, **Host gates**, dismissal of stale reviews,
   independent approval of the latest push and no bypass on protected branches.

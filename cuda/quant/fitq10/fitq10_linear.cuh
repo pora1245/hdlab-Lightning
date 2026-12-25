@@ -31,6 +31,56 @@ constexpr unsigned packed_splits(unsigned sms, uint64_t blocks, unsigned kt) {
     return std::max(1u, std::min({8u, kt / 12u, 1u + unsigned((sms - 1u) / blocks)}));
 }
 
+inline uint32_t choose_splits(const fitq10::SegTab& tab, uint32_t M,
+                              uint64_t ws_bytes, unsigned sms,
+                              fitq10::Mode mode) {
+    if (!tab.count) return 1u;
+    auto code = tab.segments[0].weight.layout.code;
+    for (unsigned i = 1; i < tab.count; ++i)
+        if (tab.segments[i].weight.layout.code != code) code = fitq10::Code::invalid;
+    if (M <= 32u && mode == fitq10::Mode::Fast && fitq10::sm80::packed_stream_code(code)) {
+        if (const auto n = fitq10::sm80::packed_stream_splits(tab, sms, ws_bytes)) return n;
+    }
+    if (mode == fitq10::Mode::Fast && tab.count > 1 && M > 0 && M <= 32u && sms > 0 &&
+        fitq10::sm80::dense_code(tab) == fitq10::Code::invalid) {
+        unsigned chunks = 0;
+        for (unsigned i = 0; i < tab.count; ++i) {
+            const auto& seg = tab.segments[i];
+            if (seg.swiglu || !fitq10::sm80::mixed_stream_weight(seg.weight)) return 1u;
+            chunks += seg.weight.layout.n_tiles();
+        }
+        const unsigned tile = fitq10::sm80::dense_tile(M, chunks);
+        if (tile > 16u) return 1u;
+        // Mixed streams use WK=1. Count both row tiles before splitting K.
+        const uint64_t blocks = chunks * ceil_div(uint64_t(M), uint64_t(tile));
+        if (!blocks) return 1u;
+        const auto k_tiles = tab.segments[0].weight.layout.k_tiles();
+        const auto limit = std::min<uint64_t>({4ull, (3ull * sms) / blocks, k_tiles / 16ull});
+        for (unsigned n = unsigned(limit); n > 1; --n)
+            if (fitq10::workspace_bytes(tab, {mode, n}) <= ws_bytes) return n;
+        return 1u;
+    }
+    if (M > 8u || sms == 0u) return 1u;
+    uint64_t total_chunks = 0;
+    for (uint32_t i = 0; i < tab.count; ++i)
+        total_chunks += tab.segments[i].weight.layout.n_tiles();
+    const uint64_t blocks = total_chunks * ceil_div(uint64_t(M), 8ull);
+    if (blocks >= uint64_t(sms) * 2ull) return 1u;
+    const uint32_t k_tiles = tab.segments[0].weight.layout.k_tiles();
+    if (fitq10::sm80::packed_stream_code(code)) {
+        for (unsigned n = packed_splits(sms, blocks, k_tiles); n > 1; --n)
+            if (fitq10::workspace_bytes(tab, {mode, n}) <= ws_bytes) return n;
+        return 1u;
+    }
+    constexpr uint32_t kCandidates[4] = {4u, 3u, 2u, 1u};
+    for (uint32_t s : kCandidates) {
+        if (s > 1u && blocks * s > uint64_t(sms) * 4ull) continue;
+        if (s > 1u && k_tiles / s < 16u) continue;
+        if (fitq10::workspace_bytes(tab, {mode, s}) <= ws_bytes) return s;
+    }
+    return 1u;
+}
+
 #ifdef __CUDACC__
 
 static __global__ __launch_bounds__(256)
@@ -68,37 +118,6 @@ void f32_to_bf16_vec_kernel(const float* __restrict__ src,
     for (uint64_t i = idx4; i < n; ++i) dst[i] = __float2bfloat16_rn(src[i]);
 }
 
-inline uint32_t choose_splits(const fitq10::SegTab& tab, uint32_t M,
-                              uint64_t ws_bytes, unsigned sms,
-                              fitq10::Mode mode) {
-    if (M <= 32u && mode == fitq10::Mode::Fast && tab.count) {
-        const auto code = tab.segments[0].weight.layout.code;
-        if (code == fitq10::Code::t3 || code == fitq10::Code::t4) {
-            if (const auto n = fitq10::sm80::packed_stream_splits(tab, sms, ws_bytes)) return n;
-        }
-    }
-    if (M > 8u || tab.count == 0u || sms == 0u) return 1u;
-    uint64_t total_chunks = 0;
-    for (uint32_t i = 0; i < tab.count; ++i)
-        total_chunks += tab.segments[i].weight.layout.n_tiles();
-    const uint64_t blocks = total_chunks * ceil_div(uint64_t(M), 8ull);
-    if (blocks >= uint64_t(sms) * 2ull) return 1u;
-    const uint32_t k_tiles = tab.segments[0].weight.layout.k_tiles();
-    const auto code = tab.segments[0].weight.layout.code;
-    if (code == fitq10::Code::t3 || code == fitq10::Code::t4) {
-        for (unsigned n = packed_splits(sms, blocks, k_tiles); n > 1; --n)
-            if (fitq10::workspace_bytes(tab, {mode, n}) <= ws_bytes) return n;
-        return 1u;
-    }
-    constexpr uint32_t kCandidates[4] = {4u, 3u, 2u, 1u};
-    for (uint32_t s : kCandidates) {
-        if (s > 1u && blocks * s > uint64_t(sms) * 4ull) continue;
-        if (s > 1u && k_tiles / s < 16u) continue;
-        if (fitq10::workspace_bytes(tab, {mode, s}) <= ws_bytes) return s;
-    }
-    return 1u;
-}
-
 inline uint64_t align256(uint64_t x) { return (x + 255ull) & ~255ull; }
 
 struct ProfEvents {
@@ -114,8 +133,10 @@ inline bool can_direct_bf16(fitq10::Mode mode, const WeightView* ws,
                             __nv_bfloat16* const* outs, uint32_t count, uint32_t M) {
     if (mode != fitq10::Mode::Fast || count == 0u || M == 0u) return false;
     const auto c0 = ws[0].w.layout.code;
-    if (c0 != fitq10::Code::plain8 && c0 != fitq10::Code::t2 && c0 != fitq10::Code::t3 &&
-        c0 != fitq10::Code::t4 && c0 != fitq10::Code::t5 && c0 != fitq10::Code::t6) return false;
+    if (!fitq10::sm80::stream_code(c0)) return false;
+    bool mixed = false;
+    for (unsigned i = 1; i < count; ++i) mixed |= ws[i].w.layout.code != c0;
+    unsigned chunks = 0;
     // Compact packets are supported only for single-segment projections.
     bool compact = fitq10::sm80::token_tile(M) <= 32;
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
@@ -124,11 +145,14 @@ inline bool can_direct_bf16(fitq10::Mode mode, const WeightView* ws,
     constexpr unsigned chunk = fitq10::sm80::M_CTA;
     const unsigned multiple = count == 1 && compact ? chunk / 2 : chunk;
     for (uint32_t i = 0; i < count; ++i) {
-        if (ws[i].w.layout.code != c0) return false;
+        if (mixed) {
+            if (!fitq10::sm80::mixed_stream_weight(ws[i].w)) return false;
+            chunks += ws[i].N() / chunk;
+        }
         if (ws[i].N() % multiple) return false;
         if ((uintptr_t(outs[i]) & 7u) != 0u) return false;
     }
-    return true;
+    return !mixed || fitq10::sm80::dense_tile(M, chunks) <= 16u;
 }
 
 inline bool fuse_opt() {
@@ -188,6 +212,27 @@ inline bool launch_group(cudaStream_t st,
             x_bf16, f32_in, in_elems);
     }
     if (prof && prof->ev_b) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_b), st);
+
+    // Mixed-code groups (e.g. t4+t5 gate/up or q/gate at prefill M>16) cannot share one direct_bf16
+    // SegTab; split into per-segment calls reusing the already-converted f32_in buffer with zero extra VRAM.
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+        if (count > 1u && !direct_bf16 && !plan_only && !prequantized_splits) {
+            bool any_mixed = false;
+            const auto c0 = ws[0].w.layout.code;
+            for (uint32_t i = 1u; i < count; ++i) any_mixed |= (ws[i].w.layout.code != c0);
+            if (any_mixed) {
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (!launch_group<OutT>(st, mode, sms, &ws[i], &outs[i], 1u, nullptr, M, src_id + i,
+                                            f32_in, f32_in_elems, f32_out, f32_out_elems,
+                                            fitq_ws, fitq_ws_bytes, nullptr, 0u, nullptr))
+                        return false;
+                }
+                if (prof && prof->ev_c) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_c), st);
+                if (prof && prof->ev_d) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_d), st);
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
+    }
 
     const MatrixView in_v{f32_in, in_elems * sizeof(float), uint64_t(K) * sizeof(float),
                           M, K, 16u, Dtype::F32};

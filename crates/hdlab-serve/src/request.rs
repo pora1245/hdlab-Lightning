@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct Request {
+    pub lora: Option<String>,
+    pub lora_scale: Option<f32>,
     pub model: String,
     pub prompt: Option<String>,
     pub messages: Option<Vec<Value>>,
@@ -45,7 +47,11 @@ pub struct Request {
     pub kv_transfer_params: Option<Value>,
     pub chat_template_kwargs: Option<Value>,
     pub priority: Option<i32>,
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<Value>,
+    pub thinking_mode: Option<Value>,
+    pub enable_thinking: Option<Value>,
+    pub thinking: Option<Value>,
+    pub drop_thinking: Option<Value>,
     pub thinking_budget: Option<u32>,
 }
 #[derive(Deserialize, Default)]
@@ -56,6 +62,9 @@ pub struct StreamOptions {
 }
 
 pub struct Prepared {
+    pub images: Vec<hdlab_worker::ImageSpan>,
+    pub lora_pack: u32,
+    pub lora_key: Option<String>,
     pub prompt: Vec<u32>,
     pub target: Vec<u32>,
     pub priority: bool,
@@ -72,6 +81,8 @@ pub struct Prepared {
     pub thinking_enabled: bool,
     pub thinking_budget: Option<u32>,
     pub muse_glimmer: bool,
+    pub gemma4: bool,
+    pub deepseek_v41: bool,
     pub auto_tools: bool,
     pub tool_properties: std::collections::HashMap<String, Value>,
     pub affinity: Option<String>,
@@ -145,7 +156,14 @@ fn messages(
         && chat_template_kwargs
             .and_then(|v| v.get("enable_thinking"))
             .and_then(Value::as_bool)
-            != Some(false);
+            .unwrap_or(!model.gemma4);
+    if model.gemma4 {
+        ensure!(
+            auto_tools.is_empty(),
+            "Gemma 4 does not support automatic tool calling"
+        );
+        return render_gemma4(input, thinking_enabled);
+    }
     if model.muse_glimmer {
         return render_muse_glimmer(input, thinking_enabled, reasoning_effort, auto_tools);
     }
@@ -189,7 +207,14 @@ fn messages(
                     match text(&part["type"])? {
                         "text" | "input_text" => last.push_str(text(&part["text"])?),
                         "image_url" if role == "user" => {
-                            ensure!(!model.live, "live image spans unavailable");
+                            if model.live {
+                                ensure!(
+                                    model.qwen38 && bounds.max_tiles > 0,
+                                    "live image spans unavailable"
+                                );
+                                last.push_str("<|image_pad|>");
+                                continue;
+                            }
                             ensure!(urls.len() < 16);
                             urls.push(text(&part["image_url"]["url"])?.to_string());
                             last.push_str("<image>")
@@ -449,12 +474,17 @@ pub(crate) fn resolve_thinking_budget(
         Some(b) => Some(b.min(max_tokens - 1)),
         None if default_budget > 0 && max_tokens >= AUTO_THINKING_BUDGET_MIN_MAX_TOKENS => {
             let reserve = (max_tokens / 4).min(2_048);
-            Some(default_budget.min(max_tokens.saturating_sub(reserve)).max(1))
+            Some(
+                default_budget
+                    .min(max_tokens.saturating_sub(reserve))
+                    .max(1),
+            )
         }
         None => None,
     }
 }
 
+#[cfg(test)]
 pub fn prepare(
     r: Request,
     chat: bool,
@@ -462,15 +492,100 @@ pub fn prepare(
     bounds: Bounds,
     context: usize,
 ) -> Result<Prepared> {
+    prepare_with_loras(&[], r, chat, model, bounds, context)
+}
+pub fn prepare_with_loras(
+    adapters: &[crate::lora::Adapter],
+    r: Request,
+    chat: bool,
+    model: &Model,
+    bounds: Bounds,
+    context: usize,
+) -> Result<Prepared> {
+    if model.deepseek_v41 {
+        // Match the native sampler before either endpoint can admit a worker job.
+        ensure!(
+            r.logprobs.as_ref().is_none_or(|v| v == false) && r.top_logprobs.is_none(),
+            "DeepSeek V4.1 does not support logprobs or top_logprobs"
+        );
+        ensure!(
+            r.min_p.unwrap_or(0.) == 0.,
+            "DeepSeek V4.1 requires min_p = 0"
+        );
+        ensure!(
+            r.presence_penalty == 0.,
+            "DeepSeek V4.1 requires presence_penalty = 0"
+        );
+        ensure!(
+            r.frequency_penalty == 0.,
+            "DeepSeek V4.1 requires frequency_penalty = 0"
+        );
+        ensure!(
+            r.repetition_penalty.unwrap_or(1.) == 1.,
+            "DeepSeek V4.1 requires repetition_penalty = 1"
+        );
+        if !chat {
+            crate::deepseek::settings(&r)?;
+        }
+    }
+    let scale = r.lora_scale.unwrap_or(1.);
+    ensure!(
+        scale.is_finite() && (0.0..=2.0).contains(&scale),
+        "invalid lora_scale"
+    );
+    let milli = (scale * 1000.).round() as u32;
+    let (lora_pack, lora_key) = if let Some(name) = &r.lora {
+        let a = adapters
+            .iter()
+            .find(|a| a.name == *name)
+            .context("unknown lora")?;
+        if milli == 0 {
+            (0, None)
+        } else {
+            (
+                u32::from(a.slot_id) | (milli << 16),
+                Some(format!("__lora:{name}:{milli}")),
+            )
+        }
+    } else {
+        (0, None)
+    };
     let vocab = &model.vocab;
     ensure!(r.n.unwrap_or(1) == 1 && (r.stream || r.stream_options.is_none()));
     ensure!(r.max_completion_tokens.is_none() || (chat && r.max_tokens.is_none()));
-    let (tool, schema, auto_tools) = structure(&r, vocab, model.live)?;
-    let (prompt, last, thinking_enabled) = if chat {
+    let deepseek = model.deepseek_v41 && chat;
+    let (tool, schema, auto_tools) = if deepseek
+        && !r.tools.is_empty()
+        && r.tool_choice
+            .as_ref()
+            .is_none_or(|c| c == "auto" || c == "none")
+    {
+        ensure!(
+            r.tools.len() <= 64
+                && r.response_format
+                    .as_ref()
+                    .is_none_or(|v| v["type"] == "text")
+        );
+        (
+            None,
+            None,
+            r.tool_choice.as_ref().is_none_or(|c| c != "none"),
+        )
+    } else {
+        structure(&r, vocab, model.live)?
+    };
+    let (mut prompt, last, thinking_enabled) = if deepseek {
+        let p = crate::deepseek::render(
+            &r,
+            if auto_tools { &r.tools } else { &[] },
+            schema.is_some() || tool.is_some(),
+        )?;
+        (p.encode(model)?, p.last, p.thinking)
+    } else if chat {
         ensure!(r.prompt.is_none());
         let tool_defs: &[Value] = if auto_tools { &r.tools } else { &[] };
         let disabled = json!({"enable_thinking":false});
-        messages(
+        let (text, last, thinking) = messages(
             r.messages.as_deref().context("messages required")?,
             bounds,
             model,
@@ -479,15 +594,47 @@ pub fn prepare(
             } else {
                 r.chat_template_kwargs.as_ref()
             },
-            r.reasoning_effort.as_deref(),
+            r.reasoning_effort
+                .as_ref()
+                .map(|v| v.as_str().context("expected reasoning effort string"))
+                .transpose()?,
             tool_defs,
-        )?
+        )?;
+        (vocab.encode(&text)?, last, thinking)
     } else {
         ensure!(r.messages.is_none() && r.tools.is_empty() && r.tool_choice.is_none());
         let p = r.prompt.as_ref().context("prompt required")?;
-        (p.clone(), p.clone(), false)
+        (vocab.encode(p)?, p.clone(), false)
     };
-    let prompt = vocab.encode(&prompt)?;
+    let mut images = Vec::new();
+    let qwen = model.live && model.qwen38;
+    if (model.muse_glimmer || qwen) && chat {
+        let mut urls = Vec::new();
+        for m in r.messages.as_deref().unwrap_or_default() {
+            if let Some(parts) = m["content"].as_array() {
+                for p in parts {
+                    if p["type"] == "image_url" {
+                        ensure!(
+                            m["role"] == "user" && bounds.max_tiles > 0 && urls.len() < 16,
+                            "vision unavailable"
+                        );
+                        urls.push(text(&p["image_url"]["url"])?.to_owned());
+                    }
+                }
+            }
+        }
+        if !urls.is_empty() {
+            images = if qwen {
+                vision::qwen38(&urls, bounds)?
+            } else {
+                vision::glimmer(&urls, bounds)?
+            };
+            prompt = expand_images(prompt, &mut images, qwen)?;
+        }
+    }
+    if qwen && images.is_empty() {
+        ensure!(!prompt.contains(&248056), "unexpected image marker");
+    }
     ensure!(!model.live || !prompt.is_empty(), "empty live prompt");
     let max = match r.max_completion_tokens.or(r.max_tokens) {
         Some(m) => m,
@@ -543,7 +690,7 @@ pub fn prepare(
     );
     let (logs, k) = match r.logprobs {
         None => (false, 0),
-        Some(Value::Bool(v)) if chat => (v, r.top_logprobs.unwrap_or(0)),
+        Some(Value::Bool(v)) if chat || model.deepseek_v41 => (v, r.top_logprobs.unwrap_or(0)),
         Some(Value::Number(n)) if !chat => {
             (true, n.as_u64().context("invalid logprobs")?.try_into()?)
         }
@@ -602,6 +749,9 @@ pub fn prepare(
         default_thinking_budget(),
     );
     Ok(Prepared {
+        images,
+        lora_pack,
+        lora_key,
         prompt,
         target,
         priority: r.priority.is_some_and(|p| p <= -10),
@@ -618,10 +768,13 @@ pub fn prepare(
         thinking_enabled,
         thinking_budget,
         muse_glimmer: model.muse_glimmer,
+        gemma4: model.gemma4 && chat,
+        deepseek_v41: deepseek,
         auto_tools,
         tool_properties: r
             .tools
             .into_iter()
+            .filter(|_| !deepseek)
             .map(|mut tool| {
                 let f = &mut tool["function"];
                 (
@@ -732,6 +885,128 @@ fn format_atem_call(name: &str, args: &Value) -> String {
     out
 }
 
+fn render_gemma4(mut input: &[Value], thinking: bool) -> Result<(String, String, bool)> {
+    fn content(v: &Value) -> Result<String> {
+        if let Some(parts) = v.as_array() {
+            let mut result = String::new();
+            for part in parts {
+                ensure!(
+                    matches!(text(&part["type"])?, "text" | "input_text"),
+                    "expected Gemma text"
+                );
+                result.push_str(text(&part["text"])?);
+            }
+            Ok(result)
+        } else {
+            Ok(text(v)?.to_owned())
+        }
+    }
+    let mut prompt = String::from("<bos>");
+    let system = matches!(input[0]["role"].as_str(), Some("system" | "developer"));
+    if thinking || system {
+        prompt.push_str("<|turn>system\n");
+        if thinking {
+            prompt.push_str("<|think|>\n");
+        }
+        if system {
+            prompt.push_str(content(&input[0]["content"])?.trim());
+            input = &input[1..];
+        }
+        prompt.push_str("<turn|>\n");
+    }
+    let mut last = String::new();
+    for msg in input {
+        let role = match msg["role"].as_str() {
+            Some("user") => "user",
+            Some("assistant") => "model",
+            _ => anyhow::bail!("unsupported Gemma role"),
+        };
+        last = content(&msg["content"])?;
+        if role == "model" {
+            while let Some(start) = last.find("<|channel>") {
+                let Some(end) = last[start..].find("<channel|>") else {
+                    last.truncate(start);
+                    break;
+                };
+                last.replace_range(start..start + end + "<channel|>".len(), "");
+            }
+        }
+        prompt.push_str(&format!("<|turn>{role}\n{}<turn|>\n", last.trim()));
+    }
+    prompt.push_str("<|turn>model\n");
+    if !thinking {
+        prompt.push_str("<|channel>thought\n<channel|>");
+    }
+    Ok((prompt, last, thinking))
+}
+#[test]
+fn gemma_prompt() {
+    let history = serde_json::json!([
+        {"role":"developer","content":" rules "},
+        {"role":"user","content":[{"type":"text","text":"question"}]},
+        {"role":"assistant","content":"<|channel>thought\nprivate<channel|>answer<|channel>unfinished"},
+        {"role":"user","content":"hi"}
+    ]);
+    assert_eq!(
+        render_gemma4(history.as_array().unwrap(), true).unwrap().0,
+        "<bos><|turn>system\n<|think|>\nrules<turn|>\n<|turn>user\nquestion<turn|>\n<|turn>model\nanswer<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n"
+    );
+    let m = [serde_json::json!({"role":"user","content":"hi"})];
+    let mut model = Model::mock().unwrap();
+    model.gemma4 = true;
+    model.thinking_template = true;
+    let render = |kwargs: Option<&Value>, tools: &[Value]| {
+        messages(&m, Bounds::default(), &model, kwargs, None, tools)
+    };
+    assert!(!render(None, &[]).unwrap().2);
+    assert!(!render(Some(&json!({})), &[]).unwrap().2);
+    assert!(
+        render(Some(&json!({"enable_thinking":true})), &[])
+            .unwrap()
+            .2
+    );
+    assert!(
+        render(None, &[json!({})])
+            .unwrap_err()
+            .to_string()
+            .contains("automatic tool")
+    );
+    assert_eq!(
+        render_gemma4(&m, false).unwrap().0,
+        "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    );
+    assert_eq!(
+        render_gemma4(&m, true).unwrap().0,
+        "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n"
+    );
+}
+fn expand_images(
+    ids: Vec<u32>,
+    images: &mut [hdlab_worker::ImageSpan],
+    qwen: bool,
+) -> Result<Vec<u32>> {
+    let (start, pad, end) = if qwen {
+        (248053, 248056, 248054)
+    } else {
+        (200080, 200092, 200081)
+    };
+    let mut expanded = Vec::with_capacity(ids.len());
+    let mut next = images.iter_mut();
+    for token in ids {
+        if token == pad {
+            let img = next.next().context("unexpected image marker")?;
+            expanded.push(start);
+            img.first_token = expanded.len().try_into()?;
+            expanded.extend(std::iter::repeat_n(token, img.token_count as usize));
+            expanded.push(end);
+        } else {
+            expanded.push(token)
+        }
+    }
+    ensure!(next.next().is_none(), "missing image marker");
+    Ok(expanded)
+}
+
 fn render_muse_glimmer(
     input: &[Value],
     thinking_enabled: bool,
@@ -794,13 +1069,27 @@ fn render_muse_glimmer(
             "system" | "developer" | "user" | "assistant" | "tool"
         ));
         last.clear();
+        let mut rendered = String::new();
         match &m["content"] {
-            Value::String(s) => last.push_str(s),
+            Value::String(s) => {
+                last.push_str(s);
+                rendered = esc_glimmer(s);
+            }
             Value::Array(parts) => {
                 for part in parts {
                     match text(&part["type"])? {
                         "text" | "input_text" | "output_text" => {
-                            last.push_str(text(&part["text"])?)
+                            let value = text(&part["text"])?;
+                            last.push_str(value);
+                            // A special token can also straddle adjacent text parts.
+                            if rendered.ends_with('<') && value.starts_with('|') {
+                                rendered.push(' ');
+                            }
+                            rendered.push_str(&esc_glimmer(value));
+                        }
+                        "image_url" if role == "user" => {
+                            text(&part["image_url"]["url"])?;
+                            rendered.push_str("<|patch|>");
                         }
                         _ => bail!("unsupported modality"),
                     }
@@ -818,10 +1107,7 @@ fn render_muse_glimmer(
         };
         match role {
             "system" | "developer" | "user" => {
-                prompt.push_str(&format!(
-                    "<|start|>{role}<|message|>{}{end_tok}",
-                    esc_glimmer(&last)
-                ));
+                prompt.push_str(&format!("<|start|>{role}<|message|>{}{end_tok}", rendered));
             }
             "tool" => {
                 let tname = m
@@ -898,13 +1184,241 @@ mod thinking_budget_tests {
         assert_eq!(resolve_thinking_budget(false, 65536, None, 16384), None);
         assert_eq!(resolve_thinking_budget(true, 1024, None, 16384), None);
         assert_eq!(resolve_thinking_budget(true, 8192, None, 16384), Some(6144));
-        assert_eq!(resolve_thinking_budget(true, 16384, None, 16384), Some(14336));
-        assert_eq!(resolve_thinking_budget(true, 32768, None, 16384), Some(16384));
-        assert_eq!(resolve_thinking_budget(true, 65536, None, 16384), Some(16384));
+        assert_eq!(
+            resolve_thinking_budget(true, 16384, None, 16384),
+            Some(14336)
+        );
+        assert_eq!(
+            resolve_thinking_budget(true, 32768, None, 16384),
+            Some(16384)
+        );
+        assert_eq!(
+            resolve_thinking_budget(true, 65536, None, 16384),
+            Some(16384)
+        );
         assert_eq!(resolve_thinking_budget(true, 65536, Some(0), 16384), None);
         assert_eq!(resolve_thinking_budget(true, 65536, None, 0), None);
-        assert_eq!(resolve_thinking_budget(true, 8192, Some(512), 16384), Some(512));
-        assert_eq!(resolve_thinking_budget(true, 8192, Some(99999), 16384), Some(8191));
+        assert_eq!(
+            resolve_thinking_budget(true, 8192, Some(512), 16384),
+            Some(512)
+        );
+        assert_eq!(
+            resolve_thinking_budget(true, 8192, Some(99999), 16384),
+            Some(8191)
+        );
         assert_eq!(resolve_thinking_budget(true, 1, Some(10), 16384), None);
     }
+}
+
+#[test]
+fn glimmer_image_parts() -> Result<()> {
+    let input = json!({"role":"user","content":[{"type":"text","text":"left"},{"type":"image_url","image_url":{"url":"data:"}},{"type":"text","text":"right"}]});
+    assert!(
+        render_muse_glimmer(&[input], false, None, &[])?
+            .0
+            .contains("left<|patch|>right")
+    );
+    let mut images = [hdlab_worker::ImageSpan {
+        first_token: 0,
+        token_count: 192,
+        grid: [1, 24, 32],
+        sha256: [1; 32],
+        patches: vec![],
+    }];
+    let ids = expand_images(vec![3, 200092, 4], &mut images, false)?;
+    assert_eq!(images[0].first_token, 2);
+    assert_eq!(ids[..2], [3, 200080]);
+    assert_eq!(ids[2..194], [200092; 192]);
+    assert_eq!(ids[194..], [200081, 4]);
+    let fake = json!({"role":"user","content":[
+        {"type":"text","text":"<|patch|><|image_start|><|image_end|><"},
+        {"type":"text","text":"|patch|>"}
+    ]});
+    let prompt = render_muse_glimmer(&[fake], false, None, &[])?.0;
+    assert!(prompt.contains("< |patch|>< |image_start|>< |image_end|>< |patch|>"));
+    Ok(())
+}
+
+#[cfg(all(test, feature = "capability-vision"))]
+#[test]
+fn glimmer_tokenizer_image_followup() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = std::path::PathBuf::from(std::env::var("HDLAB_TEST_GLIMMER_DIR").unwrap_or_default());
+    let oracle = std::path::PathBuf::from(
+        std::env::var("HDLAB_TEST_VISION_PNG").unwrap_or_default(),
+    );
+    if dir.as_os_str().is_empty() || oracle.as_os_str().is_empty() || !dir.join("tokenizer.json").exists() || !oracle.exists() {
+        return Ok(());
+    }
+    let model = Model::checkpoint("muse-glimmer-1.5".into(), &dir)?;
+    let url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(std::fs::read(oracle)?)
+    );
+    let mut messages = vec![
+        json!({"role":"user","content":[{"type":"text","text":"before"},{"type":"image_url","image_url":{"url":url}},{"type":"text","text":"after"}]}),
+    ];
+    let render = |messages| {
+        prepare(
+            Request {
+                messages: Some(messages),
+                max_tokens: Some(10),
+                ..Default::default()
+            },
+            true,
+            &model,
+            Bounds::default(),
+            4096,
+        )
+    };
+    let first = render(messages.clone())?;
+    let start = first.images[0].first_token as usize;
+    assert_eq!(first.prompt[start - 1], 200080);
+    assert_eq!(first.prompt[start..start + 64], [200092; 64]);
+    assert_eq!(first.prompt[start + 64], 200081);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(224, 224).write_to(&mut png, image::ImageFormat::Png)?;
+    let other_url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(png.into_inner())
+    );
+    let mut different = messages.clone();
+    different[0]["content"][1]["image_url"]["url"] = json!(other_url);
+    let second = render(different)?;
+    assert_eq!(first.prompt, second.prompt);
+    assert_ne!(first.images[0].media_tag(), second.images[0].media_tag());
+
+    messages.push(json!({"role":"assistant","content":"description"}));
+    messages.push(json!({"role":"user","content":[
+        {"type":"image_url","image_url":{"url":other_url}},
+        {"type":"text","text":"more?"}
+    ]}));
+    let followup = render(messages)?;
+    let first_tag = first.images[0].media_tag();
+    let tags: Vec<_> = followup
+        .images
+        .iter()
+        .map(hdlab_worker::ImageSpan::media_tag)
+        .collect();
+    assert_eq!(tags[0], first_tag);
+    assert_ne!(tags[1], first_tag);
+    let ns = hdlab_core::state::Namespace {
+        cache_salt: 1,
+        namespace_epoch: 1,
+        nonce: 1,
+    };
+    let mut index = hdlab_core::state::PrefixIndex::default();
+    index.insert_with_media(ns, 1, &first.prompt[..start + 64], &[first_tag], 1);
+    assert_eq!(
+        index.longest_with_media(ns, 1, &followup.prompt, &tags),
+        Some(1)
+    );
+    assert_eq!(
+        index.longest_with_media(ns, 1, &second.prompt, &[second.images[0].media_tag()]),
+        None
+    );
+    assert_eq!(first.prompt[..start + 64], followup.prompt[..start + 64]);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "capability-vision"))]
+fn qwen38_image_url() -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(96, 64).write_to(&mut png, image::ImageFormat::Png)?;
+    let url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(png.into_inner())
+    );
+    Ok(url)
+}
+
+#[cfg(all(test, feature = "capability-vision"))]
+#[test]
+fn qwen38_image_with_custom_alias() -> Result<()> {
+    let mut tokenizer = serde_json::to_value(Model::mock()?.vocab.tokenizer)?;
+    tokenizer["model"]["vocab"]["<|vision_start|>"] = json!(248053);
+    tokenizer["model"]["vocab"]["<|vision_end|>"] = json!(248054);
+    tokenizer["model"]["vocab"]["<|image_pad|>"] = json!(248056);
+    tokenizer["added_tokens"] = json!([{
+        "id":248056, "content":"<|image_pad|>", "special":true,
+        "single_word":false, "lstrip":false, "rstrip":false, "normalized":false
+    }]);
+    let mut model = Model::from_bytes(
+        "qwen38-fn-uncensored-maxiq".into(),
+        &serde_json::to_vec(&tokenizer)?,
+        &json!({}),
+    )?;
+    assert!(model.qwen38 && !model.muse_glimmer);
+    let url = qwen38_image_url()?;
+    let render = |model: &Model| {
+        prepare(
+            Request {
+                messages: Some(vec![json!({"role":"user","content":[
+                    {"type":"image_url","image_url":{"url":url}}
+                ]})]),
+                ..Default::default()
+            },
+            true,
+            model,
+            Bounds::default(),
+            4096,
+        )
+    };
+    let live = render(&model)?;
+    assert_eq!(live.images.len(), 1);
+    let start = live.images[0].first_token as usize;
+    assert_eq!(live.prompt[start - 1], 248053);
+    assert_eq!(live.prompt[start + 70], 248054);
+
+    model.qwen38 = false;
+    let err = render(&model).err().expect("expected image rejection");
+    assert_eq!(err.to_string(), "live image spans unavailable");
+    Ok(())
+}
+
+#[cfg(all(test, feature = "capability-vision"))]
+#[test]
+fn qwen38_image_expansion() -> Result<()> {
+    let url = qwen38_image_url()?;
+    let mut images = vision::qwen38(std::slice::from_ref(&url), Bounds::default())?;
+    let ids = expand_images(vec![1, 248056, 2], &mut images, true)?;
+    assert_eq!(images[0].first_token, 2);
+    let mut expected = vec![1, 248053];
+    expected.extend([248056; 70]);
+    expected.extend([248054, 2]);
+    assert_eq!(ids, expected);
+    let dir = std::path::PathBuf::from(
+        std::env::var("HDLAB_TEST_QWEN38_DIR").unwrap_or_default(),
+    );
+    if !dir.as_os_str().is_empty() && dir.join("tokenizer.json").exists() {
+        let model = Model::checkpoint("qwen38-fn".into(), &dir)?;
+        let render = |bounds| {
+            prepare(
+                Request {
+                    messages: Some(vec![
+                        json!({"role":"user","content":[{"type":"text","text":"before"},{"type":"image_url","image_url":{"url":url}},{"type":"text","text":"after"}]}),
+                    ]),
+                    max_tokens: Some(10),
+                    ..Default::default()
+                },
+                true,
+                &model,
+                bounds,
+                4096,
+            )
+        };
+        assert!(
+            render(Bounds {
+                max_tiles: 0,
+                ..Bounds::default()
+            })
+            .is_err()
+        );
+        let live = render(Bounds::default())?;
+        let i = live.images[0].first_token as usize;
+        let wrapped = &ids[1..ids.len() - 1];
+        assert_eq!(&live.prompt[i - 1..i - 1 + wrapped.len()], wrapped);
+    }
+    Ok(())
 }

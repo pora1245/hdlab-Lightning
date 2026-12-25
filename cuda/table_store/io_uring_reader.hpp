@@ -16,6 +16,7 @@ struct ReaderStats {
     uint64_t reads{}, bytes{}, failures{};
     int setup_errno{};
     bool using_ring{};
+    int last_errno{};
 };
 
 // Single I/O-thread owner. The input fd is borrowed only during construction.

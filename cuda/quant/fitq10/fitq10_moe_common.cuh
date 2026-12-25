@@ -6,8 +6,9 @@
 namespace hdlab::fitq10::routed {
 using namespace sm80;
 
-template<unsigned Hidden,unsigned ExpertWidth,unsigned TopK>
+template<unsigned Hidden,unsigned ExpertWidth,unsigned TopK,unsigned LocalExperts = UINT32_MAX>
 struct MoeShape {
+    static constexpr unsigned local_experts = LocalExperts;
     static constexpr unsigned hidden = Hidden, expert_width = ExpertWidth, top_k = TopK;
     static constexpr unsigned gu_chunks = ExpertWidth/M_CTA;
 };
@@ -16,7 +17,7 @@ template<class Shape>
 __global__ void rht_reference(MatrixView input,const ExpertDesc* table,const Route* routes,
                        RhtRows rows,bool down) {
     __shared__ RhtTile tile;
-    if (down && routes[blockIdx.x].expert == UINT32_MAX) return;
+    if (down && routes[blockIdx.x].expert >= Shape::local_experts) return;
     const auto& w = down ? table[routes[blockIdx.x].expert].down : table[0].gate_up;
     rht_whole_row_i8(tile,input,blockIdx.x,w,rows);
 }
@@ -236,7 +237,7 @@ __device__ __forceinline__ void quantize_entry(MatrixView x,const ExpertDesc* ta
 template<class Shape,bool Down,bool Bf16 = false>
 __global__ __launch_bounds__(rht_hq_threads<Shape,Down>(), 6)
 void rht_hq(MatrixView x,const ExpertDesc* table,const Route* routes,RhtRows out) {
-    if constexpr (Down) if (routes[blockIdx.x].expert == UINT32_MAX) return;
+    if constexpr (Down) if (routes[blockIdx.x].expert >= Shape::local_experts) return;
     quantize_entry<Shape,Down,Bf16>(x,table,routes,out);
 }
 
@@ -247,12 +248,11 @@ __device__ __forceinline__ float4 combine4(const float* dbuf,const Route* routes
     constexpr unsigned width = Shape::hidden/4;
     using Packet = std::conditional_t<Bf16,uint2,float4>;
     const auto* row_data = reinterpret_cast<const Packet*>(dbuf) + uint64_t(row)*Shape::top_k*width + j;
-    // Padding invalidates the whole row. Its down slots were never produced.
-    if (routes[row*Shape::top_k].expert == UINT32_MAX) return {};
     float4 sum{};
 #pragma unroll
     for (unsigned k = 0; k < Shape::top_k; ++k) {
         const unsigned slot = row*Shape::top_k+k;
+        if (routes[slot].expert >= Shape::local_experts) continue;
         const float weight = routes[slot].weight;
         const auto* src = row_data + k*width;
         float4 v;

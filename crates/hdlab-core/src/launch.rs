@@ -1,5 +1,6 @@
 //! Private worker launch settings and the smaller, public backend manifest.
 //! The HTTP credential and served model alias never cross this boundary.
+pub use crate::planner::PrefixCacheMode;
 use crate::{
     planner::{GIB, Profile},
     state::Execution,
@@ -7,11 +8,13 @@ use crate::{
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+pub const HDLAB_FEATURE_VRAM_PREFIX_CACHE: u64 = 1 << 11;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Launch {
     Mock(Execution),
+    MockWithMode(Execution, PrefixCacheMode),
     Profile {
         profile: Box<Profile>,
         checkpoint: Option<PathBuf>,
@@ -20,13 +23,13 @@ pub enum Launch {
 impl Launch {
     pub fn profile(&self) -> Option<&Profile> {
         match self {
-            Self::Mock(_) => None,
+            Self::Mock(_) | Self::MockWithMode(..) => None,
             Self::Profile { profile, .. } => Some(profile),
         }
     }
     pub fn execution(&self) -> Execution {
         match self {
-            Self::Mock(e) => *e,
+            Self::Mock(e) | Self::MockWithMode(e, _) => *e,
             Self::Profile { profile, .. } => profile.execution,
         }
     }
@@ -42,9 +45,43 @@ impl Launch {
     /// Checkpoint SAVE/RESTORE support belongs to the driver, independent of
     /// the served alias and the tokenizer's chat format.
     pub fn supports_checkpoint_offload(&self) -> bool {
-        true
+        self.vram_prefix_cache_enabled() || self.ram_checkpoint_offload_enabled()
+    }
+    pub fn prefix_cache_mode(&self) -> PrefixCacheMode {
+        let mode = match self {
+            Self::MockWithMode(_, m) => *m,
+            _ => self
+                .profile()
+                .and_then(|p| p.prefix_cache_mode)
+                .unwrap_or_default(),
+        };
+        mode.for_topology(
+            self.profile().map_or(1, |p| p.tp as usize),
+            self.execution().cp_kv_degree as u8,
+        )
+    }
+    pub fn set_mode(&mut self, m: PrefixCacheMode) {
+        match self {
+            Self::Profile { profile, .. } => profile.prefix_cache_mode = Some(m),
+            _ => *self = Self::MockWithMode(self.execution(), m),
+        }
+    }
+    pub fn resolve_env(&mut self) -> Result<()> {
+        self.set_mode(PrefixCacheMode::resolve(
+            Some(self.prefix_cache_mode()),
+            std::env::var("HDLAB_PREFIX_CACHE_MODE").ok().as_deref(),
+            std::env::var("HDLAB_CHECKPOINT_OFFLOAD").ok().as_deref(),
+        )?);
+        Ok(())
+    }
+    pub fn vram_prefix_cache_enabled(&self) -> bool {
+        self.prefix_cache_mode().vram_enabled()
+    }
+    pub fn ram_checkpoint_offload_enabled(&self) -> bool {
+        self.prefix_cache_mode().ram_enabled()
     }
     pub fn validate(&self, ranks: u32, capacity: u32) -> Result<()> {
+        ensure!(hdlab_sys::supported_abi_ranks(ranks));
         self.execution().validate_for_ranks(ranks)?;
         ensure!((1..=256).contains(&capacity));
         if let Some(p) = self.profile() {
@@ -61,6 +98,9 @@ impl Launch {
         Ok(serde_json::from_str(data)?)
     }
     pub fn manifest(&self) -> Result<Vec<u8>> {
+        self.manifest_with_dspark(false)
+    }
+    pub fn manifest_with_dspark(&self, skip_multi_ingest: bool) -> Result<Vec<u8>> {
         let e = self.execution();
         e.validate()?;
         let p = self.profile();
@@ -80,7 +120,7 @@ impl Launch {
             "checkpoint_dir": checkpoint,
             "ple_table": p.and_then(|p| p.ple_table.as_deref()).unwrap_or("int8row"),
             "vision": p.is_some_and(|p| p.vision),
-            "drafter": p.map_or("off", |p| if p.dspark() { "block-tap" } else { p.draft.as_str() }),
+            "drafter": p.map_or("off", |p| if p.dspark() && !p.deepseek_v41() { "block-tap" } else { p.draft.as_str() }),
             "available_bytes": p.and_then(|p| p.available_bytes).unwrap_or(80 * GIB),
             "exec_mode": e.exec_mode,
             "router_precision": e.router_precision,
@@ -93,17 +133,55 @@ impl Launch {
             "draft_window_cap": e.draft_window_cap,
             "draft_sink_tokens": e.draft_sink_tokens,
             "draft_kv_offload": e.draft_kv_offload,
+            "dspark_skip_multi_ingest": skip_multi_ingest,
             "cp_kv_degree": e.cp_kv_degree,
             "attn_kv_shard_mode": e.attn_kv_shard_mode,
         });
+        if let Some(profile) = p.filter(|profile| profile.gemma4()) {
+            value["quant"] = json!(profile.quant);
+        }
+        if let Some(profile) = p.filter(|profile| profile.deepseek_v41()) {
+            profile.validate()?;
+            let tables = std::env::var_os("DSV41_ENGRAM_DIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(checkpoint).with_file_name("DeepSeek-V4.1-Flash-1214-engram")
+                });
+            value["engram_dir"] = serde_json::to_value(tables)?;
+            value["quant"] = json!(profile.quant);
+            value["table_mode"] = json!(profile.table_mode);
+            value["draft"] = json!(profile.draft);
+            value["draft_max_active"] = json!(profile.draft_auto_max_active);
+            value["dspark_confidence_threshold"] = json!(profile.draft_confidence_threshold);
+        }
         if let Some(path) = p.and_then(|p| p.drafter_path.as_ref()) {
             value["drafter_path"] = json!(path);
+        }
+        if let Some(path) = p.and_then(|p| p.vision_path.as_ref()) {
+            value["vision_path"] = json!(path);
         }
         if !self.live() {
             value["mock"] = json!(true);
         }
         Ok(serde_json::to_vec(&value)?)
     }
+}
+
+#[test]
+fn gemma4_launch_manifest() -> Result<()> {
+    let profile = Profile::load(include_str!("../../../configs/gemma4_31b_bf16_tp1.toml"))?;
+    let launch = Launch::Profile {
+        profile: Box::new(profile),
+        checkpoint: Some("/weights/gemma4".into()),
+    };
+    launch.validate(1, 6)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+    assert_eq!(manifest["quant"], "bf16");
+    assert_eq!(manifest["kv_format"], "bf16");
+    assert_eq!(manifest["drafter"], "off");
+    assert_eq!(manifest["vision"], false);
+    Ok(())
 }
 
 #[test]
@@ -122,4 +200,111 @@ fn qwen4_launch_manifest() -> Result<()> {
     assert_eq!(manifest["ple_table"], "int8row");
     assert_eq!(manifest["kv_format"], "rht_int8_kv");
     Ok(())
+}
+
+#[test]
+fn prefix_policy_and_wire() -> Result<()> {
+    use PrefixCacheMode::*;
+    assert_eq!(Launch::Mock(Default::default()).prefix_cache_mode(), Vram);
+    let mut p = Profile::load(include_str!("../../../configs/qwen4_35b_fitq10_tp1.toml"))?;
+    for m in [Vram, VramRam, Ram, Off] {
+        assert_eq!(PrefixCacheMode::resolve(Some(m), None, None)?, m);
+        for value in ["0", "no", "false", "off"] {
+            assert_eq!(
+                PrefixCacheMode::resolve(Some(m), None, Some(value))?,
+                if m.vram_enabled() { Vram } else { Off }
+            );
+        }
+        for value in ["1", "yes", "true", "on"] {
+            assert_eq!(
+                PrefixCacheMode::resolve(Some(m), None, Some(value))?,
+                if m.vram_enabled() { VramRam } else { Ram }
+            );
+        }
+        assert_eq!(
+            PrefixCacheMode::resolve(Some(Off), Some(m.as_str()), Some("bad"))?,
+            m
+        );
+        for (tp, cp) in [(2, 1), (1, 2)] {
+            assert_eq!(
+                m.for_topology(tp, cp),
+                if m.ram_enabled() { Ram } else { Off }
+            );
+        }
+        p.prefix_cache_mode = Some(m);
+        for l in [
+            Launch::MockWithMode(Default::default(), m),
+            Launch::Profile {
+                profile: Box::new(p.clone()),
+                checkpoint: None,
+            },
+        ] {
+            assert_eq!(Launch::decode(&l.encode()?)?.prefix_cache_mode(), m);
+            assert_eq!(l.supports_checkpoint_offload(), m != Off);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen38_vision_manifest() -> Result<()> {
+    let source = include_str!("../../../configs/qwen38_fitq10_tp1_p3_vision.toml");
+    for explicit in [false, true] {
+        let mut profile = Profile::load(source)?;
+        assert!(profile.vision_path.is_none());
+        if explicit {
+            profile.vision_path = Some("/model_vision/drafter.fitq".into());
+        }
+        profile.validate()?;
+        let launch = Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: Some("/model".into()),
+        };
+        let manifest: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+        assert_eq!(manifest["vision"], true);
+        assert_eq!(
+            manifest["vision_path"].as_str(),
+            explicit.then_some("/model_vision/drafter.fitq")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek_tp3_manifest() -> Result<()> {
+    let source = include_str!("../../../configs/deepseek_v41_fitq_hybrid_tp3.toml");
+    let mut p = Profile::load(source)?;
+    for name in [
+        "deepseek-v4.1-flash",
+        "deepseek-v41-flash",
+        "deepseek_v41_flash",
+        "deepseek-v4.1-flash-1214",
+    ] {
+        p.model = name.into();
+        assert!(p.deepseek_v41());
+        let launch = Launch::Profile {
+            profile: Box::new(p.clone()),
+            checkpoint: Some("/weights/flash".into()),
+        };
+        launch.validate(3, 16)?;
+        let m: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+        assert_eq!(m["drafter"], "native-dspark");
+        assert_eq!(m["draft"], "native-dspark");
+        assert_eq!(m["draft_max_active"], 1);
+        assert_eq!(m["dspark_confidence_threshold"], 0.0);
+        assert_eq!(m["table_mode"], "hybrid");
+        assert!(m["engram_dir"].is_string() && m.get("drafter_path").is_none());
+    }
+    for (key, value) in [
+        ("tp = 3", "tp = 2"),
+        ("fitq_hybrid", "fitq10"),
+        ("max_k = 5", "max_k = 6"),
+        ("hybrid\"\nvision", "page_cache\"\nvision"),
+        ("native-dspark", "dspark"),
+    ] {
+        assert!(Profile::load(&source.replace(key, value)).is_err());
+    }
+    p.draft = "off".into();
+    p.n_verify_cap = 0;
+    p.validate()
 }

@@ -28,29 +28,49 @@ struct Mapping {
     void* base{};
     size_t bytes{};
     bool pinned{};
+    bool owns_mmap{};
     const uint8_t* data{};
     void reset() {
-        if (pinned) cudaHostUnregister(base);
-        if (base) munmap(base,bytes);
+        if (pinned && base) cudaHostUnregister(base);
+        if (owns_mmap && base) munmap(base,bytes);
         base = nullptr;
+        bytes = 0;
         pinned = false;
+        owns_mmap = false;
         data = nullptr;
     }
     ~Mapping() { reset(); }
-    bool bind(int fd,const TablePart& part,size_t page) {
-        const auto extra = part.offset%page;
-        bytes = part.length+extra;
-        base = mmap(nullptr,bytes,PROT_READ,MAP_SHARED,fd,part.offset-extra);
-        if (base == MAP_FAILED) { base = nullptr; return false; }
-        (void)madvise(base,bytes,MADV_HUGEPAGE);
+    bool register_base(size_t extra) {
         pinned = cudaHostRegister(base,bytes,cudaHostRegisterMapped|cudaHostRegisterReadOnly) == cudaSuccess;
         void* ptr = nullptr;
         if (!pinned || cudaHostGetDevicePointer(&ptr,base,0) != cudaSuccess) {
             cudaGetLastError();
+            reset();
             return false;
         }
         data = static_cast<const uint8_t*>(ptr)+extra;
         return true;
+    }
+    // Reuse an existing RamShard mmap to avoid duplicate VMAs and 2x file-rss accounting.
+    // Caller must call Table::reset() before the RamShard owner unmaps the region.
+    bool bind_existing(void* existing_base,size_t existing_bytes,const uint8_t* existing_data) {
+        if (!existing_base || !existing_bytes || !existing_data) return false;
+        const auto start = reinterpret_cast<uintptr_t>(existing_base);
+        const auto ptr = reinterpret_cast<uintptr_t>(existing_data);
+        if (ptr < start || ptr - start > existing_bytes) return false;
+        base = existing_base;
+        bytes = existing_bytes;
+        owns_mmap = false;
+        return register_base(size_t(ptr - start));
+    }
+    bool bind(int fd,const TablePart& part,size_t page) {
+        const auto extra = part.offset%page;
+        bytes = part.length+extra;
+        base = mmap(nullptr,bytes,PROT_READ,MAP_SHARED,fd,part.offset-extra);
+        if (base == MAP_FAILED) { base = nullptr; bytes = 0; return false; }
+        owns_mmap = true;
+        (void)madvise(base,bytes,MADV_HUGEPAGE);
+        return register_base(extra);
     }
 };
 struct Table {
@@ -61,7 +81,12 @@ struct Table {
     static constexpr unsigned shift = 16;
     uint8_t hint[1+(ple_rows >> shift)]{};
     std::span<const TableDescriptor> shards;
-    bool bind(std::span<const TableDescriptor> tables) {
+    void reset() {
+        for (auto& pair : maps) for (auto& part : pair) part.reset();
+        shards = {};
+    }
+    using ExistingFn = bool (*)(const void*,size_t,unsigned,void*&,size_t&,const uint8_t*&);
+    bool bind(std::span<const TableDescriptor> tables,ExistingFn existing = nullptr,const void* ctx = nullptr) {
         const long page = sysconf(_SC_PAGESIZE);
         if (page <= 0 || tables.empty() || tables.size() > 128) return false;
         for (size_t i = 0; i < tables.size(); ++i) {
@@ -69,10 +94,21 @@ struct Table {
             if (t.mode != TableMode::Ram || t.parts.size() != 2 ||
                 t.parts[0].backing == PinKind::EvictableCache || t.parts[1].backing == PinKind::EvictableCache ||
                 t.parts[0].row_stride != ple_width || t.parts[1].row_stride != 2 ||
-                t.parts[1].offset%2 || !maps[i][0].bind(int(t.fd_lease),t.parts[0],page) ||
-                !maps[i][1].bind(int(t.fd_lease),t.parts[1],page)) {
-                for (auto& pair : maps) for (auto& part : pair) part.reset();
+                t.parts[1].offset%2) {
+                reset();
                 return false;
+            }
+            for (unsigned p = 0; p < 2; ++p) {
+                void* eb{};
+                size_t en{};
+                const uint8_t* ed{};
+                const bool ok = (existing && existing(ctx,i,p,eb,en,ed))
+                    ? maps[i][p].bind_existing(eb,en,ed)
+                    : maps[i][p].bind(int(t.fd_lease),t.parts[p],page);
+                if (!ok) {
+                    reset();
+                    return false;
+                }
             }
         }
         shards = tables;

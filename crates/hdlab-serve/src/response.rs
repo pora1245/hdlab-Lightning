@@ -43,7 +43,32 @@ struct DecodeLease {
 }
 
 pub(super) fn pipe_restore(setting: Option<&str>) -> bool {
-    setting == Some("1")
+    setting != Some("0")
+}
+
+#[derive(Default)]
+struct PipeLease {
+    remaining: u32,
+}
+
+impl PipeLease {
+    fn new(remaining: u32, has_drafter: bool) -> Self {
+        Self {
+            remaining: if has_drafter {
+                remaining.min(64)
+            } else {
+                remaining
+            },
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.remaining > 0
+    }
+
+    fn claimed(&mut self) {
+        self.remaining = self.remaining.saturating_sub(1);
+    }
 }
 
 fn allow_pipe(draft: Option<(bool, hdlab_worker::DraftGate)>, active: u32) -> bool {
@@ -81,6 +106,7 @@ struct OutputState {
     think_buf: String,
     reasoning: String,
     in_tool_call: bool,
+    dsml: crate::deepseek::CallScanner,
     strip_leading_newlines: bool,
     tool_buf: String,
     parsed_tools: Vec<(String, String)>,
@@ -170,6 +196,53 @@ impl OutputState {
         self.logs(r, vocab, self.raw_len.saturating_sub(self.visible))
     }
 
+    fn process_gemma4_text(&mut self, raw: &str, flush: bool) -> Vec<(Value, usize)> {
+        self.think_buf.push_str(raw);
+        let mut out = Vec::new();
+        while !self.think_buf.is_empty() {
+            const OPEN: &str = "<|channel>thought\n";
+            const CLOSE: &str = "<channel|>";
+            let markers: &[&str] = if self.in_reasoning {
+                &[CLOSE]
+            } else {
+                &[OPEN, CLOSE]
+            };
+            let found = markers
+                .iter()
+                .filter_map(|&m| self.think_buf.find(m).map(|i| (i, m)))
+                .min();
+            let cut = found.map(|(i, _)| i).unwrap_or_else(|| {
+                let keep = if flush {
+                    0
+                } else {
+                    (1..OPEN.len())
+                        .rev()
+                        .find(|&n| {
+                            markers
+                                .iter()
+                                .any(|m| n < m.len() && self.think_buf.ends_with(&m[..n]))
+                        })
+                        .unwrap_or(0)
+                };
+                self.think_buf.len() - keep
+            });
+            if cut > 0 {
+                let chunk: String = self.think_buf.drain(..cut).collect();
+                let delta = if self.in_reasoning {
+                    self.reasoning.push_str(&chunk);
+                    json!({"reasoning_content":chunk})
+                } else {
+                    self.visible_content.push_str(&chunk);
+                    json!({"content":chunk})
+                };
+                out.push((delta, self.raw_len - self.think_buf.len()));
+            }
+            let Some((_, marker)) = found else { break };
+            self.think_buf.drain(..marker.len());
+            self.in_reasoning = marker == OPEN;
+        }
+        out
+    }
     fn process_glimmer_text(&mut self, id: u64, raw: &str, flush_end: bool) -> Vec<(Value, usize)> {
         let mut deltas = Vec::new();
         self.glimmer_buf.push_str(raw);
@@ -263,6 +336,102 @@ impl OutputState {
         deltas
     }
 
+    fn process_deepseek(
+        &mut self,
+        auto_tools: bool,
+        id: u64,
+        raw: &str,
+        flush: bool,
+    ) -> Vec<(Value, usize)> {
+        use crate::deepseek::{CALLS, END_CALLS, EOS, parse_calls};
+        const SEPARATOR: &str = "\n\n<｜DSML｜ calls>";
+        let mut out = Vec::new();
+        let buf = &mut self.think_buf;
+        buf.push_str(raw);
+        while !buf.is_empty() {
+            if self.in_tool_call {
+                let Some(end) = self.dsml.end(buf) else {
+                    if flush {
+                        self.in_tool_call = false;
+                        self.dsml = Default::default();
+                        self.visible_content.push_str(buf);
+                        out.push((json!({"content":std::mem::take(buf)}), self.raw_len));
+                    }
+                    break;
+                };
+                let block: String = buf.drain(..end + END_CALLS.len()).collect();
+                let offset = self.raw_len - buf.len();
+                let calls = block[..end]
+                    .trim_start()
+                    .strip_prefix(CALLS)
+                    .and_then(parse_calls);
+                if let Some(calls) = calls {
+                    for (name, args) in calls {
+                        let idx = self.parsed_tools.len();
+                        let mut call = crate::deepseek::openai_call(id, idx, &name, &args);
+                        call["index"] = json!(idx);
+                        out.push((json!({"tool_calls":[call]}), offset));
+                        self.parsed_tools.push((name, args));
+                    }
+                } else {
+                    self.visible_content.push_str(&block);
+                    out.push((json!({"content":block}), offset));
+                }
+                self.in_tool_call = false;
+                continue;
+            }
+            let mut markers = &["<think>", "</think>", EOS, SEPARATOR, CALLS][..];
+            if self.in_reasoning || !auto_tools {
+                markers = &markers[..3];
+            }
+            let hit = markers
+                .iter()
+                .filter_map(|&m| buf.find(m).map(|i| (i, m)))
+                .min_by_key(|p| p.0);
+            let cut = hit.map_or_else(
+                || {
+                    let keep = if flush {
+                        0
+                    } else {
+                        markers
+                            .iter()
+                            .map(|m| {
+                                (1..m.len())
+                                    .rev()
+                                    .find(|&n| buf.as_bytes().ends_with(&m.as_bytes()[..n]))
+                                    .unwrap_or(0)
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    buf.len() - keep
+                },
+                |p| p.0,
+            );
+            if cut > 0 {
+                let part: String = buf.drain(..cut).collect();
+                let delta = if self.in_reasoning {
+                    self.reasoning.push_str(&part);
+                    json!({"reasoning_content":part})
+                } else {
+                    self.visible_content.push_str(&part);
+                    json!({"content":part})
+                };
+                out.push((delta, self.raw_len - buf.len()));
+            }
+            let Some((_, tag)) = hit else {
+                break;
+            };
+            if tag == CALLS || tag == SEPARATOR {
+                self.in_tool_call = true;
+            } else {
+                buf.drain(..tag.len());
+                self.in_reasoning = tag == "<think>";
+            }
+        }
+        out
+    }
+
     fn process_structured_text(
         &mut self,
         r: &Prepared,
@@ -271,6 +440,12 @@ impl OutputState {
         flush_end: bool,
     ) -> Vec<(Value, usize)> {
         self.raw_len += raw.len();
+        if r.deepseek_v41 {
+            return self.process_deepseek(r.auto_tools, id, raw, flush_end);
+        }
+        if r.gemma4 {
+            return self.process_gemma4_text(raw, flush_end);
+        }
         if r.muse_glimmer {
             return self.process_glimmer_text(id, raw, flush_end);
         }
@@ -454,6 +629,7 @@ impl OutputState {
 // decodes, independently of SSE batching and stop-string lookbehind.
 #[derive(Default)]
 struct ReasoningUsage {
+    gemma4: bool,
     active: bool,
     matched: usize,
     tokens: usize,
@@ -464,16 +640,20 @@ impl ReasoningUsage {
             return;
         }
         self.tokens += 1;
-        const END: &[u8] = b"</think>";
+        let end: &[u8] = if self.gemma4 {
+            b"<channel|>"
+        } else {
+            b"</think>"
+        };
         for byte in text.bytes() {
-            if byte == END[self.matched] {
+            if byte == end[self.matched] {
                 self.matched += 1;
-                if self.matched == END.len() {
+                if self.matched == end.len() {
                     self.active = false;
                     break;
                 }
             } else {
-                self.matched = usize::from(byte == END[0]);
+                self.matched = usize::from(byte == end[0]);
             }
         }
     }
@@ -490,13 +670,14 @@ pub(super) struct Generation {
     fast_chunk_prefix: Option<String>,
     r: Prepared,
     checkpoint: Option<Arc<Checkpoint>>,
+    vram_id: Option<u64>,
+    accepted: Vec<u32>,
     draft: Option<Box<HostDraft>>,
     counts: Vec<u32>,
     decoder: IncrementalDecoder,
     pending: Option<u32>,
     deferred_text: Option<(u32, Option<Draw>)>,
-    pipelined: bool,
-    pipe_remaining: u32,
+    pipe: PipeLease,
     generated: usize,
     cached_tokens: usize,
     reasoning_usage: ReasoningUsage,
@@ -606,7 +787,7 @@ impl Generation {
             && r.tool.is_none()
             && !r.thinking_enabled
             && !r.auto_tools
-            && !r.muse_glimmer
+            && !r.muse_glimmer && !r.gemma4 && !r.deepseek_v41
             && r.sampler.logprobs_requested == 0)
         .then(
                 || {
@@ -633,6 +814,7 @@ impl Generation {
             Relaxed,
         );
         let in_thinking = r.thinking_enabled;
+        let gemma4 = r.gemma4;
         Self {
             decode_lease: None,
             gateway,
@@ -649,17 +831,19 @@ impl Generation {
             emitted: 0,
             emit_start: 0,
             checkpoint: admission.checkpoint,
+            vram_id: admission.vram_id,
+            accepted: Vec::new(),
             draft: None,
             counts,
             decoder: IncrementalDecoder::default(),
             pending: None,
             deferred_text: None,
-            pipelined: false,
-            pipe_remaining: 0,
+            pipe: PipeLease::default(),
             generated: 0,
             cached_tokens: admission.restored,
             reasoning_usage: ReasoningUsage {
                 active: in_thinking,
+                gemma4,
                 ..Default::default()
             },
             draft_accepted: 0,
@@ -668,7 +852,7 @@ impl Generation {
             released: false,
             timing,
             output: OutputState {
-                in_reasoning: in_thinking,
+                in_reasoning: in_thinking && !gemma4,
                 ..Default::default()
             },
             content: String::new(),
@@ -777,38 +961,79 @@ impl Generation {
                 "incomplete structured output"
             );
         }
-        let mut lock = self.gateway.0.tenants.lock().unwrap();
-        let tenant = lock.get_mut(&self.owner.key).unwrap();
-        ensure!(tenant.current(&self.owner));
-        if tenant.entries.len() >= self.gateway.0.capacity * 2 {
+        // Serialize the start of teardown with disconnect, then release
+        // the cancellation lock before asking the worker for its cursor.
+        self.end_decode();
+        self.check_cancelled()?;
+        let mut committed = self.r.prompt.clone();
+        committed.extend_from_slice(&self.accepted);
+        let retained = self.worker.finish_with_prefix(
+            self.id,
+            &committed,
+            matches!(reason, "stop" | "length" | "tool_calls"),
+        );
+        self.released = true;
+        self.gateway.0.workers[self.replica].refresh(&self.worker);
+        let retained = retained.unwrap_or(None);
+        let vram_ref = retained
+            .or(self.vram_id)
+            .map(|id| (self.worker.generation(), id));
+        let cut_ref = self
+            .vram_id
+            .map(|id| (self.worker.generation(), id))
+            .filter(|v| Some(*v) != vram_ref);
+        let mut should_reclaim = false;
+        {
+            let mut lock = self.gateway.0.tenants.lock().unwrap();
+            let tenant = lock.get_mut(&self.owner.key).unwrap();
+            ensure!(tenant.current(&self.owner));
             let now = Instant::now();
-            if let Some(key) = tenant
-                .entries
-                .iter()
-                .filter(|(_, e)| e.pin.is_none_or(|t| t <= now))
-                .min_by_key(|(_, e)| {
-                    let duplicate = e
-                        .checkpoint
-                        .as_ref()
-                        .zip(self.checkpoint.as_ref())
-                        .is_some_and(|(old, new)| Arc::ptr_eq(old, new));
-                    (e.checkpoint.is_some() && !duplicate, e.used)
-                })
-                .map(|(id, _)| id.clone())
+            let fresh = self.checkpoint.take();
+            if tenant.entries.len() >= self.gateway.0.capacity * 2
+                && let Some(key) = tenant
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| e.pin.is_none_or(|t| t <= now))
+                    .min_by_key(|(_, e)| {
+                        let duplicate = e
+                            .checkpoint
+                            .as_ref()
+                            .zip(fresh.as_ref())
+                            .is_some_and(|(old, new)| Arc::ptr_eq(old, new));
+                        (e.checkpoint.is_some() && !duplicate, e.used)
+                    })
+                    .map(|(id, _)| id.clone())
+                && let Some(old) = tenant.entries.remove(&key)
+                && old.checkpoint.is_some()
             {
-                tenant.entries.remove(&key);
+                should_reclaim = true;
+            }
+            tenant.entries.insert(
+                self.name.clone(),
+                Entry {
+                    vram_ref,
+                    cut_ref,
+                    ns: self.owner.ns.clone(),
+                    checkpoint: fresh,
+                    pin: None,
+                    used: now,
+                },
+            );
+            self.published = true;
+        }
+        if should_reclaim {
+            let worker = Arc::clone(&self.worker);
+            let run = move || {
+                if worker.is_ready() {
+                    let _ = worker.reclaim_dead_checkpoints();
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(run);
+            } else {
+                run();
             }
         }
-        tenant.entries.insert(
-            self.name.clone(),
-            Entry {
-                ns: self.owner.ns.clone(),
-                checkpoint: self.checkpoint.take(),
-                pin: None,
-                used: Instant::now(),
-            },
-        );
-        self.published = true;
         self.gateway.0.metrics.finish[match reason {
             "length" => 1,
             "tool_calls" => 2,
@@ -855,7 +1080,7 @@ impl Generation {
         let mask_start = timetable::now();
         // Once PIPE starts, the worker may own an unpublished draw. Always
         // claim it with CREDIT even if competing leases finish in the meantime.
-        if self.pipelined {
+        if self.pipe.active() {
             return Ok(self.target_step_checked(submitted)?.0);
         }
         if self.r.guard.is_none()
@@ -1059,7 +1284,7 @@ impl Generation {
             .pending
             .or_else(|| self.r.prompt.last().copied())
             .context("missing decode input")?;
-        if !self.pipelined
+        if !self.pipe.active()
             && let Some(end_id) = self.force_think_end()
         {
             let mut force = vec![0u32; model.width.div_ceil(32)];
@@ -1076,8 +1301,12 @@ impl Generation {
             force_sampler.lang_guard_flags = 0;
             let worker = Arc::clone(&self.worker);
             drop(prep);
-            let draw = worker.sample_with(self.id, input, &force_sampler, &force, || submitted(self))?;
-            ensure!(draw.token == end_id, "backend violated forced think-end mask");
+            let draw =
+                worker.sample_with(self.id, input, &force_sampler, &force, || submitted(self))?;
+            ensure!(
+                draw.token == end_id,
+                "backend violated forced think-end mask"
+            );
             self.pending = Some(draw.token);
             return Ok(draw);
         }
@@ -1113,12 +1342,9 @@ impl Generation {
         drop(prep);
         // Only immutable, ordinary decode can spend a one-token credit.
         // Grammar, string stops, priority and draft selection stay synchronous.
-        let draw = if self.pipelined {
+        let draw = if self.pipe.active() {
             let draw = worker.credit_decode(self.id, || submitted(self))?;
-            self.pipe_remaining = self.pipe_remaining.saturating_sub(1);
-            if self.pipe_remaining == 0 {
-                self.pipelined = false;
-            }
+            self.pipe.claimed();
             draw
         } else if worker.supports_lookahead(mask)
             && allow_pipe(
@@ -1139,19 +1365,15 @@ impl Generation {
                 Some(left) => left.max(1).min(sampler.remaining_tokens),
                 None => sampler.remaining_tokens,
             };
+            let lease = PipeLease::new(pipe_rem, gateway.0.drafter.is_some());
             let pipe_sampler = hdlab_core::sampling::SamplerC {
-                remaining_tokens: pipe_rem,
+                remaining_tokens: lease.remaining,
                 ..sampler
             };
-            let draw =
-                worker.start_decode(self.id, input, &pipe_sampler, mask, eos, || submitted(self))?;
-            if pipe_rem > 1 {
-                self.pipelined = true;
-                self.pipe_remaining = pipe_rem - 1;
-            } else {
-                self.pipelined = false;
-                self.pipe_remaining = 0;
-            }
+            let draw = worker
+                .start_decode(self.id, input, &pipe_sampler, mask, eos, || submitted(self))?;
+            self.pipe = lease;
+            self.pipe.claimed();
             draw
         } else {
             worker.sample_with(self.id, input, &sampler, mask, || submitted(self))?
@@ -1210,6 +1432,7 @@ impl Generation {
         m.tokens.fetch_add(1, Relaxed);
         m.rows.fetch_add(1, Relaxed);
         self.generated += 1;
+        self.accepted.push(token);
         self.r.sampler.remaining_tokens -= 1;
         self.r.sampler.rng_offset = draw.next_offset;
         let model = &self.gateway.0.model;
@@ -1257,7 +1480,11 @@ impl Generation {
         }
         let text = self
             .decoder
-            .push_with_specials(&model.vocab, token, self.r.muse_glimmer)?
+            .push_with_specials(
+                &model.vocab,
+                token,
+                self.r.muse_glimmer || self.r.gemma4 || self.r.deepseek_v41,
+            )?
             .unwrap_or_default();
         self.output.record_decoded(&model.vocab, draw, &text);
         self.reasoning_usage.consume(&text);
@@ -1304,7 +1531,11 @@ impl Generation {
         // scalar. With no string stops there is no matcher suffix to hold.
         let text = self
             .decoder
-            .push_with_specials(&self.gateway.0.model.vocab, token, self.r.muse_glimmer)?
+            .push_with_specials(
+                &self.gateway.0.model.vocab,
+                token,
+                self.r.muse_glimmer || self.r.gemma4 || self.r.deepseek_v41,
+            )?
             .unwrap_or_default();
         self.output
             .record_decoded(&self.gateway.0.model.vocab, draw, &text);
@@ -1337,13 +1568,19 @@ impl Generation {
         self.release();
         result
     }
-    fn release(&mut self) {
+    fn end_decode(&self) {
         if let Some(lease) = &self.decode_lease {
             let mut done = lease.finished.lock().unwrap();
             if !*done {
                 self.gateway.0.metrics.active.fetch_sub(1, Relaxed);
                 *done = true;
             }
+        }
+    }
+    fn release(&mut self) {
+        self.end_decode();
+        if self.released {
+            return;
         }
         self.released = true;
         let _ = self.worker.finish(self.id);
@@ -1356,7 +1593,11 @@ impl Generation {
             let next = self.step(None, |job| decoded = job.finish_text(String::new()));
             self.check_cancelled()?;
             let d1 = decoded?;
-            if (self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer)
+            if (self.r.thinking_enabled
+                || self.r.auto_tools
+                || self.r.muse_glimmer
+                || self.r.gemma4
+                || self.r.deepseek_v41)
                 && !d1.is_empty()
             {
                 let _ = self
@@ -1364,7 +1605,11 @@ impl Generation {
                     .process_structured_text(&self.r, self.id, &d1, false);
             }
             let d2 = next?;
-            if (self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer)
+            if (self.r.thinking_enabled
+                || self.r.auto_tools
+                || self.r.muse_glimmer
+                || self.r.gemma4
+                || self.r.deepseek_v41)
                 && !d2.is_empty()
             {
                 let _ = self
@@ -1374,7 +1619,12 @@ impl Generation {
             self.emitted();
         }
         let tail = self.finish_text(String::new())?;
-        if self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer {
+        if self.r.thinking_enabled
+            || self.r.auto_tools
+            || self.r.muse_glimmer
+            || self.r.gemma4
+            || self.r.deepseek_v41
+        {
             let _ = self
                 .output
                 .process_structured_text(&self.r, self.id, &tail, true);
@@ -1394,6 +1644,9 @@ impl Generation {
                     .iter()
                     .enumerate()
                     .map(|(idx, (fname, fargs))| {
+                        if self.r.deepseek_v41 {
+                            return crate::deepseek::openai_call(self.id, idx, fname, fargs);
+                        }
                         json!({
                             "id": format!("call_{:x}_{idx}", self.id),
                             "type": "function",
@@ -1411,7 +1664,12 @@ impl Generation {
                     msg["reasoning_content"] = json!(self.output.reasoning);
                 }
                 msg
-            } else if self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer {
+            } else if self.r.thinking_enabled
+                || self.r.auto_tools
+                || self.r.muse_glimmer
+                || self.r.gemma4
+                || self.r.deepseek_v41
+            {
                 let mut msg = json!({"role":"assistant","content":self.output.visible_content});
                 if !self.output.reasoning.is_empty() {
                     msg["reasoning_content"] = json!(self.output.reasoning);
@@ -1523,7 +1781,12 @@ impl Generation {
                     .to_string())
             }
             Stage::Content => {
-                if self.r.thinking_enabled || self.r.auto_tools || self.r.muse_glimmer {
+                if self.r.thinking_enabled
+                    || self.r.auto_tools
+                    || self.r.muse_glimmer
+                    || self.r.gemma4
+                    || self.r.deepseek_v41
+                {
                     while self.reason.is_none() {
                         ensure!(!tx.is_closed(), "stream closed");
                         let piece = self.step(active.take(), |_| {})?;
@@ -2312,6 +2575,98 @@ mod tests {
         (gateway, headers)
     }
 
+    async fn check_inference(app: &Router, path: &str, options: Value, status: u16) {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        let mut body = json!({"model": MOCK_MODEL,"max_tokens": 3});
+        if path == "/v1/chat/completions" {
+            body["messages"] = json!([{"role":"user","content":"hi"}]);
+        } else {
+            body["prompt"] = json!("hi");
+        }
+        body.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        let req = axum::http::Request::post(path)
+            .header("authorization", "Bearer test")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        let code = response.status().as_u16();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, status, "{path} {options}: {result}");
+        if status == 400 {
+            assert_eq!(result["error"]["type"], "invalid_request_error");
+        }
+    }
+
+    #[tokio::test]
+    async fn deepseek_sampler_http_admission() {
+        let (mut gateway, _) = test_gateway();
+        Arc::get_mut(&mut gateway.0).unwrap().model.deepseek_v41 = true;
+        let app = gateway.router();
+        for path in ["/v1/chat/completions", "/v1/completions"] {
+            for options in [
+                json!({"logprobs":true}),
+                json!({"top_logprobs":0}),
+                json!({"logprobs":1}),
+                json!({"min_p":0.01}),
+                json!({"presence_penalty":-0.5}),
+                json!({"frequency_penalty":0.5}),
+                json!({"repetition_penalty":1.1}),
+                json!({"repetition_penalty":0}),
+            ] {
+                check_inference(&app, path, options, 400).await;
+            }
+            check_inference(&app, path, json!({}), 200).await;
+            check_inference(
+                &app,
+                path,
+                json!({"logprobs":false,"min_p":0,
+                "presence_penalty":0,"frequency_penalty":0,"repetition_penalty":1}),
+                200,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn deepseek_thinking_http_compatibility() {
+        for family in ["deepseek", "qwen", "glimmer", "gemma"] {
+            let (mut gateway, _) = test_gateway();
+            let model = &mut Arc::get_mut(&mut gateway.0).unwrap().model;
+            model.deepseek_v41 = family == "deepseek";
+            model.chatml = family == "qwen";
+            model.qwen38 = model.chatml;
+            model.muse_glimmer = family == "glimmer";
+            model.gemma4 = family == "gemma";
+            model.thinking_template = true;
+            let app = gateway.router();
+            let path = "/v1/chat/completions";
+            for kind in ["enabled", "disabled"] {
+                check_inference(&app, path, json!({"thinking":{"type":kind}}), 200).await;
+            }
+            for options in [
+                json!({"thinking":{"type":"unknown"}}),
+                json!({"thinking":{"other":1}}),
+                json!({"thinking":"enabled"}),
+                json!({"enable_thinking":{},"thinking_mode":"chat"}),
+                json!({"thinking_mode":false}),
+                json!({"thinking_mode":"other"}),
+                json!({"drop_thinking":[]}),
+            ] {
+                check_inference(
+                    &app,
+                    path,
+                    options,
+                    if family == "deepseek" { 400 } else { 200 },
+                )
+                .await;
+            }
+        }
+    }
+
     #[test]
     fn automatic_tools_preserve_content_and_json_argument_markup() {
         let (gateway, headers) = test_gateway();
@@ -2540,7 +2895,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_pipe_requires_opt_in_and_bypass() {
+    fn draft_pipe_defaults_on_during_bypass() {
         let p = Profile::load(include_str!(
             "../../../configs/qwen38_fitq10_tp1_c1_dspark.toml"
         ))
@@ -2548,15 +2903,37 @@ mod tests {
         let gate = hdlab_worker::DraftGate::new(&p);
         for active in [1, 16, 32] {
             assert!(allow_pipe(None, active));
-            for setting in [None, Some("0"), Some("true")] {
-                assert!(!allow_pipe(Some((pipe_restore(setting), gate)), active));
+            assert!(!allow_pipe(Some((pipe_restore(Some("0")), gate)), active));
+            for setting in [None, Some("1"), Some("true")] {
+                assert_eq!(
+                    allow_pipe(Some((pipe_restore(setting), gate)), active),
+                    gate.enabled() && active > p.draft_auto_max_active
+                );
             }
-            assert_eq!(
-                allow_pipe(Some((pipe_restore(Some("1")), gate)), active),
-                active > p.draft_auto_max_active
-                    && std::env::var("HDLAB_DRAFT_AUTO_GATE").as_deref() != Ok("0")
-            );
         }
+    }
+
+    #[test]
+    fn draft_pipe_drains_before_chain_resumes() {
+        let p = Profile::load(include_str!(
+            "../../../configs/qwen38_fitq10_tp1_c1_dspark.toml"
+        ))
+        .unwrap();
+        let gate = hdlab_worker::DraftGate::new(&p);
+        let draft = Some((pipe_restore(None), gate));
+        assert!(allow_pipe(draft, 2));
+        assert_eq!(PipeLease::new(256, false).remaining, 256);
+        assert_eq!(PipeLease::new(17, true).remaining, 17);
+        let mut lease = PipeLease::new(256, true);
+        lease.claimed();
+        // Load drops after the first draw. CREDIT still owns the next 63 draws.
+        for _ in 1..64 {
+            assert!(lease.active());
+            lease.claimed();
+        }
+        assert!(!lease.active());
+        assert!(!allow_pipe(draft, 1));
+        assert!(!gate.bypass_draft(1));
     }
 
     #[test]
@@ -2761,5 +3138,151 @@ mod glimmer_response_tests {
         let _ = st_buf.process_structured_text(&prep, 7, &full, true);
         assert_eq!(st_buf.reasoning, "inner thought");
         assert_eq!(st_buf.visible_content, "final answer");
+    }
+}
+
+#[test]
+fn gemma_channels() {
+    let s = "<channel|><|channel>thought\nβ<channel|>o<channel|>k";
+    for (i, _) in s.char_indices() {
+        let mut o = OutputState {
+            raw_len: i,
+            ..Default::default()
+        };
+        o.process_gemma4_text(&s[..i], false);
+        o.raw_len = s.len();
+        o.process_gemma4_text(&s[i..], true);
+        assert_eq!(o.reasoning, "β");
+        assert_eq!(o.visible_content, "ok");
+    }
+}
+
+#[cfg(test)]
+mod deepseek_tests {
+    use super::*;
+    const WIRE: &str = "<think>  思考  </think>summary\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"query\" string=\"true\"> true\nλ </｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"limit\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"files::read\"><｜DSML｜ parameter name=\"items\" string=\"false\">[false,{\"ok\":true}]</｜DSML｜ parameter></｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+    #[test]
+    fn dsml_parameter_delimiters_and_tool_opt_in() {
+        let mut model = Model::mock().unwrap();
+        model.deepseek_v41 = true;
+        let literal = "before </｜DSML｜ calls> and </｜DSML｜ invoke> after";
+        let wire = format!(
+            r#"<｜DSML｜ calls><｜DSML｜ invoke name="lookup"><｜DSML｜ parameter name="q" string="true">{literal}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#
+        );
+        let tools = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]);
+        for (defs, choice, enabled) in [
+            (json!([]), Value::Null, false),
+            (tools.clone(), json!("none"), false),
+            (tools, Value::Null, true),
+        ] {
+            for stream in [false, true] {
+                let req =
+                    serde_json::from_value(json!({"messages":[{"role":"user","content":"hi"}],
+                    "tools":defs,"tool_choice":choice,"stream":stream}))
+                    .unwrap();
+                let r =
+                    request::prepare(req, true, &model, vision::Bounds::default(), 4096).unwrap();
+                let mut o = OutputState::default();
+                let mut chunks = Vec::new();
+                if stream {
+                    let mut decoder = IncrementalDecoder::default();
+                    for id in model.vocab.encode(&wire).unwrap() {
+                        let piece = decoder
+                            .push_with_specials(&model.vocab, id, true)
+                            .unwrap()
+                            .unwrap_or_default();
+                        chunks.extend(o.format(&r, &model.vocab, 17, &piece, false));
+                    }
+                    chunks.extend(o.format(&r, &model.vocab, 17, "", true));
+                } else {
+                    o.process_structured_text(&r, 17, &wire, true);
+                }
+                let expected = if enabled { "" } else { &wire };
+                assert_eq!(o.visible_content, expected);
+                let args = format!(r#"{{"q": "{literal}"}}"#);
+                if enabled {
+                    assert_eq!(o.parsed_tools, [("lookup".into(), args.clone())]);
+                } else {
+                    assert!(o.parsed_tools.is_empty());
+                }
+                if stream {
+                    assert_eq!(
+                        chunks
+                            .iter()
+                            .filter_map(|(v, _)| v["content"].as_str())
+                            .collect::<String>(),
+                        expected
+                    );
+                    let calls = chunks
+                        .iter()
+                        .filter_map(|(v, _)| v.get("tool_calls"))
+                        .collect::<Vec<_>>();
+                    assert_eq!(calls.len(), usize::from(enabled));
+                    if enabled {
+                        assert_eq!(
+                            calls[0],
+                            &json!([{"id":"call_11_0","index":0,"type":"function","function":{"name":"lookup","arguments":args}}])
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_utf8_cut_and_parallel_typed_calls() {
+        for cut in WIRE.char_indices().map(|(i, _)| i).chain([WIRE.len()]) {
+            let mut o = OutputState::default();
+            let mut chunks = Vec::new();
+            for (s, flush) in [(&WIRE[..cut], false), (&WIRE[cut..], true)] {
+                o.raw_len += s.len();
+                chunks.extend(o.process_deepseek(true, 17, s, flush));
+            }
+            assert_eq!(o.reasoning, "  思考  ");
+            assert_eq!(o.visible_content, "summary");
+            assert_eq!(o.parsed_tools.len(), 2);
+            assert_eq!(o.parsed_tools[1].0, "files::read");
+            assert_eq!(
+                serde_json::from_str::<Value>(&o.parsed_tools[0].1).unwrap(),
+                json!({"query":" true\nλ ","limit":2})
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&o.parsed_tools[1].1).unwrap(),
+                json!({"items":[false,{"ok":true}]})
+            );
+            let deltas = chunks
+                .iter()
+                .filter_map(|(d, _)| d.get("tool_calls"))
+                .collect::<Vec<_>>();
+            assert_eq!(deltas.len(), 2);
+            assert_eq!(deltas[1][0]["index"], 1);
+            assert_eq!(deltas[1][0]["namespace"], "files");
+            assert_eq!(deltas[1][0]["function"]["name"], "read");
+            assert_eq!(
+                chunks
+                    .iter()
+                    .filter_map(|(d, _)| d["content"].as_str())
+                    .collect::<String>(),
+                "summary"
+            );
+        }
+    }
+    #[test]
+    fn malformed_and_truncated_calls_stay_text() {
+        for s in [
+            "a<｜DSML｜ ca",
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"x\">",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"x\"><｜DSML｜ parameter name=\"n\" string=\"false\">oops</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜tool_calls>",
+        ] {
+            let mut o = OutputState::default();
+            for ch in s.chars() {
+                o.raw_len += ch.len_utf8();
+                o.process_deepseek(true, 1, &ch.to_string(), false);
+                assert!(o.parsed_tools.is_empty());
+            }
+            o.process_deepseek(true, 1, "", true);
+            assert_eq!(o.visible_content, s);
+        }
     }
 }

@@ -1,0 +1,24 @@
+model = "deepseek-v4.1-flash"
+quant = "fitq_hybrid"
+tp = 3
+draft = "native-dspark"
+draft_max_k = 5
+draft_auto_max_active = 1
+draft_confidence_threshold = 0.0
+table_mode = "hybrid"
+vision = false
+max_vision_pixels = 0
+max_image_tiles = 0
+n_active = 16
+n_pm = 1
+n_transit = 1
+n_verify_cap = 6
+chunk_tokens = 512
+min_context = 4096
+boundary = 512
+prefix_cache_mode = "ram"
+guard_bytes = 536870912
+graph_count = 0
+exec_mode = "fast"
+# ABI compatibility setting. The driver owns the compressed KV layout.
+kv_format = "rht_int8_kv"

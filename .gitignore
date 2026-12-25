@@ -1,38 +1,8 @@
-# Rust / Cargo
 /target/
-**/target/
-
-# CMake / CUDA / Native builds
-build/
-build-*/
-CMakeFiles/
-CMakeCache.txt
-compile_commands.json
 *.o
-*.a
-*.so
 *.out
+*.so
 *.err
 *.log
-
-# Python
 __pycache__/
 *.pyc
-*.pyo
-.venv/
-
-# Secrets & local environment
-.env
-.env.*
-
-# Model checkpoints & archives
-*.fitq
-*.safetensors
-*.gguf
-*.bin
-*.bundle
-
-# Editor / OS
-.vscode/
-.idea/
-.DS_Store

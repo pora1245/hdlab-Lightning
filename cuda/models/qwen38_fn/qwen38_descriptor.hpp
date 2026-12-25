@@ -3,6 +3,7 @@
 #include "hdlab_backend_abi.h"
 #include "quant/rht_kv/rht_kv.hpp"
 #include <array>
+#include "qwen38_lora.hpp"
 #include <string_view>
 // Fixed 2560-wide HC, 512-expert MoE and GQA12 specializations.
 #if !defined(HDLAB_MODEL_QWEN4_35B) && !defined(HDLAB_QWEN38_SCALED_TEST)
@@ -151,6 +152,7 @@ struct SectionEntry {
 };
 
 struct Descriptor {
+    lora::Plan adapters;
     Descriptor() = default;
     Descriptor(const Descriptor&) = delete;
     Descriptor& operator=(const Descriptor&) = delete;

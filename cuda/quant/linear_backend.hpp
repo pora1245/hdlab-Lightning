@@ -219,10 +219,15 @@ struct Context {
         if (!ws || !count || count > 8) return {};
         fitq10_lin::WeightView views[8]{};
         for (unsigned i = 0; i < count; ++i) {
-            if (ws[i].kind != QuantKind::Fitq10 || ws[i].K() != K ||
-                ws[i].fitq.w.layout.code != fitq10::Code::t4) return {};
+            if (ws[i].kind != QuantKind::Fitq10 || ws[i].K() != K) return {};
             views[i] = ws[i].fitq;
         }
+        // Keep the uniform T4 producer and admit mixed direct stream groups.
+        const auto first = views[0].w.layout.code;
+        bool mixed = false;
+        for (unsigned i = 1; i < count; ++i) mixed |= views[i].w.layout.code != first;
+        if (mixed ? !fitq10_lin::can_direct_bf16(fitq_mode, views, outs, count, rows)
+                  : first != fitq10::Code::t4) return {};
         fitq10::sm80::PrequantPlan plan{};
         if (!fitq10_lin::launch_group(st, fitq_mode, sms, views, outs, count, nullptr, rows, src_id,
                 fitq_in, fitq_in_elems, fitq_out, fitq_out_elems, fitq_ws, fitq_ws_bytes, nullptr, 0, &plan))

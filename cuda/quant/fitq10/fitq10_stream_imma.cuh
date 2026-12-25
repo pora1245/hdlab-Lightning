@@ -1,6 +1,6 @@
 #pragma once
 
-// Zero-SMEM-pipeline HBM-streaming IMMA.16832 dense kernels for plain8 and t3 through t6
+// Zero-SMEM-pipeline HBM-streaming IMMA.16832 dense kernels for plain8 and t2 through t6
 // at T=8/16, with plain8 and split packed projections at T=32.
 //
 // Key SM80 HBM saturation properties (verified against 2,150.4 GB/s GPU 1 SOL &
@@ -427,6 +427,8 @@ void dense_stream_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK
         if constexpr (C == Code::invalid) {
             switch (seg.weight.layout.code) {
             case Code::plain8: product.template operator()<Code::plain8>(); break;
+            case Code::t2: product.template operator()<Code::t2>(); break;
+            case Code::t3: product.template operator()<Code::t3>(); break;
             case Code::t4: product.template operator()<Code::t4>(); break;
             case Code::t5: product.template operator()<Code::t5>(); break;
             case Code::t6: product.template operator()<Code::t6>(); break;

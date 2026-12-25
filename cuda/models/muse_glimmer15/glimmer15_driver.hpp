@@ -59,6 +59,7 @@ public:
     const ModelConfig& config() const;
     uint64_t post_seal_alloc_calls() const;
     bool host_embed() const;
+    uint32_t draft_layer_count() const;
     struct StageProfile {
         double embed_h2d_ms{};
         double norms_act_ms{};
@@ -86,6 +87,7 @@ public:
                      std::string* err = nullptr);
 
 private:
+    friend struct DriverFixture;
     struct Impl;
     DriverOptions options_;
     std::unique_ptr<Impl> impl_;

@@ -101,13 +101,28 @@ struct Mapping {
         bytes = length;
         if (pin == PinKind::PinnedMlock || pin == PinKind::PinnedTmpfs)
             check_os(mlock(data, bytes));
+        else if (file && pin == PinKind::EvictableCache)
+            check_os(madvise(data, bytes, MADV_WILLNEED));
     }
 
-    void verify(uint64_t page) const {
+    void verify(uint64_t page, bool evictable = false) const {
         std::array<unsigned char, 4096> bits;
         for (uint64_t offset = 0; offset < bytes; offset += bits.size() * page) {
             const auto pages = std::min<uint64_t>(bits.size(), (bytes - offset) / page);
             check_os(mincore(data + offset, pages * page, bits.data()));
+            // Under pressure, the kernel can reclaim the start of an unlocked
+            // mapping while the initial sequential pass is still in progress.
+            // Refault only missing pages and verify each 16 MiB range again.
+            if (evictable) {
+                bool retry = false;
+                const volatile std::byte* range = data + offset;
+                for (size_t i = 0; i < pages; ++i) {
+                    if (bits[i] & 1) continue;
+                    (void)range[i * page];
+                    retry = true;
+                }
+                if (retry) check_os(mincore(data + offset, pages * page, bits.data()));
+            }
             for (size_t i = 0; i < pages; ++i)
                 if (!(bits[i] & 1)) throw std::runtime_error("table page missing after warmup");
         }
@@ -137,6 +152,7 @@ struct Gather {
     }
     void fence(void* stream) {
 #ifdef __CUDACC__
+        if (!stream) return; // Synchronous host decoder, no default-stream dependency.
         auto s = static_cast<cudaStream_t>(stream);
         if (cudaEventRecord(done, s) != cudaSuccess || cudaEventSynchronize(done) != cudaSuccess) {
             cudaStreamSynchronize(s);
@@ -176,14 +192,15 @@ class RowCache {
     }
 
 public:
-    void init(uint64_t budget, uint64_t bytes, uint64_t page, TableResidency& charge) {
+    void init(uint64_t budget, uint64_t bytes, uint64_t page, TableResidency& charge, bool lock) {
         stride = bytes;
         require(budget >= stride && budget <= INT64_MAX && budget / stride < none);
         size_t n = budget / stride;
         charge.row_cache_bytes = aligned(budget, page);
-        charge.pinned_tables = add(charge.pinned_tables, charge.row_cache_bytes);
+        auto& total = lock ? charge.pinned_tables : charge.cache_tables;
+        total = add(total, charge.row_cache_bytes);
         charge.index_bytes = multiply(n, sizeof(Entry) + sizeof(uint32_t));
-        storage.map(-1, 0, charge.row_cache_bytes, PinKind::PinnedMlock);
+        storage.map(-1, 0, charge.row_cache_bytes, lock ? PinKind::PinnedMlock : PinKind::EvictableCache);
         // Fault writable pages in now, including the last partial cache row.
         volatile auto* data = storage.data;
         for (uint64_t i = 0; i < storage.bytes; i += page) data[i] = std::byte{};
@@ -367,9 +384,10 @@ struct TieredTableStore::Impl {
             ranges.push_back({st.st_dev, st.st_ino, offset, end - offset, p.backing});
         }
         map_ranges(unit);
-        for (size_t i = 0; i < ranges.size(); ++i) mappings[i].verify(page);
+        for (size_t i = 0; i < ranges.size(); ++i)
+            mappings[i].verify(page, ranges[i].kind == PinKind::EvictableCache);
         if (cold_parts) {
-            cache.init(desc.cache_bytes, hot_stride, page, charge);
+            cache.init(desc.cache_bytes, hot_stride, page, charge, options.lock_row_cache);
             reader = std::make_unique<IoUringReader>(lease.fd, options.io_alignment, options.io_window);
             extents.reserve(multiply(options.max_rows, cold_parts));
         }

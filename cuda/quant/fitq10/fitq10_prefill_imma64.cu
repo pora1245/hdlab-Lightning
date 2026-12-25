@@ -851,18 +851,18 @@ __device__ __forceinline__ void project_impl(TileT& s, const Sm80Weight& w, RhtR
 #endif
                     }
 #if HDLAB_FAST_FMAD
-                    auto combine = [](float g, float v) {
-                        if constexpr (FastSwiglu) return SwiGLUEpilogue{}.combine_fast(g, v);
-                        return SwiGLUEpilogue{}.combine(g, v);
+                    auto combine = [&](float g, float v) {
+                        if constexpr (FastSwiglu) return OptionalSwiGLU{w.clamp_limit}.combine_fast(g, v);
+                        return OptionalSwiGLU{w.clamp_limit}.combine(g, v);
                     };
                     const float4 out4 = {combine(gv.x, val.x), combine(gv.y, val.y),
                                          combine(gv.z, val.z), combine(gv.w, val.w)};
 #else
                     const float4 out4 = {
-                        SwiGLUEpilogue{}.combine(gv.x, val.x),
-                        SwiGLUEpilogue{}.combine(gv.y, val.y),
-                        SwiGLUEpilogue{}.combine(gv.z, val.z),
-                        SwiGLUEpilogue{}.combine(gv.w, val.w),
+                        OptionalSwiGLU{w.clamp_limit}.combine(gv.x, val.x),
+                        OptionalSwiGLU{w.clamp_limit}.combine(gv.y, val.y),
+                        OptionalSwiGLU{w.clamp_limit}.combine(gv.z, val.z),
+                        OptionalSwiGLU{w.clamp_limit}.combine(gv.w, val.w),
                     };
 #endif
 #if HDLAB_FAST_FMAD
@@ -982,7 +982,7 @@ __device__ __forceinline__ void grouped_impl(const ExpertDesc* experts, Bucket b
     if (blockIdx.y >= *bucket.count) return;
     const auto job = bucket.jobs[bucket.ids[blockIdx.y]];
 #endif
-    if (!job.count) return;
+    if (!job.count || job.expert >= bucket.local_experts) return;
     const auto& expert = experts[job.expert];
     rows.slots = bucket.slots + job.first;
     rows.fanout = bucket.fanout;
@@ -1159,7 +1159,7 @@ void grouped_down128_4x1(const ExpertDesc* experts, Bucket bucket, RhtRows rows,
     const auto job = bucket.jobs[bucket.ids[blockIdx.y]];
 #endif
     const unsigned n_rows = job.count;
-    if (!n_rows) return;
+    if (!n_rows || job.expert >= bucket.local_experts) return;
     const auto& w = experts[job.expert].down;
     extern __shared__ __align__(16) unsigned char storage[];
     static_assert(sizeof(DownTile128<C>) <= (tile_kib == 48 ? 48 : 53) * 1024);

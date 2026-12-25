@@ -355,7 +355,7 @@ fn matching_feature_sets() {
     let features = root["workspace"]["metadata"]["hdlab_features"]
         .as_table()
         .unwrap();
-    assert_eq!(features.len(), 9);
+    assert_eq!(features.len(), 10);
     for dir in ["../hdlab-sys", ".", "../hdlab-worker", "../hdlab-serve"] {
         let package = manifest(dir);
         let listed = package["features"].as_table().unwrap();
@@ -970,7 +970,7 @@ fn split_plan_seals_with_backend_cookie_and_guards_step_copies() {
             .code
     };
     assert_eq!(submit(2), 1); // Rejected by Rust before entering the driver.
-    assert_eq!(submit(3), 2); // The CPU driver has no block copy kernel.
+    assert_eq!(submit(3), 1); // A copy requires a valid slot in the step.
 }
 
 #[test]

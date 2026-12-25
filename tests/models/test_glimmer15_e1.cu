@@ -956,7 +956,7 @@ int main(int argc, char** argv) {
     const uint64_t ring = cfg.num_sliding_layers * capacity * pair_bytes;
     const uint64_t page = cfg.num_global_layers * 64 * pair_bytes;
     const uint64_t slot = (ring + 255) & ~255ull;
-    const uint64_t assistant = run_draft ? 5 * 2 * 8 * 2064 * vector_bytes : 0;
+    const uint64_t assistant = drv.draft_layer_count() * 2ull * 8 * 2064 * vector_bytes;
     if (bf16_kv != env_flag("HDLAB_GLIMMER_KV_BF16") || layout.layout_id != caps.layout_id ||
         quoted.page_bytes != page || rc.page_bytes != page || caps.bundle_page_bytes[0] != page ||
         quoted.kv_bytes_per_token * 64 != page || rc.kv_bytes_per_token * 64 != page ||

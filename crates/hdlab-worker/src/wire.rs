@@ -14,6 +14,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<u32>> {
     Ok(words.iter().map(|word| u32::from_le_bytes(*word)).collect())
 }
 
+pub const BEGIN_BYTES: usize = 24; // salt, epoch, shared page count, LoRA selection
 const USE_CACHED_MASK_FLAG: u32 = 1u32 << 31;
 
 pub struct Sample {
@@ -200,6 +201,9 @@ impl ChainReply {
             len: 1,
         }
     }
+    pub fn proposed_count(&self) -> u32 {
+        self.data[0].into()
+    }
     pub fn proposed(&mut self, n: u32) {
         self.data[0] = n as u8;
     }
@@ -354,5 +358,396 @@ mod tests {
         let bad_word = (1u32 << 3) | USE_CACHED_MASK_FLAG;
         corrupted[48..52].copy_from_slice(&bad_word.to_le_bytes());
         assert!(Sample::unpack_with_cache(&corrupted, 248320, true).is_err());
+    }
+}
+
+// Vision images live outside the ring. A PREFILL beginning with u32::MAX
+// identifies a sealed memfd or named Windows section before the descriptors and IDs.
+pub struct ImageSpan {
+    pub first_token: u32,
+    pub token_count: u32,
+    pub grid: [u32; 3],
+    pub sha256: [u8; 32],
+    pub patches: Vec<u16>,
+}
+impl ImageSpan {
+    pub fn media_tag(&self) -> hdlab_core::state::MediaTag {
+        hdlab_core::state::MediaTag {
+            first_token: self.first_token,
+            token_count: self.token_count,
+            grid: self.grid,
+            codec: if self.patches.len() == self.token_count as usize * 4 * 1536 {
+                2
+            } else {
+                1
+            },
+            sha256: self.sha256,
+        }
+    }
+}
+
+#[cfg(windows)]
+use crate::win32::MappedRegion;
+#[cfg(not(windows))]
+use memmap2::Mmap as MappedRegion;
+
+#[cfg(windows)]
+static IMAGE_PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn set_image_parent(pid: u32) -> Result<()> {
+    ensure!(
+        pid != 0 && IMAGE_PARENT.set(pid).is_ok(),
+        "invalid image parent"
+    );
+    Ok(())
+}
+
+pub(crate) struct Staging {
+    #[cfg(target_os = "linux")]
+    _file: std::fs::File,
+    #[cfg(windows)]
+    _section: std::os::windows::io::OwnedHandle,
+    header: Vec<u8>,
+}
+impl Staging {
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn new(images: &[ImageSpan]) -> Result<Self> {
+        ensure!((1..=16).contains(&images.len()));
+        let mut header = encode(&[u32::MAX, 0, images.len() as u32, 0]);
+        let mut offset = 0u32;
+        for (i, img) in images.iter().enumerate() {
+            let [t, h, w] = img.grid;
+            let len = u32::try_from(std::mem::size_of_val(img.patches.as_slice()))?;
+            header.extend(encode(&[
+                img.first_token,
+                img.token_count,
+                t,
+                h,
+                w,
+                i as u32 + 1,
+                offset,
+                len,
+            ]));
+            offset = offset.checked_add(len).context("image payload too large")?;
+        }
+        ensure!((1..=16 * 4096 * 4 * 1536 * 2).contains(&offset));
+        #[cfg(target_os = "linux")]
+        let (_file, id) = Self::stage_linux(images)?;
+        #[cfg(windows)]
+        let (_section, id) = crate::win32::stage_images(images, offset)?;
+        header[4..8].copy_from_slice(&id.to_le_bytes());
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            _file,
+            #[cfg(windows)]
+            _section,
+            header,
+        })
+    }
+    #[cfg(target_os = "linux")]
+    fn stage_linux(images: &[ImageSpan]) -> Result<(std::fs::File, u32)> {
+        use std::{io::Write, os::fd::AsRawFd};
+        let mut file = hdlab_sys::files::temporary(c"hdlab-glimmer")?;
+        for img in images {
+            // SAFETY: native BF16 words are initialized and have no padding.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    img.patches.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(img.patches.as_slice()),
+                )
+            };
+            file.write_all(bytes)?;
+        }
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        ensure!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } == 0,
+            "image seal"
+        );
+        let id = file.as_raw_fd() as u32;
+        Ok((file, id))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub fn new(_: &[ImageSpan]) -> Result<Self> {
+        anyhow::bail!("Image staging requires Linux or Windows")
+    }
+    pub fn frame(&self, ids: &[u32], swap: bool, cache_base: u32) -> Vec<u8> {
+        let mut frame = self.header.clone();
+        frame[12..16].copy_from_slice(&(cache_base | (u32::from(swap) << 31)).to_le_bytes());
+        frame.extend(encode(ids));
+        frame
+    }
+}
+pub(crate) struct Images {
+    data: MappedRegion,
+    spans: Vec<[u32; 8]>,
+    lease: u32,
+}
+impl Images {
+    #[cfg(target_os = "linux")]
+    fn map(fd: u32, len: usize) -> Result<MappedRegion> {
+        use std::os::fd::AsRawFd;
+        let parent = unsafe { libc::getppid() };
+        let file = std::fs::File::open(format!("/proc/{parent}/fd/{fd}"))?;
+        let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        let required = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+        ensure!(seals >= 0 && seals & required == required && file.metadata()?.len() == len as u64);
+        // SAFETY: immutable size and contents enforced by kernel seals.
+        Ok(unsafe { memmap2::Mmap::map(&file) }?)
+    }
+    #[cfg(windows)]
+    fn map(id: u32, len: usize) -> Result<MappedRegion> {
+        MappedRegion::open(
+            *IMAGE_PARENT.get().context("missing image parent")?,
+            id,
+            len,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn map(_: u32, _: usize) -> Result<MappedRegion> {
+        anyhow::bail!("unsupported image transport")
+    }
+    pub fn parse(ids: &mut Vec<u32>) -> Result<Self> {
+        ensure!(ids.len() >= 4 && ids[0] == u32::MAX && (1..=16).contains(&ids[2]));
+        let end = 4 + ids[2] as usize * 8;
+        ensure!(end < ids.len());
+        let spans = ids[4..end].as_chunks::<8>().0.to_vec();
+        let mut cursor = 0;
+        let mut prev = 0;
+        for (i, &[start, n, t, h, w, id, off, len]) in spans.iter().enumerate() {
+            ensure!(
+                start >= prev
+                    && (1..=4096).contains(&n)
+                    && t == 1
+                    && h % 2 == 0
+                    && w % 2 == 0
+                    && h.checked_mul(w) == Some(4 * n)
+                    && id == i as u32 + 1
+                    && off == cursor
+                    && (len == n * 4 * 1176 * 2 || len == n * 4 * 1536 * 2)
+            );
+            prev = start.checked_add(n).context("image end")?;
+            cursor += len;
+        }
+        let data = Self::map(ids[1], cursor as usize)?;
+        ensure!(cursor as usize == data.len());
+        let lease = ids[3];
+        ids.drain(..end);
+        Ok(Self { data, spans, lease })
+    }
+    pub fn append<'a>(
+        &'a self,
+        dst: &mut Vec<hdlab_sys::VisionInput<'a>>,
+        slot: u32,
+        d: &hdlab_sys::SlotStepDescC,
+    ) {
+        let mut delta = 0i64;
+        for &[start, n, t, h, w, id, off, len] in &self.spans {
+            // Qwen keeps the incoming delta until the last row of the image.
+            // Every frame includes earlier grids, even after a prefix restore.
+            let qwen = len == n * 4 * 1536 * 2;
+            if qwen && d.committed_pos + u64::from(d.row_count) >= u64::from(start + n) {
+                delta += i64::from(h.max(w) / 2) - i64::from(n);
+            }
+            let lo = d.committed_pos.max(start.into());
+            let hi = (d.committed_pos + u64::from(d.row_count)).min(u64::from(start + n));
+            if lo >= hi {
+                continue;
+            }
+            // SAFETY: page aligned mapping, even offsets/lengths bounded in parse.
+            let bf16 = unsafe {
+                std::slice::from_raw_parts(
+                    self.data.as_ptr().add(off as usize).cast::<u16>(),
+                    len as usize / 2,
+                )
+            };
+            dst.push(hdlab_sys::VisionInput {
+                bf16,
+                positions: &[],
+                meta: hdlab_sys::VisionSpanC {
+                    slot_index: slot,
+                    first_row: d.row_start + (lo - d.committed_pos) as u32,
+                    token_count: (hi - lo) as u32,
+                    grid_t: t,
+                    grid_h: h,
+                    grid_w: w,
+                    encoding: 1,
+                    hidden: if qwen { 2560 } else { 6656 },
+                    image_id: u64::from(id),
+                    // Qwen uses the lease for the merged row offset.
+                    // Glimmer lease tag, occupied-tail bit and optional
+                    // one-based first page of the continuation buffer.
+                    data: hdlab_sys::BufferC {
+                        lease: if qwen {
+                            lo - u64::from(start)
+                        } else {
+                            0x474c_4d52_0000_0000 | u64::from(self.lease)
+                        },
+                        ..Default::default()
+                    },
+                    rope_delta: if qwen {
+                        delta
+                    } else {
+                        (lo - u64::from(start)) as i64
+                    },
+                    ..Default::default()
+                },
+            });
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn sealed_image_prefill() -> Result<()> {
+    const KEY: &str = "HDLAB_TEST_IMAGE_FRAME";
+    if let Ok(frame) = std::env::var(KEY) {
+        #[cfg(windows)]
+        set_image_parent(std::env::var("HDLAB_TEST_IMAGE_PARENT")?.parse()?)?;
+        let mut words = frame
+            .split(',')
+            .map(|n| n.parse())
+            .collect::<std::result::Result<Vec<u32>, _>>()?;
+        let images = Images::parse(&mut words)?;
+        assert_restored_suffix(&images, words == [248056; 2]);
+        if words == [248056; 2] {
+            return qwen38_partial_and_restored_image_spans(&images);
+        }
+        assert_eq!(words, [200092; 2]);
+        let mut input = Vec::new();
+        images.append(
+            &mut input,
+            2,
+            &hdlab_sys::SlotStepDescC {
+                committed_pos: 30,
+                row_start: 3,
+                row_count: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0].meta.first_row, 3);
+        assert_eq!(input[0].meta.image_id, 1);
+        assert_eq!(input[0].meta.data.lease, 0x474c_4d52_8000_000c);
+        assert_eq!(input[0].meta.rope_delta, 20);
+        assert_eq!(input[0].meta.token_count, 2);
+        assert_eq!(input[0].bf16, [123; 256 * 1176]);
+        return Ok(());
+    }
+    let stage = Staging::new(&[ImageSpan {
+        first_token: 10,
+        token_count: 64,
+        grid: [1, 16, 16],
+        sha256: [0; 32],
+        patches: vec![123; 256 * 1176],
+    }])?;
+    let send = |frame: Vec<u8>| -> Result<()> {
+        assert!(frame.len() < crate::MAX_BYTES);
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "wire::sealed_image_prefill"])
+            .env("HDLAB_TEST_IMAGE_PARENT", std::process::id().to_string())
+            .env(
+                KEY,
+                decode(&frame)?
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+            .status()?;
+        ensure!(status.success());
+        Ok(())
+    };
+    send(stage.frame(&[200092; 2], true, 12))?;
+    let qwen = Staging::new(
+        &[(4, [1, 4, 6]), (14, [1, 6, 4])].map(|(first_token, grid)| ImageSpan {
+            first_token,
+            grid,
+            token_count: 6,
+            sha256: [0; 32],
+            patches: vec![first_token as u16; 6 * 4 * 1536],
+        }),
+    )?;
+    send(qwen.frame(&[248056; 2], false, 0))
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+fn qwen38_partial_and_restored_image_spans(images: &Images) -> Result<()> {
+    for (pos, rows, offset, count, delta) in [
+        (2, 4, 0, 2, 0),
+        (6, 6, 2, 4, -3),
+        (14, 3, 0, 3, -3),
+        (17, 5, 3, 3, -6),
+    ] {
+        let mut input = Vec::new();
+        images.append(
+            &mut input,
+            0,
+            &hdlab_sys::SlotStepDescC {
+                committed_pos: pos,
+                row_count: rows,
+                ..Default::default()
+            },
+        );
+        assert_eq!(input.len(), 1);
+        let m = &input[0].meta;
+        assert_eq!((m.encoding, m.hidden, m.grid_t), (1, 2560, 1));
+        assert_eq!(
+            (m.data.lease, m.token_count, m.rope_delta),
+            (offset, count, delta)
+        );
+        assert_eq!(input[0].bf16.len(), 6 * 4 * 1536);
+        assert_eq!(input[0].bf16[0], if pos < 14 { 4 } else { 14 });
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+fn assert_restored_suffix(images: &Images, qwen: bool) {
+    // Compare absolute rows and offsets in a cold frame with the suffix
+    // after restoring a partially consumed image. Earlier Qwen grids still
+    // contribute to the final position delta.
+    let end = if qwen { 22 } else { 76 };
+    let rows = |start: u64| {
+        let mut spans = Vec::new();
+        images.append(
+            &mut spans,
+            0,
+            &hdlab_sys::SlotStepDescC {
+                committed_pos: start,
+                row_count: (end - start) as u32,
+                ..Default::default()
+            },
+        );
+        let mut result = Vec::new();
+        for span in spans {
+            let m = span.meta;
+            let (offset, delta) = if qwen {
+                (m.data.lease, m.rope_delta)
+            } else {
+                (m.rope_delta as u64, 0)
+            };
+            for row in 0..u64::from(m.token_count) {
+                result.push((
+                    start + u64::from(m.first_row) + row,
+                    m.image_id,
+                    offset + row,
+                    delta,
+                    span.bf16[0],
+                ));
+            }
+        }
+        result
+    };
+    let cold = rows(0);
+    let cuts = if qwen { [6, 10, 17] } else { [30, 64, 74] };
+    for cut in cuts {
+        let suffix = cold
+            .iter()
+            .copied()
+            .filter(|r| r.0 >= cut)
+            .collect::<Vec<_>>();
+        assert_eq!(rows(cut), suffix);
     }
 }

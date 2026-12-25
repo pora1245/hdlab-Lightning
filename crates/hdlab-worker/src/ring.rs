@@ -22,9 +22,9 @@ use std::{
     time::Duration,
 };
 
-const VERSION: u64 = 7; // CHAIN replies include the proposed token count.
-// Holds a full 248,320-bit vocabulary mask plus the sampler and page ID.
-pub const MAX_BYTES: usize = 32 * 1024;
+const VERSION: u64 = 10; // Optional sealed image descriptor header on PREFILL.
+// Holds a full 262,144+ bit vocabulary mask plus the sampler and page ID.
+pub const MAX_BYTES: usize = 64 * 1024;
 pub(crate) const CAP: usize = 32;
 #[repr(C, align(64))]
 struct Record {
@@ -150,12 +150,12 @@ struct Shared {
     cmd_futex: ShmSignal,
 }
 
-// v7 wire layout. Endpoint events must never become part of Shared.
+// v8 wire layout (64 KiB payload). Endpoint events must never become part of Shared.
 const _: () = {
     assert!(size_of::<ShmSignal>() == 64);
-    assert!(std::mem::offset_of!(Shared, result_futex) == 3_152_320);
-    assert!(std::mem::offset_of!(Shared, cmd_futex) == 3_152_384);
-    assert!(size_of::<Shared>() == 3_152_448);
+    assert!(std::mem::offset_of!(Shared, result_futex) == 6_298_048);
+    assert!(std::mem::offset_of!(Shared, cmd_futex) == 6_298_112);
+    assert!(size_of::<Shared>() == 6_298_176);
 };
 
 /// High-water marks and step count in the current worker generation.

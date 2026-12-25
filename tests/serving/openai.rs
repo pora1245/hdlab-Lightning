@@ -31,6 +31,18 @@ fn router() -> Router {
     .unwrap()
     .router()
 }
+fn ram_router() -> Router {
+    Gateway::mock_with_mode(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first", "second"],
+        1,
+        1,
+        Bounds::default(),
+        hdlab_core::planner::PrefixCacheMode::Ram,
+    )
+    .unwrap()
+    .router()
+}
 async fn send(app: &Router, path: &str, key: &str, data: Value) -> Response {
     let method = if data.is_null() { "GET" } else { "POST" };
     let req = Request::builder()
@@ -74,6 +86,23 @@ async fn sse(app: &Router, path: &str, r: Value) -> Vec<Value> {
     );
     assert!(events.iter().all(|e| e["id"] == events[0]["id"]));
     events
+}
+#[tokio::test]
+async fn base_model_lists_no_loras_and_rejects_invalid_selections() {
+    let app = router();
+    let models = api(&app, "/v1/models", "first", Value::Null, 200).await;
+    let adapters = api(&app, "/v1/loras", "first", Value::Null, 200).await;
+    assert_eq!(adapters, json!([]));
+    assert_eq!(models["data"][0]["capabilities"]["loras"], adapters);
+    for mut body in [
+        json!({"lora":"missing"}),
+        json!({"lora_scale":2.1}),
+        json!({"lora_scale":-0.1}),
+    ] {
+        body["model"] = json!(MOCK_MODEL);
+        body["prompt"] = json!("hello");
+        api(&app, "/v1/completions", "first", body, 400).await;
+    }
 }
 #[tokio::test]
 async fn allowlist_and_namespace() {
@@ -329,14 +358,27 @@ async fn pressure_disconnect_and_tombstone() {
 #[tokio::test]
 async fn bounded_images() {
     let app = router();
-    let mut buf = Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(33, 2)
-        .write_to(&mut buf, image::ImageFormat::Png)
+    let encode = |mime: &str, format| {
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(33, 2)
+            .write_to(&mut buf, format)
+            .unwrap();
+        format!(
+            "data:image/{mime};base64,{}",
+            STANDARD.encode(buf.into_inner())
+        )
+    };
+    let url = encode("png", image::ImageFormat::Png);
+    let mut animated = Vec::new();
+    image::codecs::gif::GifEncoder::new(&mut animated)
+        .encode_frames([0, 255].map(|v| {
+            image::Frame::new(image::RgbaImage::from_pixel(
+                2,
+                2,
+                image::Rgba([v, 0, 0, 255]),
+            ))
+        }))
         .unwrap();
-    let url = format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(buf.into_inner())
-    );
     let bounds = Bounds {
         max_pixels: 120,
         max_tiles: 4,
@@ -361,15 +403,36 @@ async fn bounded_images() {
     } else {
         assert!(result.is_err())
     }
+    let success = if cfg!(feature = "capability-vision") {
+        200
+    } else {
+        400
+    };
     for (image_url, code) in [
         (
-            url,
-            if cfg!(feature = "capability-vision") {
-                200
-            } else {
-                400
-            },
+            url.replace(
+                "data:image/png;base64,",
+                "DATA:IMAGE/PNG;charset=utf-8;BASE64,\r\n ",
+            ),
+            success,
         ),
+        (encode("webp", image::ImageFormat::WebP), success),
+        (encode("gif", image::ImageFormat::Gif), success),
+        (encode("jpg", image::ImageFormat::Jpeg), success),
+        (
+            format!("data:image/gif;base64,{}", STANDARD.encode(animated)),
+            success,
+        ),
+        (url.replace("image/png", "image/svg+xml"), 400),
+        (url.replace("image/png", "image/bmp"), success),
+        (encode("x-ms-bmp", image::ImageFormat::Bmp), success),
+        (
+            url.replace("image/png", "application/octet-stream"),
+            success,
+        ),
+        (url.replace("image/png", ""), success),
+        ("file:///tmp/image.png".into(), 400),
+        (url, success),
         ("https://invalid.local".into(), 400),
     ] {
         api(&app,CHAT,"first",json!({"model":MOCK_MODEL,"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":image_url}}]}]}),code).await;
@@ -442,7 +505,7 @@ async fn glimmer_profile_advertises_and_reuses_short_prefixes() {
 async fn page_pressure_reserves_decode_headroom_and_releases_on_disconnect() {
     let app = profiled(
         &include_str!("../../configs/qwen38_fitq10_tp1_p1.toml")
-            .replace("n_active = 16", "n_active = 2")
+            .replace("n_active = 16", "n_active = 2\nprefix_cache_mode = \"ram\"")
             .replace("pct_new = 20", "pct_new = 80"),
     );
     let short = json!({"model":MOCK_MODEL,"prompt":"abc"});
@@ -709,7 +772,7 @@ async fn concurrent_http_slots_share_steps_and_pm_leads() {
         assert!(peak("max_prefill_slots") > 1, "{metrics}");
         assert!(peak("max_prefill_rows") > 80, "{metrics}");
         assert!(peak("decode_steps_total") < 33 * 24, "{metrics}");
-        assert_eq!(peak("kv_free_ratio"), 1);
+        assert_eq!(peak("kv_effective_free_ratio"), 1);
         assert!(metrics.contains("hdlab_faults_total 0\n"), "{metrics}");
         assert!(metrics.contains("hdlab_tokens_total 792\n"), "{metrics}");
         println!("{metrics}");
@@ -751,7 +814,7 @@ async fn buffered_http_refills_between_chunks() {
             .parse::<u64>()
             .unwrap();
         assert!(width > 1, "{metrics}");
-        assert!(metrics.contains("hdlab_kv_free_ratio{replica=\"0\"} 1\n"));
+        assert!(metrics.contains("hdlab_kv_effective_free_ratio{replica=\"0\"} 1\n"));
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), run)
         .await
@@ -1158,7 +1221,7 @@ mod liveness {
 
 #[tokio::test]
 async fn checkpoint_pressure_evicts_globally_across_tenants() {
-    let app = router();
+    let app = ram_router();
     for (key, ch, cached) in [
         ("first", "A", 0),
         ("first", "B", 0),
@@ -1250,4 +1313,699 @@ async fn incomplete_tools_remain_text_in_buffered_and_streaming_responses() {
             assert_plain_completion(&app, req, text, reason).await;
         }
     }
+}
+
+#[tokio::test]
+async fn checkpoint_preserves_shared_and_pinned_roots_and_evicts_linear_ancestors_under_pressure() {
+    // 1. Single-alias shared root is preserved on branching (Opus P1-A repro).
+    {
+        let app = ram_router();
+        let root = "R".repeat(4096);
+        let v1 = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{root}!"),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(v1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        let b1 = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{root}{}!", "X".repeat(4096)),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(b1["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+        let b2 = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{root}{}!", "Y".repeat(4096)),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(b2["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+    }
+
+    // 2. Under slot pressure (mock has 2 checkpoint slots), a linear ancestor is evicted first.
+    {
+        let app = ram_router();
+        let p1 = "A".repeat(4096);
+        let p2 = format!("{p1}{}", "B".repeat(4096));
+        let p3 = format!("{p2}{}", "C".repeat(4096));
+        let p4 = format!("{p2}{}", "D".repeat(4096));
+        let pz = format!("{p1}{}", "Z".repeat(4096));
+        for (prompt, cached) in [(p1, 0), (p2, 4096), (p3, 8192), (p4, 8192), (pz, 0)] {
+            let value = api(
+                &app,
+                TEXT,
+                "first",
+                json!({"model":MOCK_MODEL,"prompt":format!("{prompt}!"),"max_tokens":1}),
+                200,
+            )
+            .await;
+            assert_eq!(
+                value["usage"]["prompt_tokens_details"]["cached_tokens"],
+                cached
+            );
+        }
+    }
+
+    // 3. Pinned ancestor checkpoint is never evicted under pressure.
+    {
+        let app = ram_router();
+        let root = "P".repeat(4096);
+        let v1 = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{root}!"),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(v1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        api(
+            &app,
+            PIN,
+            "first",
+            json!({"id":v1["id"],"ttl_seconds":60}),
+            200,
+        )
+        .await;
+        let v2 = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{root}{}!", "Q".repeat(4096)),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(v2["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+        let v3 = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{root}{}{}!", "Q".repeat(4096), "R".repeat(4096)),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(v3["usage"]["prompt_tokens_details"]["cached_tokens"], 8192);
+        let vz = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{root}{}!", "Z".repeat(4096)),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(vz["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+    }
+}
+
+#[tokio::test]
+async fn stage1_idle_ttl_reclaims_and_updates_metrics() {
+    let gw = Gateway::mock_with_mode(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first"],
+        1,
+        4,
+        Bounds::default(),
+        hdlab_core::planner::PrefixCacheMode::Ram,
+    )
+    .unwrap();
+    let app = gw.clone().router();
+    let prompt = format!("{}!", "I".repeat(4096));
+    let v1 = api(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"prompt":prompt,"max_tokens":1}),
+        200,
+    )
+    .await;
+    assert_eq!(v1["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    let m_before = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(
+        m_before.contains("hdlab_checkpoint_ttl_reclaims_total 0\n"),
+        "{m_before}"
+    );
+    assert!(
+        m_before.contains("hdlab_checkpoint_pressure_reclaims_total 0\n"),
+        "{m_before}"
+    );
+
+    // Before TTL: nothing reclaimed.
+    let now = std::time::Instant::now();
+    let (ttl0, pr0) = gw.reclaim_checkpoints_with(
+        now + std::time::Duration::from_secs(10),
+        hdlab_worker::HostMemoryStatus::default(),
+        Some(std::time::Duration::from_secs(300)),
+        Some(std::time::Duration::from_secs(60)),
+        0,
+        0,
+    );
+    assert_eq!((ttl0, pr0), (0, 0));
+
+    // After Idle TTL: unpinned tip checkpoint is reclaimed and backing bytes drop to 0.
+    let (ttl1, pr1) = gw.reclaim_checkpoints_with(
+        now + std::time::Duration::from_secs(301),
+        hdlab_worker::HostMemoryStatus::default(),
+        Some(std::time::Duration::from_secs(300)),
+        Some(std::time::Duration::from_secs(60)),
+        0,
+        0,
+    );
+    assert_eq!((ttl1, pr1), (1, 0));
+    let m_after = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(
+        m_after.contains("hdlab_checkpoint_ttl_reclaims_total 1\n"),
+        "{m_after}"
+    );
+    assert!(
+        m_after.contains("hdlab_checkpoint_bytes{replica=\"0\"} 0\n"),
+        "{m_after}"
+    );
+
+    // Follow-up misses because checkpoint was reclaimed.
+    let v2 = api(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"prompt":prompt,"max_tokens":1}),
+        200,
+    )
+    .await;
+    assert_eq!(v2["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+}
+
+#[tokio::test]
+async fn stage1_linear_ancestor_ttl_vs_shared_branch_root() {
+    // Part A: Linear chain T1 -> T2 -> T3 reclaims T1 and T2 after ancestor_ttl, keeping tip T3.
+    {
+        let gw = Gateway::mock_with_mode(
+            Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+            &["first"],
+            1,
+            4,
+            Bounds::default(),
+            hdlab_core::planner::PrefixCacheMode::Ram,
+        )
+        .unwrap();
+        let app = gw.clone().router();
+        let t1 = "A".repeat(4096);
+        let t2 = format!("{t1}{}", "B".repeat(4096));
+        let t3 = format!("{t2}{}", "C".repeat(4096));
+        for (p, expected) in [(&t1, 0), (&t2, 4096), (&t3, 8192)] {
+            let v = api(
+                &app,
+                TEXT,
+                "first",
+                json!({"model":MOCK_MODEL,"prompt":format!("{p}!"),"max_tokens":1}),
+                200,
+            )
+            .await;
+            assert_eq!(
+                v["usage"]["prompt_tokens_details"]["cached_tokens"],
+                expected
+            );
+        }
+        let now = std::time::Instant::now();
+        let (ttl, pr) = gw.reclaim_checkpoints_with(
+            now + std::time::Duration::from_secs(65),
+            hdlab_worker::HostMemoryStatus::default(),
+            Some(std::time::Duration::from_secs(300)),
+            Some(std::time::Duration::from_secs(60)),
+            0,
+            0,
+        );
+        // Both T1 and T2 are linear ancestors of T3 -> reclaimed; tip T3 stays!
+        assert_eq!((ttl, pr), (2, 0));
+        // Tip T3 still hits!
+        let hit_t3 = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{t3}{}", "D".repeat(16)),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(
+            hit_t3["usage"]["prompt_tokens_details"]["cached_tokens"],
+            12288
+        );
+        // T1 was reclaimed so branching off T1 misses.
+        let miss_t1 = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{t1}{}", "Z".repeat(64)),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(
+            miss_t1["usage"]["prompt_tokens_details"]["cached_tokens"],
+            0
+        );
+    }
+
+    // Part B: Shared branching root (root -> root+X, root -> root+Y) is PROTECTED from ancestor_ttl.
+    for y_len in [4096, 8192] {
+        let gw = Gateway::mock_with_mode(
+            Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+            &["first"],
+            1,
+            4,
+            Bounds::default(),
+            hdlab_core::planner::PrefixCacheMode::Ram,
+        )
+        .unwrap();
+        let app = gw.clone().router();
+        let root = "R".repeat(4096);
+        let bx = format!("{root}{}", "X".repeat(4096));
+        let by = format!("{root}{}", "Y".repeat(y_len));
+        for (p, expected) in [(&root, 0), (&bx, 4096), (&by, 4096)] {
+            let v = api(
+                &app,
+                TEXT,
+                "first",
+                json!({"model":MOCK_MODEL,"prompt":format!("{p}!"),"max_tokens":1}),
+                200,
+            )
+            .await;
+            assert_eq!(
+                v["usage"]["prompt_tokens_details"]["cached_tokens"],
+                expected
+            );
+        }
+        let now = std::time::Instant::now();
+        let (ttl, pr) = gw.reclaim_checkpoints_with(
+            now + std::time::Duration::from_secs(65),
+            hdlab_worker::HostMemoryStatus::default(),
+            Some(std::time::Duration::from_secs(300)),
+            Some(std::time::Duration::from_secs(60)),
+            0,
+            0,
+        );
+        assert_eq!((ttl, pr), (0, 0));
+        // Root still hits for a new branch root+Z.
+        let bz = format!("{root}{}", "Z".repeat(64));
+        let hit_root = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{bz}!"),"max_tokens":1}),
+            200,
+        )
+        .await;
+        assert_eq!(
+            hit_root["usage"]["prompt_tokens_details"]["cached_tokens"],
+            4096
+        );
+    }
+}
+
+#[tokio::test]
+async fn stage1_pressure_reclaims_unpinned_and_protects_pinned() {
+    let gw = Gateway::mock_with_mode(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first", "second"],
+        1,
+        4,
+        Bounds::default(),
+        hdlab_core::planner::PrefixCacheMode::Ram,
+    )
+    .unwrap();
+    let app = gw.clone().router();
+    let p_pin = format!("{}!", "P".repeat(4096));
+    let p_free = format!("{}!", "F".repeat(4096));
+    let r_pin = api(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"prompt":p_pin,"max_tokens":1}),
+        200,
+    )
+    .await;
+    api(
+        &app,
+        PIN,
+        "first",
+        json!({"id":r_pin["id"],"ttl_seconds":600}),
+        200,
+    )
+    .await;
+    api(
+        &app,
+        TEXT,
+        "second",
+        json!({"model":MOCK_MODEL,"prompt":p_free,"max_tokens":1}),
+        200,
+    )
+    .await;
+
+    let gib = 1u64 << 30;
+    // Host memory pressure (10 GiB free < 16 GiB floor) evicts seconds unpinned entry, preserves firsts pinned entry.
+    let (ttl, pr) = gw.reclaim_checkpoints_with(
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        hdlab_worker::HostMemoryStatus {
+            host_available_bytes: Some(10 * gib),
+            host_total_bytes: Some(64 * gib),
+            cgroup_available_bytes: None,
+            cgroup_limit_bytes: None,
+        },
+        Some(std::time::Duration::from_secs(300)),
+        Some(std::time::Duration::from_secs(60)),
+        16 * gib,
+        15,
+    );
+    assert_eq!((ttl, pr), (0, 1));
+    let m = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(
+        m.contains("hdlab_checkpoint_pressure_reclaims_total 1\n"),
+        "{m}"
+    );
+
+    // While sustained pressure is active, unpinned entry misses AND new saves are paused (no thrashing).
+    let miss = api(
+        &app,
+        TEXT,
+        "second",
+        json!({"model":MOCK_MODEL,"prompt":p_free,"max_tokens":1}),
+        200,
+    )
+    .await;
+    assert_eq!(miss["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    let follow_during = api(
+        &app,
+        TEXT,
+        "second",
+        json!({"model":MOCK_MODEL,"prompt":p_free,"max_tokens":1}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        follow_during["usage"]["prompt_tokens_details"]["cached_tokens"],
+        0
+    );
+    let m_during = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    let skipped = m_during
+        .lines()
+        .find_map(|line| line.strip_prefix("hdlab_checkpoint_skipped_budget_total{replica=\"0\"} "))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(skipped >= 1, "{m_during}");
+    let hit = api(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"prompt":p_pin,"max_tokens":1}),
+        200,
+    )
+    .await;
+    assert_eq!(hit["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+
+    // Once pressure clears, checkpoint saves resume normally.
+    let (ttl_clr, pr_clr) = gw.reclaim_checkpoints_with(
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        hdlab_worker::HostMemoryStatus {
+            host_available_bytes: Some(100 * gib),
+            host_total_bytes: Some(256 * gib),
+            cgroup_available_bytes: Some(14 * gib),
+            cgroup_limit_bytes: Some(16 * gib),
+        },
+        Some(std::time::Duration::from_secs(300)),
+        Some(std::time::Duration::from_secs(60)),
+        16 * gib,
+        15,
+    );
+    assert_eq!((ttl_clr, pr_clr), (0, 0));
+    let _saved_after = api(
+        &app,
+        TEXT,
+        "second",
+        json!({"model":MOCK_MODEL,"prompt":p_free,"max_tokens":1}),
+        200,
+    )
+    .await;
+    let hit_after = api(
+        &app,
+        TEXT,
+        "second",
+        json!({"model":MOCK_MODEL,"prompt":p_free,"max_tokens":1}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        hit_after["usage"]["prompt_tokens_details"]["cached_tokens"],
+        4096
+    );
+
+    // Cgroup memory pressure triggers reclaim even when host RAM is abundant, still protecting pinned entry.
+    let (ttl2, pr2) = gw.reclaim_checkpoints_with(
+        std::time::Instant::now() + std::time::Duration::from_secs(3),
+        hdlab_worker::HostMemoryStatus {
+            host_available_bytes: Some(100 * gib),
+            host_total_bytes: Some(256 * gib),
+            cgroup_available_bytes: Some(1 * gib),
+            cgroup_limit_bytes: Some(16 * gib),
+        },
+        Some(std::time::Duration::from_secs(300)),
+        Some(std::time::Duration::from_secs(60)),
+        16 * gib,
+        15,
+    );
+    assert_eq!((ttl2, pr2), (0, 1));
+    let m2 = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(
+        m2.contains("hdlab_checkpoint_pressure_reclaims_total 2\n"),
+        "{m2}"
+    );
+    let hit_pin_after_cg = api(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"prompt":p_pin,"max_tokens":1}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        hit_pin_after_cg["usage"]["prompt_tokens_details"]["cached_tokens"],
+        4096
+    );
+}
+
+async fn checkpoint_prompt(app: &Router, tenant: &str, prefix: &str) -> Value {
+    api(
+        app,
+        TEXT,
+        tenant,
+        json!({"model":MOCK_MODEL,"prompt":format!("{prefix}!"),"max_tokens":1}),
+        200,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn stage1_ancestor_ttl_is_tenant_local_and_pins_protect_both_ttls() {
+    use std::time::{Duration, Instant};
+    let gw = Gateway::mock_with_mode(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first", "second"],
+        1,
+        4,
+        Bounds::default(),
+        hdlab_core::planner::PrefixCacheMode::Ram,
+    )
+    .unwrap();
+    let app = gw.clone().router();
+    let root = "R".repeat(4096);
+    let tip = format!("{root}{}", "X".repeat(4096));
+    let saved = checkpoint_prompt(&app, "first", &root).await;
+    checkpoint_prompt(&app, "second", &tip).await;
+    let ttl = Some(Duration::from_secs(60));
+    let sweep = |idle, ancestor| {
+        gw.reclaim_checkpoints_with(
+            Instant::now() + Duration::from_secs(65),
+            Default::default(),
+            idle,
+            ancestor,
+            0,
+            0,
+        )
+    };
+    assert_eq!(sweep(None, ttl), (0, 0));
+    api(
+        &app,
+        PIN,
+        "first",
+        json!({"id":saved["id"],"ttl_seconds":600}),
+        200,
+    )
+    .await;
+    let hit = checkpoint_prompt(&app, "first", &tip).await;
+    assert_eq!(hit["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+    assert_eq!(sweep(None, ttl), (0, 0));
+    assert_eq!(sweep(ttl, None), (2, 0));
+    let hit = checkpoint_prompt(&app, "first", &root).await;
+    assert_eq!(hit["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+}
+
+#[tokio::test]
+async fn stage1_pressure_stops_at_deficit_and_pauses_saves_until_recovery() {
+    let gw = Gateway::mock_with_mode(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first"],
+        1,
+        4,
+        Bounds::default(),
+        hdlab_core::planner::PrefixCacheMode::Ram,
+    )
+    .unwrap();
+    let app = gw.clone().router();
+    let root = "R".repeat(4096);
+    let tip = format!("{root}{}", "X".repeat(4096));
+    checkpoint_prompt(&app, "first", &root).await;
+    checkpoint_prompt(&app, "first", &tip).await;
+    let gib = 1u64 << 30;
+    let sweep = |free| {
+        gw.reclaim_checkpoints_with(
+            std::time::Instant::now(),
+            hdlab_worker::HostMemoryStatus {
+                host_available_bytes: Some(free),
+                host_total_bytes: Some(64 * gib),
+                ..Default::default()
+            },
+            None,
+            None,
+            16 * gib,
+            0,
+        )
+    };
+    assert_eq!(sweep(16 * gib - 1), (0, 1));
+    assert_eq!(sweep(17 * gib), (0, 0));
+    let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(
+        metrics.contains("hdlab_checkpoint_pressure_paused 1\n"),
+        "{metrics}"
+    );
+    let hit = checkpoint_prompt(&app, "first", &tip).await;
+    assert_eq!(hit["usage"]["prompt_tokens_details"]["cached_tokens"], 8192);
+    for _ in 0..2 {
+        let miss = checkpoint_prompt(&app, "first", &root).await;
+        assert_eq!(miss["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    }
+    assert_eq!(sweep(19 * gib), (0, 0));
+    let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(
+        metrics.contains("hdlab_checkpoint_pressure_paused 0\n"),
+        "{metrics}"
+    );
+    checkpoint_prompt(&app, "first", &root).await;
+    let hit = checkpoint_prompt(&app, "first", &root).await;
+    assert_eq!(hit["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+}
+
+#[tokio::test]
+async fn vram_turn_end_admin_and_metrics() {
+    let app = router();
+    let prompt = "z".repeat(65);
+    let req = |text: &str| json!({"model":MOCK_MODEL,"prompt":text,"max_tokens":1,"cache_salt":"example"});
+    let a = api(&app, TEXT, "first", req(&prompt), 200).await;
+    let stats = api(&app, STATS, "first", Value::Null, 200).await;
+    assert_eq!(stats["vram_entries"], 1);
+    assert_eq!(stats["ram_entries"], 0);
+    api(&app, PIN, "second", json!({"id":a["id"]}), 404).await;
+    api(&app, PIN, "first", json!({"id":a["id"]}), 200).await;
+    let follow = format!("{prompt}z!");
+    let b = api(&app, TEXT, "first", req(&follow), 200).await;
+    assert_eq!(b["usage"]["prompt_tokens_details"]["cached_tokens"], 66);
+    let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    for line in [
+        "hdlab_prefix_cache_mode{replica=\"0\",mode=\"vram\"} 1",
+        "hdlab_vram_prefix_pages{replica=\"0\"} ",
+        "hdlab_vram_prefix_entries{replica=\"0\"} ",
+        "hdlab_vram_prefix_hits_total{replica=\"0\"} 1",
+        "hdlab_vram_prefix_evictions_total{replica=\"0\"} 0",
+        "hdlab_kv_effective_free_ratio{replica=\"0\"} ",
+    ] {
+        assert!(metrics.contains(line), "{metrics}");
+    }
+    api(&app, DROP, "first", json!({"cache_salt":"example"}), 200).await;
+    let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(metrics.contains("hdlab_vram_prefix_pages{replica=\"0\"} 0\n"));
+    let cold = api(&app, TEXT, "first", req(&follow), 200).await;
+    assert_eq!(cold["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    api(&app, RESET, "first", json!({}), 200).await;
+    let stats = api(&app, STATS, "first", Value::Null, 200).await;
+    assert_eq!(stats["entries"], 0);
+}
+
+#[cfg(all(
+    feature = "model-deepseek-v41-flash",
+    feature = "capability-drafter",
+    feature = "quant-fitq10"
+))]
+#[tokio::test]
+async fn deepseek_tp3_mock_stream_draft_and_ram_prefix() {
+    use hdlab_core::{launch::Launch, planner::Profile};
+    let profile = Profile::load(include_str!(
+        "../../configs/deepseek_v41_fitq_hybrid_tp3.toml"
+    ))
+    .unwrap();
+    let launch = Launch::Profile {
+        profile: Box::new(profile),
+        checkpoint: None,
+    };
+    let manifest: Value = serde_json::from_slice(&launch.manifest().unwrap()).unwrap();
+    assert_eq!(manifest["draft"], "native-dspark");
+    assert_eq!(manifest["mock"], true);
+    let app = Gateway::from_launch(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first"],
+        1,
+        launch,
+        Some("alias".into()),
+    )
+    .unwrap()
+    .router();
+    let completion = "abcabcabc</think>ok\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"n\" string=\"false\">7</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let mut req = json!({"model":"alias","messages":[{"role":"user","content":"p".repeat(600)},{"role":"assistant","content":"prior"},{"role":"user","content":completion}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"max_tokens":400});
+    let result = api(&app, CHAT, "first", req.clone(), 200).await;
+    let msg = &result["choices"][0]["message"];
+    assert_eq!(msg["reasoning_content"], "abcabcabc");
+    assert_eq!(msg["content"], "ok");
+    assert_eq!(msg["tool_calls"][0]["function"]["arguments"], r#"{"n": 7}"#);
+    assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
+    let t = &result["timings"];
+    let n = t["draft_proposed_tokens"].as_u64().unwrap();
+    let a = t["draft_accepted_tokens"].as_u64().unwrap();
+    assert!(n >= a && a > 0, "{t}");
+    req["stream"] = json!(true);
+    let events = sse(&app, CHAT, req).await;
+    for key in ["reasoning_content", "content"] {
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|e| e["choices"][0]["delta"][key].as_str())
+                .collect::<String>(),
+            msg[key]
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| e["choices"][0]["delta"]["tool_calls"][0]["function"]
+                == msg["tool_calls"][0]["function"])
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["choices"][0]["finish_reason"] == "tool_calls")
+    );
+    let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(metrics.contains("hdlab_cache_hits_total 1\n"), "{metrics}");
 }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -35,19 +36,27 @@ struct Mapping {
     ~Mapping() { if (base) munmap(base, bytes); }
 };
 
-// One outstanding SQE per aligned window. The table worker owns both ring
-// cursors, the file and the buffer until the matching CQE has been consumed.
+constexpr unsigned depth = 64;
+struct Window {
+    uint64_t offset;
+    uint32_t bytes;
+    std::byte* data;
+    int result;
+};
+
+// A single worker owns both cursors and drains each batch before reusing
+// any SQE or DMA storage. Completions can arrive in any order.
 struct Ring {
     int fd{-1}, setup_errno{};
     Mapping sq, cq, entries;
     io_uring_params params{};
     uint64_t sequence{};
-    bool broken{};
+    int broken{};
 
     ~Ring() { if (fd >= 0) close(fd); }
 
     void init() {
-        fd = static_cast<int>(syscall(SYS_io_uring_setup, 2U, &params));
+        fd = static_cast<int>(syscall(SYS_io_uring_setup, depth, &params));
         if (fd < 0) {
             setup_errno = errno;
             if (errno == ENOSYS || errno == EPERM || errno == EACCES) return;
@@ -61,46 +70,58 @@ struct Ring {
         entries.map(fd, params.sq_entries * sizeof(io_uring_sqe), IORING_OFF_SQES);
     }
 
-    int read(int file, void* buffer, uint64_t offset, uint32_t bytes) {
-        if (broken) return -EIO;
+    bool read(int file, std::span<Window*> batch) {
+        if (broken) { errno = broken; return false; }
         const auto& s = params.sq_off;
         auto* tail = reinterpret_cast<unsigned*>(sq.base + s.tail);
-        const unsigned t = __atomic_load_n(tail, __ATOMIC_RELAXED);
-        const unsigned index = t & (params.sq_entries - 1);
-        auto& item = reinterpret_cast<io_uring_sqe*>(entries.base)[index];
-        item = {};
-        item.opcode = IORING_OP_READ;
-        item.fd = file;
-        item.off = offset;
-        item.addr = uintptr_t(buffer);
-        item.len = bytes;
-        item.user_data = ++sequence;
-        reinterpret_cast<unsigned*>(sq.base + s.array)[index] = index;
-        __atomic_store_n(tail, t + 1, __ATOMIC_RELEASE);
+        auto* submitted = reinterpret_cast<unsigned*>(sq.base + s.head);
+        unsigned t = __atomic_load_n(tail, __ATOMIC_RELAXED);
+        const uint64_t first = sequence + 1;
+        for (auto* w : batch) {
+            const unsigned index = t++ & (params.sq_entries - 1);
+            auto& item = reinterpret_cast<io_uring_sqe*>(entries.base)[index];
+            item = {};
+            item.opcode = IORING_OP_READ;
+            item.fd = file;
+            item.off = w->offset;
+            item.addr = uintptr_t(w->data);
+            item.len = w->bytes;
+            item.user_data = ++sequence;
+            reinterpret_cast<unsigned*>(sq.base + s.array)[index] = index;
+        }
+        __atomic_store_n(tail, t, __ATOMIC_RELEASE);
 
         const auto& c = params.cq_off;
         auto* base = cq.base ? cq.base : sq.base;
         auto* head = reinterpret_cast<unsigned*>(base + c.head);
-        const unsigned h = __atomic_load_n(head, __ATOMIC_RELAXED);
         auto* ready = reinterpret_cast<unsigned*>(base + c.tail);
-        auto* submitted = reinterpret_cast<unsigned*>(sq.base + s.head);
+        const unsigned h = __atomic_load_n(head, __ATOMIC_RELAXED);
         unsigned retries = 0;
-        while (__atomic_load_n(ready, __ATOMIC_ACQUIRE) == h) {
-            // Never submit twice if a signal interrupts the wait after issue.
-            const unsigned send = __atomic_load_n(submitted, __ATOMIC_ACQUIRE) == t ? 1 : 0;
-            long rc = syscall(SYS_io_uring_enter, fd, send, 1U, IORING_ENTER_GETEVENTS,
-                              nullptr, size_t(0));
-            if (rc < 0) {
-                if ((errno == EINTR || errno == EAGAIN) && ++retries <= 4) continue;
-                broken = true; // Quarantine this buffer and ring until teardown.
-                return -EIO;
+        // A partial submission must never wait for more than it issued.
+        // Re-read the kernel head after EINTR to avoid double submission.
+        while (__atomic_load_n(ready, __ATOMIC_ACQUIRE) - h < batch.size()) {
+            unsigned send = t - __atomic_load_n(submitted, __ATOMIC_ACQUIRE);
+            long rc = syscall(SYS_io_uring_enter, fd, send, send ? 0U : unsigned(batch.size()),
+                              send ? 0U : IORING_ENTER_GETEVENTS, nullptr, size_t(0));
+            if (rc < 0 || (send && !rc)) {
+                if ((!rc || errno == EINTR || errno == EAGAIN) && ++retries <= 4) continue;
+                broken = errno = rc ? errno : EAGAIN;
+                return false;
             }
         }
-        const auto& result = reinterpret_cast<io_uring_cqe*>(base + c.cqes)[h & (params.cq_entries - 1)];
-        const int value = result.res;
-        broken = result.user_data != sequence;
-        __atomic_store_n(head, h + 1, __ATOMIC_RELEASE);
-        return broken ? -EIO : value;
+        std::array<bool, depth> seen{};
+        for (unsigned i = 0; i < batch.size(); ++i) {
+            const auto& result = reinterpret_cast<io_uring_cqe*>(base + c.cqes)[(h+i) & (params.cq_entries-1)];
+            const auto slot = result.user_data - first;
+            if (slot >= batch.size() || seen[slot]) {
+                broken = errno = EIO;
+                return false;
+            }
+            seen[slot] = true;
+            batch[slot]->result = result.res;
+        }
+        __atomic_store_n(head, h + unsigned(batch.size()), __ATOMIC_RELEASE);
+        return true;
     }
 };
 } // namespace
@@ -113,6 +134,10 @@ struct IoUringReader::Impl {
     // unmapping the window, even after an uncertain submission failure.
     Mapping window_map;
     std::byte* buffer{};
+    // Never reuse an uncertain submission's buffers for synchronous reads.
+    Mapping fallback;
+    std::atomic<bool> synchronous{};
+    std::atomic<int> last_error{};
     Ring ring;
     std::atomic<uint64_t> reads{}, bytes{}, failures{};
 
@@ -134,63 +159,113 @@ struct IoUringReader::Impl {
             actual.st_size != original.st_size) throw std::runtime_error("table lease changed");
         file_size = actual.st_size;
         const size_t padding = align > sysconf(_SC_PAGESIZE) ? align - 1 : 0;
-        window_map.map(-1, size + padding, 0);
+        window_map.map(-1, size_t(depth) * size + padding, 0);
         const auto base = reinterpret_cast<uintptr_t>(window_map.base);
         buffer = window_map.base + ((-base) & (align - 1));
-        std::memset(buffer, 0, window);
         ring.init();
+        synchronous = ring.fd < 0;
+        if (!synchronous) fallback.map(-1, window_map.bytes, 0);
     }
 
-    bool load(uint64_t offset, uint32_t count) {
-        for (int retry = 0; retry < 4; ++retry) {
-            ++reads;
-            int n;
-            if (ring.fd >= 0) n = ring.read(fd, buffer, offset, count);
-            else {
-                n = static_cast<int>(pread(fd, buffer, count, static_cast<off_t>(offset)));
-                if (n < 0) n = -errno;
+    bool load(std::span<Window> windows) {
+        std::array<Window*, depth> pending;
+        unsigned n = 0;
+        for (auto& w : windows) pending[n++] = &w;
+        for (int retry = 0; retry < 8 && n; ++retry) {
+            reads += n;
+            if (!synchronous && retry == 4) synchronous = true;
+            if (!synchronous && !ring.read(fd, {pending.data(), n})) {
+                if (errno != EINTR && errno != EAGAIN) return false;
+                // Part of this batch may still be in flight on the old mapping.
+                auto base = reinterpret_cast<uintptr_t>(fallback.base);
+                buffer = fallback.base + ((-base) & (alignment - 1));
+                for (unsigned i = 0; i < n; ++i)
+                    pending[i]->data = buffer + size_t(i) * window;
+                synchronous = true;
             }
-            if (n == -EAGAIN || n == -EINTR) continue;
-            if (n < 0) return false;
-            bytes += n;
-            // The only legal short read is the originally verified EOF.
-            return uint64_t(n) == std::min<uint64_t>(count, file_size - offset);
+            if (synchronous) {
+                for (unsigned i = 0; i < n; ++i) {
+                    auto& w = *pending[i];
+                    w.result = pread(fd, w.data, w.bytes, w.offset);
+                    if (w.result < 0) w.result = -errno;
+                }
+            }
+            unsigned again = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                auto& w = *pending[i];
+                if (w.result == -EAGAIN || w.result == -EINTR) {
+                    errno = -w.result;
+                    pending[again++] = &w;
+                    continue;
+                }
+                if (w.result < 0) { errno = -w.result; return false; }
+                bytes += w.result;
+                if (uint64_t(w.result) != std::min<uint64_t>(w.bytes, file_size - w.offset)) {
+                    errno = EIO;
+                    return false;
+                }
+            }
+            n = again;
         }
-        return false;
+        return n == 0;
     }
 
     bool read(std::span<ReadExtent> extents) {
         for (const auto& e : extents)
-            if (e.destination.empty() || !fits(e.offset, e.destination.size(), file_size))
+            if (e.destination.empty() || !fits(e.offset, e.destination.size(), file_size)) {
+                errno = EINVAL;
                 return false;
+            }
         std::sort(extents.begin(), extents.end(),
                   [](const auto& a, const auto& b) { return a.offset < b.offset; });
-        uint64_t base = 0, end = 0;
-        for (size_t i = 0; i < extents.size(); ++i) {
-            auto [pos, out] = extents[i];
-            while (!out.empty()) {
-                if (pos < base || pos >= end) {
-                    base = pos & ~uint64_t(alignment - 1);
-                    end = base;
-                    // Include all adjacent or overlapping aligned blocks that fit.
-                    for (size_t j = i; j < extents.size(); ++j) {
-                        const auto& part = extents[j];
-                        if ((part.offset & ~uint64_t(alignment - 1)) > end) break;
-                        uint64_t limit;
-                        if (!align_up(part.offset + part.destination.size(), alignment, limit))
-                            return false;
-                        end = std::min(base + window, std::max(end, limit));
-                        if (end == base + window) break;
-                    }
-                    if (!load(base, static_cast<uint32_t>(end - base))) return false;
+        std::array<Window, depth> windows;
+        unsigned n = 0;
+        size_t first = 0;
+        auto flush = [&] {
+            if (!load({windows.data(), n})) return false;
+            // A long request may cover later, nested requests. Scatter to
+            // every intersecting destination before retiring each window.
+            for (unsigned k = 0; k < n; ++k) {
+                const auto& w = windows[k];
+                const auto limit = w.offset + w.bytes;
+                for (size_t j = first; j < extents.size(); ++j) {
+                    auto [pos, out] = extents[j];
+                    if (pos >= limit) break;
+                    auto lo = std::max(pos, w.offset);
+                    auto hi = std::min(pos + out.size(), limit);
+                    if (lo < hi) std::memcpy(out.data() + (lo - pos), w.data + (lo - w.offset), hi - lo);
+                    if (j == first && pos + out.size() <= limit) ++first;
                 }
-                const size_t n = std::min<uint64_t>(end - pos, out.size());
-                std::memcpy(out.data(), buffer + (pos - base), n);
-                pos += n;
-                out = out.subspan(n);
             }
+            n = 0;
+            return true;
+        };
+
+        uint64_t covered = 0;
+        for (const auto& e : extents) {
+            uint64_t end;
+            if (!align_up(e.offset + e.destination.size(), alignment, end)) {
+                errno = EOVERFLOW;
+                return false;
+            }
+            auto pos = std::max(covered, e.offset & ~uint64_t(alignment - 1));
+            if (pos >= end) continue;
+            // Extend the last aligned run before taking another queue slot.
+            if (n && pos == covered) {
+                auto& prev = windows[n - 1];
+                prev.bytes = std::min<uint64_t>(window, end - prev.offset);
+                pos = prev.offset + prev.bytes;
+            }
+            while (pos < end) {
+                if (n == depth && !flush()) return false;
+                auto len = uint32_t(std::min<uint64_t>(window, end - pos));
+                windows[n] = {pos, len, buffer + size_t(n) * window, 0};
+                ++n;
+                pos += len;
+            }
+            covered = end;
         }
-        return true;
+        return !n || flush();
     }
 };
 
@@ -201,13 +276,17 @@ IoUringReader::IoUringReader(int fd, uint32_t alignment, uint32_t window)
 IoUringReader::~IoUringReader() = default;
 
 bool IoUringReader::read(std::span<ReadExtent> extents) {
-    if (impl_->read(extents)) return true;
+    if (impl_->read(extents)) {
+        impl_->last_error = 0;
+        return true;
+    }
+    impl_->last_error = errno;
     ++impl_->failures;
     return false;
 }
 
 ReaderStats IoUringReader::stats() const noexcept {
     return {impl_->reads.load(), impl_->bytes.load(), impl_->failures.load(),
-            impl_->ring.setup_errno, impl_->ring.fd >= 0};
+            impl_->ring.setup_errno, !impl_->synchronous.load(), impl_->last_error.load()};
 }
 } // namespace hdlab

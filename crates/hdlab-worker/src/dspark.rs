@@ -10,6 +10,43 @@ use hdlab_sys::{HDLAB_NONE, RowC, SlotStepDescC};
 
 pub use hdlab_core::planner::{DFLASH2_MAX_K, DSPARK_MAX_K};
 pub const CHAIN_ROWS: u32 = DFLASH2_MAX_K + 1;
+
+// During DFlash-2 proposal, verify_kind carries a bit per flattened
+// branch start. Verification replaces it with the ABI chain/tree kind.
+fn tree_layout(value: &str, cap: u32) -> Option<(u32, u32)> {
+    if value == "1" || value == "9" || value == "11" {
+        if cap < 4 {
+            return None;
+        }
+        let first = value.parse::<u32>().ok()?;
+        let split = if first == 1 || first >= cap {
+            cap * 4 / 5
+        } else {
+            first
+        };
+        return Some((cap, 1 | (1 << split)));
+    }
+    let mut roots = 0u32;
+    let mut total = 0u32;
+    for part in value.split(',') {
+        let len = part.trim().parse::<u32>().ok()?;
+        if roots.count_ones() == 4 || len == 0 || len > DFLASH2_MAX_K - total {
+            return None;
+        }
+        roots |= 1 << total;
+        total += len;
+    }
+    let depth = total.min(cap);
+    let starts = roots & ((1 << depth) - 1);
+    Some((depth, if starts == 1 { 0 } else { starts }))
+}
+
+pub(crate) fn draft_layout(cap: u32) -> (u32, u32) {
+    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let value = VALUE.get_or_init(|| std::env::var("HDLAB_GLIMMER_TREE").unwrap_or_default());
+    tree_layout(value.trim(), cap).unwrap_or((cap, 0))
+}
+
 pub const DSPARK_BLOCK_ROWS: u32 = DSPARK_MAX_K + 1;
 pub const DSPARK_KV_TOKEN_BYTES: u64 = 10_560; // 5 layers × 8 heads × K/V × (128 + 4)
 pub const DSPARK_SLACK: u64 = 16;
@@ -26,6 +63,7 @@ pub struct DraftMode {
 pub fn draft_mode_code(mode: &str) -> Result<DraftMode> {
     let (native_mode, draft_mask, max_k, block_rows) = match mode {
         "off" => ("off", 0, 0, 0),
+        "native-dspark" => ("native-dspark", 8, 5, 6),
         "external-mtp" => ("external-mtp", 4, QWEN_DRAFT_K, 0),
         "block-tap" | "dspark" => ("block-tap", 8, DSPARK_MAX_K, DSPARK_BLOCK_ROWS),
         "dflash2" => ("block-tap", 8, DFLASH2_MAX_K, CHAIN_ROWS),
@@ -93,6 +131,13 @@ pub struct VerifyChainPlan {
     pub verify_words: ChainRows<u32>,
 }
 
+impl VerifyChainPlan {
+    pub(crate) fn set_lora(&mut self, pack: u32) {
+        for row in self.rows.iter_mut() {
+            row.reserved = pack;
+        }
+    }
+}
 pub(crate) fn lookahead_page(
     pages: &[u64],
     pos: u64,
@@ -205,9 +250,21 @@ fn build_chain(
         (0.0..=1.0).contains(&min_confidence) && (0.0..=1.0).contains(&min_cumulative_confidence),
         "invalid confidence threshold"
     );
+    let roots = slot.verify_kind;
+    let mut starts = 0u32;
     let mut ids = ChainRows::default();
     ids.push(i32::try_from(root)?);
-    for &(token, confidence) in candidates {
+    let mut skip = false;
+    for (i, &(token, confidence)) in candidates.iter().enumerate() {
+        let start = i == 0 || roots & (1 << i) != 0;
+        if start {
+            cum = 1.0;
+            skip = (1..ids.len()).any(|j| starts & (1 << j) != 0 && ids[j] as u32 == token);
+        }
+        if skip || (roots != 0 && token == u32::MAX) {
+            skip = true;
+            continue;
+        }
         ensure!(
             (0.0..=1.0).contains(&confidence),
             "invalid draft confidence"
@@ -218,10 +275,15 @@ fn build_chain(
             min_cumulative_confidence,
             &mut cum,
         ) {
-            break;
+            skip = true;
+            continue;
+        }
+        if start {
+            starts |= 1 << ids.len();
         }
         ids.push(i32::try_from(token)?);
     }
+    let use_tree = starts.count_ones() > 1;
     if !keep_anchor && ids.len() == 1 {
         return Ok(None);
     }
@@ -234,7 +296,7 @@ fn build_chain(
         slot.committed_pos <= CONTEXT - u64::from(n),
         "chain exceeds context"
     );
-    slot.verify_kind = 1;
+    slot.verify_kind = if use_tree { 2 } else { 1 };
     slot.draft_k = n - 1;
     slot.row_count = n;
     slot.token_offset = slot.row_start;
@@ -249,22 +311,37 @@ fn build_chain(
     let mut verify_words = ChainRows::default();
     for j in 0..n {
         let index = slot.row_start + j;
+        let (pos_off, parent, word) = if j == 0 {
+            (0, HDLAB_NONE, 1)
+        } else {
+            let first = 31 - (starts & ((1 << (j + 1)) - 1)).leading_zeros();
+            let depth = j - first + 1;
+            let parent = if depth == 1 {
+                slot.row_start
+            } else {
+                index - 1
+            };
+            (
+                u64::from(depth),
+                parent,
+                1 | (((1u32 << depth) - 1) << first),
+            )
+        };
         rows.push(RowC {
             slot_index,
             token_index: index,
-            position: slot.committed_pos + u64::from(j),
+            position: slot.committed_pos + pos_off,
             slot_generation: slot.slot_generation,
             cache_salt: slot.cache_salt,
             write_mask: 1,
             sample: 1,
             grammar_index: HDLAB_NONE,
-            parent_row: if j == 0 { HDLAB_NONE } else { index - 1 },
+            parent_row: parent,
             verify_word_start: index,
             verify_word_count: 1,
             ..Default::default()
         });
-        // validate_verify inherits the parent's local mask and sets bit j.
-        verify_words.push((1 << (j + 1)) - 1);
+        verify_words.push(word);
     }
     Ok(Some(VerifyChainPlan {
         slot,
@@ -302,20 +379,33 @@ pub(crate) fn apply_chain_outcome<'a>(
         .context("missing target draw")?;
     let sampler = &plan.slot.sampler;
     let mut offset = sampler.rng_offset;
+    let mut tail = tail.clone();
+    let mut cur = 0;
+    let mut accepted_ids = ChainRows::<i32>::default();
+    accepted_ids.push(plan.ids[0]);
     for (i, draw) in draws.iter().enumerate() {
         let token = i32::try_from(draw.token)?;
-        let matched = plan.ids.get(i + 1) == Some(&token);
+        let next = if plan.slot.verify_kind == 2 {
+            let parent = plan.slot.row_start + cur as u32;
+            (cur + 1..plan.rows.len())
+                .find(|&j| plan.rows[j].parent_row == parent && plan.ids[j] == token)
+        } else {
+            (plan.ids.get(i + 1) == Some(&token)).then_some(i + 1)
+        };
         ensure!(
-            matched == (i < accepted_count as usize),
+            next.is_some() == (i < accepted_count as usize),
             "inconsistent accepted prefix"
         );
+        if let Some(j) = next {
+            cur = j;
+            accepted_ids.push(token);
+        }
         if sampler.temperature > 0.0 {
             offset = offset.checked_add(1).context("RNG offset overflow")?;
         }
         ensure!(draw.next_offset == offset, "inconsistent target RNG offset");
     }
-    let mut tail = tail.clone();
-    tail.extend(&plan.ids[..advance as usize]);
+    tail.extend(&accepted_ids);
     let pos = plan.slot.committed_pos;
     Ok(ChainOutcome {
         advance,
@@ -363,6 +453,70 @@ mod tests {
             logprob: -0.5,
             top: vec![(token, -0.5)],
         }
+    }
+
+    #[test]
+    fn tree_settings_and_pruned_paths() -> Result<()> {
+        for value in ["0", "", "16", "2,,1", "10,6", "1,0", "1,1,1,1,1", "-3"] {
+            assert_eq!(tree_layout(value, 15), None);
+        }
+        for (value, split) in [("1", 12), ("9", 9), ("11", 11)] {
+            assert_eq!(tree_layout(value, 15), Some((15, 1 | (1 << split))));
+        }
+        assert_eq!(tree_layout("4", 15), Some((4, 0)));
+        assert_eq!(tree_layout("10,3,1,1", 12), Some((12, 1025)));
+        let mut d = slot(63);
+        d.verify_kind = tree_layout("3,2,1,1", 15).unwrap().1;
+        let ids = [10, u32::MAX, 90, 11, 12, 11, 13].map(|x| (x, 1.0));
+        let p = build_block_chain(d, 0, 9, &ids, 0.0, 0.0)?.unwrap();
+        assert_eq!(p.ids, [9, 10, 11, 12, 13]);
+        assert_eq!(p.verify_words, [1, 3, 5, 13, 17]);
+        Ok(())
+    }
+
+    #[test]
+    fn every_tree_path_and_bonus() -> Result<()> {
+        for n in 2..=15 {
+            for roots in (3u32..1 << n).step_by(2).filter(|r| r.count_ones() <= 4) {
+                let ids: Vec<_> = (10..10 + n).map(|id| (id, 1.0)).collect();
+                for temp in [0.0, 0.7] {
+                    let mut d = slot(63);
+                    d.verify_kind = roots;
+                    d.sampler.temperature = temp;
+                    let p = build_block_chain(d, 0, 9, &ids, 0.0, 0.0)?.unwrap();
+                    assert_eq!(p.slot.verify_kind, 2);
+                    let mut path = Vec::new();
+                    let mut mask = 1;
+                    let mut tail = Tail::default();
+                    tail.extend(&[8; 63]);
+                    let offset = |depth: usize| 100 + if temp > 0.0 { depth as u64 } else { 0 };
+                    let miss = [draw(99, offset(1))];
+                    assert_eq!(apply_chain_outcome(&p, &tail, 0, &miss)?.committed_pos, 64);
+                    for j in 1..=n {
+                        if roots & (1 << (j - 1)) != 0 {
+                            path.clear();
+                            mask = 1;
+                        }
+                        mask |= 1 << j;
+                        let row = &p.rows[j as usize];
+                        let parent = if path.is_empty() { 0 } else { j - 1 };
+                        assert_eq!(row.parent_row, d.row_start + parent);
+                        assert_eq!(row.position, 64 + path.len() as u64);
+                        assert_eq!(p.verify_words[j as usize], mask);
+                        path.push(draw(9 + j, offset(path.len() + 1)));
+                        let accepted = path.len() as u32;
+                        path.push(draw(99, offset(path.len() + 1)));
+                        let out = apply_chain_outcome(&p, &tail, accepted, &path)?;
+                        assert_eq!(out.committed_pos, 64 + u64::from(accepted));
+                        assert_eq!(out.page_delta, 1);
+                        assert_eq!(out.next_rng_offset, offset(path.len()));
+                        assert_eq!(out.draws.last().unwrap().token, 99);
+                        path.pop();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

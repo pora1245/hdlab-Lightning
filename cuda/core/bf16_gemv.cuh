@@ -24,7 +24,7 @@ constexpr bool packed_decode_split_k(unsigned n, unsigned rows, unsigned cols, u
 
 // Shared model-portable multi-output BF16 GEMV & small-batch TC descriptor.
 // Batches up to 4 BF16 projections sharing the same FP32 activation vector x
-// (e.g., GDN in_proj_a+b, QSA k+v+index, DeepSeek MLA q_a+kv_a, GLM k+v, SwiGLU gate+up,
+// (e.g., GDN in_proj_a+b, QSA k+v+index, MLA q_a+kv_a, k+v, SwiGLU gate+up,
 // and TP1..8 shards) into a single launch with zero extra VRAM or workspace at n<=2.
 struct Bf16GemvSeg {
     const uint8_t* w{};

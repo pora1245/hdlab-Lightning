@@ -137,6 +137,16 @@ struct DFlash2Config {
                uint64_t(num_key_value_heads) * kv_row_bytes(kv_format);
     }
 
+    bool valid_fitq_geometry() const {
+        return target_layer_ids == std::vector<uint32_t>{1, 13, 25, 37, 49} &&
+               hidden_size == 6656 && intermediate_size > 0 && intermediate_size % 128u == 0 &&
+               num_hidden_layers > 0 && num_hidden_layers <= 5 &&
+               num_attention_heads == 32 && num_key_value_heads == 8 && head_dim == 128 &&
+               vocab_size == 202048 && selector_rank == 256 && selector_top_k == 16 &&
+               block_size == 16 && mask_token_id == 201818 && conv_group_size == 16 &&
+               conv_kernel_size == 2 && sliding_window == 2048;
+    }
+
     static bool load(const std::string& dir, DFlash2Config& out, std::string* err = nullptr,
                      fitq10::Mode mode = fitq10::Mode::Fast) try {
         out = {};
@@ -211,12 +221,7 @@ struct DFlash2Config {
         }
 
         if (out.fitq) {
-            if (out.target_layer_ids != std::vector<uint32_t>{1, 13, 25, 37, 49} ||
-                out.hidden_size != 6656 || out.intermediate_size != 19968 || out.num_hidden_layers != 5 ||
-                out.num_attention_heads != 32 || out.num_key_value_heads != 8 || out.head_dim != 128 ||
-                out.vocab_size != 202048 || out.selector_rank != 256 || out.selector_top_k != 16 ||
-                out.block_size != 16 || out.mask_token_id != 201818 || out.conv_group_size != 16 ||
-                out.conv_kernel_size != 2 || out.sliding_window != 2048)
+            if (!out.valid_fitq_geometry())
                 return fail("unsupported Glimmer15 FITQ drafter geometry");
             out.quant_kind = qlinear::QuantKind::Fitq10;
             out.fitq->plan(out);

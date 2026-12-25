@@ -1,3 +1,4 @@
+#include <bit>
 #include "abi/platform_handle.hpp"
 #include "core/static_arena.hpp"
 #include "models/muse_glimmer15/glimmer15_driver.hpp"
@@ -5,6 +6,9 @@
 #include "core/sampling_parallel.hpp"
 #include "quant/safetensors/safetensors.hpp"
 #include "quant/fitq10/fitq10_loader.hpp"
+#ifdef HDLAB_ENABLE_VISION
+#include "models/muse_glimmer15/glimmer15_vision.cuh"
+#endif
 #include <mutex>
 #include <unordered_map>
 
@@ -24,6 +28,15 @@ namespace hdlab::glimmer15 {
 
 namespace {
 constexpr uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); }
+
+constexpr uint64_t features = (8ull << 1) | abi::HDLAB_FEATURE_VRAM_PREFIX_CACHE;
+
+struct alignas(256) GlimmerVramStateHeader {
+    uint64_t magic, version, layout_id, anchor_pos, bundle_id, bundle_generation, cache_salt, namespace_epoch;
+    uint64_t active_swa, active_draft, swa_bytes, draft_bytes, packed, state_count, kv_pages_digest;
+    uint64_t reserved[16], header_checksum;
+};
+static_assert(sizeof(GlimmerVramStateHeader) == 256);
 
 struct alignas(256) GlimmerBundleHeader {
     uint64_t magic, version, layout_id, anchor_pos, page_count;
@@ -98,6 +111,13 @@ struct ComputeScratch {
     uint64_t o_s_in, o_s_buf, o_s_out, o_s_stat, o_s_top, o_s_mask, o_s_scratch;
     uint64_t scratch_bytes{};
 
+    // On the target stream both F and the activation prefix of C die at
+    // the logit boundary. Penalty staging uses the larger span. Put the
+    // sampler in the smaller one without touching logits or draft taps.
+    uint64_t sampler_reuse(uint64_t f) const {
+        return std::min(f,o_lgt) >= scratch_bytes ? bytes-align_up(o_s_scratch,4096) : 0;
+    }
+
     ComputeScratch(const ModelConfig& cfg, uint32_t max_chunk_rows, uint32_t max_logit_rows,
                    uint32_t max_slots, bool verify) {
         const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
@@ -159,7 +179,7 @@ uint32_t table_width(const ModelConfig& cfg, uint32_t pages) {
 // One layout for both the capacity query and the actual F allocation.
 struct LinearScratch {
     uint64_t act_q_bytes{}, act_s_bytes{}, act_g_bytes{};
-    uint32_t max_k{}, split_limit{};
+    uint32_t max_k{}, decode_split_limit{}, verify_tc_split_limit{};
     uint64_t split_bytes{}, fitq_in_bytes{}, fitq_out_bytes{}, fitq_ws_bytes{};
 
     LinearScratch(const ModelConfig& cfg, uint32_t rows, qlinear::QuantKind kind,
@@ -173,7 +193,7 @@ struct LinearScratch {
             fitq_in_bytes = align_up(uint64_t(rows) * input_k * sizeof(float), 256);
             fitq_ws_bytes = 152ull << 20;
 #if HDLAB_FAST_FMAD
-            if (mode == ExecMode::Fast && fitq10::t4_prefill_direct()) {
+            if (mode == ExecMode::Fast && fitq10::t4_prefill_direct() && !draft_f32_out) {
                 fitq_ws_bytes = (rows <= 256u) ? (24ull << 20) : (64ull << 20);
                 // Fused QKV needs three independently aligned workspace leases.
                 const auto width = std::max(cfg.hidden_size, draft_hidden);
@@ -196,11 +216,16 @@ struct LinearScratch {
             act_s_bytes = align_up(uint64_t(rows) * sizeof(float), 256);
             act_g_bytes = align_up(uint64_t(rows) * (max_k / fq4::GROUP_SIZE) * sizeof(int32_t), 256);
         }
-        // Match single-token split reductions even for large verify batches.
+        // Tensor Core verify shares each KV tile across 16 heads and up to four rows.
+        // Reserve more splits to keep small verify batches parallel even on low-SM devices.
         if (sms && cfg.head_dim == decode_head_dim) {
-            split_limit = attention_splits(sms, cfg.num_attention_heads, 1);
-            split_bytes = uint64_t(std::max(decode_rows, verify_rows)) * cfg.num_attention_heads * split_limit *
-                          sizeof(AttentionPartial);
+            decode_split_limit = attention_splits(sms, cfg.num_attention_heads, 1);
+            verify_tc_split_limit = decode_split_limit;
+            if (verify_rows && cfg.kv_format == KvFormat::RhtInt8Kv && cfg.num_key_value_heads &&
+                (cfg.num_attention_heads / cfg.num_key_value_heads) % 16u == 0)
+                verify_tc_split_limit = std::max(decode_split_limit, std::min(16u, verify_rows <= 64u ? 16u : 8u));
+            split_bytes = uint64_t(std::max(decode_rows, verify_rows)) * cfg.num_attention_heads *
+                          std::max(decode_split_limit, verify_tc_split_limit) * sizeof(AttentionPartial);
         }
     }
 
@@ -222,8 +247,8 @@ struct LinearScratch {
 
 bool cuda_ok(cudaError_t e) { return e == cudaSuccess; }
 
-bool env_use_graph() {
-    if (const char* v = std::getenv("HDLAB_GLIMMER_GRAPH")) {
+bool env_use_graph(const char* name = "HDLAB_GLIMMER_GRAPH") {
+    if (const char* v = std::getenv(name)) {
         if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) return false;
         if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0) return true;
     }
@@ -251,6 +276,23 @@ struct LayerWeights {
     const __nv_bfloat16* pre_ffn_norm{};
     const __nv_bfloat16* post_ffn_norm{};
 };
+
+bool qkvg_fused_ok(const LayerWeights& lw, uint32_t rows, bool fast_decode) {
+    const auto& q = lw.q_proj.fitq.w;
+    const auto code = q.layout.code;
+    if (lw.k_proj.fitq.w.layout.code == code && lw.v_proj.fitq.w.layout.code == code &&
+        lw.gate_attn.fitq.w.layout.code == code) return true;
+    if (!fast_decode || rows > 32) return false;
+
+    const auto group = q.group(0, 0, 0);
+    unsigned chunks = 0;
+    for (const auto* proj : {&lw.q_proj, &lw.k_proj, &lw.v_proj, &lw.gate_attn}) {
+        const auto& w = proj->fitq.w;
+        if (!fitq10::sm80::mixed_stream_weight(w) || w.group(0, 0, 0) != group) return false;
+        chunks += w.layout.rows / fitq10::sm80::M_CTA;
+    }
+    return fitq10::sm80::dense_tile(rows, chunks) <= 16;
+}
 
 } // namespace
 
@@ -291,6 +333,7 @@ struct Driver::Impl {
     int device{0};
     unsigned sms{1};
     bool rht_gqa{};
+    bool use_verify_tc{true};
     uint64_t total_vram{};
     uint64_t avail_vram{};
     uint64_t group_id{1};
@@ -301,12 +344,255 @@ struct Driver::Impl {
     uint8_t* shm{};
     uint64_t shm_extent{}, next_op{};
     CompletionC completion{};
+    struct DraftDistMeta {
+        uint64_t committed_pos{};
+        uint64_t slot_generation{};
+        uint32_t proposed_k{};
+        bool valid{};
+        int32_t proposed_ids[16]{};
+        int32_t anchor{};
+        uint32_t roots{};
+    };
     struct Lease {
+        DraftDistMeta proposal{};
         SlotStepDescC owner{};
         uint64_t committed{}, seeded{};
         uint32_t counted{}, unique{};
     };
     std::vector<Lease> leases;
+#ifdef HDLAB_ENABLE_VISION
+    std::unique_ptr<vision::GlimmerVisionTower> tower;
+    std::unique_ptr<fitq10::Container> sidecar;
+    uint8_t* vision_work{};
+    uint64_t vision_w{}, vision_f{}, tail_bytes{}, image_stride{};
+    uint32_t image_limit{};
+    struct CachedImage {
+        uint64_t generation{}, id{}, start{};
+        uint32_t height{}, width{}, page{};
+    };
+    std::vector<CachedImage> cached_images;
+    dflash2::PinnedArray<uint8_t> spilled_images;
+    std::vector<uint8_t> tail_bundle;
+    // CUDA 13 cudafe fails to instantiate vector for this anonymous ABI typedef.
+    std::unique_ptr<PageRefC[]> tail_refs;
+    size_t tail_count{};
+
+    void plan_vision(const ArenaConfigC& c, unsigned slots) {
+        const char* path = std::getenv("HDLAB_GLIMMER_VISION_DIR");
+        if (!c.vision && !(path && *path)) {
+            if (!initialized) {
+                tower.reset();
+                sidecar.reset();
+                vision_w=vision_f=tail_bytes=image_stride=0;
+            }
+            return;
+        }
+        if (cfg.quant_kind != qlinear::QuantKind::Fitq10 || cfg.hidden_size != vision::out_dim)
+            throw std::runtime_error("Glimmer vision requires FITQ10");
+        if (initialized) return;
+        if (!tower) {
+            std::string file = path && *path ? path : opts.checkpoint_dir + "/../vision_t4";
+            if (!file.ends_with(".fitq")) file += "/vision_t4.fitq";
+            sidecar.reset(new fitq10::Container(vision::Layout::open(file, false)));
+            tower = std::make_unique<vision::GlimmerVisionTower>(*sidecar,
+                opts.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict);
+        }
+        const char* env = std::getenv("HDLAB_GLIMMER_VISION_MODE");
+        std::string_view mode = env ? env : "auto";
+        if (mode != "streaming" && mode != "resident" && mode != "auto")
+            throw std::runtime_error("invalid HDLAB_GLIMMER_VISION_MODE");
+        // The worker retries its minimum-context search with vision=2.
+        tower->streaming = mode == "streaming" || (mode == "auto" && c.vision == 2);
+        image_limit = c.max_image_tiles ? std::min(4096u, c.max_image_tiles) : 4096u;
+        image_stride = uint64_t(image_limit) * vision::out_dim * 2;
+        vision_w = tower->weight_bytes();
+        vision_f = tower->streaming ? 0 : tower->scratch_bytes() + slots * image_stride;
+        auto page = cfg.global_page_bytes(64);
+        tail_bytes = tower->streaming ? (tower->scratch_bytes()+page-1)/page*page : 0;
+        if (tail_bytes >= (130ull<<20) || (c.pages && tail_bytes > c.pages * page))
+            throw std::runtime_error("insufficient vision tail pages");
+    }
+
+    uint64_t vision_c_bytes() const {
+        // Only nrm..logits is dead after embed_norm. Keep d_hidden and the
+        // uploaded token/position arrays live across every image in a batch.
+        return reinterpret_cast<const uint8_t*>(d_token_ids) - reinterpret_cast<const uint8_t*>(d_norm);
+    }
+    void init_vision(uint64_t page) {
+        if (!tower) return;
+        cached_images.resize(max_slots);
+        if (tower->streaming) {
+            if (tail_bytes > page*max_pages) throw std::runtime_error("short vision tail");
+            vision_work = p_buf + page*max_pages - tail_bytes;
+            tail_bundle.resize(tail_bytes);
+            tail_count = tail_bytes / page;
+            tail_refs.reset(new PageRefC[tail_count]);
+            for (size_t i=0; i<tail_count; ++i) {
+                tail_refs[i] = abi::record<PageRefC>();
+                tail_refs[i].id = max_pages-tail_count+i;
+            }
+            if (!spilled_images.allocate(max_slots*image_stride))
+                throw std::runtime_error("vision continuation staging");
+        } else {
+            vision::check(allocate(&vision_work, vision_f));
+        }
+        tower->init(*sidecar, w_buf+w_bytes-vision_w, vision_work, image_limit, vision_c_bytes());
+        sidecar.reset();
+        std::fprintf(stderr,"Glimmer vision %s W=%llu scratch=%llu tail_pages=%zu\n",
+            tower->streaming?"streaming":"resident",(unsigned long long)vision_w,
+            (unsigned long long)tower->scratch_bytes(),tail_count);
+    }
+
+    // Raw Glimmer patches use rope_delta for the row within this image.
+    // A tagged lease from the worker proves whether the tail was free.
+    // Standalone ABI callers have no allocator snapshot, so always preserve it.
+    static uint32_t image_lease(const VisionSpanC& v) {
+        return v.data.lease >> 32 == 0x474c4d52u ? uint32_t(v.data.lease) : 0x80000000u;
+    }
+    bool valid_images(const StepPlanC& p) const {
+        if (!tower || p.step_kind!=1 || !p.vision_spans || p.num_vision_spans>p.num_rows) return false;
+        uint32_t end=0;
+        for (unsigned j=0; j<p.num_vision_spans; ++j) {
+            const auto& v=p.vision_spans[j];
+            if (!abi::header(&v) || v.slot_index>=p.num_slots || !abi::header(&v.data) ||
+                !v.data.ptr || v.data.space || v.encoding!=1 || v.hidden!=vision::out_dim ||
+                !v.token_count || v.grid_t!=1 || !v.grid_h || !v.grid_w || ((v.grid_h|v.grid_w)&1) ||
+                v.first_row<end || v.rope_delta<0) return false;
+            auto n=uint64_t(v.grid_h)*v.grid_w;
+            const auto& d=p.slots[v.slot_index];
+            if (n>4ull*image_limit || v.data.bytes!=n*1176*2 ||
+                uint64_t(v.rope_delta)+v.token_count>n/4 || v.first_row<d.row_start ||
+                uint64_t(v.first_row)+v.token_count>uint64_t(d.row_start)+d.row_count ||
+                uint64_t(v.rope_delta)>d.committed_pos+v.first_row-d.row_start) return false;
+            const auto page=image_lease(v)&0x7fffffffu;
+            if (tower->streaming && page &&
+                (page>max_pages || (page-1)*cfg.global_page_bytes(64)+n/4*vision::out_dim*2 >
+                 uint64_t(max_pages)*cfg.global_page_bytes(64)-tail_bytes)) return false;
+            end=v.first_row+v.token_count;
+            for (auto i=v.first_row; i<end; ++i) if (toks.ptr[i]!=200092) return false;
+        }
+        return true;
+    }
+
+    // A single virtual slot represents exactly the overlapping P pages,
+    // including pinned cache and shared prefixes. S and draft state stay put.
+    // Use the same OffloadC page transport as RAM checkpoints. No remapping.
+    void swap_tail(bool restore) {
+        auto o=abi::record<OffloadC>();
+        o.direction=restore ? 1 : 0;
+        o.slot_id=max_slots;
+        o.pages=tail_refs.get();
+        o.page_count=uint32_t(tail_count);
+        o.shm_bytes=tail_bytes;
+        if (!transfer_ram(o,tail_bundle.data(),nullptr,nullptr,0,0,0,0,0,0))
+            throw std::runtime_error("vision tail transfer failed");
+    }
+
+    void inject(const StepPlanC& p) {
+        bool saved=false;
+        try {
+            for (unsigned j=0; j<p.num_vision_spans; ++j) {
+                const auto& v=p.vision_spans[j];
+                const auto& d=p.slots[v.slot_index];
+                auto& cache=cached_images[d.slot_id];
+                const uint64_t start=d.committed_pos+v.first_row-d.row_start-v.rope_delta;
+                const auto id=v.image_id;
+                const unsigned count=v.grid_h*v.grid_w/4;
+                auto* base=tower->streaming ? spilled_images.data() : vision_work+tower->scratch_bytes();
+                auto* stored=reinterpret_cast<vision::B*>(base+image_stride*d.slot_id);
+                // The worker holds a separate low-page lease through the
+                // last prefill chunk, independent of the high scratch band.
+                const auto page=image_lease(v)&0x7fffffffu;
+                if (tower->streaming && page)
+                    stored=reinterpret_cast<vision::B*>(p_buf+(page-1)*cfg.global_page_bytes(64));
+                auto* rows=stored;
+                if (!v.rope_delta || cache.generation!=d.slot_generation || cache.id!=id ||
+                    cache.start!=start || cache.height!=v.grid_h || cache.width!=v.grid_w || cache.page!=page) {
+                    if (tower->streaming && (image_lease(v)>>31) && !saved) {
+                        swap_tail(false);
+                        saved=true;
+                    }
+                    rows=tower->encode(stream,lctx,static_cast<const vision::B*>(v.data.ptr),
+                        {int(v.grid_h),int(v.grid_w)},tower->streaming && !page && count<=1024 ? nullptr : stored,d_norm,vision_c_bytes());
+                    // Streaming returns its entire device lease before the
+                    // decoder runs. Spill only a split image across that gap.
+                    if (rows!=stored && v.rope_delta+v.token_count<count)
+                        vision::check(cudaMemcpyAsync(stored,rows,uint64_t(count)*vision::out_dim*2,
+                                                       cudaMemcpyDefault,stream));
+                    cache={d.slot_generation,id,start,v.grid_h,v.grid_w,page};
+                }
+                vision::scatter(stream,d_hidden,v.first_row,rows,int(v.rope_delta),v.token_count);
+                if (v.rope_delta+v.token_count==count) cache={};
+            }
+        } catch (...) {
+            if (tower) tower->sync_copy();
+            if (saved) swap_tail(true);
+            throw;
+        }
+        if (saved) swap_tail(true);
+    }
+#endif
+
+    bool transfer_ram(const OffloadC& o, uint8_t* pages, uint8_t* state, int32_t* table,
+                      uint64_t swa, uint64_t target_bytes, uint64_t target_stride,
+                      uint64_t target_planes, uint64_t planes, uint64_t draft_bytes) {
+        auto& b=*this;
+        const bool restore=o.direction==1;
+        const uint64_t page_bytes=cfg.global_page_bytes(64);
+        const size_t base=size_t(o.slot_id)*max_pages_per_slot;
+        // Alternate two pinned slabs so CPU first-touch/copy can overlap DMA.
+        // A slab cannot be consumed (SAVE) or overwritten (RESTORE) until its event.
+        struct Pending { uint8_t* host{}; size_t size{}; };
+        Pending pending[2]{};
+        bool ok = true;
+        unsigned next = 0;
+        auto retire = [&](unsigned i) {
+            auto& p = pending[i];
+            if (!p.size || !ok) return;
+            ok = cuda_ok(cudaEventSynchronize(b.slab_done[i]));
+            if (ok && !restore) std::memcpy(p.host, b.bounce.data() + i * b.slab_bytes, p.size);
+            p = {};
+        };
+        auto copy = [&](void* host, void* device, size_t bytes) {
+            auto* h = static_cast<uint8_t*>(host);
+            auto* d = static_cast<uint8_t*>(device);
+            while (ok && bytes) {
+                const unsigned i = next;
+                next ^= 1;
+                retire(i);
+                if (!ok) break;
+                const size_t n = std::min(bytes, b.slab_bytes);
+                auto* slab = b.bounce.data() + i * b.slab_bytes;
+                if (restore) std::memcpy(slab, h, n);
+                ok = cuda_ok(restore ? cudaMemcpyAsync(d, slab, n, cudaMemcpyHostToDevice, b.stream)
+                                     : cudaMemcpyAsync(slab, d, n, cudaMemcpyDeviceToHost, b.stream)) &&
+                     cuda_ok(cudaEventRecord(b.slab_done[i], b.stream));
+                pending[i] = {h, n};
+                h += n;
+                d += n;
+                bytes -= n;
+            }
+        };
+        // Target is [slot][layer][K/V]. Assistant is [layer][K/V][slot].
+        if (state) {
+            auto* target = b.s_buf + o.slot_id * swa;
+            if (target_bytes == target_stride) copy(state, target, target_planes * target_stride);
+            else for (uint32_t i = 0; i < target_planes; ++i)
+                copy(state + i * target_bytes, target + i * target_stride, target_bytes);
+            auto* assistant = state + target_planes * target_bytes;
+            for (uint32_t i = 0; i < planes; ++i)
+                copy(assistant + i * draft_bytes, b.draft.kv_ring_base + i * b.draft.kv_layer_stride_elems +
+                     o.slot_id * b.draft.kv_slot_stride_elems, draft_bytes);
+        }
+        for (uint32_t j = 0; j < o.page_count; ++j) {
+            copy(pages + j * page_bytes, b.p_buf + o.pages[j].id * page_bytes, page_bytes);
+            if (restore && table) table[j] = int32_t(o.pages[j].id);
+        }
+        if (restore && table) copy(table, b.d_page_tables + base, o.page_count * sizeof(int32_t));
+        retire(0);
+        retire(1);
+        return cuda_ok(cudaStreamSynchronize(stream)) && ok;
+    }
 
     bool owns(const GroupC& g) const {
         return abi::header(&g) && sealed && g.id == group_id && g.generation == generation;
@@ -335,12 +621,13 @@ struct Driver::Impl {
     uint32_t max_logit_rows{};
     uint64_t guard_bytes{};
     AttentionPartial* partials{};
-    uint32_t split_limit{};
+    uint32_t decode_split_limit{}, verify_tc_split_limit{};
     dflash2::PinnedArray<int32_t> toks, picked;
     dflash2::PinnedArray<uint32_t> pos, sids, sample_rows;
     dflash2::PinnedArray<VerifyRow> verify_rows;
     std::vector<uint8_t> seen_slots, page_access;
     std::vector<int32_t> row_gpu_idx;
+    std::vector<const DraftProposal*> row_proposals;
     std::vector<const void*> mask_sources;
     static constexpr size_t slab_bytes = 4u << 20;
     dflash2::PinnedArray<uint8_t> bounce;
@@ -348,6 +635,8 @@ struct Driver::Impl {
     uint64_t forward_bytes{};
     __nv_bfloat16* compact_taps{};
     uint8_t* sampler_stage{};
+    uint8_t* row_stage{};
+    size_t pos_offset{}, slot_offset{}, verify_offset{}, last_offset{};
     SampleInput *h_s_in{}, *d_s_in{};
     SampleBuffers *h_s_buf{}, *d_s_buf{};
     SampleOutput *h_s_out{}, *d_s_out{};
@@ -416,8 +705,9 @@ struct Driver::Impl {
     uint32_t draft_input_width() const {
         return draft_limit && draft.cfg.fitq ? draft.cfg.hidden_size * draft.cfg.num_taps() : 0u;
     }
+    bool main_needs_f32_out{false};
     bool draft_needs_f32_out() const {
-        return draft_limit && draft.cfg.fitq && draft.cfg.fitq->needs_f32_out;
+        return main_needs_f32_out || (draft_limit && draft.cfg.fitq && draft.cfg.fitq->needs_f32_out);
     }
 
     static uint32_t verify_slots(const ArenaConfigC& ac) {
@@ -497,10 +787,13 @@ struct Driver::Impl {
     bool opt_decode{true};
     std::array<cudaGraphExec_t, decode_rows + 1> decode_graphs{};
     std::vector<cudaGraphExec_t> verify_graphs;  // Indexed by padded row count, null between buckets.
-    void destroy_graphs() {
+    void destroy_verify_graphs() {
         for (auto exec : verify_graphs)
             if (exec) cudaGraphExecDestroy(exec);
         verify_graphs.clear();
+    }
+    void destroy_graphs() {
+        destroy_verify_graphs();
         for (auto& exec : decode_graphs) {
             if (exec) cudaGraphExecDestroy(exec);
             exec = nullptr;
@@ -829,6 +1122,9 @@ struct Driver::Impl {
                 }
                 const auto& t = it->second;
                 if (sl.kind == Slot::Matrix) {
+                    if (sl.name != "lm_head.weight" && !fitq10::sm80::stream_code(t.code)) {
+                        main_needs_f32_out = true;
+                    }
                     const auto plan = cont.sm80_plan(sl.name, repack_opt);
                     sl.bytes = plan.bytes();
                     gpu_cur = align_up(gpu_cur, 256);
@@ -869,6 +1165,9 @@ struct Driver::Impl {
             return false;
         }
         w_bytes = planned;
+#ifdef HDLAB_ENABLE_VISION
+        if (load) w_bytes += vision_w;
+#endif
         // Probe uses exactly the same signed, aligned SM80 layout as init.
         if (!load) return true;
         if (!cuda_ok(allocate(&w_buf, w_bytes))) {
@@ -1006,6 +1305,9 @@ struct Driver::Impl {
                 rht_attention_kernel<true, true, __nv_bfloat16>, rht_attention_kernel<false, true, __nv_bfloat16>,
                 rht_grouped_kernel<true, true, __nv_bfloat16>, rht_grouped_kernel<false, true, __nv_bfloat16>,
                 rht_grouped_kernel<true, false, __nv_bfloat16>, rht_grouped_kernel<false, false, __nv_bfloat16>,
+                rht_verify4_kernel, rht_verify_tc_kernel,
+                rht_attention_kernel<true, true, float, false, false, true>,
+                rht_attention_kernel<true, true, __nv_bfloat16, false, false, true>,
                 rht_single_kernel, merge_rht_single_kernel<__nv_bfloat16>,
                 merge_rht_kernel<__nv_bfloat16>, gqa_attn_prefill_tc_kernel<true>,
                 gqa_attn_prefill_tc_kernel<false>, swiglu_kernel, logit_softcap_kernel, argmax_f32_batched_kernel,
@@ -1020,7 +1322,7 @@ struct Driver::Impl {
                 rht_attention_kernel<false, false, __nv_bfloat16, true, true>,
                 dflash2::dflash2_qk_norm_rope_kernel<false>, dflash2::dflash2_qk_norm_rope_kernel<true>,
                 dflash2::dflash2_attn_kernel<false>, dflash2::dflash2_attn_kernel<true>, dflash2::dflash2_capture_tap_kernel,
-                dflash2::dflash2_topk_kernel,
+                dflash2::dflash2_topk_kernel, dflash2::dflash2_topk_tiles<false>, dflash2::dflash2_topk_tiles<true>,
                 dflash2::dflash2_selector_walk_kernel<SelectorRows8, false>,
                 dflash2::dflash2_selector_walk_kernel<SelectorRows8, true>,
                 dflash2::dflash2_selector_walk_kernel<dflash2::SelectorRowsBF16, false>,
@@ -1111,14 +1413,19 @@ struct Driver::Impl {
             lctx.fitq_ws = workspace;
             lctx.fitq_ws_bytes = scratch.fitq_ws_bytes;
         }
-        split_limit = scratch.split_limit;
-        partials = split_limit ? reinterpret_cast<AttentionPartial*>(f_buf + scratch.split_offset()) : nullptr;
+        decode_split_limit = scratch.decode_split_limit;
+        verify_tc_split_limit = scratch.verify_tc_split_limit;
+        partials = scratch.split_bytes ? reinterpret_cast<AttentionPartial*>(f_buf + scratch.split_offset()) : nullptr;
 
         // 3) Compute buffers C
         max_logit_rows = std::max(max_verify, ac.logits_rows ? ac.logits_rows : 32u);
         if (!picked.allocate(max_logit_rows)) return false;
         const ComputeScratch compute(cfg, max_chunk_rows, max_logit_rows, max_slots, max_verify != 0);
-        c_bytes = compute.bytes;
+        const uint64_t reused = is_fitq && draft.loaded ? compute.sampler_reuse(f_bytes) : 0;
+        c_bytes = compute.bytes - reused;
+        // Leave released space free for lazy CUDA code and graph metadata.
+        // Increasing the KV pool here would consume that headroom.
+        guard_bytes += reused;
         if (!cuda_ok(allocate(&c_buf, c_bytes))) {
             if (err) *err = "cudaMalloc C arena failed";
             return false;
@@ -1148,12 +1455,22 @@ struct Driver::Impl {
         d_last_rows  = reinterpret_cast<uint32_t*>(c_buf + compute.o_lr);
 
         row_gpu_idx.resize(max_logit_rows);
+        row_proposals.resize(max_chunk_rows);
         mask_sources.resize(max_slots);
-        // Mirror only the transfer region of C in pinned memory.
-        if (!cuda_ok(cudaHostAlloc(&sampler_stage, compute.o_s_scratch - compute.o_s_in, cudaHostAllocDefault))) {
+        // Mirror the fixed graph offsets in pinned RAM. The row upload ends
+        // before sampler inputs, so descriptor packing can overlap its DMA.
+        const size_t sampler_bytes = compute.o_s_scratch - compute.o_s_in;
+        const size_t row_bytes = compute.o_s_in - compute.o_tid;
+        if (!cuda_ok(cudaHostAlloc(&sampler_stage, sampler_bytes + row_bytes, cudaHostAllocDefault))) {
             if (err) *err = "cudaHostAlloc sampler stage failed";
             return false;
         }
+        row_stage = sampler_stage + sampler_bytes;
+        std::memset(row_stage, 0, row_bytes);
+        pos_offset = compute.o_pos - compute.o_tid;
+        slot_offset = compute.o_sid - compute.o_tid;
+        verify_offset = compute.o_verify - compute.o_tid;
+        last_offset = compute.o_lr - compute.o_tid;
         d_s_in = reinterpret_cast<SampleInput*>(c_buf + compute.o_s_in);
         d_s_buf = reinterpret_cast<SampleBuffers*>(c_buf + compute.o_s_buf);
         d_s_out = reinterpret_cast<SampleOutput*>(c_buf + compute.o_s_out);
@@ -1166,7 +1483,9 @@ struct Driver::Impl {
         h_s_stat = reinterpret_cast<SampleStatus*>(sampler_stage + (compute.o_s_stat - compute.o_s_in));
         h_s_top = reinterpret_cast<Logprob*>(sampler_stage + (compute.o_s_top - compute.o_s_in));
         h_s_mask = reinterpret_cast<uint32_t*>(sampler_stage + (compute.o_s_mask - compute.o_s_in));
-        d_s_scratch = reinterpret_cast<Candidate*>(c_buf + compute.o_s_scratch);
+        auto* sampler_base = reused ? (f_bytes > forward_bytes ? c_buf : f_buf)
+                                    : c_buf + compute.o_s_scratch;
+        d_s_scratch = reinterpret_cast<Candidate*>(sampler_base);
         d_s_scratch_bytes = compute.scratch_bytes;
 
         if (draft.loaded && !is_fitq) {
@@ -1222,10 +1541,16 @@ struct Driver::Impl {
             if (draft.cfg.fitq) {
                 // W, fixed scratch and both rings are already resident. Keep the
                 // requested guard and page tables free even on a 12 GiB card.
-                const uint64_t reserve = guard + align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                const uint64_t reserve = guard + reused + align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
                 const uint64_t fixed = w_bytes + draft.w_bytes + f_bytes + c_bytes + s_bytes + draft.s_bytes;
                 const uint64_t budget = std::min<uint64_t>(free_b, avail_vram > fixed ? avail_vram - fixed : 0);
-                req_pages = budget > reserve ? (budget - reserve) / page_bytes : 0;
+                // Explicit page counts are planned by the worker with its
+                // min_context constraint. Direct callers can also auto-size.
+                const uint64_t headroom = opts.exec_mode == ExecMode::Fast && env_use_graph()
+                    ? std::max<uint64_t>(guard, 320ull << 20) - guard : 0;
+                const uint64_t reserved = budget > reserve + headroom + max_slots * page_bytes
+                    ? reserve + headroom : reserve;
+                req_pages = budget > reserved ? (budget - reserved) / page_bytes : 0;
                 if (req_pages < max_slots) {
                     if (err) *err = "insufficient memory for FITQ draft KV pages and guard";
                     return false;
@@ -1258,6 +1583,10 @@ struct Driver::Impl {
 #endif
         global_kv_base = reinterpret_cast<__nv_bfloat16*>(p_buf);
         d_page_tables = reinterpret_cast<int32_t*>(p_buf + uint64_t(max_pages) * page_bytes);
+#ifdef HDLAB_ENABLE_VISION
+        try { init_vision(page_bytes); }
+        catch (const std::exception& e) { if(err)*err=e.what(); return false; }
+#endif
         h_page_tables.assign(size_t(max_slots) * max_pages_per_slot, -1);
         // Assign identity default pages for standalone mode
         uint32_t next_p = 0;
@@ -1286,6 +1615,10 @@ struct Driver::Impl {
             const bool ready = prepare_decode_graphs(err);
             opts.trace = trace;
             if (!ready) return false;
+            if (draft.loaded && draft.cfg.fitq && !trace && !opts.draft_trace &&
+                env_use_graph("HDLAB_GLIMMER_DRAFT_GRAPH") &&
+                !draft.prepare_graphs(stream, lm_head_w, d_logits, max_logit_rows, draft_limit, reused,
+                                      [this] { note_allocation(); }, err)) return false;
 #ifdef _WIN32
             if (opts.on_arena_ready) opts.on_arena_ready("graphs", ac.guard_bytes);
 #endif
@@ -1329,9 +1662,14 @@ struct Driver::Impl {
         return true;
     }
 
+    bool headless(uint32_t layer, uint32_t logits) const {
+        return layer + 1 == cfg.num_hidden_layers && !logits && !(opts.trace && opts.trace->on_tensor) &&
+               !profile_enabled && !prof_enabled;
+    }
+
     void launch_qk_rope(uint32_t l, uint32_t rows, bool sliding, __nv_bfloat16* layer_kv,
-                        bool decode, bool verify = false) {
-        const uint32_t heads = cfg.num_attention_heads;
+                        bool decode, bool verify, bool kv_only) {
+        const uint32_t heads = kv_only ? 0u : cfg.num_attention_heads;
         const uint64_t warps = uint64_t(rows) * (heads + cfg.num_key_value_heads);
         auto launch_qk = [&](auto fast, auto rotated) {
             constexpr bool per_head = decltype(fast)::value;
@@ -1340,12 +1678,13 @@ struct Driver::Impl {
             qk_norm_rope_store_kv_kernel<per_head, decltype(rotated)::value><<<grid, per_head ? 32 : 256, 0, stream>>>(
                 d_q, d_k, d_v, d_positions, d_slot_ids,
                 sliding ? nullptr : d_page_tables, layer_kv,
-                rows, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                rows, heads, cfg.num_key_value_heads, cfg.head_dim,
                 cfg.rms_norm_eps, cfg.qk_scale_factor, cfg.layer_rope[l],
                 sliding ? 1u : 0u,
                 sliding ? swa_capacity : max_pages_per_slot,
                 sliding ? swa_layer_stride_elems : global_layer_stride_elems,
-                sliding ? swa_slot_stride_elems : global_page_stride_elems);
+                sliding ? swa_slot_stride_elems : global_page_stride_elems,
+                verify ? d_verify_rows : nullptr);
         };
         // Use one CTA per head while eight-warp blocks underfill a wave. Preserve E1 verify grids.
         auto dispatch = [&](auto rotated) {
@@ -1354,6 +1693,31 @@ struct Driver::Impl {
         };
         if (cfg.kv_format == KvFormat::RhtInt8Kv) dispatch(std::true_type{});
         else dispatch(std::false_type{});
+    }
+
+    void compact_tree_kv(uint32_t slot, uint32_t src_pos0, uint32_t dst_pos0, uint32_t count) {
+        if (!count) return;
+        auto run_pool = [&](__nv_bfloat16* base, uint32_t nlayers, bool sliding,
+                            uint32_t cap, uint64_t l_stride, uint64_t s_stride) {
+            if (!nlayers) return;
+            const uint32_t total_threads = count * nlayers * cfg.num_key_value_heads * 8u;
+            const uint32_t blocks = (total_threads + 255u) / 256u;
+            if (cfg.kv_format == KvFormat::RhtInt8Kv) {
+                compact_tree_kv_kernel<true><<<blocks, 256, 0, stream>>>(
+                    base, sliding ? nullptr : d_page_tables, slot, src_pos0, dst_pos0, count,
+                    nlayers, cfg.num_key_value_heads, cfg.head_dim, sliding ? 1u : 0u,
+                    cap, l_stride, s_stride);
+            } else {
+                compact_tree_kv_kernel<false><<<blocks, 256, 0, stream>>>(
+                    base, sliding ? nullptr : d_page_tables, slot, src_pos0, dst_pos0, count,
+                    nlayers, cfg.num_key_value_heads, cfg.head_dim, sliding ? 1u : 0u,
+                    cap, l_stride, s_stride);
+            }
+        };
+        run_pool(swa_kv_base, cfg.num_sliding_layers, true, swa_capacity,
+                 swa_layer_stride_elems, swa_slot_stride_elems);
+        run_pool(global_kv_base, cfg.num_global_layers, false, max_pages_per_slot,
+                 global_layer_stride_elems, global_page_stride_elems);
     }
 
     template<class Out>
@@ -1371,6 +1735,7 @@ struct Driver::Impl {
                 sliding, a.capacity, a.window, a.v_stride, a.stride, scale);
             return;
         }
+        if (!opt_decode || opts.exec_mode == ExecMode::Strict) splits = 0;
         const bool grouped = rht_gqa && heads == 16 * a.kv_heads;
         if (grouped && rows == 1 && !verify && partials) {
             static_assert(decode_rows >= 16);
@@ -1382,6 +1747,9 @@ struct Driver::Impl {
             merge_rht_single_kernel<Out><<<heads, 128, 0, stream>>>(partials, a, out, limit);
             return;
         }
+        const uint32_t verify_tc_splits = verify && splits && use_verify_tc && verify_rows.data() && !grouped &&
+                                          heads % 16u == 0 && (heads / a.kv_heads) % 16u == 0
+                                              ? verify_tc_split_limit : 0u;
         const dim3 grid(grouped ? heads / 8 : heads, rows, splits ? splits : 1u);
         auto launch = [&]<bool Split>(std::bool_constant<Split>) {
             auto dispatch = [&]<bool Masked>(std::bool_constant<Masked>) {
@@ -1394,8 +1762,18 @@ struct Driver::Impl {
             else dispatch(std::false_type{});
         };
         if (splits) {
-            launch(std::true_type{});
-            merge_rht_kernel<Out><<<dim3((heads + 15) / 16, rows), 128, 0, stream>>>(partials, a, out, splits);
+            if (verify_tc_splits) {
+                rht_verify_tc_kernel<<<dim3(heads / 16u, rows, verify_tc_splits), 128, 0, stream>>>(a, partials);
+            } else if (verify && rows >= 2 && !grouped) {
+                const dim3 verify_grid(heads, rows, splits);
+                rht_verify4_kernel<<<verify_grid, 512, 0, stream>>>(a, partials);
+                rht_attention_kernel<true, true, Out, false, false, true>
+                    <<<verify_grid, 128, 0, stream>>>(a, out, partials);
+            } else {
+                launch(std::true_type{});
+            }
+            merge_rht_kernel<Out><<<dim3((heads + 15) / 16, rows), 128, 0, stream>>>(
+                partials, a, out, verify_tc_splits ? verify_tc_splits : splits);
         } else {
             launch(std::false_type{});
         }
@@ -1411,7 +1789,7 @@ struct Driver::Impl {
     }
 
     bool run_fitq(const int32_t* host_ids, uint32_t rows, const uint32_t* logit_rows, uint32_t num_logit_rows,
-                  bool uniform_slot, std::string* err, const VerifyRow* verify) {
+                  bool uniform_slot, std::string* err, const VerifyRow* verify, const StepPlanC* media=nullptr) {
         const uint32_t H = cfg.hidden_size;
         const uint32_t I = cfg.intermediate_size;
         const uint32_t V = cfg.vocab_size;
@@ -1420,8 +1798,8 @@ struct Driver::Impl {
         const bool fuse_input = fitq10_lin::fuse_opt() && !(opts.trace && opts.trace->on_tensor) && lctx.fitq_mode == fitq10::Mode::Fast;
         auto residual_norm = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre,
                                  const qlinear::Weight* ws, __nv_bfloat16* const* outs,
-                                 unsigned count, uint64_t src_id) -> unsigned {
-            if (fuse_input && fast_decode && H <= norm_threads * 8u && H % 128u == 0) {
+                                 unsigned count, uint64_t src_id, bool allow_fuse = true) -> unsigned {
+            if (allow_fuse && fuse_input && fast_decode && H <= norm_threads * 8u && H % 128u == 0) {
                 const auto plan = lctx.plan_fitq_input(stream, ws, outs, count, rows, H, src_id);
                 if (plan.ok && plan.x.stride == H) {
                     const auto& w = ws[0].fitq.w;
@@ -1464,6 +1842,14 @@ struct Driver::Impl {
         t_end(prof_acc.embed_h2d_ms);
         t_begin();
         rmsnorm_weightless_kernel<<<rows, 256, 0, stream>>>(d_hidden, d_norm, rows, H, cfg.rms_norm_eps);
+#ifdef HDLAB_ENABLE_VISION
+        if (media) {
+            try { inject(*media); }
+            catch (const std::exception& e) { if(err)*err=e.what(); return false; }
+        }
+#else
+        (void)media;
+#endif
         t_end(prof_acc.norms_act_ms);
         if (opts.trace) emit_trace("embed_out", d_hidden + size_t(rows - 1) * H, H, false);
 
@@ -1484,13 +1870,30 @@ struct Driver::Impl {
                 t_end(prof_acc.norms_act_ms);
             }
 
-            // Q, K, V, Gate projections (share single RHT / INT8 activation quant!)
-            const qlinear::Weight qkvg_w[4]{lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_attn};
+            // Q, K, V, Gate projections
             t_begin();
-            if (!lctx.linear_fitq_group<__nv_bfloat16>(stream, qkvg_w, qkvg_out, 4u, nullptr, rows,
-                                                       uint64_t(l) * 16ull + 1ull, qkvg_splits)) {
-                if (err) *err = "FITQ10 attention QKV/gate projection failed";
-                return false;
+            const bool kv_only = headless(l, num_logit_rows);
+            const bool fuse_qkvg = qkvg_fused_ok(lw, rows, fast_decode);
+            if (!kv_only && fuse_qkvg) {
+                const qlinear::Weight qkvg_w[4]{lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_attn};
+                if (!lctx.linear_fitq_group<__nv_bfloat16>(stream, qkvg_w, qkvg_out, 4u, nullptr, rows,
+                                                           uint64_t(l) * 16ull + 1ull, qkvg_splits)) {
+                    if (err) *err = "FITQ10 attention QKV/gate projection failed";
+                    return false;
+                }
+            } else {
+                const qlinear::Weight qg_w[2]{lw.q_proj, lw.gate_attn};
+                __nv_bfloat16* const qg_out[2]{d_q, d_gate};
+                const qlinear::Weight kv_w[2]{lw.k_proj, lw.v_proj};
+                __nv_bfloat16* const kv_out[2]{d_k, d_v};
+                if ((!kv_only && !lctx.linear_fitq_group<__nv_bfloat16>(stream, qg_w, qg_out, 2u, nullptr, rows,
+                                                           uint64_t(l) * 16ull + 1ull, 0u)) ||
+                    !lctx.linear_fitq_group<__nv_bfloat16>(stream, kv_w, kv_out, 2u, nullptr, rows,
+                                                           uint64_t(l) * 16ull + (kv_only ? 1ull : 5ull),
+                                                           qkvg_splits)) {
+                    if (err) *err = "FITQ10 split attention QG/KV projection failed";
+                    return false;
+                }
             }
             t_end(prof_acc.qkvg_ms);
 
@@ -1499,26 +1902,25 @@ struct Driver::Impl {
                 ? (swa_kv_base + size_t(lidx) * 2ull * swa_layer_stride_elems)
                 : (global_kv_base + size_t(lidx) * 2ull * global_layer_stride_elems);
             t_begin();
-            launch_qk_rope(l, rows, sliding, layer_kv, fast_decode, verify != nullptr);
+            launch_qk_rope(l, rows, sliding, layer_kv, fast_decode, verify != nullptr, kv_only);
+            if (kv_only) break;
 
             // GQA Attention + fused sigmoid(gate) (Tensor Core GQA=16 fast path for prefill)
             const bool use_tc16 = (!verify && rows >= 16u && cfg.head_dim == 128u &&
                                    cfg.num_key_value_heads > 0u &&
                                    cfg.num_attention_heads == cfg.num_key_value_heads * 16u);
             const uint32_t heads = cfg.num_attention_heads;
-            // Verification accepts only contiguous prefix masks, so BF16 causal
-            // attention already covers precisely the allowed keys.
-            const uint32_t splits = verify ? split_limit : std::min(split_limit, attention_splits(sms, heads, rows));
+            const uint32_t splits = verify ? decode_split_limit : std::min(decode_split_limit, attention_splits(sms, heads, rows));
             if (cfg.kv_format == KvFormat::RhtInt8Kv) {
                 launch_rht_attention(rows, sliding, layer_kv, lctx.fitq_in, attn_scale, uniform_slot,
-                                     fast_decode && splits > 1 ? splits : 0u, verify);
+                                     fast_decode ? decode_split_limit : 0u, verify);
             } else if (fast_decode && splits > 1 && !use_tc16) {
                 fitq_kernels::split_attention_kernel<<<dim3(heads, rows, splits), 512, 0, stream>>>(
                     d_q, layer_kv, d_positions, d_slot_ids, sliding ? nullptr : d_page_tables,
                     rows, heads, cfg.num_key_value_heads, sliding ? 1u : 0u,
                     sliding ? swa_capacity : max_pages_per_slot, cfg.sliding_window,
                     sliding ? swa_layer_stride_elems : global_layer_stride_elems,
-                    sliding ? swa_slot_stride_elems : global_page_stride_elems, attn_scale, partials);
+                    sliding ? swa_slot_stride_elems : global_page_stride_elems, attn_scale, partials, verify);
                 fitq_kernels::merge_attention_kernel<<<dim3((heads + 3u) / 4u, rows), 128, 0, stream>>>(
                     partials, d_gate, d_positions, heads, sliding ? cfg.sliding_window : 0u, splits, lctx.fitq_in);
             } else if (use_tc16) {
@@ -1544,7 +1946,7 @@ struct Driver::Impl {
                     cfg.sliding_window,
                     sliding ? swa_layer_stride_elems : global_layer_stride_elems,
                     sliding ? swa_slot_stride_elems : global_page_stride_elems,
-                    attn_scale);
+                    attn_scale, verify);
             }
             t_end(prof_acc.qk_rope_attn_ms);
 
@@ -1561,6 +1963,11 @@ struct Driver::Impl {
             if (opts.trace && l == 3) emit_trace("l3_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
 
             // Fused post-attention CenteredRMSNorm + residual add + pre-FFN CenteredRMSNorm
+            const uint32_t I_l = lw.mlp_gate.N();
+            if (I_l == 0u || I_l > I || lw.mlp_up.N() != I_l || lw.mlp_down.K() != I_l) {
+                if (err) *err = "FITQ10 invalid per-layer MLP intermediate_size";
+                return false;
+            }
             const qlinear::Weight gu_w[2]{lw.mlp_gate, lw.mlp_up};
             __nv_bfloat16* const gu_out[2]{d_mlp_gate, d_mlp_up};
             t_begin();
@@ -1575,12 +1982,12 @@ struct Driver::Impl {
                 return false;
             }
             t_end(prof_acc.mlp_gu_ms);
-            const uint64_t total_i = uint64_t(rows) * I;
+            const uint64_t total_i = uint64_t(rows) * I_l;
             t_begin();
             const uint64_t down_id = uint64_t(l) * 16ull + 4ull;
             unsigned down_splits = 0;
-            if (fuse_input && lw.mlp_gate.N() == I && lw.mlp_up.N() == I) {
-                const auto plan = lctx.plan_fitq_input(stream, &lw.mlp_down, &d_proj_out, 1, rows, I, down_id);
+            if (fuse_input) {
+                const auto plan = lctx.plan_fitq_input(stream, &lw.mlp_down, &d_proj_out, 1, rows, I_l, down_id);
                 if (fitq10::sm80::rht_hq_swiglu(stream, d_mlp_gate, d_mlp_up, lw.mlp_down.fitq.w, plan))
                     down_splits = plan.splits;
             }
@@ -1605,8 +2012,13 @@ struct Driver::Impl {
             if (l + 1u < cfg.num_hidden_layers) {
                 const auto& nw = layers[l + 1u];
                 const qlinear::Weight next[4]{nw.q_proj, nw.k_proj, nw.v_proj, nw.gate_attn};
-                qkvg_splits = residual_norm(lw.post_ffn_norm, nw.input_norm, next, qkvg_out, 4,
-                                           uint64_t(l + 1) * 16ull + 1ull);
+                // Plan the actual consumer so the prequant buffer and split counters agree.
+                const bool kv_next = headless(l + 1, num_logit_rows);
+                const bool allow_fuse = kv_next ? nw.k_proj.fitq.w.layout.code == nw.v_proj.fitq.w.layout.code
+                                                : qkvg_fused_ok(nw, rows, fast_decode);
+                qkvg_splits = residual_norm(lw.post_ffn_norm, nw.input_norm, next + kv_next,
+                                           qkvg_out + kv_next, kv_next ? 2 : 4,
+                                           uint64_t(l + 1) * 16ull + 1ull, allow_fuse);
             } else {
                 fitq_kernels::rmsnorm_centered_kernel<true, __nv_bfloat16><<<rows, 256, 0, stream>>>(
                     nullptr, d_hidden, d_proj_out, lw.post_ffn_norm, rows, H, cfg.post_norm_eps);
@@ -1645,10 +2057,7 @@ struct Driver::Impl {
             t_end(prof_acc.norms_act_ms);
             if (opts.trace) emit_trace("final_logits", d_logits + size_t(num_logit_rows - 1) * V, V, true);
 
-            t_begin();
-            argmax_f32_batched_kernel<<<num_logit_rows, 256, 0, stream>>>(
-                d_logits, V, num_logit_rows, d_greedy_out, d_greedy_val);
-            t_end(prof_acc.norms_act_ms);
+
         }
         if (prof_enabled) {
             cudaStreamSynchronize(stream);
@@ -1678,13 +2087,15 @@ struct Driver::Impl {
                     status = cudaGraphInstantiate(&exec, graph, 0);
                 }
                 if (graph) cudaGraphDestroy(graph);
-                if (!ok) return false;
+                // EndCapture can itself fail to allocate graph storage.
+                if (!ok && status != cudaErrorMemoryAllocation) return false;
                 if (status == cudaSuccess) status = cudaGraphUpload(exec, stream);
                 if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
             }
             if (status != cudaSuccess) {
                 if (status == cudaErrorMemoryAllocation) {
-                    destroy_graphs();
+                    if (verify) destroy_verify_graphs();
+                    else destroy_graphs();
                     cudaGetLastError();
                     std::fprintf(stderr, "glimmer15: %s graph OOM; falling back to eager\n",
                                  verify ? "verify" : "decode");
@@ -1713,7 +2124,7 @@ struct Driver::Impl {
             for (auto b : buckets) {
                 if (b >= max_verify_rows) break;
                 if (!capture(b, verify_graphs[b], d_verify_rows)) return false;
-                if (verify_graphs.empty()) return true; // OOM fallback cleared all graphs
+                if (verify_graphs.empty()) return true; // Decode graphs remain usable.
             }
             return capture(max_verify_rows, verify_graphs[max_verify_rows], d_verify_rows);
         }
@@ -1736,7 +2147,6 @@ struct Driver::Impl {
         if (cfg.quant_kind == qlinear::QuantKind::Fitq10)
             return run_fitq(host_ids, rows, d_logit_rows_ptr, num_logit_rows, uniform_slot, err, verify);
         const uint32_t H = cfg.hidden_size;
-        const uint32_t I = cfg.intermediate_size;
         const uint32_t V = cfg.vocab_size;
         const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
         const bool is_w4a8 = (cfg.quant_kind == qlinear::QuantKind::FractionalQ4 &&
@@ -1748,7 +2158,7 @@ struct Driver::Impl {
         const bool fuse_norm = decode && (is_w4a8 || cfg.quant_kind == qlinear::QuantKind::Bf16) &&
                                H <= norm_threads * 8u && H % (is_w4a8 ? fq4::GROUP_SIZE : 8u) == 0u;
         // Device positions select live splits under the same limit for every batch.
-        const bool split_kv = fast_q8 && split_limit;
+        const bool split_kv = fast_q8 && decode_split_limit;
         const auto hidden_act = is_w4a8
             ? fq4::ActQ8View{lctx.act_q, lctx.act_scale, lctx.act_gsum, rows, H}
             : fq4::ActQ8View{nullptr, nullptr, nullptr, rows, H};
@@ -1784,6 +2194,7 @@ struct Driver::Impl {
             const bool sliding = cfg.is_sliding[l] != 0;
             const int32_t lidx = sliding ? cfg.sliding_idx[l] : cfg.global_idx[l];
 
+            const bool kv_only = headless(l, num_logit_rows);
             const qlinear::MultiTarget qkvg_t[4] = {
                 {&lw.q_proj, d_q}, {&lw.k_proj, d_k}, {&lw.v_proj, d_v}, {&lw.gate_attn, d_gate}
             };
@@ -1803,11 +2214,11 @@ struct Driver::Impl {
                     act = lctx.prequant(stream, d_norm, rows, H);
                     if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 2);
                 }
-                if (!lctx.try_fused_multi(stream, qkvg_t, 4u, d_norm, rows, &act)) {
-                    if (!lctx.linear_prequant(stream, lw.q_proj, act, d_norm, d_q) ||
+                if (!lctx.try_fused_multi(stream, qkvg_t + kv_only, kv_only ? 2u : 4u, d_norm, rows, &act)) {
+                    if ((!kv_only && !lctx.linear_prequant(stream, lw.q_proj, act, d_norm, d_q)) ||
                         !lctx.linear_prequant(stream, lw.k_proj, act, d_norm, d_k) ||
                         !lctx.linear_prequant(stream, lw.v_proj, act, d_norm, d_v) ||
-                        !lctx.linear_prequant(stream, lw.gate_attn, act, d_norm, d_gate)) {
+                        (!kv_only && !lctx.linear_prequant(stream, lw.gate_attn, act, d_norm, d_gate))) {
                         if (err) *err = "attention QKV/gate projection failed";
                         return false;
                     }
@@ -1818,11 +2229,11 @@ struct Driver::Impl {
                         d_norm, nullptr, d_hidden, lw.input_norm, rows, H, cfg.rms_norm_eps);
                 }
                 if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) { prof_mark(pb + 1); prof_mark(pb + 2); }
-                if (!lctx.try_fused_multi(stream, qkvg_t, 4u, d_norm, rows, nullptr)) {
-                    if (!lctx.linear(stream, lw.q_proj, d_norm, rows, d_q) ||
+                if (!lctx.try_fused_multi(stream, qkvg_t + kv_only, kv_only ? 2u : 4u, d_norm, rows, nullptr)) {
+                    if ((!kv_only && !lctx.linear(stream, lw.q_proj, d_norm, rows, d_q)) ||
                         !lctx.linear(stream, lw.k_proj, d_norm, rows, d_k) ||
                         !lctx.linear(stream, lw.v_proj, d_norm, rows, d_v) ||
-                        !lctx.linear(stream, lw.gate_attn, d_norm, rows, d_gate)) {
+                        (!kv_only && !lctx.linear(stream, lw.gate_attn, d_norm, rows, d_gate))) {
                         if (err) *err = "attention QKV/gate projection failed";
                         return false;
                     }
@@ -1834,14 +2245,15 @@ struct Driver::Impl {
             __nv_bfloat16* layer_kv = sliding
                 ? (swa_kv_base + size_t(lidx) * 2ull * swa_layer_stride_elems)
                 : (global_kv_base + size_t(lidx) * 2ull * global_layer_stride_elems);
-            launch_qk_rope(l, rows, sliding, layer_kv, fast_q8, verify != nullptr);
+            launch_qk_rope(l, rows, sliding, layer_kv, fast_q8, verify != nullptr, kv_only);
+            if (kv_only) break;
 
             if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(pb + 4);
             // GQA Attention + fused sigmoid(gate)
             const uint32_t q_per_kv = cfg.num_attention_heads / cfg.num_key_value_heads;
             if (cfg.kv_format == KvFormat::RhtInt8Kv) {
                 launch_rht_attention(rows, sliding, layer_kv, d_attn_out, attn_scale, uniform_slot,
-                                     split_kv ? split_limit : 0u, verify);
+                                     split_kv ? decode_split_limit : 0u, verify);
             } else if (!verify && rows > decode_rows && uniform_slot && cfg.head_dim == decode_head_dim && (q_per_kv % 16u) == 0u) {
                 const dim3 attn_grid(cfg.num_attention_heads / 16u, (rows + 3u) / 4u);
                 gqa_attn_prefill_tc_kernel<false><<<attn_grid, 128, 0, stream>>>(
@@ -1857,7 +2269,7 @@ struct Driver::Impl {
             } else {
                 auto launch_attn = [&](auto fast, auto masked) {
                     constexpr bool split = decltype(fast)::value;
-                    const dim3 grid(heads, rows, split ? split_limit : 1u);
+                    const dim3 grid(heads, rows, split ? decode_split_limit : 1u);
                     gqa_attn_gated_kernel<split, decltype(masked)::value><<<grid, 512, 0, stream>>>(
                         d_q, d_gate, layer_kv, d_positions, d_slot_ids,
                         sliding ? nullptr : d_page_tables, d_attn_out,
@@ -1876,7 +2288,7 @@ struct Driver::Impl {
                 if (split_kv) {
                     dispatch_attn(std::true_type{});
                     merge_attention_kernel<<<dim3((heads + 3u) / 4u, rows), 128, 0, stream>>>(
-                        partials, d_gate, d_positions, heads, sliding ? cfg.sliding_window : 0u, split_limit, d_attn_out);
+                        partials, d_gate, d_positions, heads, sliding ? cfg.sliding_window : 0u, decode_split_limit, d_attn_out);
                 } else {
                     dispatch_attn(std::false_type{});
                 }
@@ -1916,7 +2328,8 @@ struct Driver::Impl {
                         if (err) *err = "mlp gate/up failed";
                         return false;
                     }
-                    const uint64_t total_i = uint64_t(rows) * I;
+                    const uint32_t I_l = lw.mlp_gate.N();
+                    const uint64_t total_i = uint64_t(rows) * I_l;
                     swiglu_kernel<<<uint32_t((total_i + 255ull) / 256ull), 256, 0, stream>>>(
                         d_mlp_gate, d_mlp_up, d_mlp_act, total_i);
                 }
@@ -1935,7 +2348,8 @@ struct Driver::Impl {
                         if (err) *err = "mlp gate/up failed";
                         return false;
                     }
-                    const uint64_t total_i = uint64_t(rows) * I;
+                    const uint32_t I_l = lw.mlp_gate.N();
+                    const uint64_t total_i = uint64_t(rows) * I_l;
                     swiglu_kernel<<<uint32_t((total_i + 255ull) / 256ull), 256, 0, stream>>>(
                         d_mlp_gate, d_mlp_up, d_mlp_act, total_i);
                 }
@@ -1984,8 +2398,7 @@ struct Driver::Impl {
                 d_logits, total_l, cfg.output_multiplier, cfg.final_logit_softcapping);
             if (opts.trace) emit_trace("final_logits", d_logits + size_t(num_logit_rows - 1) * V, V, true);
 
-            argmax_f32_batched_kernel<<<num_logit_rows, 256, 0, stream>>>(
-                d_logits, V, num_logit_rows, d_greedy_out, d_greedy_val);
+
             if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) prof_mark(ptail + 3);
         } else if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) {
             prof_mark(ptail + 1);
@@ -2028,6 +2441,13 @@ struct Driver::Impl {
         prof_flush_bucket();
         for (auto ev : prof_events) if (ev) cudaEventDestroy(ev);
         prof_events.clear();
+#ifdef HDLAB_ENABLE_VISION
+        if (vision_work && vision_f) cudaFree(vision_work);
+        spilled_images.reset();
+        vision_work=nullptr;
+        tower.reset();
+        sidecar.reset();
+#endif
         if (w_buf) { cudaFree(w_buf); w_buf = nullptr; }
         if (s_buf) { cudaFree(s_buf); s_buf = nullptr; }
         if (p_buf) { cudaFree(p_buf); p_buf = nullptr; }
@@ -2050,6 +2470,7 @@ Driver::~Driver() = default;
 KvFormat Driver::kv_format() const { return options_.kv_format; }
 const ModelConfig& Driver::config() const { return impl_->cfg; }
 uint64_t Driver::post_seal_alloc_calls() const { return impl_->post_seal_allocs; }
+uint32_t Driver::draft_layer_count() const { return impl_->draft.loaded ? impl_->draft.cfg.num_hidden_layers : 0u; }
 bool Driver::host_embed() const { return impl_->use_host_embed; }
 void Driver::reset_profile() { impl_->prof_acc = {}; }
 Driver::StageProfile Driver::profile() const { return impl_->prof_acc; }
@@ -2057,6 +2478,7 @@ Driver::StageProfile Driver::profile() const { return impl_->prof_acc; }
 StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     if (!abi::header(&o) || !abi::header(&g) || !abi::header(&out) || o.device_count != 1 || !o.device_ids)
         return abi::status(1, "invalid probe request");
+    if (o.required_features & ~features) return abi::status(2, "unsupported Glimmer feature");
     if (options_.int4_mode != qlinear::Int4Mode::W4A8 || (options_.prefer_env_int4_mode && !valid_int4_mode()))
         return abi::status(1, "only w4a8 is supported for INT4");
     auto supported = [](KvFormat f) { return f == KvFormat::Bf16 || f == KvFormat::RhtInt8Kv; };
@@ -2082,6 +2504,8 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     impl_->sms = unsigned(prop.multiProcessorCount);
     const char* gqa = std::getenv("HDLAB_RHT_GQA_ATTN");
     impl_->rht_gqa = gqa && std::strcmp(gqa, "1") == 0;
+    const char* verify_tc = std::getenv("HDLAB_RHT_VERIFY_TC");
+    impl_->use_verify_tc = !verify_tc || std::strcmp(verify_tc, "0") != 0;
     if (!cuda_ok(cudaStreamCreate(&impl_->stream))) return abi::status(2, "cudaStreamCreate failed");
     std::string err;
     if (!ModelConfig::load(options_.checkpoint_dir, impl_->cfg, &err))
@@ -2107,7 +2531,7 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     impl_->generation = o.generation;
     g.id = impl_->group_id;
     g.generation = o.generation;
-    out.feature_bits = 8ull << 1;
+    out.feature_bits = features;
     out.device_count = 1;
     if (out.devices && out.device_capacity >= 1) {
         auto& d = out.devices[0];
@@ -2138,9 +2562,21 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
                                          impl_->draft_needs_f32_out()).bytes();
     const auto logits = std::max(max_verify, c.logits_rows ? c.logits_rows : 32u);
     const uint32_t resident = std::max(1u, c.n_active + c.n_pm + c.n_transit);
-    const uint64_t est_c = ComputeScratch(cfg, max_r, logits, resident, max_verify != 0).bytes;
+#ifdef HDLAB_ENABLE_VISION
+    try { impl_->plan_vision(c,resident); }
+    catch (const std::exception& e) {return abi::status(1,e.what());}
+    out.host_transit_bytes=impl_->tail_bytes;
+    out.host_fixed_bytes=impl_->tower && impl_->tower->streaming ?
+        impl_->tower->pinned_weights()+impl_->image_stride*resident : 0;
+#else
+    if(c.vision || std::getenv("HDLAB_GLIMMER_VISION_DIR")) return abi::status(1,"vision disabled");
+#endif
+    const ComputeScratch compute(cfg, max_r, logits, resident, max_verify != 0);
+    const uint64_t reused = impl_->draft_limit && cfg.quant_kind == qlinear::QuantKind::Fitq10
+        ? compute.sampler_reuse(est_f) : 0;
+    const uint64_t est_c = compute.bytes - reused;
     const uint64_t s_slot = impl_->ring_slot_bytes(max_r);
-    out.feature_bits = 8ull << 1;
+    out.feature_bits = features;
     out.generation = impl_->generation;
     out.layout_id = impl_->kv_layout_id(max_r);
     out.context_tokens = table_width(cfg, 2048u) * 64u;
@@ -2162,6 +2598,10 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
         const auto tables = align_up(uint64_t(resident) * width * sizeof(int32_t), 4096);
         const uint64_t pool = uint64_t(c.pages) * page_b;
         r.F = est_f + est_c + assistant + tables + (align_up(pool, 4096) - pool);
+#ifdef HDLAB_ENABLE_VISION
+        r.W += impl_->vision_w;
+        r.F += impl_->vision_f;
+#endif
         r.C = 0;
         r.S_slot = s_slot;
         r.S = resident * align_up(s_slot, 256);
@@ -2170,7 +2610,7 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
         r.state_align = 256;
         r.io_align = 4096;
         r.T = 0;
-        r.G = c.guard_bytes ? c.guard_bytes : (512ull << 20);
+        r.G = (c.guard_bytes ? c.guard_bytes : (512ull << 20)) + reused;
         r.page_tokens = 64;
         r.page_count = c.pages;
         r.kv_bytes_per_token = kv_tok;
@@ -2190,6 +2630,10 @@ StatusC Driver::init(const GroupC& g, const ArenaConfigC& c, uint64_t layout_id,
     if (!impl_->prepare_draft(c, err)) return abi::status(1, err.c_str());
     if (layout_id != impl_->kv_layout_id(std::max(32u, c.chunk_tokens ? c.chunk_tokens : 1024u)))
         return abi::status(1, "Glimmer KV layout mismatch");
+#ifdef HDLAB_ENABLE_VISION
+    try { impl_->plan_vision(c,std::max(1u,c.n_active+c.n_pm+c.n_transit)); }
+    catch (const std::exception& e) {return abi::status(1,e.what());}
+#endif
     if (!impl_->allocate_arenas(c, &err)) return abi::status(2, err.c_str());
     impl_->layout_id = layout_id;
     return stats(g, l);
@@ -2217,6 +2661,9 @@ StatusC Driver::stats(const GroupC& g, ArenaLayoutC& l) {
         const uint64_t pt_extra = impl_->p_bytes > exact_p ? (impl_->p_bytes - exact_p) : 0ull;
         r.W = impl_->w_bytes + impl_->draft.w_bytes;
         r.F = impl_->f_bytes + impl_->c_bytes + pt_extra + impl_->draft.s_bytes;
+#ifdef HDLAB_ENABLE_VISION
+        r.F += impl_->vision_f;
+#endif
         r.C = 0;
         r.S_slot = impl_->ring_slot_bytes(impl_->max_chunk_rows);
         r.S = impl_->s_bytes;
@@ -2274,6 +2721,12 @@ bool Driver::forward_raw(const int32_t* host_token_ids,
         d_lr_ptr = impl_->d_last_rows;
     }
     if (!impl_->run_forward(host_token_ids, num_rows, d_lr_ptr, num_lg, uniform_slot, err)) return false;
+    argmax_f32_batched_kernel<<<num_lg,256,0,impl_->stream>>>(
+        impl_->d_logits, impl_->cfg.vocab_size, num_lg, impl_->d_greedy_out, impl_->d_greedy_val);
+    if (!cuda_ok(cudaGetLastError())) {
+        if (err) *err = "argmax launch failed";
+        return false;
+    }
     cudaMemcpyAsync(out_greedy_ids, impl_->d_greedy_out, num_lg * sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream);
     if (host_last_logits_out) {
         cudaMemcpyAsync(host_last_logits_out, impl_->d_logits + size_t(num_lg - 1) * impl_->cfg.vocab_size,
@@ -2295,11 +2748,20 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     if (p.layout_id != b.layout_id) return abi::status(1, "Glimmer KV layout mismatch");
     const bool propose = p.step_kind == 3;
     const bool verify = p.step_kind == 4;
+    const char* exact_env = std::getenv("HDLAB_VERIFY_EXACT");
+    const bool exact = exact_env && !std::strcmp(exact_env, "1");
     if (p.step_kind > 4 || p.num_rows > b.max_chunk_rows || p.num_slots > out.capacity ||
         (p.num_slots && (!p.slots || !out.results)) || (p.num_rows && (!p.rows || !p.input_token_ids)) ||
         (p.flat_page_ids_len && !p.flat_page_ids) || (p.num_grammar_masks && !p.grammar_masks) ||
         (p.num_rows && !p.step_kind))
         return abi::status(1, "invalid step buffers");
+    if (p.num_vision_spans) {
+#ifdef HDLAB_ENABLE_VISION
+        if (!b.tower || p.step_kind != 1) return abi::status(1,"vision requires loaded tower and prefill");
+#else
+        return abi::status(1,"vision disabled");
+#endif
+    }
     if (propose || verify) {
         if (!b.draft.loaded || p.draft_strategy != 8 || !p.num_slots || p.num_slots > b.max_slots ||
             (verify && (p.num_slots > b.verify_slot_limit || !p.verify_words || p.verify_words_len != p.num_rows)))
@@ -2326,6 +2788,13 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             d.page_start > p.flat_page_ids_len || d.page_count > p.flat_page_ids_len - d.page_start ||
             d.page_count > b.max_pages_per_slot - (d.committed_pos + 63) / 64)
             return abi::status(1, "invalid slot range");
+        auto& meta = b.leases[d.slot_id].proposal;
+        bool use_q = verify && !exact && d.sampler.temperature > 0 && meta.valid &&
+                     meta.committed_pos == d.committed_pos && meta.slot_generation == d.slot_generation;
+        meta.valid = false; // One-shot, including failed verifies and lease operations.
+        if (propose && d.sampler.stop_count && (!p.stop_ids || d.sampler.stop_start > p.stop_ids_len ||
+            d.sampler.stop_count > p.stop_ids_len - d.sampler.stop_start))
+            return abi::status(1, "invalid proposal stop list");
         if (d.row_count && (d.op == 3 || b.leases[d.slot_id].seeded != b.leases[d.slot_id].committed))
             return abi::status(1, "incomplete checkpoint history");
         if (b.opts.from_manifest && p.num_rows &&
@@ -2342,29 +2811,78 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         }
         if (propose || verify) {
             if ((propose && !d.draft_k) || d.draft_k > b.draft_limit ||
-                d.row_count != (propose ? 1u : d.draft_k + 1u) || (verify && d.verify_kind != 1))
+                d.row_count != (propose ? 1u : d.draft_k + 1u) ||
+                (verify && d.verify_kind != 1 && d.verify_kind != 2))
                 return abi::status(1, "invalid block-tap chain");
+            if (propose && d.verify_kind &&
+                (!(d.verify_kind & 1u) || d.draft_k > 15 || (d.verify_kind >> d.draft_k) ||
+                 std::popcount(d.verify_kind) > 4))
+                return abi::status(1, "invalid draft branch starts");
             if (propose) proposals += d.draft_k;
         }
+        const bool is_tree = verify && d.verify_kind == 2;
         for (uint32_t j = 0; j < d.row_count; ++j, ++rows) {
             const auto& r = p.rows[rows];
-            if (r.slot_index != s || r.position != d.committed_pos + j || r.token_index >= p.input_tokens_len ||
+            bool bad_pos = is_tree
+                ? (j == 0 ? (r.position != d.committed_pos)
+                          : (r.parent_row < d.row_start || r.parent_row >= rows ||
+                             r.position != p.rows[r.parent_row].position + 1u))
+                : (r.position != d.committed_pos + j);
+            bool bad_verify = false;
+            if (verify) {
+                if (!r.sample || !r.write_mask || r.verify_word_start != rows || r.verify_word_count != 1)
+                    bad_verify = true;
+                else if (is_tree && (bad_pos || (j && r.parent_row != d.row_start && r.parent_row != rows - 1)))
+                    bad_verify = true;
+                else if (is_tree) {
+                    const uint32_t expected_word = j == 0 ? 1u : (p.verify_words[r.parent_row] | (1u << j));
+                    if ((j == 0 && r.parent_row != HDLAB_NONE) || p.verify_words[rows] != expected_word)
+                        bad_verify = true;
+                } else {
+                    if (r.parent_row != (j ? rows - 1 : HDLAB_NONE) ||
+                        p.verify_words[rows] != (1u << (j + 1)) - 1u)
+                        bad_verify = true;
+                }
+            }
+            if (r.slot_index != s || bad_pos || r.token_index >= p.input_tokens_len ||
                 uint32_t(p.input_token_ids[r.token_index]) >= vocab ||
-                ((propose || verify) && r.token_index != rows) ||
-                (verify && (!r.sample || !r.write_mask || r.parent_row != (j ? rows - 1 : HDLAB_NONE) ||
-                            r.verify_word_start != rows || r.verify_word_count != 1 ||
-                            p.verify_words[rows] != (1u << (j + 1)) - 1u)))
+                ((propose || verify) && r.token_index != rows) || bad_verify)
                 return abi::status(1, "invalid target row or verify mask");
             b.toks[rows] = p.input_token_ids[r.token_index];
             b.pos[rows] = uint32_t(r.position);
             b.sids[rows] = d.slot_id;
-            if (verify) b.verify_rows[rows] = {d.row_start, p.verify_words[rows]};
+            if (verify) b.verify_rows[rows] = {d.row_start, p.verify_words[rows], uint32_t(d.committed_pos + j)};
             if (!propose && r.sample) {
                 if (r.grammar_index != HDLAB_NONE &&
                     (r.grammar_index >= p.num_grammar_masks || !p.grammar_masks[r.grammar_index].ptr ||
                      p.grammar_masks[r.grammar_index].bytes != ((vocab + 31u) / 32u) * sizeof(uint32_t)))
                     return abi::status(1, "invalid vocabulary mask");
                 b.sample_rows[samples++] = rows;
+            }
+        }
+        if (verify) {
+            use_q &= meta.anchor == b.toks[d.row_start];
+            // Attach q to the parent predicting its sampled child. Sibling
+            // roots are deterministic caches, never proposals. EOS/pruning
+            // can remove rows, so recover the original flat proposal index.
+            uint32_t qidx = 0;
+            for (uint32_t j = 0; j < d.row_count; ++j) {
+                const auto row = d.row_start + j;
+                b.row_proposals[row] = nullptr;
+                if (!use_q || j == d.draft_k) continue;
+                if (j && p.rows[row + 1].parent_row == d.row_start) {
+                    while (qidx < meta.proposed_k && (!(meta.roots & (1u << qidx)) ||
+                           meta.proposed_ids[qidx] != b.toks[row + 1])) ++qidx;
+                    ++qidx;
+                    continue;
+                }
+                if (qidx >= meta.proposed_k || (qidx && (meta.roots & (1u << qidx))) ||
+                    meta.proposed_ids[qidx] != b.toks[row + 1]) {
+                    use_q = false;
+                    continue;
+                }
+                b.row_proposals[row] = b.draft.d_proposals +
+                    size_t(d.slot_id) * b.draft.cfg.max_draft_k() + qidx++;
             }
         }
         auto& sr = out.results[s];
@@ -2413,6 +2931,9 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         return abi::status();
     }
 
+#ifdef HDLAB_ENABLE_VISION
+    if (p.num_vision_spans && !b.valid_images(p)) return abi::status(1,"invalid vision spans");
+#endif
     // On early CUDA errors a partially submitted DMA can still reference
     // pinned step storage. Normal paths already wait for the sampled outputs.
     struct UploadGuard {
@@ -2432,17 +2953,17 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             else b.draft_ctx.embed_lookup(b.stream, b.embed_w, device_ids, n, dst);
             return true;
         };
-        const bool batched = p.num_slots > 1 && !b.opts.draft_trace;
+        const bool batched = (p.num_slots > 1 || !b.draft.graphs.empty()) && !b.opts.draft_trace;
         if (batched && !b.draft.propose_blocks(b.stream, embed, b.lm_head_w, b.d_logits, b.max_logit_rows,
-                                               p.slots, b.toks.data(), p.num_slots, &b.step_error))
+                                               p.slots, b.toks.data(), p.num_slots, p.stop_ids, exact, &b.step_error))
             return abi::status(2, b.step_error.empty() ? "DFlash-2 proposal failed" : b.step_error.c_str());
         for (uint32_t s = 0; s < p.num_slots; ++s) {
             const auto& d = p.slots[s];
             auto& sr = out.results[s];
             sr.token_start = out.num_tokens;
+            const auto block = b.draft.proposal_block(d, b.toks[d.row_start], 0, p.stop_ids, exact);
             if (!batched && !b.draft.propose_block(b.stream, embed, b.lm_head_w, b.d_logits, b.max_logit_rows,
-                                                   d.slot_id, b.toks[d.row_start], b.pos[d.row_start], d.draft_k,
-                                                   d.sampler.logprobs_requested, &b.step_error, b.opts.draft_trace))
+                                                   block, &b.step_error, b.opts.draft_trace))
                 return abi::status(2, b.step_error.empty() ? "DFlash-2 proposal failed" : b.step_error.c_str());
             const auto* picks = b.draft.h_picks.data() + (batched ? sr.token_start : 0);
             for (uint32_t j = 0; j < d.draft_k; ++j) {
@@ -2455,6 +2976,16 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                 t.rng_offset = d.sampler.rng_offset;
             }
             sr.token_count = d.draft_k;
+            auto& meta = b.leases[d.slot_id].proposal;
+            if (block.draft_temp > 0 && d.draft_k <= 16) {
+                meta = {d.committed_pos, d.slot_generation, d.draft_k, false, {}, block.anchor, block.roots};
+                for (unsigned j = 0; j < d.draft_k; ++j) meta.proposed_ids[j] = picks[j].id;
+            } else meta = {};
+        }
+        // Publish only after every block succeeded.
+        for (uint32_t s = 0; s < p.num_slots; ++s) {
+            auto& meta = b.leases[p.slots[s].slot_id].proposal;
+            meta.valid = meta.proposed_k != 0;
         }
         uploads.stream = nullptr;
         return abi::status();
@@ -2462,7 +2993,16 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
 
     // Proposals above use only the assistant ring. Validate target bindings
     // including pending deltas before changing either copy of any page table.
-    if (verify) std::fill(b.page_access.begin(), b.page_access.end(), 0);
+    std::fill(b.page_access.begin(), b.page_access.end(), 0);
+    // Include idle slots so a fresh delta cannot overwrite another slot's KV.
+    for (size_t slot = 0; slot < b.leases.size(); ++slot) {
+        if (b.seen_slots[slot]) continue;
+        const auto cut = b.leases[slot].committed;
+        for (size_t j = 0; j < (cut + 63) / 64; ++j) {
+            auto id = b.h_page_tables[slot * b.max_pages_per_slot + j];
+            if (id >= 0) b.page_access[id] = j < cut / 64 ? 1 : 2;
+        }
+    }
     for (uint32_t s = 0; s < p.num_slots; ++s) {
         const auto& d = p.slots[s];
         const uint32_t first_new = uint32_t((d.committed_pos + 63) / 64);
@@ -2476,7 +3016,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         for (uint32_t pg = 0; pg < end; ++pg) {
             const bool delta = pg >= first_new && pg - first_new < d.page_count;
             if (!delta && !b.page_bound(d.slot_id, pg)) return abi::status(1, "unbound target page");
-            if (verify) {
+            {
                 // Only immutable prefix pages may be shared. Include a partially
                 // filled last page among the writes, even without a page delta.
                 const uint32_t phys = delta ? p.flat_page_ids[d.page_start + (pg - first_new)].id
@@ -2484,7 +3024,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                 const bool writes = pg >= d.committed_pos / 64;
                 auto& access = b.page_access[phys];
                 if (access && (writes || access == 2))
-                    return abi::status(1, "aliased writable verify page");
+                    return abi::status(1, "aliased writable page");
                 access = writes ? 2 : 1;
             }
         }
@@ -2525,13 +3065,29 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     auto upload = [&](void* dst, const void* src, size_t bytes) {
         return cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, b.stream));
     };
-    if (!upload(b.d_token_ids, b.toks.data(), bucket * sizeof(int32_t)) ||
-        !upload(b.d_positions, b.pos.data(), bucket * sizeof(uint32_t)) ||
-        !upload(b.d_slot_ids, b.sids.data(), bucket * sizeof(uint32_t)) ||
-        (verify && !upload(b.d_verify_rows, b.verify_rows.data(), bucket * sizeof(VerifyRow))) ||
-        (indices && !upload(b.d_last_rows, b.sample_rows.data(), samples * sizeof(uint32_t))))
+    // A step with sparse samples can span the greedy output region.
+    // Those outputs are dead until this step launches argmax. Avoid copying
+    // large unused gaps for unusually large chunk capacities.
+    const size_t words = bucket * sizeof(uint32_t);
+    const size_t row_end = indices ? b.last_offset + samples * sizeof(uint32_t)
+                         : verify ? b.verify_offset + bucket * sizeof(VerifyRow)
+                                  : b.slot_offset + words;
+    if (row_end <= 65536) {
+        std::memcpy(b.row_stage, b.toks.data(), words);
+        std::memcpy(b.row_stage + b.pos_offset, b.pos.data(), words);
+        std::memcpy(b.row_stage + b.slot_offset, b.sids.data(), words);
+        if (verify) std::memcpy(b.row_stage + b.verify_offset, b.verify_rows.data(), bucket * sizeof(VerifyRow));
+        if (indices) std::memcpy(b.row_stage + b.last_offset, b.sample_rows.data(), samples * sizeof(uint32_t));
+        if (!upload(b.d_token_ids, b.row_stage, row_end)) return abi::status(2, "step upload failed");
+    } else if (!upload(b.d_token_ids, b.toks.data(), words) ||
+               !upload(b.d_positions, b.pos.data(), words) ||
+               !upload(b.d_slot_ids, b.sids.data(), words) ||
+               (verify && !upload(b.d_verify_rows, b.verify_rows.data(), bucket * sizeof(VerifyRow))) ||
+               (indices && !upload(b.d_last_rows, b.sample_rows.data(), samples * sizeof(uint32_t))))
         return abi::status(2, "step upload failed");
-    const bool ok = graph
+    const bool ok = p.num_vision_spans
+        ? b.run_fitq(b.toks.data(),rows,indices,samples,p.num_slots==1,&b.step_error,nullptr,&p)
+        : graph
         ? b.stage_host_embed(bucket, b.toks.data(), &b.step_error) && cuda_ok(cudaGraphLaunch(graph, b.stream))
         : b.run_forward(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error,
                         verify ? b.d_verify_rows : nullptr);
@@ -2540,7 +3096,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
 
     const uint32_t mask_words = (vocab + 31u) / 32u;
     uint32_t gpu_n = 0, num_masks = 0;
-    bool need_tops = false;
+    bool need_tops = false, has_proposal = false;
     std::fill_n(b.row_gpu_idx.begin(), samples, -1);
     if (samples && parallel_sampler_enabled()) {
         uint32_t sample_index = 0;
@@ -2559,7 +3115,11 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                 const auto& r = p.rows[row];
                 if (!r.sample) continue;
                 const uint32_t k = verify ? row : sample_index++;
-                const uint64_t draw = draws++;  // Includes rows that fall back to the CPU.
+                const bool tree = verify && d.verify_kind == 2;
+                const uint64_t draw = tree ? r.position - d.committed_pos : draws++;
+                // A flattened histogram would include other branches. The
+                // CPU sampler below counts only the selected path.
+                if (tree && penalties) continue;
                 if (!penalties && !(a.temperature > 0.f || a.logprobs_requested || r.grammar_index != HDLAB_NONE))
                     continue;
 
@@ -2622,7 +3182,9 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                     : a.rng_offset;
                 b.row_gpu_idx[k] = int32_t(gpu_n);
                 b.h_s_in[gpu_n++] = {b.d_logits + size_t(k) * vocab, vocab, counts, mask, {},
-                                     sampling_params(a, offset), counts ? j + 1u - prefix : 0u};
+                                     sampling_params(a, offset), counts ? j + 1u - prefix : 0u,
+                                     verify ? b.row_proposals[row] : nullptr};
+                has_proposal |= verify && b.row_proposals[row];
                 need_tops |= a.logprobs_k != 0;
             }
         }
@@ -2631,6 +3193,12 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     auto download = [&](void* dst, const void* src, size_t bytes) {
         return cuda_ok(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, b.stream));
     };
+    // Keep argmax outside graph capture. Only fallback consumers need it.
+    if (gpu_n < samples) {
+        argmax_f32_batched_kernel<<<samples,256,0,b.stream>>>(
+            b.d_logits,vocab,samples,b.d_greedy_out,b.d_greedy_val);
+        if (!cuda_ok(cudaGetLastError())) return abi::status(2,"argmax failed");
+    }
     if (gpu_n) {
         const uint64_t stride = b.d_s_scratch_bytes / gpu_n / sizeof(Candidate);
         if (stride > UINT32_MAX || stride * sizeof(Candidate) < sampler_row_bytes(gpu_n))
@@ -2641,7 +3209,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         if ((num_masks && !upload(b.d_s_mask, b.h_s_mask, size_t(num_masks) * mask_words * sizeof(uint32_t))) ||
             !upload(b.d_s_in, b.h_s_in, gpu_n * sizeof(SampleInput)) ||
             !upload(b.d_s_buf, b.h_s_buf, gpu_n * sizeof(SampleBuffers)) ||
-            !cuda_ok(launch_sample_parallel(b.d_s_in, b.d_s_buf, b.d_s_out, b.d_s_stat, gpu_n, b.stream)) ||
+            !cuda_ok(launch_sample_parallel(b.d_s_in, b.d_s_buf, b.d_s_out, b.d_s_stat, gpu_n, b.stream, has_proposal)) ||
             !download(b.h_s_out, b.d_s_out, gpu_n * sizeof(SampleOutput)) ||
             !download(b.h_s_stat, b.d_s_stat, gpu_n * sizeof(SampleStatus)) ||
             (need_tops && !download(b.h_s_top, b.d_s_top, size_t(gpu_n) * sampler_top * sizeof(Logprob))))
@@ -2652,7 +3220,9 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         return abi::status(2, "target synchronization failed");
 
     uploads.stream = nullptr;
-    const bool batch_ingest = b.draft.loaded && p.num_slots > 1 && b.compact_taps && !b.opts.draft_trace &&
+    bool any_tree = false;
+    if (verify) for (uint32_t s = 0; s < p.num_slots; ++s) any_tree |= (p.slots[s].verify_kind == 2);
+    const bool batch_ingest = b.draft.loaded && !any_tree && p.num_slots > 1 && b.compact_taps && !b.opts.draft_trace &&
         (b.draft.cfg.quant_kind != qlinear::QuantKind::FractionalQ4 || p.num_rows <= 128);
     using ProjectionRows = dflash2::DFlash2Engine::ProjectionRows;
     uint32_t group_rows[3]{};
@@ -2664,18 +3234,20 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         sr.token_start = out.num_tokens;
         auto* history = b.token_history.data() + size_t(d.slot_id) * context;
         const bool penalties = has_penalties(a);
+        const bool is_tree = verify && d.verify_kind == 2;
         uint32_t cpu_counted = 0;
-        for (uint32_t j = 0; j < d.row_count; ++j) {
+        uint32_t branch_start_local = 1u;
+        uint32_t cur_local = 0u;
+        for (uint32_t step_i = 0; step_i < d.row_count; ++step_i) {
+            const uint32_t j = is_tree ? cur_local : step_i;
             const uint32_t row = d.row_start + j;
             const auto& r = p.rows[row];
             history[r.position] = uint32_t(b.toks[row]);
             if (!r.sample) continue;
             auto& t = out.tokens[out.num_tokens++];
             t = abi::record<TokenResultC>();
-            t.source_row = row;
+            t.source_row = is_tree ? (d.row_start + step_i) : row;
             t.topk_offset = out.num_topk;
-            // Every verify row has logits, including rejected suffixes.
-            // Only ordinary steps compact their sampled rows.
             const uint32_t k = verify ? row : sample_index++;
             const int32_t idx = b.row_gpu_idx[k];
             TokenMask mask{};
@@ -2704,6 +3276,13 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                     }
                     SampleInput input{b.host_logits.data(), vocab, penalties ? b.token_counts.data() : nullptr,
                                       mask, {}, sampling_params(a, sr.next_rng_offset)};
+                    DraftProposal proposal;
+                    if (verify && b.row_proposals[row]) {
+                        if (!cuda_ok(cudaMemcpy(&proposal, b.row_proposals[row], sizeof(proposal),
+                                                cudaMemcpyDeviceToHost)))
+                            return abi::status(2, "proposal download failed");
+                        input.proposal = &proposal;
+                    }
                     st = sample_token(input, {b.candidates.data(), vocab, top, sampler_top}, draw);
                 }
                 if (st != SampleStatus::Ok ||
@@ -2722,17 +3301,42 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             }
             ++sr.token_count;
             t.rng_offset = sr.next_rng_offset;
-            const bool match = verify && j < d.draft_k && t.token_id == b.toks[row + 1];
+            bool match = false;
+            uint32_t next_local = 0u;
+            if (is_tree) {
+                for (uint32_t c = cur_local + 1u; c < d.row_count; ++c) {
+                    if (p.rows[d.row_start + c].parent_row == row && b.toks[d.row_start + c] == t.token_id) {
+                        match = true;
+                        next_local = c;
+                        break;
+                    }
+                }
+            } else {
+                match = verify && j < d.draft_k && t.token_id == b.toks[row + 1];
+                next_local = j + 1u;
+            }
             t.flags = match ? 1u : 2u;
-            if (match) ++sr.accepted_count;
-            else {
+            if (match) {
+                if (is_tree && sr.accepted_count == 0u) branch_start_local = next_local;
+                ++sr.accepted_count;
+                cur_local = next_local;
+            } else {
                 sr.pending_index = out.num_tokens - 1;
                 if (verify) break;
             }
         }
         const uint32_t advance = verify ? sr.accepted_count + 1u : d.row_count;
         sr.new_committed_pos = sr.rollback_token_cursor = sr.state_restore_cursor = d.committed_pos + advance;
-        if (batch_ingest) {
+        if (is_tree && sr.accepted_count > 0u && branch_start_local > 1u) {
+            const uint32_t gap = branch_start_local - 1;
+            for (uint32_t i = 0; i < sr.accepted_count; i += gap) {
+                const uint32_t dst = uint32_t(d.committed_pos) + 1 + i;
+                b.compact_tree_kv(d.slot_id, dst + gap, dst, std::min(gap, sr.accepted_count - i));
+            }
+            if (!b.ingest(d.slot_id, d.row_start, 1u, &b.step_error) ||
+                !b.ingest(d.slot_id, d.row_start + branch_start_local, sr.accepted_count, &b.step_error))
+                return abi::status(2, b.step_error.empty() ? "draft tree context failed" : b.step_error.c_str());
+        } else if (batch_ingest) {
             const auto count = std::min(advance, b.draft.ring_cap);
             group_rows[ProjectionRows::group(count)] += count;
         } else if (!b.ingest(d.slot_id, d.row_start, advance, &b.step_error))
@@ -2776,14 +3380,18 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
     if (!b.owns(g) || !abi::header(&o) || o.layout_id != b.layout_id) return abi::status(5);
     if (b.completion.id.op_id) return abi::status(4);
     const auto layout = b.bundle_layout(b.max_chunk_rows);
-    if (!b.shm || o.direction > 1 || !o.bundle_id || !o.bundle_generation || !o.slot_generation ||
+    const bool is_vram = (o.direction == 2 || o.direction == 3);
+    const bool restore = (o.direction == 1 || o.direction == 3);
+    const abi::VramLayout v(o, layout.bundle_page_bytes[0]);
+    if (o.direction > 3 || !o.bundle_id || !o.bundle_generation || !o.slot_generation ||
         o.slot_id >= b.max_slots || !o.anchor_pos || o.anchor_pos > uint64_t(b.max_pages_per_slot) * 64 ||
-        !o.pages || !validate_bundle_extent(layout, 1, o.anchor_pos, o.page_count, o.shm_offset,
-                                             o.shm_bytes, b.shm_extent))
+        !o.pages || (is_vram ? !v.valid(o, layout.bundle_state_bytes[0]) :
+                       !b.shm || !validate_bundle_extent(layout, 1, o.anchor_pos, o.page_count, o.shm_offset,
+                                             o.shm_bytes, b.shm_extent)))
         return abi::status(1, "invalid Glimmer checkpoint extent");
 
-    const bool restore = o.direction == 1;
     auto& lease = b.leases[o.slot_id];
+    if (restore) lease.proposal.valid = false;
     const auto& owner = lease.owner;
     if (owner.slot_generation != o.slot_generation || owner.state_slot_id != o.state_slot_id ||
         owner.state_generation != o.state_generation || owner.cache_salt != o.cache_salt ||
@@ -2793,7 +3401,7 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
 
     const size_t base = size_t(o.slot_id) * b.max_pages_per_slot;
     auto* table = b.h_page_tables.data() + base;
-    if (restore) {
+    if (restore || is_vram) {
         std::fill(b.page_access.begin(), b.page_access.end(), 0);
         // A restore writes whole pages. Reject aliases with committed
         // prefixes in other slots as well as repeated destinations.
@@ -2801,16 +3409,24 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
             const auto count = (b.leases[slot].committed + 63) / 64;
             for (size_t j = 0; j < count; ++j) {
                 const auto phys = b.h_page_tables[slot * b.max_pages_per_slot + j];
-                if (phys >= 0) b.page_access[phys] = 1;
+                if (phys >= 0) b.page_access[phys] |= j < b.leases[slot].committed / 64 ? 1 : 2;
             }
         }
     }
     for (uint32_t j = 0; j < o.page_count; ++j) {
         const auto& page = o.pages[j];
-        if (!abi::header(&page) || page.id >= b.max_pages || page.id > INT32_MAX ||
-            (restore ? b.page_access[page.id] != 0 : table[j] != int32_t(page.id)))
+        if (!abi::header(&page) || page.id >= b.max_pages || page.id > INT32_MAX)
             return abi::status(1, "invalid Glimmer checkpoint page");
-        if (restore) b.page_access[page.id] = 1;
+        auto& access = b.page_access[page.id];
+        if (is_vram) {
+            const bool source = !restore && v.tail && j == 0;
+            const bool shared = restore && j < v.full;
+            if (source ? table[v.full] != int32_t(page.id) : shared ? (access & 6) : access)
+                return abi::status(1, "invalid VRAM page alias");
+            access |= 4;
+        } else if (restore ? access != 0 : table[j] != int32_t(page.id)) {
+            return abi::status(1, "invalid Glimmer checkpoint page");
+        } else if (restore) access = 1;
     }
 
     const auto swa = b.swa_slot_stride_elems * sizeof(uint16_t);
@@ -2819,9 +3435,6 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
     const auto page_bytes = layout.bundle_page_bytes[0];
     const auto state_bytes = layout.bundle_state_bytes[0] - sizeof(GlimmerBundleHeader);
     if (swa + planes * plane != state_bytes) return abi::status(1, "inconsistent Glimmer ring sizes");
-    auto* image = b.shm + o.shm_offset;
-    auto* state = image + sizeof(GlimmerBundleHeader);
-    auto* pages = state + state_bytes;
     const auto active_swa = active_ring_tokens<TargetPage>(b.cfg.kv_format, o.anchor_pos, b.swa_capacity);
     const auto active_draft = planes ? active_ring_tokens<DraftPage>(
         b.draft.cfg.kv_format, o.anchor_pos, b.draft.ring_cap) : 0u;
@@ -2830,6 +3443,84 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
     const auto target_bytes = active_swa * kv_row_bytes(b.cfg.kv_format) * b.cfg.num_key_value_heads;
     const auto draft_bytes = active_draft * kv_row_bytes(b.draft.cfg.kv_format) * b.draft.cfg.num_key_value_heads;
     const auto packed_bytes = target_planes * target_bytes + planes * draft_bytes;
+    auto complete = [&] {
+        if (restore) {
+            lease.counted = lease.unique = 0;
+            lease.committed = o.anchor_pos;
+            lease.seeded = 0;
+        }
+        id = {HDLAB_ABI_VERSION, sizeof(id), g.generation, ++b.next_op, o.slot_generation, o.namespace_epoch};
+        auto& c = b.completion;
+        c = abi::record<CompletionC>();
+        c.id = id;
+        c.bundle_id = o.bundle_id;
+        c.bundle_generation = o.bundle_generation;
+        c.completed_rank_mask = 1;
+        c.bytes_done = o.shm_bytes;
+        c.state = 1;
+        c.result = abi::status();
+        return abi::status();
+    };
+    if (is_vram) {
+        const auto* states = o.pages + v.state_start;
+        GlimmerVramStateHeader h{0x48444c4731565231ULL, 1, o.layout_id, o.anchor_pos,
+            o.bundle_id, o.bundle_generation, o.cache_salt, o.namespace_epoch, active_swa,
+            active_draft, swa, planes * plane, o.shm_bytes, v.state_count,
+            v.kv_digest(o, [&](size_t i) { return table[i]; }), {}, 0};
+        h.header_checksum = 0xcbf29ce484222325ULL;
+        for (size_t i = 0; i < offsetof(GlimmerVramStateHeader, header_checksum); ++i)
+            h.header_checksum = (h.header_checksum ^ reinterpret_cast<const uint8_t*>(&h)[i]) * 0x100000001b3ULL;
+        if (packed_bytes > state_bytes) return abi::status(1, "invalid packed ring size");
+        auto page = [&](PageRefC ref) { return b.p_buf + ref.id * page_bytes; };
+        bool ok = true;
+        if (restore) {
+            GlimmerVramStateHeader saved{};
+            if (!cuda_ok(cudaMemcpyAsync(&saved, page(states[0]), sizeof(saved), cudaMemcpyDeviceToHost, b.stream)) ||
+                !cuda_ok(cudaStreamSynchronize(b.stream))) return abi::status(2, "VRAM header read failed");
+            if (std::memcmp(&saved, &h, sizeof(h))) return abi::status(1, "invalid Glimmer VRAM header");
+        } else {
+            ok = cuda_ok(cudaMemcpyAsync(page(states[0]), &h, sizeof(h), cudaMemcpyHostToDevice, b.stream));
+        }
+        if (ok && v.tail) {
+            const auto* pair = states - 2;
+            ok = cuda_ok(cudaMemcpyAsync(page(pair[!restore]), page(pair[restore]), page_bytes,
+                                         cudaMemcpyDeviceToDevice, b.stream));
+        }
+        if (ok && restore) {
+            for (size_t i = 0; i < v.k; ++i) table[i] = int32_t(o.pages[i].id);
+            ok = cuda_ok(cudaMemcpyAsync(b.d_page_tables + base, table, v.k * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, b.stream));
+        }
+        // Scatter and gather the same compact plane prefixes as the RAM image.
+        uint64_t cursor = sizeof(h);
+        auto exchange = [&](void* data, uint64_t bytes) {
+            auto* ptr = static_cast<uint8_t*>(data);
+            while (ok && bytes) {
+                auto* chunk = page(states[cursor / page_bytes]) + cursor % page_bytes;
+                auto n = std::min<uint64_t>(bytes, page_bytes - cursor % page_bytes);
+                ok = cuda_ok(cudaMemcpyAsync(restore ? ptr : chunk, restore ? chunk : ptr,
+                                             n, cudaMemcpyDeviceToDevice, b.stream));
+                cursor += n;
+                ptr += n;
+                bytes -= n;
+            }
+        };
+        auto* target = b.s_buf + o.slot_id * swa;
+        if (target_bytes == target_stride) exchange(target, target_planes * target_stride);
+        else for (uint32_t i = 0; i < target_planes; ++i)
+            exchange(target + i * target_stride, target_bytes);
+        for (uint32_t i = 0; i < planes; ++i)
+            exchange(b.draft.kv_ring_base + i * b.draft.kv_layer_stride_elems +
+                     o.slot_id * b.draft.kv_slot_stride_elems, draft_bytes);
+        if (!cuda_ok(cudaStreamSynchronize(b.stream)) || !ok) {
+            if (restore) std::fill_n(table, v.k, -1);
+            return abi::status(2, "Glimmer VRAM copy failed");
+        }
+        return complete();
+    }
+    auto* image = b.shm + o.shm_offset;
+    auto* state = image + sizeof(GlimmerBundleHeader);
+    auto* pages = state + state_bytes;
     // V3 packs plane prefixes together. Global pages retain their fixed offset.
     GlimmerBundleHeader header{0x48444C4731354231ULL, 3, o.layout_id, o.anchor_pos, o.page_count,
                                swa, planes * plane, page_bytes, o.bundle_id, o.bundle_generation,
@@ -2848,79 +3539,15 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
         std::memset(image, 0, sizeof(header));
     }
 
-    // Alternate two pinned slabs so CPU first-touch/copy can overlap DMA.
-    // A slab cannot be consumed (SAVE) or overwritten (RESTORE) until its event.
-    struct Pending { uint8_t* host{}; size_t size{}; };
-    Pending pending[2]{};
-    bool ok = true;
-    unsigned next = 0;
-    auto retire = [&](unsigned i) {
-        auto& p = pending[i];
-        if (!p.size || !ok) return;
-        ok = cuda_ok(cudaEventSynchronize(b.slab_done[i]));
-        if (ok && !restore) std::memcpy(p.host, b.bounce.data() + i * b.slab_bytes, p.size);
-        p = {};
-    };
-    auto copy = [&](void* host, void* device, size_t bytes) {
-        auto* h = static_cast<uint8_t*>(host);
-        auto* d = static_cast<uint8_t*>(device);
-        while (ok && bytes) {
-            const unsigned i = next;
-            next ^= 1;
-            retire(i);
-            if (!ok) break;
-            const size_t n = std::min(bytes, b.slab_bytes);
-            auto* slab = b.bounce.data() + i * b.slab_bytes;
-            if (restore) std::memcpy(slab, h, n);
-            ok = cuda_ok(restore ? cudaMemcpyAsync(d, slab, n, cudaMemcpyHostToDevice, b.stream)
-                                 : cudaMemcpyAsync(slab, d, n, cudaMemcpyDeviceToHost, b.stream)) &&
-                 cuda_ok(cudaEventRecord(b.slab_done[i], b.stream));
-            pending[i] = {h, n};
-            h += n;
-            d += n;
-            bytes -= n;
-        }
-    };
-    // Target is [slot][layer][K/V]. Assistant is [layer][K/V][slot].
-    auto* target = b.s_buf + o.slot_id * swa;
-    if (target_bytes == target_stride) copy(state, target, target_planes * target_stride);
-    else for (uint32_t i = 0; i < target_planes; ++i)
-        copy(state + i * target_bytes, target + i * target_stride, target_bytes);
-    auto* assistant = state + target_planes * target_bytes;
-    for (uint32_t i = 0; i < planes; ++i)
-        copy(assistant + i * draft_bytes, b.draft.kv_ring_base + i * b.draft.kv_layer_stride_elems +
-             o.slot_id * b.draft.kv_slot_stride_elems, draft_bytes);
-    for (uint32_t j = 0; j < o.page_count; ++j) {
-        copy(pages + j * page_bytes, b.p_buf + o.pages[j].id * page_bytes, page_bytes);
-        if (restore) table[j] = int32_t(o.pages[j].id);
-    }
-    if (restore) copy(table, b.d_page_tables + base, o.page_count * sizeof(int32_t));
-    retire(0);
-    retire(1);
-    if (!cuda_ok(cudaStreamSynchronize(b.stream)) || !ok) {
+    if (!b.transfer_ram(o,pages,state,table,swa,target_bytes,target_stride,target_planes,planes,draft_bytes)) {
         if (restore) std::fill_n(table, b.max_pages_per_slot, -1);
         return abi::status(2, "Glimmer checkpoint copy failed");
     }
-    if (restore) {
-        lease.counted = lease.unique = 0;
-        lease.committed = o.anchor_pos;
-        lease.seeded = 0;
-    } else {
+    if (!restore) {
         sign();
         std::memcpy(image, &header, sizeof(header));
     }
-
-    id = {HDLAB_ABI_VERSION, sizeof(id), g.generation, ++b.next_op, o.slot_generation, o.namespace_epoch};
-    auto& c = b.completion;
-    c = abi::record<CompletionC>();
-    c.id = id;
-    c.bundle_id = o.bundle_id;
-    c.bundle_generation = o.bundle_generation;
-    c.completed_rank_mask = 1;
-    c.bytes_done = o.shm_bytes;
-    c.state = 1;
-    c.result = abi::status();
-    return abi::status();
+    return complete();
 }
 
 StatusC Driver::poll(const GroupC& g, const TransferIdC& id, CompletionC& c) {

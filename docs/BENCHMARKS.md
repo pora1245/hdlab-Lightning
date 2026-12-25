@@ -344,3 +344,37 @@ Head-to-head live comparison on a single 80 GB Ampere card (`boundary = 1024`, `
 - Linux `sm_80;sm_86` build: `3,116` kernel reports, `0` register spills (`STACK:0 LOCAL:0`), `0` compiler warnings, `0` external GPU math library dependencies.
 - Windows `sm_120` native build (`-DHDLAB_ENABLE_MODEL_QWEN38=OFF -DHDLAB_ENABLE_MODEL_QWEN4_35B=OFF`): passed all tests with `0` external NVIDIA DLLs and `0 MiB` VRAM delta on RTX 5080.
 - GPU unit tests: `test_qwen4_bf16_moe` (`n=1,4,16` decode `cos = 1.000000000`, `max_abs_err <= 1.35e-8`; `n=64,128` TC prefill `cos >= 0.9999986`, `max_abs_err <= 4.45e-5`), `test_sampling_parallel_gpu` (`1,670/1,670`), `test_glimmer15_ingest_gpu` (`PASS`), host quant suite including `wide8192` positive parity and `too_wide` (`16384`) negative rejection (`PASS`), and Rust workspace (`198/198` under `RUSTFLAGS=-Dwarnings`).
+## Engine v5.2 — Tree Verification, Mixed-Precision `t3p5/t5`, RAM-Streaming Vision & `sm_120` Wide RHT
+
+Key additions since `v0.89.0`:
+- **Mixed-precision FITQ 1.0 tiers (`t3p5`, `t5`)** and fused Split-K / 4-way QKVG kernels for `t2-max`, `t3-max`, and `t4-max`.
+- **Tree Verification v5 / v5.1 / v5.2:** exact stochastic Top-4 tree acceptance for `T > 0`, single-pass Top-16 fast GPU sampler, zero-clone host tokenizer (`detokenize` `-92%`), and **`sm_120` wide RHT 2D grid + unsplit Glimmer `O` projection (`0 B` extra VRAM)**.
+- **Multimodal Vision (`vision_t4` + 14 pure-Rust image formats):** resident and virtual-slot RAM-streaming (`HDLAB_GLIMMER_VISION_MODE=streaming`, `0 MiB` permanent GPU weights, borrows `214` tail KV pages = `13,696` tokens during image encode).
+
+### RTX 5080 16 GB (Native Windows 11, `sm_120`, Engine v5.2 vs v5.1)
+
+Measured on 8 unseen Korean + English prompts (`192` tokens/prompt, `32`-token warmup, `HDLAB_GLIMMER_HOST_EMBED=1`, `HDLAB_GLIMMER_VISION_MODE=streaming`, `0 B` VRAM delta). **12 / 12** conditions improved in `ms/round`:
+
+| Tier & Model | `T` | v5.1 ms/r | v5.2 ms/r | `Δ%` | Mean tok/s (`v5.1 → v5.2`) | Peak VRAM | Total KV (Vision Eff KV) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `8G Strict t2-max + 3L (k=11)` | 0.0 / 0.6 | 12.78 / 13.09 | 12.10 / 12.42 | **-5.26% / -5.07%** | **232.4 / 222.6** | 6,552 MiB | 28.6K (**14.9K**) |
+| `12G Strict t3-max + 3L (k=11)` | 0.0 / 0.6 | 17.53 / 17.91 | 16.82 / 17.23 | **-4.03% / -3.83%** | **167.6 / 165.3** | 10,648 MiB | 53.6K (**39.9K**) |
+| `16G Full t2-max + 5L (k=15)` | 0.0 / 0.6 | 13.93 / 14.32 | 13.25 / 13.66 | **-4.83% / -4.65%** | **271.4 / 252.6** | 14,663 MiB | 1,199.6K (**1,185.9K**) |
+| `16G Full t3-max + 5L (k=15)` | 0.0 / 0.6 | 18.81 / 19.19 | 18.10 / 18.46 | **-3.75% / -3.85%** | **223.8 / 216.0** | 14,663 MiB | 598.9K (**585.2K**) |
+| `16G Full t4-max + 3L (k=11)` | 0.0 / 0.6 | 21.45 / 21.90 | 21.15 / 21.59 | **-1.39% / -1.40%** | **136.0 / 130.7** | 14,663 MiB | 163.8K (**150.1K**) |
+| `16G Full t4-max + 5L (k=15)` | 0.0 / 0.6 | 23.00 / 23.42 | 22.67 / 23.12 | **-1.46% / -1.29%** | **194.0 / 167.0** | 14,663 MiB | 95.7K (**82.0K**) |
+
+### RTX 3060 12 GB (Linux `sm_86` + Windows 11 Arena Budgets, Engine v5.1+)
+
+Measured serially on a physical RTX 3060 12 GB with Golden `3L` / `5L` drafters (`k=15`, tree `11,2,1,1`) and RAM-streaming `vision_t4`, including live single-request max-context verification (HTTP `200` + `+1` token rejection):
+
+| Budget Tier | Model + Drafter | Peak VRAM | KV Pool | Live Verified Max Ctx | `T=0.0` tok/s | `T=0.6` tok/s | Vision E2E |
+|---|---|---:|---:|---:|---:|---:|:---:|
+| `8 GB Linux` (`7,434M`) | `t2-max` + NoDraft / **3L** / **5L** | 7,433 MiB | 227K / 161K / 95K | — | 44.9 / 97.7 / **115.0** *(115.7\*)* | 44.2 / 97.3 / **111.2** *(114.2\*)* | PASS |
+| `8 GB Win11 Clean` (`7,190M`) | `t2-max` + **3L** / **5L** | 7,189 MiB | 124.1K / 57.9K | **117,888** / **54,976** | 97.7 / **115.0** | 97.3 / **111.2** | PASS |
+| `8 GB Win11 Strict` (`6,554M`) | `t2-max` + NoDraft / **3L** | 6,553 MiB | 92.7K / 26.9K | **88,064** / **21,504** | 44.9 / **97.7** | 44.2 / **97.3** | PASS |
+| `12 GB Linux` (`11,530M`) | `t3-max` + NoDraft / **3L** / **5L** | 11,527 MiB | 252K / 186K / 120K | — | 29.4 / 69.9 / **89.8** *(91.5\*)* | 29.1 / 65.0 / **93.1** *(91.8\*)* | PASS |
+| `12 GB Win11 Clean` (`11,286M`) | `t3-max` + **3L** / **5L** | 11,285 MiB | 149.1K / 82.9K | **131,072** / **78,784** | 69.9 / **89.8** | 65.0 / **93.1** | PASS |
+| `12 GB Win11 Strict` (`10,650M`) | `t3-max` + NoDraft / **3L** | 10,649 MiB | 117.8K / 51.9K | **111,872** / **49,280** | 29.4 / **69.9** | 29.1 / **65.0** | PASS |
+
+*(\* With cumulative draft confidence threshold `0.05` enabled. Full unified checkpoint suite and raw logs: [`pora1245/Muse-Glimmer-1.5-30B-FITQ`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ).)*

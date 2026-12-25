@@ -26,7 +26,7 @@ int main(int argc,char**) {
     rows[1].branches = nullptr;
     rows[2].pos++;
     CHECK(!sparse_prefill_rows(rows.data(),chunk,2*chunk));
-    struct Graph { unsigned rows; bool exec, long_context; };
+    struct Graph { unsigned rows; bool exec, long_context, has_taps{}; };
     constexpr unsigned buckets = std::size(decode_buckets);
     CHECK(unsetenv("HDLAB_LONG_CTX_MULTI_GRAPH") == 0 && long_ctx_multi_graph());
     CHECK(setenv("HDLAB_LONG_CTX_MULTI_GRAPH","0",1) == 0 && !long_ctx_multi_graph());
@@ -39,6 +39,13 @@ int main(int argc,char**) {
     auto lookup = [&](unsigned n,bool longer = false) {
         return decode_graph(graphs,n,longer,32,32,32,2,1<<20);
     };
+    graphs[0].has_taps = true;
+    CHECK(lookup(1) == &graphs[0]);
+    CHECK(decode_graph(graphs,1,false,32,32,32,2,1<<20,true) == &graphs[0]);
+    CHECK(!decode_graph(graphs,2,false,32,32,32,2,1<<20,true));
+    graphs[2].has_taps = true;
+    CHECK(lookup(2)->rows == 2);
+    CHECK(decode_graph(graphs,2,false,32,32,32,2,1<<20,true) == (pad ? &graphs[2] : nullptr));
     CHECK(!lookup(0) && !lookup(33) && !lookup(2,true));
     CHECK(lookup(1,true) == &graphs[buckets]);
     for (unsigned n = 1; n <= 32; ++n) {

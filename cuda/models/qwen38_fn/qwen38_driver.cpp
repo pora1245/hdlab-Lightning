@@ -50,7 +50,7 @@ cudaError_t launch_greedy_batch(const float* const*, SampleOutput*, SampleStatus
 using abi::record;
 using abi::status;
 namespace {
-constexpr uint64_t features = 0
+constexpr uint64_t features = abi::HDLAB_FEATURE_VRAM_PREFIX_CACHE
 #if HDLAB_ENABLE_VISION
     | 1
 #endif
@@ -111,6 +111,27 @@ bool valid_sampler(const SamplerC& s, unsigned limit) {
         s.logprobs_k <= limit && (s.logprobs_requested || !s.logprobs_k) &&
         s.stop_flags < 8 && s.lang_guard_flags < 2;
 }
+// Bound sizes and positions to 32 bits to retain all four full model digests.
+// UINT32_MAX encodes HDLAB_NO_POS in last_eos.
+struct alignas(256) QwenVramStateHeader {
+    std::array<uint8_t,32> weights_digest, tokenizer_digest, vision_digest, drafter_digest;
+    uint64_t layout_id, generation, bundle_id, bundle_generation, cache_salt, namespace_epoch, prefix;
+    int64_t rope_delta;
+    uint64_t kv_pages_digest;
+    uint32_t magic;
+    uint16_t version, tail_count;
+    uint32_t cut, last_eos, tail[2];
+    int32_t pool_axes[3];
+    uint32_t state_bytes, draft_ring_bytes, state_page_count;
+    uint64_t header_checksum;
+};
+static_assert(sizeof(QwenVramStateHeader) == 256);
+
+void release_page(PageLease& page) {
+    if (page.refs) --page.refs;
+    page.live = page.refs != 0;
+}
+
 // Synthetic projections have one nonzero channel. Store only that channel
 // in simulation and expand it to the descriptor's physical planes on export.
 struct State {
@@ -137,7 +158,20 @@ inline void copy_state(State& dst, const State& src, bool live) {
     asm volatile("yield" ::: "memory");
 #endif
 }
+struct ProposalMeta {
+    uint64_t committed_pos{}, slot_generation{};
+    unsigned proposed_k{};
+    bool valid{};
+    int32_t anchor_id{}, proposed_ids[6]{};
+
+    bool matches(const SlotStepDescC& d,const int32_t* ids) const {
+        return valid && committed_pos == d.committed_pos && slot_generation == d.slot_generation &&
+               anchor_id == ids[0] && d.draft_k <= proposed_k &&
+               std::equal(proposed_ids,proposed_ids+d.draft_k,ids+1);
+    }
+};
 struct Slot {
+    ProposalMeta proposal{};
     LeaseIdentity owner{};
     uint64_t seed{};
     bool live{};
@@ -147,6 +181,7 @@ struct Slot {
     std::vector<uint32_t> counts;
 };
 struct Transaction {
+    const DraftProposal* proposals{};
     State* state{};
     uint32_t writes{}, copy_start{}, copies{};
     bool prefilled{};
@@ -304,6 +339,9 @@ struct Driver::Impl {
     bool forward(const StepPlanC&, unsigned);
 #if HDLAB_ENABLE_QUANT_FITQ10
     bool forward_live(const StepPlanC&);
+    DeviceBuffer proposal_storage;
+    DraftProposal* d_slot_proposals{};
+    bool exact_verify{};
 #endif
     void replay(const SlotStepDescC&, unsigned);
     std::unique_ptr<MtpState[]> mtp, tmp_mtp;
@@ -534,6 +572,11 @@ struct Driver::Impl {
     bool propose(const StepPlanC&, unsigned i, StepResultC&);
     void commit(const StepPlanC&, unsigned i);
     bool bundle();
+    bool bundle_vram();
+    std::vector<QwenVramStateHeader> synthetic_headers;
+    std::vector<State> synthetic_states;
+    std::vector<MtpState> synthetic_mtp;
+    std::vector<std::byte> draft_image, synthetic_draft;
     void run_io();
     ~Impl() {
 #if HDLAB_ENABLE_DRAFTER && HDLAB_ENABLE_QUANT_FITQ10
@@ -558,6 +601,8 @@ struct Driver::Impl {
 #ifdef HDLAB_DEVICE_CHAIN
         // A speculative upload may outlive the last collected proposal.
         if (ple_stream && (ahead || direct)) cudaStreamSynchronize(ple_stream);
+        // Unregister borrowed RamShard mappings before live_model unmaps them.
+        table.reset();
         if (shared_device) cudaHostUnregister(shared);
         if (shared) munmap(shared,sizeof(ds::Ring));
         if (local) cudaFreeHost(local);
@@ -649,6 +694,7 @@ bool configure(const abi::ManifestSpec& s, DriverOptions& o) {
     o.draft_window_cap = s.draft_window_cap;
     o.draft_sink_tokens = s.draft_sink_tokens;
     o.draft_kv_offload = s.draft_kv_offload;
+    o.dspark_skip_multi_ingest = s.dspark_skip_multi_ingest;
     o.from_manifest = true;
     return valid_policy(o.policy());
 }
@@ -691,7 +737,7 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     if (!opt.checkpoint_dir.empty()) {
 #if HDLAB_ENABLE_QUANT_FITQ10
         try {
-            p->live_model = std::make_unique<Live>();
+            p->live_model = std::make_unique<Live>(opt.dspark_skip_multi_ingest);
             p->live_model->open(opt);
             opt.table = p->live_model.get();
             p->constants = p->live_model->constants;
@@ -757,7 +803,8 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
     if (!impl_ || !impl_->owns(g) || impl_->arena.state() > StaticArena::State::Planned)
         return status(5);
     if (!out.rank_capacity || !records(out.ranks,out.rank_capacity,4)) return status(1);
-    if ((c.vision && !(features&1)) || (c.draft_mask && !(features&(uint64_t(c.draft_mask)<<1))))
+    if ((c.vision && !(features&1)) || (c.draft_mask & ~0x7Fu) ||
+        (c.draft_mask && !(features&(uint64_t(c.draft_mask)<<1))))
         return status(2);
     auto& p = *impl_;
     const auto& opt = p.options;
@@ -765,11 +812,23 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
         return status(2,"arena vision/drafter differs from Qwen manifest");
     auto d = std::make_unique<Descriptor>();
     d->policy = opt.policy();
+#if HDLAB_ENABLE_QUANT_FITQ10 && defined(HDLAB_QWEN38_FIXED_TILES)
+    if (p.live_model) {
+        if (const auto* spec = std::getenv("HDLAB_LORA_REGISTRY")) {
+            try { d->adapters = lora::inspect(spec); }
+            catch (const std::exception& e) { return status(1,e.what()); }
+            catch (...) { return status(1,"invalid Qwen LoRA registry, config or weights"); }
+        }
+    }
+#endif
     d->exec_mode = opt.exec_mode;
     d->bf16_state = opt.bf16_state;
 #if defined(__FAST_MATH__) || (defined(__CUDA_FTZ) && __CUDA_FTZ) || (defined(HDLAB_FAST_FMAD) && HDLAB_FAST_FMAD)
     if (d->exec_mode == ExecMode::Strict) return status(2,"strict math unavailable");
     d->math_flags |= 2;
+#endif
+#ifdef HDLAB_QWEN38_HOST_TEST
+    if (!p.live_model && c.draft_mask == 8) d->dspark = opt.synthetic_dspark;
 #endif
     auto weights = opt.weights;
 #if HDLAB_ENABLE_QUANT_FITQ10
@@ -870,7 +929,11 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
     }
 #endif
     auto vision_cost = ve ? ve->cost() : CapabilityCost{};
-    if (p.live_model && !opt.encoder) vision_cost.weights = weights.vision;
+    if (p.live_model && !opt.encoder) {
+        vision_cost.weights = weights.vision;
+        // The live tower is already included in Live::scratch_bytes.
+        vision_cost.scratch_bytes = 0;
+    }
     if (!d->build(c,g.generation,p.available,weights,vision_cost,
                   da ? da->cost() : CapabilityCost{}) || !p.arena.query(d->request) ||
         !d->caps(out,features)) return status(3);
@@ -965,7 +1028,7 @@ bool Driver::Impl::bind() {
             if (!live_model || !desc->dspark)
                 activations.resize(uint64_t(rows)*hidden*options.tap_layers.size());
 #if HDLAB_ENABLE_QUANT_FITQ10
-            else ingest_slots.resize(n);
+            if (desc->dspark) ingest_slots.resize(n);
 #endif
         }
         if (!desc->dspark) floors = std::make_unique<drafter::SuffixDrafter[]>(n);
@@ -992,9 +1055,11 @@ bool Driver::Impl::bind() {
         restored_delta = std::make_unique<int64_t>();
         tmp_delta.resize(n);
 #if defined(__CUDACC__) || defined(HDLAB_HAS_CUDA)
-        if (!gpu(cudaMallocManaged(&managed_tiles,6144ULL*std::min(rows,config.max_image_tiles))) ||
-            !gpu(cudaMallocManaged(&managed_encoder,desc->model.vision->cost().scratch_bytes))) return false;
-        charge(6144ULL*std::min(rows,config.max_image_tiles)+desc->model.vision->cost().scratch_bytes);
+        if (!live_model || options.encoder) {
+            if (!gpu(cudaMallocManaged(&managed_tiles,6144ULL*std::min(rows,config.max_image_tiles))) ||
+                !gpu(cudaMallocManaged(&managed_encoder,desc->model.vision->cost().scratch_bytes))) return false;
+            charge(6144ULL*std::min(rows,config.max_image_tiles)+desc->model.vision->cost().scratch_bytes);
+        }
 #else
         enc_ws.resize(desc->model.vision->cost().scratch_bytes);
 #endif
@@ -1086,17 +1151,32 @@ bool Driver::Impl::bind() {
         live_model->bind(*desc,config,nullptr);
 #endif
         charge(live_model->allocated_bytes());
+        if (desc->dspark) {
+            static_assert(Live::proposal_capacity == 6);
+            const char* exact = std::getenv("HDLAB_VERIFY_EXACT");
+            exact_verify = exact && !std::strcmp(exact,"1");
+            proposal_storage.allocate(n*Live::proposal_capacity*sizeof(DraftProposal));
+            charge(proposal_storage.size);
+            d_slot_proposals = reinterpret_cast<DraftProposal*>(proposal_storage.data);
+        }
 #if HDLAB_ENABLE_DRAFTER
         if (desc->dspark && !live_model->warmup_dspark(*client->ring(0))) return false;
 #endif
     }
 #endif
-    if (shm) {
-        transfer_pages.resize(std::min<uint64_t>(config.pages,context/page_tokens));
-        worker = std::thread(&Impl::run_io,this);
-        io.wait(Starting);
-        if (io != Idle) return false;
+    transfer_pages.resize(pages.size()+256);
+    draft_image.resize(desc->draft_bundle_bytes);
+    if (!live_model) {
+        synthetic_headers.resize(pages.size());
+        synthetic_states.resize(pages.size());
+        if (mtp) synthetic_mtp.resize(pages.size());
+        const auto count = ceil_div(desc->model.bundle_state_bytes[0],desc->model.page_bytes);
+        if (count <= pages.size())
+            synthetic_draft.resize(pages.size()*ceil_div(draft_image.size(),count));
     }
+    worker = std::thread(&Impl::run_io,this);
+    io.wait(Starting);
+    if (io != Idle) return false;
     gather_thread = std::thread(&Impl::run_gather,this);
     gather_state.wait(Waiting);
     if (gather_state != Available) return false;
@@ -1148,10 +1228,13 @@ StatusC Driver::shutdown(const GroupC& g) {
     if (!impl_ || !impl_->owns(g)) return status(5);
     if (impl_->desc && impl_->desc->dspark) {
         const auto& s = impl_->stats;
-        std::fprintf(stderr,"dspark_proposals=%llu dspark_proposed_tokens=%llu dspark_accepted_tokens=%llu\n",
+        std::fprintf(stderr,"dspark_proposals=%llu dspark_proposed_tokens=%llu dspark_accepted_tokens=%llu"
+                            " dspark_stale_slots=%llu dspark_ringless_restores=%llu\n",
             static_cast<unsigned long long>(s.dspark_proposals),
             static_cast<unsigned long long>(s.dspark_proposed_tokens),
-            static_cast<unsigned long long>(s.dspark_accepted_tokens));
+            static_cast<unsigned long long>(s.dspark_accepted_tokens),
+            static_cast<unsigned long long>(s.dspark_stale_slots),
+            static_cast<unsigned long long>(s.dspark_ringless_restores));
     }
 #if HDLAB_ENABLE_QUANT_FITQ10
 #if HDLAB_ENABLE_DRAFTER
@@ -1229,9 +1312,9 @@ uint32_t Driver::Impl::prepare(const StepPlanC& p, StepResultC& out) {
     if (has_page_updates) {
         reserved = pages;
         auto reserve = [&](PageRefC ref) {
-            if (ref.id >= pages.size() || !ref.generation || reserved[ref.id].live ||
+            if (ref.id >= pages.size() || !ref.generation || reserved[ref.id].refs || reserved[ref.id].reserved ||
                 ref.generation <= pages[ref.id].generation) return false;
-            reserved[ref.id] = {ref.generation,true,true,false};
+            reserved[ref.id] = {ref.generation,true,true,false,1,true};
             return true;
         };
         for (unsigned i = 0; i < p.flat_page_ids_len; ++i) {
@@ -1303,6 +1386,12 @@ uint32_t Driver::Impl::prepare(const StepPlanC& p, StepResultC& out) {
             if (!shadows || ++verify_count > desc->plan.shadows || d.row_count != d.draft_k+1 ||
                 d.row_count > verify_rows) return 3;
             t.state = shadows[i];
+#if HDLAB_ENABLE_QUANT_FITQ10
+            if (desc->dspark && a.temperature > 0 && !exact_verify &&
+                s.proposal.matches(d,p.input_token_ids+row))
+                t.proposals = d_slot_proposals+size_t(d.slot_id)*Live::proposal_capacity;
+            else s.proposal.valid = false;
+#endif
         }
         copy_state(*t.state, *s.state, bool(live_model));
         t.copy_start = copy;
@@ -1323,7 +1412,9 @@ uint32_t Driver::Impl::prepare(const StepPlanC& p, StepResultC& out) {
         for (unsigned j = 0; j < d.row_count; ++j) {
             const auto& r = p.rows[row+j];
             const auto guard = make_write_guard(identity(d),r.slot_generation,r.cache_salt,r.write_mask,verify);
-            if (r.slot_index != i || r.reserved || r.token_index != row+j ||
+            const unsigned slot = r.reserved & 0xffffu, milli = r.reserved >> 16;
+            if (r.slot_index != i || (r.reserved && (!slot || !milli)) ||
+                slot > desc->adapters.slots || milli > 2000 || r.token_index != row+j ||
                 write_access(row+j,p.num_rows,&guard,&s.owner,true) == WriteAccess::Invalid ||
                 r.position >= context || r.sample > 1 || r.stop_after > 1 ||
                 (r.grammar_index != HDLAB_NONE && r.grammar_index >= p.num_grammar_masks) ||
@@ -1360,6 +1451,10 @@ uint32_t Driver::Impl::prepare(const StepPlanC& p, StepResultC& out) {
         if (draft) tokens += d.draft_k;
         maps[i] = {s.owner,s.state->cut,s.map};
         if (!control) {
+            if (writes_count && s.state->cut%page_tokens && !t.copies) {
+                const auto& tail_page = leases[s.map.back().id];
+                if (tail_page.refs != 1 || !tail_page.writable) return 5;
+            }
             const auto needed = ceil_div(s.state->cut+writes_count,page_tokens)-s.map.size();
             if (d.page_count < needed || (!verify && d.page_count != needed) ||
                 !validate_delta({i,writes_count,uint32_t(d.page_count-needed),s.state->cut,identity(d),
@@ -1410,6 +1505,10 @@ uint32_t Driver::Impl::prepare(const StepPlanC& p, StepResultC& out) {
         (config.logits_rows && sampled > config.logits_rows)) return 3;
 #if HDLAB_ENABLE_DRAFTER
     capture_tap = desc->dspark && !draft && !control;
+    if (capture_tap && options.dspark_skip_multi_ingest && p.step_kind == 2 &&
+        (p.num_slots > 1 || (p.num_slots == 1 &&
+         client->ring(p.slots[0].slot_id)->committed() != p.slots[0].committed_pos)))
+        capture_tap = false;
     if (p.tap_enabled) {
         const auto& b = *p.tap;
         if (p.num_slots != 1 || b.rank || b.layer_count != options.tap_layers.size() ||
@@ -1465,6 +1564,35 @@ bool Driver::Impl::prepare_images(const StepPlanC& p) {
     for (unsigned i = 0; i < p.num_vision_spans; ++i) {
         auto& v = p.vision_spans[i];
         uint32_t n;
+#if defined(HDLAB_DEVICE_CHAIN) && defined(HDLAB_QWEN38_FIXED_TILES)
+        if (live_model && live_model->has_vision() && v.encoding!=p.vision_spans[0].encoding)
+            return false;
+        if (live_model && v.encoding==1 && live_model->has_vision()) {
+            const uint64_t patches=uint64_t(v.grid_h)*v.grid_w;
+            const auto offset=v.data.lease;
+            n=v.token_count;
+            if (!abi::header(&v) || v.hidden!=hidden || v.grid_t!=1 || !patches ||
+                ((v.grid_h|v.grid_w)&1) || patches>4ull*vit::max_tokens ||
+                patches/4>config.max_image_tiles || patches*256>config.max_vision_pixels ||
+                !n || !fits(offset,n,patches/4) || v.slot_index>=p.num_slots || v.first_row<end ||
+                v.data.space || v.data.rank!=HDLAB_NONE || !v.data.ptr || uintptr_t(v.data.ptr)%2 ||
+                v.data.bytes!=patches*vit::patch*2 || !fits(uintptr_t(v.data.ptr),v.data.bytes,UINTPTR_MAX) ||
+                v.positions.ptr || v.positions.bytes ||
+                v.positions.space || v.positions.rank!=HDLAB_NONE || v.positions.lease) return false;
+            const auto& d=p.slots[v.slot_index];
+            if (v.first_row<d.row_start || !fits(v.first_row-d.row_start,n,d.row_count) ||
+                (offset && v.first_row!=d.row_start) ||
+                (offset+n<patches/4 && v.first_row+n!=d.row_start+d.row_count)) return false;
+            if (!vit::coordinates(p.rows[v.first_row].position,tmp_delta[v.slot_index],
+                                  unsigned(offset),n,v.grid_h,v.grid_w,v.rope_delta,
+                                  positions.data()+3*v.first_row)) return false;
+            for (unsigned j=v.first_row;j<v.first_row+n;++j)
+                if (!p.rows[j].write_mask || uint32_t(p.input_token_ids[j])!=image_id) return false;
+            total+=n;
+            end=v.first_row+n;
+            continue;
+        }
+#endif
         if ((live_model && v.encoding && !ve.bound_tower()) ||
             v.slot_index >= p.num_slots || v.first_row < end ||
             !ve.dimensions(v.grid_t,v.grid_h,v.grid_w,n) || n != v.token_count ||
@@ -1481,6 +1609,13 @@ bool Driver::Impl::prepare_images(const StepPlanC& p) {
         const auto& v = p.vision_spans[i];
         const auto& d = p.slots[v.slot_index];
         auto& running = tmp_delta[v.slot_index];
+#if defined(HDLAB_DEVICE_CHAIN) && defined(HDLAB_QWEN38_FIXED_TILES)
+        if (live_model && v.encoding==1 && live_model->has_vision()) {
+            if (!live_model->encode_image(v)) return false;
+            ++stats.vision;
+            continue;
+        }
+#endif
         VisionSpan span;
         auto image = v;
         Workspace workspace{enc_ws.data(),enc_ws.size(),nullptr};
@@ -1973,10 +2108,15 @@ bool Driver::Impl::sample(const StepPlanC& p, unsigned row, float last, uint64_t
                            SampleOutput& result) {
     const auto& r = p.rows[row];
     const auto& s = p.slots[r.slot_index].sampler;
+    const auto& d = p.slots[r.slot_index];
+    const auto* proposals = tx[r.slot_index].proposals;
+    const unsigned j = row-d.row_start;
     const auto center = (uint32_t(p.input_token_ids[row])+1+uint32_t((std::tanh(last)+1)*1024))%vocab;
     SampleInput input{logits.data(),vocab,has_penalty(s) ? counts.data() : nullptr,{},{},
         {s.temperature,s.top_p,s.min_p,s.repetition_penalty,s.presence_penalty,s.frequency_penalty,
          s.top_k,s.logprobs_k,bool(s.logprobs_requested),s.rng_seed,offset}};
+    // CUDA scalar draws run on device too. CPU builds bind host storage.
+    if (proposals && j < d.draft_k) input.proposal = proposals+j;
     if (r.grammar_index != HDLAB_NONE)
         input.grammar = {static_cast<const uint32_t*>(p.grammar_masks[r.grammar_index].ptr),vocab/32};
 #if defined(__CUDACC__) || defined(HDLAB_HAS_CUDA)
@@ -2039,7 +2179,8 @@ bool Driver::Impl::sample(const StepPlanC& p, unsigned row, float last, uint64_t
 }
 bool Driver::Impl::propose(const StepPlanC& p, unsigned i, StepResultC& out) {
     const auto& d = p.slots[i];
-    const auto& s = slots[d.slot_id];
+    auto& s = slots[d.slot_id];
+    s.proposal.valid = false;
     const auto per_slot = config.bucket_rows/p.num_slots;
     if (!d.draft_k || i >= desc->plan.shadows || per_slot <= 1) return true;
     unsigned k = std::min(d.draft_k,per_slot-1); // reserve a pending root
@@ -2047,12 +2188,38 @@ bool Driver::Impl::propose(const StepPlanC& p, unsigned i, StepResultC& out) {
 #if HDLAB_ENABLE_DRAFTER && HDLAB_ENABLE_QUANT_FITQ10
     if (desc->dspark) {
         auto& ring = *client->ring(d.slot_id);
-        if (k > Live::proposal_capacity || k > proposal.size() || ring.committed() != d.committed_pos ||
-            (!proposal_hit && !live_model->propose_dspark(ring,p.input_token_ids[d.row_start],
-                                       {proposal.data(),k},{confidence.data(),k}))) return false;
+        if (ring.committed() != d.committed_pos) {
+            ++stats.dspark_stale_slots;
+            res.token_count = 0;
+            return true;
+        }
+        const auto& a = d.sampler;
+        const auto anchor = p.input_token_ids[d.row_start];
+        DraftSampleParams draft{};
+        DraftProposal* dst = nullptr;
+        if (a.temperature > 0 && !exact_verify) {
+            draft = {a.temperature,a.rng_seed,a.rng_offset,std::min(16u,a.stop_count)};
+            // prepare() checked the entire stop range against the step array.
+            if (draft.stop_count) std::copy_n(p.stop_ids+a.stop_start,draft.stop_count,draft.stops);
+            dst = d_slot_proposals+size_t(d.slot_id)*Live::proposal_capacity;
+        }
+        if (k > Live::proposal_capacity || k > proposal.size()) return false;
+#ifdef HDLAB_QWEN38_HOST_TEST
+        if (!live_model) {
+            std::fill_n(proposal.data(),k,anchor);
+            std::fill_n(confidence.data(),k,1.f);
+        } else
+#endif
+        if (!proposal_hit && !live_model->propose_dspark(ring,anchor,{proposal.data(),k},
+                                                         {confidence.data(),k},draft,dst)) return false;
         ++stats.dspark_proposals;
-        unsigned count = 0;
+        // The worker may prune the NEXT draw using this draw's log probability.
+        unsigned count = dst ? k : 0;
         while (count < k && confidence[count] >= options.confidence_threshold) ++count;
+        if (dst) {
+            s.proposal = {d.committed_pos,d.slot_generation,k,true,anchor};
+            std::copy_n(proposal.data(),k,s.proposal.proposed_ids);
+        }
         stats.dspark_proposed_tokens += count;
 #ifdef HDLAB_DEVICE_CHAIN
         if (ahead && p.num_slots == 1 && count && count < rows)
@@ -2118,8 +2285,10 @@ bool Driver::Impl::propose(const StepPlanC& p, unsigned i, StepResultC& out) {
 #if HDLAB_ENABLE_DRAFTER && HDLAB_ENABLE_QUANT_FITQ10
         // Proposal rows carry the draft confidence in log space. Target
         // logprobs and sampler state are produced only during verification.
-        if (desc->dspark && options.exec_mode == ExecMode::Fast && d.sampler.logprobs_requested)
-            item.logprob = std::log(confidence[j]);
+        if (desc->dspark && d.sampler.logprobs_requested) {
+            if (s.proposal.valid) item.logprob = confidence[j];
+            else if (options.exec_mode == ExecMode::Fast) item.logprob = std::log(confidence[j]);
+        }
 #endif
         item.token_id = proposal[j];
         item.source_row = d.row_start;
@@ -2154,13 +2323,15 @@ bool Driver::Impl::forward_live(const StepPlanC& p) {
             if (d.verify_kind) journal_ids[at] = p.input_token_ids[at];
             if (!text) {
                 input.image = nullptr;
+                input.device_image = false;
                 input.axes = input.pool_axes = nullptr;
                 input.delta = delta[d.slot_id];
                 for (unsigned j = 0; j < p.num_vision_spans; ++j) {
                     const auto& image = p.vision_spans[j];
                     if (image.slot_index != i || at < image.first_row) continue;
                     if (at-image.first_row < image.token_count) {
-                        input.image = embeddings.data()+uint64_t(at)*hidden;
+                        input.device_image = image.encoding==1 && !options.encoder;
+                        if (!input.device_image) input.image = embeddings.data()+uint64_t(at)*hidden;
                         input.axes = positions.data()+3*at;
                         break;
                     }
@@ -2177,6 +2348,7 @@ bool Driver::Impl::forward_live(const StepPlanC& p) {
                 if (!d.verify_kind || row.position/pool_ratio*pool_ratio < d.committed_pos)
                     input.pool_axes = t.state->pool_axes;
             }
+            input.lora_pack = row.reserved;
             if (!live_model->add(i,at,p.input_token_ids[at],row.position,row.parent_row,row.sample,input))
                 return false;
         }
@@ -2225,7 +2397,10 @@ void Driver::Impl::bind_chain() {
     constexpr bool have_ple_async = true;
 #endif
     if (have_ple_async && desc->ple_prefetch.mlock_resident && (!mode || !std::strcmp(mode,"uva"))) {
-        direct = table.index.bind(constants) && table.bind(desc->model.tables);
+        auto reuse = [](const void* ctx,size_t s,unsigned part,void*& b,size_t& n,const uint8_t*& d) -> bool {
+            return ctx && static_cast<const Live*>(ctx)->ram_shard_mapping(s,part,b,n,d);
+        };
+        direct = table.index.bind(constants) && table.bind(desc->model.tables,reuse,live_model.get());
         if (direct) {
             if (cudaHostAlloc(reinterpret_cast<void**>(&host_bad_ple),sizeof(unsigned),cudaHostAllocMapped) != cudaSuccess ||
                 cudaHostGetDevicePointer(reinterpret_cast<void**>(&device_bad_ple),host_bad_ple,0) != cudaSuccess) {
@@ -2272,6 +2447,8 @@ bool Driver::Impl::sample_chain(const StepPlanC& p) {
     j.params = {a.temperature,a.top_p,a.min_p,1,0,0,a.top_k,0,bool(a.logprobs_requested),
                 a.rng_seed,a.rng_offset};
     j.rows = p.num_rows;
+    j.proposals = tx[0].proposals;
+    j.proposal_count = j.proposals ? d.draft_k : 0;
     j.remaining = a.remaining_tokens;
     j.relax = relaxed && p.step_kind == 4 && !a.temperature && !a.logprobs_requested;
     j.stop_eos = a.stop_flags&1;
@@ -2307,7 +2484,7 @@ bool Driver::Impl::sample_chain(const StepPlanC& p) {
         j.worker_ticket = ++streamed;
     }
 #if HDLAB_ENABLE_DRAFTER
-    auto* ring = p.step_kind == 4 && desc->dspark && capture_tap && !op.op_id &&
+    auto* ring = p.step_kind == 4 && !a.temperature && desc->dspark && capture_tap && !op.op_id &&
                  desc->exec_mode == ExecMode::Fast && p.num_rows <= 8 ? client->ring(d.slot_id) : nullptr;
     if (ring) {
         j.stage_bad = live_model->verify_stage_status(*ring,j.pos);
@@ -2510,6 +2687,8 @@ bool Driver::Impl::parallel_batch(const StepPlanC& p) {
         inputs[j] = {live_model->scores(i),vocab,nullptr,{},{},
             {a.temperature,a.top_p,a.min_p,a.repetition_penalty,a.presence_penalty,
              a.frequency_penalty,a.top_k,a.logprobs_k,bool(a.logprobs_requested),a.rng_seed,offset}};
+        if (const auto* q = tx[r.slot_index].proposals; q && i-d.row_start < d.draft_k)
+            inputs[j].proposal = q+(i-d.row_start);
         if (has_penalty(a)) {
             auto* dst = host_history[j].counts;
             std::memcpy(dst,slots[d.slot_id].counts.data(),sizeof(History::counts));
@@ -2782,8 +2961,9 @@ void Driver::Impl::commit(const StepPlanC& p, unsigned i) {
     const auto& d = p.slots[i];
     auto& s = slots[d.slot_id];
     auto& t = tx[i];
+    if (p.step_kind != 3) s.proposal.valid = false;
     if (d.op == 1 || d.op == 2) {
-        for (auto ref : s.map) pages[ref.id].live = false;
+        for (auto ref : s.map) release_page(pages[ref.id]);
         s.map.clear();
         s.owner = identity(d);
         s.live = d.op == 1;
@@ -2814,8 +2994,8 @@ void Driver::Impl::commit(const StepPlanC& p, unsigned i) {
     if (p.step_kind == 3 || !t.writes) return;
     for (unsigned j = 0; j < t.copies; ++j) {
         const auto& c = copies[t.copy_start+j];
-        pages[c.src.id].live = false;
-        pages[c.dst.id] = {c.dst.generation,true,false,false};
+        release_page(pages[c.src.id]);
+        pages[c.dst.id] = {c.dst.generation,true,false,false,1,true};
         auto from = c.src.id*64, to = c.dst.id*64;
         std::copy_n(page_ids.data()+from,c.valid_tokens,page_ids.data()+to);
         std::fill(page_ids.data()+to+c.valid_tokens,page_ids.data()+to+64,0);
@@ -2831,7 +3011,7 @@ void Driver::Impl::commit(const StepPlanC& p, unsigned i) {
         // Unused DSpark reservations retain their generation for the next
         // step. Only the committed prefix publishes a page lease.
         if (!live && desc->dspark) continue;
-        pages[ref.id] = {ref.generation,live,false,false};
+        pages[ref.id] = {ref.generation,live,false,false,uint32_t(live),live};
         if (live) s.map.push_back(ref);
     }
     // Ordinary live rows are a validated contiguous prefix. Publish one
@@ -2922,7 +3102,8 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
 #endif
     const auto code = can_prepare ? b.prepare(p,out) : 0u;
 #if HDLAB_ENABLE_DRAFTER && HDLAB_ENABLE_QUANT_FITQ10
-    const bool hit = can_prepare && !code && p.step_kind == 3 && p.num_slots == 1 && b.queued.matches(p,active_epoch);
+    const bool hit = can_prepare && !code && p.step_kind == 3 && p.num_slots == 1 &&
+                     !p.slots[0].sampler.temperature && b.queued.matches(p,active_epoch);
     if (!b.drain_proposal(hit))
         return status(10,"DSpark proposal completion failed");
     b.proposal_hit = hit;
@@ -3080,7 +3261,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         unsigned count = 0;
         for (unsigned i = 0; i < p.num_slots; ++i) {
             const auto& d = p.slots[i];
-            if (b.tx[i].writes)
+            if (b.tx[i].writes && b.client->ring(d.slot_id)->committed() == d.committed_pos)
                 b.ingest_slots[count++] = {b.client->ring(d.slot_id),d.committed_pos,i,b.tx[i].writes};
         }
         if (chained) {
@@ -3088,6 +3269,16 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                 drain_chain();
                 return status(10,"DSpark cursor commit failed");
             }
+#ifdef HDLAB_QWEN38_HOST_TEST
+        } else if (!b.live_model) {
+            for (unsigned j = 0; j < count; ++j) {
+                const auto& slot = b.ingest_slots[j];
+                const auto& d = p.slots[slot.tx];
+                for (unsigned r = 0; r < slot.count; ++r)
+                    if (!b.client->publish(d.slot_id,slot.pos+r,p.input_token_ids[d.row_start+r]))
+                        return status(10,"synthetic DSpark ingestion failed");
+            }
+#endif
         } else if (count && !b.live_model->ingest_dspark_slots({b.ingest_slots.data(),count}))
             return status(10,"DSpark context ingestion failed");
         // A skipped graph still owns the pinned result slot until its DMA ends.
@@ -3109,7 +3300,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
     out.num_results = p.num_slots;
 #if HDLAB_ENABLE_DRAFTER && HDLAB_ENABLE_QUANT_FITQ10
     // Do not overlap a transfer (including restore publication in poll).
-    if (p.step_kind == 4 && p.num_slots == 1 && b.desc->dspark && b.capture_tap &&
+    if (p.step_kind == 4 && p.num_slots == 1 && !p.slots[0].sampler.temperature && b.desc->dspark && b.capture_tap &&
         !b.op.op_id && b.desc->exec_mode == ExecMode::Fast && b.live_model->can_queue_dspark()) {
         const auto& r = out.results[0];
         if (!r.finish_reason && r.pending_index < out.num_tokens && r.new_committed_pos < context) {
@@ -3156,10 +3347,142 @@ void Driver::Impl::run_io() {
             continue;
         }
         io = Working;
-        io_ok = !canceled && bundle();
+        const bool is_vram = (transfer.direction == 2 || transfer.direction == 3);
+        io_ok = !canceled && (is_vram ? bundle_vram() : bundle());
         io = Done;
         io.notify_all();
     }
+}
+
+bool Driver::Impl::bundle_vram() {
+    const auto& o = transfer;
+    const auto& model = desc->model;
+    const bool load = o.direction == 3;
+    const abi::VramLayout v(o,model.page_bytes);
+    const auto* refs = o.pages+v.state_start;
+    const auto first = refs[0].id;
+    auto& slot = slots[o.slot_id];
+    if (model.S_slot > UINT32_MAX || desc->draft_bundle_bytes > UINT32_MAX ||
+        sizeof(QwenVramStateHeader)+model.S_slot+desc->draft_bundle_bytes > o.shm_bytes) return false;
+    QwenVramStateHeader h{};
+    h.magic = 0x31565148;
+    h.version = 1;
+    h.layout_id = o.layout_id;
+    h.weights_digest = options.weights.digest;
+    h.tokenizer_digest = options.weights.tokenizer_digest;
+    h.vision_digest = options.weights.vision_digest;
+    h.drafter_digest = options.weights.sidecar_digest;
+    h.generation = group.generation;
+    h.bundle_id = o.bundle_id;
+    h.bundle_generation = o.bundle_generation;
+    h.cache_salt = o.cache_salt;
+    h.namespace_epoch = o.namespace_epoch;
+    h.cut = uint32_t(o.anchor_pos);
+    h.state_bytes = uint32_t(model.S_slot);
+    h.draft_ring_bytes = uint32_t(desc->draft_bundle_bytes);
+#if HDLAB_ENABLE_DRAFTER
+    if (!load && h.draft_ring_bytes && client->ring(o.slot_id)->committed() != h.cut)
+        h.draft_ring_bytes = 0;
+#endif
+    h.state_page_count = uint32_t(v.state_count);
+    h.kv_pages_digest = v.kv_digest(o,[&](size_t j) { return slot.map[j].id; });
+    if (load) {
+        QwenVramStateHeader saved{};
+#if HDLAB_ENABLE_QUANT_FITQ10
+        if (live_model) {
+            if (!live_model->read_vram_header(first,&saved,sizeof(saved))) return false;
+        } else
+#endif
+            saved = synthetic_headers[first];
+        if (saved.tail_count > 2 || (saved.last_eos != UINT32_MAX && saved.last_eos >= h.cut)) return false;
+        if (saved.draft_ring_bytes && saved.draft_ring_bytes != h.draft_ring_bytes) return false;
+        h.draft_ring_bytes = saved.draft_ring_bytes;
+        h.prefix = saved.prefix;
+        h.last_eos = saved.last_eos;
+        h.tail_count = saved.tail_count;
+        std::copy_n(saved.tail,2,h.tail);
+        std::copy_n(saved.pool_axes,3,h.pool_axes);
+        h.rope_delta = saved.rope_delta;
+        h.header_checksum = digest(&h,offsetof(QwenVramStateHeader,header_checksum));
+        if (std::memcmp(&saved,&h,sizeof(h))) return false;
+        restored = live_model ? State{} : synthetic_states[first];
+        restored.cut = h.cut;
+        restored.prefix = h.prefix;
+        restored.tail = {h.last_eos == UINT32_MAX ? HDLAB_NO_POS : h.last_eos,
+                         {h.tail[0],h.tail[1]},h.tail_count};
+        std::copy_n(h.pool_axes,3,restored.pool_axes);
+        if (!delta.empty()) *restored_delta = h.rope_delta;
+        if (mtp) *restored_mtp = synthetic_mtp[first];
+    } else {
+        const auto& state = *slot.state;
+        h.prefix = state.prefix;
+        h.last_eos = uint32_t(state.tail.last_eos);
+        h.tail_count = uint16_t(state.tail.count);
+        std::copy_n(state.tail.ids,2,h.tail);
+        std::copy_n(state.pool_axes,3,h.pool_axes);
+        h.rope_delta = delta.empty() ? 0 : delta[o.slot_id];
+        h.header_checksum = digest(&h,offsetof(QwenVramStateHeader,header_checksum));
+#if HDLAB_ENABLE_QUANT_FITQ10
+        if (live_model) {
+            if (!live_model->write_vram_header(first,&h,sizeof(h))) return false;
+        } else
+#endif
+        {
+            synthetic_headers[first] = h;
+            synthetic_states[first] = state;
+            if (mtp) synthetic_mtp[first] = mtp[o.slot_id];
+        }
+    }
+    if (v.tail) {
+        const auto* pair = refs-2;
+        const auto src = pair[load].id, dst = pair[!load].id;
+        const unsigned valid = h.cut%64;
+#if HDLAB_ENABLE_QUANT_FITQ10
+        if (live_model) {
+            if (!live_model->copy_page_d2d(dst,src,valid)) return false;
+        } else
+#endif
+        {
+            std::copy_n(kv.data()+src*64*sources,valid*sources,kv.data()+dst*64*sources);
+            std::fill_n(kv.data()+(dst*64+valid)*sources,(64-valid)*sources,Cell{});
+        }
+        std::copy_n(page_ids.data()+src*64,valid,page_ids.data()+dst*64);
+        std::fill_n(page_ids.data()+dst*64+valid,64-valid,0);
+    }
+#if HDLAB_ENABLE_QUANT_FITQ10
+    if (live_model) {
+        if (load ? !live_model->copy_state_from_pages(o.slot_id,refs,h.state_page_count,sizeof(h),model.S_slot)
+                 : !live_model->copy_state_to_pages(o.slot_id,refs,h.state_page_count,sizeof(h),model.S_slot))
+            return false;
+    }
+#endif
+#if HDLAB_ENABLE_DRAFTER
+    if (h.draft_ring_bytes) {
+        auto* ring = client->ring(o.slot_id);
+        if (!load && !ring->transfer(draft_image,h.cut,false)) return false;
+#if HDLAB_ENABLE_QUANT_FITQ10
+        if (live_model) {
+            if (!live_model->exchange_vram(refs,h.state_page_count,sizeof(h)+model.S_slot,
+                                           draft_image.data(),draft_image.size(),load,true)) return false;
+        } else
+#endif
+        {
+            // Spread the synthetic ring across the same snapshot page list.
+            const size_t stride = ceil_div(draft_image.size(),v.state_count);
+            for (size_t pos = 0; pos < draft_image.size(); pos += stride) {
+                auto* data = synthetic_draft.data()+refs[pos/stride].id*stride;
+                const size_t n = std::min(stride,draft_image.size()-pos);
+                if (load) std::memcpy(draft_image.data()+pos,data,n);
+                else std::memcpy(data,draft_image.data()+pos,n);
+            }
+        }
+        if (load && !ring->transfer(draft_image,h.cut,true)) return false;
+    } else if (load && desc->draft_bundle_bytes) {
+        client->ring(o.slot_id)->reset();
+        ++stats.dspark_ringless_restores;
+    }
+#endif
+    return !canceled;
 }
 
 bool Driver::Impl::bundle() {
@@ -3298,10 +3621,18 @@ bool Driver::Impl::bundle() {
 #if HDLAB_ENABLE_DRAFTER
     if (desc->draft_bundle_bytes) {
         auto data = base+desc->state_offset+model.S_slot;
-        if ((load && h.draft_checksum != digest_bulk(data,desc->draft_bundle_bytes)) ||
-            !client->ring(o.slot_id)->transfer({data,desc->draft_bundle_bytes},h.cut,load))
-            return false;
-        if (!load) h.draft_checksum = digest_bulk(data,desc->draft_bundle_bytes);
+        auto* ring = client->ring(o.slot_id);
+        if (desc->dspark && load && !h.draft_checksum) {
+            ring->reset();
+            ++stats.dspark_ringless_restores;
+        } else if (desc->dspark && !load && ring->committed() != h.cut) {
+            std::memset(data,0,desc->draft_bundle_bytes);
+            h.draft_checksum = 0;
+        } else {
+            if ((load && h.draft_checksum != digest_bulk(data,desc->draft_bundle_bytes)) ||
+                !ring->transfer({data,desc->draft_bundle_bytes},h.cut,load)) return false;
+            if (!load) h.draft_checksum = digest_bulk(data,desc->draft_bundle_bytes);
+        }
     }
 #endif
     uint64_t prefix = basis;
@@ -3377,27 +3708,61 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
     if (!b.drain_proposal()) return status(10,"DSpark proposal failed before transfer");
 #endif
     if (b.op.op_id) return status(4);
-    if (!b.shm || o.direction > 1 || !o.bundle_id || !o.bundle_generation ||
+    const bool is_vram = (o.direction == 2 || o.direction == 3);
+    const bool is_save = (o.direction == 0 || o.direction == 2);
+    const bool is_restore = (o.direction == 1 || o.direction == 3);
+    const abi::VramLayout v(o,b.desc->model.page_bytes);
+    if (o.direction > 3 || !o.bundle_id || !o.bundle_generation ||
         o.slot_id >= b.slots.size() || o.anchor_pos > context ||
         !records(o.pages,o.page_count,b.transfer_pages.size()) ||
-        !validate_bundle_extent(b.desc->model,1,o.anchor_pos,o.page_count,o.shm_offset,
-                                o.shm_bytes,b.extent)) return status(1);
+        (is_vram ? !v.valid(o,b.desc->model.bundle_state_bytes[0]) :
+         !b.shm || !validate_bundle_extent(b.desc->model,1,o.anchor_pos,o.page_count,o.shm_offset,
+                                o.shm_bytes,b.extent))) return status(1);
     auto& s = b.slots[o.slot_id];
     if (!s.live || s.owner.slot_generation != o.slot_generation ||
         s.owner.state_slot_id != o.state_slot_id || s.owner.state_generation != o.state_generation ||
         s.owner.cache_salt != o.cache_salt || s.owner.namespace_epoch != o.namespace_epoch ||
-        (o.direction ? s.state->cut != 0 : (s.state->cut != o.anchor_pos || s.seed != s.state->cut)))
+        (is_restore ? s.state->cut != 0 : (s.state->cut != o.anchor_pos || s.seed != s.state->cut)))
         return status(5);
     b.reserved = b.pages;
+    if (is_vram && is_save) {
+        if (s.map.size() != v.k) return status(5);
+        for (size_t j = 0; j < v.full; ++j) {
+            auto& lease = b.reserved[s.map[j].id];
+            if (!lease.refs || lease.generation != s.map[j].generation) return status(5);
+            lease.writable = false;
+            lease.immutable = true;
+        }
+    }
     for (unsigned j = 0; j < o.page_count; ++j) {
         auto ref = o.pages[j];
-        if (ref.id >= b.pages.size()) return status(5);
+        if (ref.id >= b.pages.size() || !ref.generation) return status(5);
         auto& lease = b.reserved[ref.id];
-        if (o.direction) {
-            if (lease.live || lease.generation >= ref.generation) return status(5);
-            lease = {ref.generation,true,true,false};
-        } else if (s.map[j] != PageRef{ref.id,ref.generation}) return status(5);
+        const auto& old = b.pages[ref.id];
+        // Use reserved as a duplicate marker in this private validation pass.
+        if (lease.reserved) return status(5);
+        if (is_save && (!is_vram || (v.tail && j == 0))) {
+            if (s.map[is_vram ? v.full : j] != PageRef{ref.id,ref.generation} ||
+                !old.refs || old.generation != ref.generation) return status(5);
+        } else if (is_save || !is_vram || (v.tail && j == v.full)) {
+            if (lease.refs || ref.generation <= old.generation) return status(5);
+            lease = {ref.generation,is_restore,false,false,uint32_t(is_restore),is_restore};
+        } else {
+            if (ref.generation != old.generation ||
+                (old.refs && (old.writable || j >= v.state_start))) return status(5);
+            if (j < v.full) {
+                ++lease.refs;
+                lease.live = lease.immutable = true;
+                lease.writable = false;
+            }
+        }
+        lease.reserved = true;
         b.transfer_pages[j] = ref;
+    }
+    // Keep otherwise unowned snapshot pages unavailable to concurrent steps.
+    for (unsigned j = 0; j < o.page_count; ++j) {
+        auto& lease = b.reserved[o.pages[j].id];
+        lease.reserved = !lease.refs;
     }
 #if HDLAB_ENABLE_QUANT_FITQ10
     // The offload worker accesses both state and draft KV on a separate stream.
@@ -3407,7 +3772,7 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
     if (!drained && b.live_model && b.desc->dspark && !b.live_model->finish())
         return status(10,"DSpark ingest failed before transfer");
 #endif
-    if (o.direction) b.pages = b.reserved;
+    if (is_restore || (is_vram && is_save)) b.pages = b.reserved;
     b.transfer = o;
     b.transfer.pages = o.page_count ? b.transfer_pages.data() : nullptr;
     b.op = id = {HDLAB_ABI_VERSION,sizeof(id),g.generation,++b.next_op,o.slot_generation,o.namespace_epoch};
@@ -3431,9 +3796,11 @@ StatusC Driver::poll(const GroupC& g, const TransferIdC& id, CompletionC& c) {
     c.bundle_generation = o.bundle_generation;
     c.result = status();
     if (b.io != Impl::Done) return status();
+    const bool is_restore = (o.direction == 1 || o.direction == 3);
+    const bool is_vram = (o.direction == 2 || o.direction == 3);
     c.state = b.canceled ? 2 : b.io_ok ? 1 : 3;
 #if HDLAB_ENABLE_DRAFTER
-    if (o.direction && b.client) {
+    if (is_restore && b.client) {
         auto* ring = b.client->ring(o.slot_id);
         if (c.state == 1 && !b.desc->draft_bundle_bytes) {
             // Keep the sink and the last W-S absolute positions. Skipping the
@@ -3458,14 +3825,20 @@ StatusC Driver::poll(const GroupC& g, const TransferIdC& id, CompletionC& c) {
     c.result.generation = g.generation;
     c.result.op_id = id.op_id;
     if (c.state == 1) c.bytes_done = o.shm_bytes;
-    if (o.direction) {
+    if (is_vram) {
+        for (unsigned j = 0; j < o.page_count; ++j)
+            b.pages[o.pages[j].id].reserved = false;
+    }
+    if (is_restore) {
         auto& s = b.slots[o.slot_id];
-        for (unsigned j = 0; j < o.page_count; ++j) {
+        const auto k = is_vram ? ceil_div(o.anchor_pos,page_tokens) : o.page_count;
+        for (unsigned j = 0; j < k; ++j) {
             auto ref = o.pages[j];
-            b.pages[ref.id] = {ref.generation,c.state == 1,false,false};
+            if (c.state != 1) release_page(b.pages[ref.id]);
             if (c.state == 1) s.map.push_back({ref.id,ref.generation});
         }
         if (c.state == 1) {
+            s.proposal.valid = false;
             *s.state = b.restored;
             s.seed = 0;
             if (!b.delta.empty()) b.delta[o.slot_id] = *b.restored_delta;

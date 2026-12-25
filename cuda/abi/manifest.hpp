@@ -95,16 +95,21 @@ class ManifestReader {
     }
     template<class T> static bool set(T& field, Text value, Kind kind) {
         if (kind == Kind::JsonString || value.empty()) return false;
-        if (kind == Kind::JsonLiteral && value.size() > 1 && value.front() == '0') return false;
+        if (kind == Kind::JsonLiteral && value.size() > 1 && value.front() == '0' && value[1] != '.') return false;
         auto end = value.data() + value.size();
         auto r = std::from_chars(value.data(), end, field);
         return r.ec == std::errc{} && r.ptr == end;
     }
     bool assign(Text key, Text value, Kind kind) {
         if (key == "rht_sign_mask_version") key = "sign_mask_version";
+        if (key == "engram_dir") key = "ple_table_path";
+        if (key == "dspark_confidence_threshold") key = "confidence_threshold";
         if (key.empty() || !keys.emplace(key).second) return false;
         auto put = [&](auto& field) { return set(field, value, kind); };
         if (key == "model") return put(spec.model);
+        if (key == "draft") return put(spec.draft);
+        if (key == "table_mode") return put(spec.table_mode);
+        if (key == "quant") return put(spec.quant);
         if (key == "checkpoint_dir") return put(spec.checkpoint_dir);
         if (key == "ple_table") return put(spec.ple_table);
         if (key == "ple_table_path") return put(spec.ple_table_path);
@@ -125,6 +130,9 @@ class ManifestReader {
         if (key == "draft_kv_format") return put(spec.draft_kv_format);
         if (key == "draft_window_cap") return put(spec.draft_window_cap);
         if (key == "draft_sink_tokens") return put(spec.draft_sink_tokens);
+        if (key == "dspark_skip_multi_ingest") return put(spec.dspark_skip_multi_ingest);
+        if (key == "draft_max_active") return put(spec.draft_max_active);
+        if (key == "confidence_threshold") return put(spec.confidence_threshold);
         if (key == "draft_kv_offload") return put(spec.draft_kv_offload);
         if (key == "cp_kv_degree") return put(spec.cp_kv_degree);
         if (key == "attn_kv_shard_mode") return put(spec.attn_kv_shard_mode);
@@ -195,7 +203,7 @@ public:
             if (!object()) return false;
             space();
         } else if (!pairs()) return false;
-        return input.empty() && !keys.empty() &&
+        return input.empty() && !keys.empty() && (spec.draft.empty() || spec.draft == spec.drafter_mode) &&
                (spec.cp_kv_degree == 1 || spec.cp_kv_degree == 2 || spec.cp_kv_degree == 4);
     }
 };

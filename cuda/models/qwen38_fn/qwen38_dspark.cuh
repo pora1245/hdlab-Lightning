@@ -6,24 +6,29 @@
 #include <utility>
 #include <type_traits>
 #include "qwen38_sm80.cuh"
+#include "core/sampling_ops.hpp"
 #include "capabilities/drafter/draft_ring.hpp"
 #include "quant/rht_kv/rht_kv.cuh"
 #include "quant/fitq10/fitq10_sm80.cuh"
 
 namespace hdlab::qwen38 {
-struct ProposeParams {
+struct alignas(16) ProposeParams {
     const int8_t* codes;
     const float* scales;
     uint64_t cut;
     uint32_t root, skip;
+    float draft_temp{};
+    uint32_t stop_count{};
+    uint64_t draft_seed{}, draft_rng_offset{};
+    int32_t stops[16]{};
 };
-static_assert(sizeof(ProposeParams) == 32);
+static_assert(sizeof(ProposeParams) == 128);
 
 namespace dspark {
 constexpr unsigned H = 2560, V = 248320, B = 7, L = 5, D = 128, K = 8*D, Q = 32*D;
 constexpr unsigned M = 256, mask_id = 248070, packed = L*H;
 constexpr float theta = 1.e7f;
-using Weight = fitq10::Sm80Weight;
+
 using drafter::DraftRing;
 using drafter::DraftLayout;
 using drafter::DraftRope;
@@ -57,7 +62,8 @@ constexpr unsigned logits_count = (B-1)*V;
 static_assert(32u*(packed+H+2u*L*K) <= logits_count);
 static_assert(DraftLayout::planes == 80 && L*16 == 80 && M == 256);
 constexpr unsigned result_bytes = 2*(B-1)*4;
-constexpr uint64_t fixed_bytes = sizeof(ProposeParams) + B*packed*2 + (B*H+logits_count)*4 + result_bytes;
+constexpr unsigned proposal_bytes = ((B-1)*sizeof(DraftProposal)+15)&~15u;
+constexpr uint64_t fixed_bytes = sizeof(ProposeParams) + B*packed*2 + (B*H+logits_count)*4 + result_bytes + proposal_bytes;
 static_assert(fixed_bytes%16 == 0 && B*(2*H+2*Q+2*K+2*65535) <= logits_count);
 } // namespace dspark
 
@@ -70,6 +76,7 @@ struct DSparkScratch {
     uint16_t* taps{};
     float *head_hidden{}, *base_logits{}, *confidence{};
     int32_t* candidates{};
+    DraftProposal* proposals{};
     Workspace mma{};
     unsigned sms{};
     bool bind(Workspace w,unsigned ff = dspark::packed) {
@@ -82,7 +89,8 @@ struct DSparkScratch {
         base_logits = head_hidden+B*H;
         candidates = reinterpret_cast<int32_t*>(base_logits+logits_count);
         confidence = reinterpret_cast<float*>(candidates+B-1);
-        mma = {confidence+B-1,need-fixed_bytes,w.stream};
+        proposals = reinterpret_cast<DraftProposal*>(confidence+B-1);
+        mma = {reinterpret_cast<uint8_t*>(proposals)+proposal_bytes,need-fixed_bytes,w.stream};
         return true;
     }
 };
@@ -260,11 +268,65 @@ inline bool rms(Workspace ws,const float* x,float* y,unsigned rows,unsigned widt
 #endif
 }
 
+inline bool supported(const Weight& w) {
+    using fitq10::Code;
+    const auto c = w.layout.code;
+    return w.is_exact() || w.layout.rows == V || c == Code::t4 || c == Code::t5 ||
+           c == Code::t6 || c == Code::plain8;
+}
+
+#ifdef __CUDACC__
+// One warp per output channel. Reuse each BF16 load across a small tile
+// of tokens without rounding the input activations to tensor-core precision.
+template<unsigned Rows>
+static __global__ void exact_project_kernel(const uint16_t* weights,const float* x,float* y,
+        unsigned n,unsigned in,unsigned out,const uint32_t* skip) {
+    const unsigned channel = blockIdx.x*4+threadIdx.x/32, first = blockIdx.y*Rows;
+    if (channel >= out || (skip && *skip)) return;
+    float sum[Rows]{};
+    for (unsigned k = threadIdx.x%32; k < in; k += 32) {
+        const float w = quant::from_bf16(weights[channel*in+k]);
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r)
+            if (first+r < n) sum[r] = fmaf(x[(first+r)*in+k],w,sum[r]);
+    }
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        const float v = warp_reduce(sum[r]);
+        if (first+r < n && !(threadIdx.x%32)) y[(first+r)*out+channel] = v;
+    }
+}
+#endif
+inline bool exact_project(Workspace ws,const Weight& w,const float* x,float* y,unsigned n,
+                          const uint32_t* skip = nullptr) {
+    const unsigned in = w.layout.columns, out = w.layout.rows;
+    if (!x || !y || !n || n > 512 || !in || !out) return false;
+#ifdef __CUDACC__
+    auto stream = static_cast<cudaStream_t>(ws.stream);
+    if (n == 1)
+        exact_project_kernel<1><<<(out+3)/4,128,0,stream>>>(w.bf16_data,x,y,n,in,out,skip);
+    else
+        exact_project_kernel<8><<<dim3((out+3)/4,(n+7)/8),128,0,stream>>>(w.bf16_data,x,y,n,in,out,skip);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void)ws;
+    if (skip && *skip) return true;
+    for (unsigned i = 0; i < n; ++i)
+        for (unsigned j = 0; j < out; ++j) {
+            float sum = 0;
+            for (unsigned k = 0; k < in; ++k)
+                sum = std::fma(x[i*in+k],quant::from_bf16(w.bf16_data[j*in+k]),sum);
+            y[i*out+j] = sum;
+        }
+    return true;
+#endif
+}
+
 struct Project {
     bool operator()(Workspace ws,const Weight& w,float* x,float* y,unsigned n,
                     unsigned in,unsigned out) const {
-        if (w.layout.columns != in || w.layout.rows != out ||
-            (out != V && w.layout.code != fitq10::Code::t5)) return false;
+        if (w.layout.columns != in || w.layout.rows != out || !supported(w)) return false;
+        if (w.is_exact()) return exact_project(ws,w,x,y,n);
         auto view = [n](float* p,unsigned width) -> MatrixView {
             return {p,4ULL*n*width,4ULL*width,n,width,4,Dtype::F32};
         };
@@ -288,7 +350,9 @@ struct ProjectFused {
         // Share launches, not sign vectors. QKV and gate/up each fit in
         // one batch. Small ingest tiles use two batches of five K/V maps.
         if (mode == fitq10::Mode::Fast && n <= 8 && in == H && outs.size() > 1 &&
-            outs.size() <= 2*L) {
+            outs.size() <= 2*L && std::all_of(outs.begin(),outs.end(),[](const Output& o) {
+                return o.first && !o.first->is_exact() && o.first->layout.code == fitq10::Code::t5;
+            })) {
             fitq10::Segment segments[2*L]{};
             unsigned count = 0;
             for (auto [w,y] : outs) {
@@ -320,13 +384,17 @@ struct ProjectFused {
         for (auto [w,y] : outs) {
             if (!w || !y || w->layout.columns != in) return false;
             const auto out = w->layout.rows;
-            if (!out || (out != V && w->layout.code != fitq10::Code::t5)) return false;
+            if (!out || !supported(*w)) return false;
+            if (w->is_exact()) {
+                if (!exact_project(ws,*w,x,y,n,skip)) return false;
+                continue;
+            }
             const auto group = w->group(uintptr_t(x),0,0);
             if (table.count && (table.count == 8 || group != table.group) && !flush()) return false;
             MatrixView view{y,4ULL*n*out,4ULL*out,n,out,4,Dtype::F32};
             if (table.append(group,{*w,view}) != DispatchStatus::Ok) return false;
         }
-        return flush();
+        return !table.count || flush();
     }
 };
 
@@ -419,6 +487,7 @@ inline unsigned context_tile(const Weight& fc,Workspace ws,float* x,float* hid,u
     if (!x || !hid) return 0;
     for (unsigned n : {512u,256u,128u,64u,32u,16u,8u,B,4u,1u}) {
         if (n > cap) continue;
+        if (fc.is_exact()) return n;
         MatrixView out{hid,4ULL*n*H,4ULL*H,n,H,4,Dtype::F32};
         fitq10::SegTab table{};
         if (table.append(fc.group(uintptr_t(x),0,0),{fc,out}) == DispatchStatus::Ok &&
@@ -887,6 +956,7 @@ struct Sample {
     float* confidence;
     unsigned root, step, sample_off;
     const ProposeParams* params{};
+    DraftProposal* proposals{};
     HDLAB_HD unsigned previous() const {
         return step ? unsigned(ids[step-1]) : (params ? params->root : root);
     }
@@ -894,6 +964,31 @@ struct Sample {
         return j < H ? hidden[(step+sample_off)*H+j] : w1[prev*M+j-H];
     }
 };
+HDLAB_HD void finish_proposal(Sample s,unsigned step,const Best* top,unsigned size,double* mass) {
+    const auto& p = *s.params;
+    auto& q = s.proposals[step];
+    q = {};
+    double total = 0;
+    for (unsigned i = 0; i < size; ++i) {
+        const double weight = ::exp((double(top[i].score)-top[0].score)/p.draft_temp);
+        if (!weight) continue;
+        mass[q.count] = weight;
+        q.ids[q.count++] = int32_t(top[i].id);
+        total += weight;
+    }
+    const double u = uniform_word(philox_word(p.draft_seed ^ draft_seed_tag,p.draft_rng_offset+step));
+    double cumulative = 0;
+    unsigned chosen = q.count-1;
+    for (unsigned i = 0; i < q.count; ++i) {
+        cumulative += mass[i];
+        if (u*total < cumulative && i < chosen) chosen = i;
+        q.probs[i] = float(mass[i]/total);
+    }
+    q.chosen_id = q.ids[chosen];
+    q.chosen_prob = q.probs[chosen];
+    s.ids[step] = q.chosen_id;
+    s.confidence[step] = logf(fmaxf(q.chosen_prob,1e-30f));
+}
 #ifdef __CUDACC__
 __device__ __forceinline__ Best best_warp(Best x) {
 #pragma unroll
@@ -1144,6 +1239,40 @@ void compact_topk(float* logits,TopKRow* rows,const ProposeParams* params,Markov
         select_shard<true,16>(logits,65536,16,rows,shortlist);
 }
 
+// Warp zero owns selection. Cache full vocabulary IDs and masked scores
+// once, then remove every copy of the selected ID after each reduction.
+__device__ __forceinline__ void sample_dspark_top16(Sample s,const TopKRow& row,
+        const float* corrected,unsigned step,unsigned count,FastOptions opt) {
+    if (threadIdx.x >= 32) return;
+    __shared__ Best candidates[shortlist], top[16];
+    const auto& p = *s.params;
+    const unsigned lane = threadIdx.x;
+    for (unsigned i = lane; i < count; i += 32) {
+        const unsigned id = opt.full(row.candidates[i].id);
+        float score = corrected[i];
+        for (unsigned j = 0; j < p.stop_count; ++j)
+            if (id == unsigned(p.stops[j])) score = -INFINITY;
+        candidates[i] = {isfinite(score) ? score : -INFINITY,id};
+    }
+    unsigned size = 0;
+#pragma unroll 1
+    for (; size < 16; ++size) {
+        Best best{-INFINITY,UINT32_MAX};
+        for (unsigned i = lane; i < count; i += 32)
+            best.take(candidates[i].score,candidates[i].id);
+        best = best_warp(best);
+        if (best.score == -INFINITY) break;
+        if (!lane) top[size] = best;
+        for (unsigned i = lane; i < count; i += 32)
+            if (candidates[i].id == best.id) candidates[i].score = -INFINITY;
+    }
+    if (lane) return;
+    // As in DFlash, an all-terminal shortlist ends the worker's chain.
+    if (!size) top[size++] = {0,opt.full(row.candidates[0].id)};
+    __shared__ double mass[16];
+    finish_proposal(s,step,top,size,mass);
+}
+
 constexpr unsigned markov_warps = 16;
 constexpr unsigned sample_threads = (markov_warps+4)*32;
 static_assert(H%128 == 0 && M%128 == 0 && sample_threads >= M);
@@ -1156,8 +1285,9 @@ __device__ __forceinline__ void rerank(Sample s,const TopKRow* rows,unsigned cou
     __shared__ float embed[M], partial[4];
     __shared__ Best local[Warps];
     const unsigned t = threadIdx.x, lane = t%32, warp = t/32;
+    const bool stochastic = s.params && s.params->draft_temp > 0.f;
     unsigned prev = s.previous();
-    if (!t && opt.recycle) {
+    if (!stochastic && !t && opt.recycle) {
         history.reset();
         history.push(int32_t(prev));
     }
@@ -1198,12 +1328,18 @@ __device__ __forceinline__ void rerank(Sample s,const TopKRow* rows,unsigned cou
                     for (unsigned j = lane; j < M; j += 32) dot = fmaf(embed[j],s.w2[cand.id*M+j],dot);
                 }
                 const float score = cand.score+warp_reduce(dot);
-                if (!lane && (opt.cut || opt.recycle)) corrected[i] = score;
+                if (!lane && (stochastic || opt.cut || opt.recycle)) corrected[i] = score;
                 best.take(score,cand.id);
             }
             if (!lane) local[warp] = best;
         }
         __syncthreads();
+        if (stochastic) {
+            sample_dspark_top16(s,rows[step],corrected,step,count,opt);
+            __syncthreads();
+            prev = unsigned(s.ids[step]);
+            continue;
+        }
         if (!warp) {
             const float score = warp_reduce<false,4>(partial[lane%4]);
             if (!lane) s.confidence[step] = sigmoid(score+s.bias[0]);
@@ -1253,7 +1389,8 @@ static __global__ __launch_bounds__(markov_step_threads)
 void markov_step_kernel(Sample s,const TopKRow* rows,MarkovScratch* ms,
                         unsigned step,unsigned count,FastOptions opt) {
     if (s.params && s.params->skip) return;
-    if (step && ms->stopped) return;
+    const bool stochastic = s.params && s.params->draft_temp > 0.f;
+    if (!stochastic && step && ms->stopped) return;
     __shared__ Best local[markov_step_warps];
     __shared__ float embed[M];
     __shared__ float partial[4];
@@ -1309,7 +1446,7 @@ void markov_step_kernel(Sample s,const TopKRow* rows,MarkovScratch* ms,
                 dot = fmaf(e[2*j+1],quant::as_float(p0[j]&0xffff0000u),dot);
             }
             const float score = c0.score+warp_reduce(dot);
-            if (!lane && (opt.cut || opt.recycle)) ms->corrected[i0] = score;
+            if (!lane && (stochastic || opt.cut || opt.recycle)) ms->corrected[i0] = score;
             best.take(score,c0.id);
         }
         if (i1 < count) {
@@ -1321,7 +1458,7 @@ void markov_step_kernel(Sample s,const TopKRow* rows,MarkovScratch* ms,
                 dot = fmaf(e[2*j+1],quant::as_float(p1[j]&0xffff0000u),dot);
             }
             const float score = c1.score+warp_reduce(dot);
-            if (!lane && (opt.cut || opt.recycle)) ms->corrected[i1] = score;
+            if (!lane && (stochastic || opt.cut || opt.recycle)) ms->corrected[i1] = score;
             best.take(score,c1.id);
         }
     } else {
@@ -1335,7 +1472,7 @@ void markov_step_kernel(Sample s,const TopKRow* rows,MarkovScratch* ms,
             for (unsigned j = lane; j < M; j += 32)
                 dot = fmaf(embed[j],s.w2[uint64_t(cand.id)*M+j],dot);
             const float score = cand.score+warp_reduce(dot);
-            if (!lane && (opt.cut || opt.recycle)) ms->corrected[i] = score;
+            if (!lane && (stochastic || opt.cut || opt.recycle)) ms->corrected[i] = score;
             best.take(score,cand.id);
         }
     }
@@ -1348,6 +1485,10 @@ void markov_step_kernel(Sample s,const TopKRow* rows,MarkovScratch* ms,
     }
 
     if (!fitq10::sm80::arrive(&ms->done[step],markov_ctas,last)) return;
+    if (stochastic) {
+        sample_dspark_top16(s,rows[step],ms->corrected,step,count,opt);
+        return;
+    }
 
     if (packed_w1 && packed_w2) {
         if (!warp) {
@@ -1429,9 +1570,9 @@ inline bool sample_block(const Weights& w,DSparkScratch& s,unsigned root,unsigne
     if (root >= (mode == fitq10::Mode::Fast && w.fc.fast.ids ? V : words) || words > V || sample_off > 1 || !w.markov_w1 || !w.markov_w2 ||
         !w.confidence_weight || !w.confidence_bias) return false;
     Sample a{w.markov_w1,w.markov_w2,w.confidence_weight,w.confidence_bias,
-             s.head_hidden,s.base_logits,s.candidates,s.confidence,root,0,sample_off,params};
+             s.head_hidden,s.base_logits,s.candidates,s.confidence,root,0,sample_off,params,s.proposals};
 #ifdef __CUDACC__
-    if (mode == fitq10::Mode::Fast) {
+    if (mode == fitq10::Mode::Fast || params) {
         if (!s.mma.data || s.mma.bytes < (B-1)*sizeof(TopKRow)) return false;
         auto rows = static_cast<TopKRow*>(s.mma.data);
         auto stream = static_cast<cudaStream_t>(s.mma.stream);
@@ -1482,6 +1623,28 @@ inline bool sample_block(const Weights& w,DSparkScratch& s,unsigned root,unsigne
         if (cudaGetLastError() != cudaSuccess) return false;
 #else
         unsigned prev = a.previous();
+        if (params && params->draft_temp > 0) {
+            // Host reference uses the full vocabulary and the same proposal law.
+            Best top[16]{};
+            unsigned size = 0;
+            for (unsigned i = 0; i < words; ++i) {
+                const auto id = opt.full(i);
+                if (std::find(params->stops,params->stops+params->stop_count,int32_t(id)) !=
+                    params->stops+params->stop_count) continue;
+                float dot = 0;
+                for (unsigned j = 0; j < M; ++j) dot = std::fma(a.w1[prev*M+j],a.w2[id*M+j],dot);
+                Best item{a.base[a.step*words+i]+dot,id};
+                if (!std::isfinite(item.score)) continue;
+                for (unsigned j = 0; j < size; ++j)
+                    if (item.score > top[j].score || (item.score == top[j].score && item.id < top[j].id))
+                        std::swap(item,top[j]);
+                if (size < 16) top[size++] = item;
+            }
+            if (!size) top[size++] = {0,opt.full(0)};
+            double mass[16];
+            finish_proposal(a,a.step,top,size,mass);
+            continue;
+        }
         Best best{-INFINITY,0};
         float mass = 0;
         for (unsigned i = 0; i < words; ++i) {
@@ -1557,7 +1720,7 @@ inline bool propose_block(const Weights& w,DSparkScratch& s,const DraftRing& rin
         for (unsigned l = 0; l < L; ++l) {
             const auto& a = w.layer[l];
             const unsigned ff = a.gate.layout.rows;
-            if (!ff || ff > 65535 || mma_bytes(ff) > mma_ws.bytes || a.o.rot_in != Q) return false;
+            if (!ff || ff > 65535 || mma_bytes(ff) > mma_ws.bytes) return false;
             auto gate = q, up = gate+n_query*ff;
             constexpr bool use_mega = false;
             if (use_mega && mega::matches(a)) {
@@ -1590,7 +1753,7 @@ inline bool propose_block(const Weights& w,DSparkScratch& s,const DraftRing& rin
     for (unsigned l = 0; l < L; ++l) {
         const auto& a = w.layer[l];
         unsigned ff = a.gate.layout.rows;
-        if (!ff || ff > 65535 || mma_bytes(ff) > mma_ws.bytes || a.o.rot_in != Q) return false;
+        if (!ff || ff > 65535 || mma_bytes(ff) > mma_ws.bytes) return false;
         if (!rms(ws,x,norm,n_query,H,a.input_layernorm) ||
             !project(norm,n_query,H,{{a.q,q,Q},{a.k,k,K},{a.v,v,K}}) || !rms(ws,q,q,n_query*32,D,a.q_norm) ||
             !rms(ws,k,k,n_query*8,D,a.k_norm) || !attention(ws,ring,layout,l,q,k,v,attn,n_query,params,

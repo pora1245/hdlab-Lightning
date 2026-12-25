@@ -68,6 +68,11 @@ static void contracts() {
     StateSection section{StateKind::RopeDelta, 0, 56, 8, 8};
     m.state = {&section, 1};
     CHECK(validate_descriptor(m));
+    for (unsigned n : {0, 3, 5, 8}) {
+        m.topology = static_cast<Topology>(n);
+        CHECK(validate_descriptor(m) == (n == 3));
+    }
+    m.topology = Topology::Tp3BlockInt8;
     section.offset = 64;
     CHECK(!validate_descriptor(m));
     section.offset = 56;
@@ -123,6 +128,11 @@ static void planning() {
     r.kv_bytes_per_token = 14208;
     r.page_bytes = 64 * r.kv_bytes_per_token;
     ArenaPlan p{};
+    for (unsigned n : {0, 3, 5, 8}) {
+        auto request = r;
+        request.topology = static_cast<Topology>(n);
+        CHECK(plan_arena(request, p) == (n == 3));
+    }
     CHECK(plan_arena(r, p));
     CHECK(p.S.bytes == 34 * r.S_slot && p.shadows == 0 && !p.C.bytes);
     CHECK(p.usable_bytes == r.ceiling && p.init_peak == p.serve_peak);
@@ -166,6 +176,11 @@ static void planning() {
     uint64_t limit = 0;
     CHECK(group_page_limit(ranks, limit) && limit == 2);
     CHECK(!group_page_limit({}, limit));
+    ArenaPlan group[8]{p, p, p};
+    group[2].max_pages = 1;
+    CHECK(group_page_limit({group, 3}, limit) && limit == 1);
+    CHECK(!group_page_limit({group, 5}, limit));
+    CHECK(!group_page_limit(group, limit));
 
     auto aligned = r;
     aligned.state_align = 512;
@@ -227,6 +242,10 @@ static void host_and_bundle() {
     CHECK(!plan_host(b, h));
     BundleLayout l{{130, 1}, {67, 128}, {64, 256}};
     BundleExtent e{};
+    BundleLayout triple{{130, 1, 32}, {67, 128, 64}, {64, 256, 64}};
+    CHECK(bundle_extent(triple, 3, 65, 2, e));
+    CHECK(e.rank_offsets[2] == 1024 && e.shm_bytes == 1280);
+    for (unsigned n : {0, 5, 8}) CHECK(!bundle_extent(triple, n, 65, 2, e));
     CHECK(bundle_extent(l, 2, 65, 2, e));
     CHECK(e.alignment == 256 && e.rank_offsets[1] == 512 && e.shm_bytes == 1024);
     CHECK(validate_bundle_extent(l, 2, 65, 2, 256, 1024, 1280));

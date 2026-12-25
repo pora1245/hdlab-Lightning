@@ -81,7 +81,7 @@ void test_probe() {
           devices[1].pcie_gen == 4 && devices[1].atomic_mask == 13);
 
     MockPeers reject;
-    for (uint32_t n : {2, 4}) {
+    for (uint32_t n : {2, 3, 4}) {
         auto bad = inventory(n);
         bad.devices[0].peer_mask &= ~2u;
         CHECK(enable_peers(bad, reject) == ProbeStatus::Asymmetric);
@@ -91,7 +91,12 @@ void test_probe() {
         bad.devices[1].atomic_mask &= ~1u;
         CHECK(enable_peers(bad, reject) == ProbeStatus::Asymmetric);
         bad.devices[0].atomic_mask &= ~2u;
-        CHECK(enable_peers(bad, reject) == ProbeStatus::Unsupported);
+        CHECK(validate_topology(bad) == ProbeStatus::Ok);
+        for (auto& d : bad.devices) d.atomic_mask = 0;
+        MockPeers peers_without_atomics;
+        CHECK(enable_peers(bad, peers_without_atomics) == ProbeStatus::Ok);
+        bad.devices[0].atomic_mask = 1u << n;
+        CHECK(validate_topology(bad) == ProbeStatus::Invalid);
         bad = inventory(n);
         bad.uva_mask &= ~2u;
         CHECK(enable_peers(bad, reject) == ProbeStatus::Unsupported);
@@ -103,7 +108,11 @@ void test_probe() {
         CHECK(enable_peers(bad, reject) == ProbeStatus::Invalid);
     }
     CHECK(reject.calls == 0);
-    CHECK(validate_topology(inventory(3)) == ProbeStatus::Invalid);
+    CHECK(validate_topology(inventory(3)) == ProbeStatus::Ok);
+    CHECK(validate_topology({}) == ProbeStatus::Invalid);
+    ProbeTable too_many{};
+    too_many.count = max_ranks + 1;
+    CHECK(validate_topology(too_many) == ProbeStatus::Invalid);
     // A failed remap must invalidate even a previously successful snapshot.
     reject.live[3][0] = true;
     reject.fail_at = 5;
@@ -140,13 +149,21 @@ void test_planning() {
     CHECK(!plan_collective({tp2, direct, 1, 1, 0}, layout));
     CHECK(!plan_collective({tp2, lossless, UINT32_MAX, UINT32_MAX}, layout));
     CHECK(!plan_collective({tp4, {}, UINT32_MAX, UINT32_MAX}, layout));
-    CHECK(!plan_collective({static_cast<Topology>(3), {}, 1, 1}, layout));
+    CHECK(!plan_collective({static_cast<Topology>(5), {}, 1, 1}, layout));
     CHECK(plan_collective({tp2, direct, 64, 128}, layout));
     CHECK(layout.stride == 64 * 128 * 2 && layout.bytes == sizeof(detail::Header) + 2 * layout.stride);
     CHECK(plan_collective({tp2, lossless, 64, 128}, layout));
     CHECK(layout.stride == 64 * 128 * 4);
     CHECK(plan_collective({tp2, compressed, 64, 65}, layout));
     CHECK(layout.stride == 64 * 2 * sizeof(Block64));
+    Config triple{Topology::Tp3BlockInt8, {}, 3072, 5120};
+    CHECK(plan_collective(triple, layout));
+    CHECK(layout.stride == 3072 * 80 * sizeof(Block64));
+    CHECK(layout.bytes == sizeof(detail::Header) + 5 * layout.stride);
+    triple.allow_bf16_override = true;
+    CHECK(plan_collective(triple, layout) && layout.stride == 3072 * 5120 * 2);
+    triple.allgather_bytes_per_row = 7;
+    CHECK(!plan_collective(triple, layout));
     CHECK(plan_collective({tp4, {}, 48, 5120}, layout));
     CHECK(layout.stride == 48 * 80 * sizeof(Block64));
     CHECK(layout.bytes == sizeof(detail::Header) + 6 * layout.stride);
@@ -357,7 +374,7 @@ void compare(Group& group, Collective op, Path path) {
         } else {
             for (size_t i = 0; i < size; ++i) {
                 const float x = original[r][i];
-                const float val = path == Path::Bf16 ? reference_bf16(x) : x;
+                const float val = (path == Path::Bf16 || path == Path::Bf16Staged) ? reference_bf16(x) : x;
                 expected[i] = r == 0 ? val : expected[i] + val;
             }
         }
@@ -369,6 +386,98 @@ void compare(Group& group, Collective op, Path path) {
     }
     if (path == Path::BlockInt8 && group.n == 4 && op.rows >= 3)
         CHECK(output[0][2 * op.columns] == 1.f);
+}
+
+void test_relative_gather() {
+    Config c{Topology::Tp3BlockInt8, direct, 2048, 5120};
+    c.allow_bf16_override = true;
+    Layout small, large;
+    c.allgather_bytes_per_row = 64;
+    CHECK(plan_collective(c, small));
+    c.allgather_bytes_per_row = 10240;
+    CHECK(plan_collective(c, large));
+    CHECK(large.stride == 2048 * 10240 && small.stride == large.stride && small.bytes == large.bytes);
+    c.max_rows = 8;
+    Group g(c, 7);
+    g.parallel([&](uint32_t r) {
+        uint64_t base = 7;
+        g.ranks[r].set_graph_seq_base(&base);
+        for (; base < 16; base += 3) {
+            for (unsigned offset = 0; offset < 3; ++offset) {
+                unsigned width = offset ? 8192 : 8;
+                std::vector<std::byte> send(8 * width, std::byte(base + r + offset)), recv(send.size() * 3);
+                Collective op{epoch, offset, 5, 8, width};
+                CHECK(g.ranks[r].hdlab_comm_allgather_bytes(op, send, recv, &g.seq(r), nullptr));
+                auto seq = base + offset;
+                auto& ticket = g.header(r).tickets[seq & 1];
+                CHECK(ticket.path == (offset ? Path::AllGatherStaged : Path::AllGather));
+                CHECK(ticket.op.collective_seq == seq && g.seq(r).done[seq & 1] == seq + 1);
+                for (size_t i = 0; i < recv.size(); ++i)
+                    CHECK(recv[i] == std::byte(base + i / send.size() + offset));
+            }
+        }
+        if (!r) ++base;
+        float x = 1;
+        CHECK(!g.ranks[r].enqueue({epoch, 0, 7, 1, 1}, &x, &g.seq(r), nullptr));
+    });
+    for (unsigned r = 0; r < 3; ++r) CHECK(g.seq(r).error);
+    Group overflow(c);
+    uint64_t base = UINT64_MAX;
+    overflow.ranks[0].set_graph_seq_base(&base);
+    float x = 1;
+    CHECK(!overflow.ranks[0].enqueue({epoch, 1, 7, 1, 1}, &x, &overflow.seq(0), nullptr));
+    CHECK(overflow.seq(0).error);
+}
+
+void test_precision_and_allgather() {
+    for (auto topology : {Topology::Tp1Local, tp2, Topology::Tp3BlockInt8, tp4}) {
+        Config c{topology, direct, 3, 65};
+        c.allgather_bytes_per_row = 256;
+        Collective op{epoch, 0, 1, 3, 65, false, CollectivePrecision::Bf16};
+        if (topology == Topology::Tp3BlockInt8 || topology == tp4) {
+            CHECK(path_for(c, op) == Path::Invalid);
+            c.allow_bf16_override = true;
+        }
+        Group g(c);
+        CHECK(g.layout.stride == 768);
+        alignas(8) std::byte input[3 * 16]{}, output[max_ranks * sizeof(input)]{};
+        op.columns = 16;
+        op.precision = CollectivePrecision::Default;
+        auto run = [&](std::span<const std::byte> in, std::span<std::byte> out, DeviceSequence* seq) {
+            return g.ranks[0].hdlab_comm_allgather_bytes(op, in, out, seq, nullptr);
+        };
+        CHECK(!run(input, output, nullptr));
+        CHECK(!run(std::span(input).first(40), output, &g.seq(0)));
+        CHECK(!run(input, std::span(output, 48 * g.n - 1), &g.seq(0)));
+        alignas(8) std::byte alias[4 * 48]{};
+        CHECK(!run(std::span(alias, 48), alias, &g.seq(0)));
+        CHECK(!run(std::span(alias + 1, 48), output, &g.seq(0)));
+        op.rows = 4;
+        op.columns = 8;
+        CHECK(!run(std::span(input, 32), output, &g.seq(0)));
+        op.rows = 3;
+        op.columns = 16;
+        CHECK(!run(std::span(static_cast<std::byte*>(g.buffers[0].data), 48), output, &g.seq(0)));
+        g.parallel([&](uint32_t r) {
+            alignas(8) std::byte send[48], recv[4 * 48];
+            std::memset(send, r + 1, sizeof(send));
+            CHECK(g.ranks[r].hdlab_comm_allgather_bytes(op, send, recv, &g.seq(r), nullptr));
+            for (uint32_t i = 0; i < g.n * 48; ++i) CHECK(recv[i] == std::byte(i / 48 + 1));
+            CHECK(g.seq(r).done[0] == 1);
+        });
+        if (g.n >= 3) {
+            compare(g, {epoch, 1, 2, 3, 65, false, CollectivePrecision::Bf16}, Path::Bf16);
+            compare(g, {epoch, 2, 3, 3, 65, false, CollectivePrecision::BlockInt8}, Path::BlockInt8);
+            c.max_rows = 9;
+            Group staged(c);
+            compare(staged, {epoch, 0, 1, bf16_staged_min_rows - 1, 65, true, CollectivePrecision::Bf16},
+                    Path::Bf16);
+            compare(staged, {epoch, 1, 2, bf16_staged_min_rows, 65, false, CollectivePrecision::Bf16},
+                    Path::Bf16Staged);
+            compare(staged, {epoch, 2, 3, 8, 65, false, CollectivePrecision::Bf16}, Path::Bf16Staged);
+            compare(staged, {epoch, 3, 4, 9, 65, true, CollectivePrecision::Bf16}, Path::Bf16Staged);
+        }
+    }
 }
 
 void test_replicas() {
@@ -848,6 +957,8 @@ int main() {
     test_planning();
     test_reject();
     test_codec();
+    test_relative_gather();
+    test_precision_and_allgather();
     test_replicas();
     test_row_ownership();
     test_back_to_back();

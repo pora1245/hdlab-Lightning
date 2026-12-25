@@ -376,6 +376,17 @@ void test_proposal(DSparkScratch& s,dspark::Weights& w,DraftRing& ring,DraftLayo
     assert(sample_block(w,s,2,3,0,nullptr,fitq10::Mode::Fast));
     for (unsigned i = 0; i < B-1; ++i)
         assert(s.candidates[i] == 0 && s.confidence[i] == -1.f);
+    w.fc.fast.cut = 1.f;
+    w.fc.fast.recycle = true;
+    *s.params = {nullptr,nullptr,0,2,0,.7f,1,42,100,{4}};
+    assert(sample_block(w,s,2,3,0,s.params,fitq10::Mode::Fast));
+    for (unsigned i = 0; i < B-1; ++i) {
+        const auto& q = s.proposals[i];
+        assert(q.count == 2 && q.ids[0] == 3 && q.ids[1] == 5 && q.chosen_prob == .5f);
+        const double u = uniform_word(philox_word(42 ^ draft_seed_tag,100+i));
+        assert(s.candidates[i] == q.chosen_id && q.chosen_id == (u < .5 ? 3 : 5));
+        close_to(s.confidence[i],std::log(.5));
+    }
     w.fc.fast = {};
     std::free(emb);
     std::free(w1);
@@ -395,7 +406,7 @@ int main() {
     assert(cache.predict() == -1 && cache.back(7) == 20);
     cache.reset();
     assert(cache.size == 0 && cache.predict() == -1);
-    static_assert(dspark_scratch_bytes() == 6300304);
+    static_assert(dspark_scratch_bytes() == 6301248);
     static_assert(dspark_scratch_bytes(65536) == 0);
     std::vector<std::byte> arena(dspark_scratch_bytes());
     DSparkScratch s;
@@ -403,6 +414,8 @@ int main() {
     assert(!s.bind({arena.data()+1,arena.size()}));
     assert(s.bind({arena.data(),arena.size()}));
     assert(reinterpret_cast<void*>(s.params+1) == s.taps);
+    assert(!(uintptr_t(s.proposals)%16) && !(uintptr_t(s.mma.data)%16));
+    assert(reinterpret_cast<uint8_t*>(s.proposals+B-1) <= s.mma.data);
     assert(static_cast<std::byte*>(s.mma.data)+s.mma.bytes == arena.data()+arena.size());
     DraftLayout layout{2048,4};
     std::vector<std::byte> storage(layout.bytes());

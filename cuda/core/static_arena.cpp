@@ -4,7 +4,7 @@
 
 namespace hdlab {
 namespace {
-bool valid_ranks(uint64_t count) { return count == 1 || count == 2 || count == 4; }
+bool valid_ranks(uint64_t count) { return count >= 1 && count <= 4; }
 
 uint64_t peak(std::initializer_list<uint64_t> sizes) {
     uint64_t result = 0;

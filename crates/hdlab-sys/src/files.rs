@@ -29,8 +29,55 @@ pub fn temporary(name: &CStr) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Release backing pages for `[offset, offset + len)` while preserving file size.
+/// Aligns strictly inward to page boundaries so adjacent live bytes are never cleared.
+#[cfg(target_os = "linux")]
+pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: querying a POSIX system constant has no side effects.
+    let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = if raw_page > 0 { raw_page as u64 } else { 4096 };
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let start = offset.checked_next_multiple_of(page).unwrap_or(u64::MAX);
+    let aligned_end = end - (end % page);
+    if aligned_end <= start {
+        return Ok(());
+    }
+    let off =
+        libc::off_t::try_from(start).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let span = libc::off_t::try_from(aligned_end - start)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: fd belongs to `file` and arguments are validated non-negative ranges.
+    let rc = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            off,
+            span,
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn punch_hole(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(windows)]
-pub use win32::{FileExt, temporary};
+pub use win32::{FileExt, punch_hole, temporary};
 
 #[cfg(windows)]
 mod win32 {
@@ -119,6 +166,53 @@ mod win32 {
         Ok(file)
     }
 
+    pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<()> {
+        const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80c8;
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        if len == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct FileZeroDataInformation {
+            file_offset: i64,
+            beyond_final_zero: i64,
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut info = FileZeroDataInformation {
+            file_offset: i64::try_from(offset)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+            beyond_final_zero: i64::try_from(end)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+        };
+        let mut returned = 0u32;
+        // SAFETY: synchronous sparse file ioctl with valid input struct size.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_ZERO_DATA,
+                (&mut info as *mut FileZeroDataInformation).cast(),
+                std::mem::size_of::<FileZeroDataInformation>() as u32,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+            ) {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     pub trait FileExt {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
         fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
@@ -153,5 +247,50 @@ mod win32 {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn punch_hole_reclaims_memfd_blocks() -> io::Result<()> {
+        let file = temporary(c"hdlab-punch-test")?;
+        file.set_len(16 << 20)?;
+        // SAFETY: sealing a freshly created memfd with shrink/grow flags.
+        let rc = unsafe {
+            libc::fcntl(
+                file.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+            )
+        };
+        assert_eq!(rc, 0);
+        let chunk = vec![0x55u8; 4 << 20];
+        file.write_all_at(&chunk, 0)?;
+        file.write_all_at(&chunk, 4 << 20)?;
+        assert!(file.metadata()?.blocks() * 512 >= (8 << 20));
+        // Punch half the region (4..8 MiB) -> preserves 0..4 MiB, reclaims tail.
+        punch_hole(&file, 4 << 20, 4 << 20)?;
+        let after_half = file.metadata()?.blocks() * 512;
+        assert!(
+            after_half <= (4 << 20) + (512 << 10),
+            "after_half={after_half}"
+        );
+        assert_eq!(file.metadata()?.len(), 16 << 20);
+        let mut head = [0u8; 4];
+        file.read_exact_at(&mut head, 0)?;
+        assert_eq!(head, [0x55; 4]);
+        // Unaligned inward punch inside 0..8 KiB leaves first and last byte intact.
+        punch_hole(&file, 1, 4094)?;
+        file.read_exact_at(&mut head, 0)?;
+        assert_eq!(head, [0x55; 4]);
+        // Full reclaim frees all allocated blocks.
+        punch_hole(&file, 0, 8 << 20)?;
+        assert_eq!(file.metadata()?.blocks() * 512, 0);
+        Ok(())
     }
 }

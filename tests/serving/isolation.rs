@@ -91,7 +91,18 @@ fn isolation_epoch_fencing_and_clean_shutdown() {
 #[test]
 fn same_generation_different_execution_forces_cold_prefill() {
     use hdlab_core::state::{ExecMode, Execution};
-    let mut strict = replica(201);
+    let mut strict = Worker::spawn_launch(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-worker")),
+        201,
+        2,
+        1,
+        hdlab_core::launch::Launch::MockWithMode(
+            Default::default(),
+            hdlab_core::planner::PrefixCacheMode::Ram,
+        ),
+        Default::default(),
+    )
+    .unwrap();
     let mut fast = Worker::spawn_configured(
         Path::new(env!("CARGO_BIN_EXE_hdlab-worker")),
         201,
@@ -111,8 +122,8 @@ fn same_generation_different_execution_forces_cold_prefill() {
         .unwrap();
     strict.finish(1).unwrap();
     let checkpoint = first.checkpoint.unwrap();
-    assert!(checkpoint.matches(&strict, NS, &prompt));
-    assert!(!checkpoint.matches(&fast, NS, &prompt));
+    assert!(checkpoint.matches(&strict, NS, &prompt, &[]));
+    assert!(!checkpoint.matches(&fast, NS, &prompt, &[]));
     let cold = fast
         .begin_cached(2, NS, &prompt, Some(checkpoint.clone()))
         .unwrap()
@@ -135,16 +146,19 @@ fn split_checkpoints_restore_under_new_sequence_and_slot() {
     let prompt: Vec<u32> = (0..32768 + 64).map(|i| i % 251).collect();
     let path = Path::new(env!("CARGO_BIN_EXE_hdlab-worker"));
     for degree in [2_u8, 4] {
-        let mut worker = Worker::spawn_configured(
+        let mut worker = Worker::spawn_launch(
             path,
             702,
             usize::from(degree),
             2,
-            Execution {
-                cp_kv_degree: degree,
-                attn_kv_shard_mode: AttnKvShardMode::CpKvSplit,
-                ..Execution::default()
-            },
+            hdlab_core::launch::Launch::MockWithMode(
+                Execution {
+                    cp_kv_degree: degree,
+                    attn_kv_shard_mode: AttnKvShardMode::CpKvSplit,
+                    ..Execution::default()
+                },
+                hdlab_core::planner::PrefixCacheMode::Ram,
+            ),
             Default::default(),
         )
         .unwrap();
@@ -188,7 +202,7 @@ fn split_checkpoints_restore_under_new_sequence_and_slot() {
         worker.finish(8).unwrap();
         assert_eq!(worker.kv().free_pages(), 2048);
         let mut other = Worker::spawn(path, 702, usize::from(degree), 2).unwrap();
-        assert!(!checkpoint.matches(&other, NS, &prompt));
+        assert!(!checkpoint.matches(&other, NS, &prompt, &[]));
         let cold = other
             .begin_cached(8, NS, &prompt, Some(checkpoint))
             .unwrap()
@@ -508,4 +522,203 @@ fn dspark_profile_rejects_pipe_before_submission() {
     assert_eq!(w.token(1, 3).unwrap(), 3);
     assert_eq!(w.batch_stats().decode_steps, 1);
     w.finish(1).unwrap();
+}
+
+use hdlab_core::launch::{Launch, PrefixCacheMode};
+fn cache_worker(mode: PrefixCacheMode, capacity: u32) -> Worker {
+    Worker::spawn_launch(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-worker")),
+        901,
+        1,
+        capacity,
+        Launch::MockWithMode(Default::default(), mode),
+        Default::default(),
+    )
+    .unwrap()
+}
+#[test]
+fn vram_branch_and_partial_tail() {
+    let mut w = cache_worker(PrefixCacheMode::Vram, 3);
+    let root: Vec<_> = (0..128).collect();
+    let first = w.begin_cached(1, NS, &root, None).unwrap().unwrap();
+    let key = first.vram_id.unwrap();
+    let path = w.kv().page_ids(1).unwrap().to_vec();
+    for id in [2, 3] {
+        let mut t = root.clone();
+        t.push(id as u32);
+        let a = w.begin_cached(id, NS, &t, None).unwrap().unwrap();
+        assert_eq!(a.restored, 128);
+        assert_eq!(&w.kv().page_ids(id).unwrap()[..2], &path);
+        assert_eq!(w.token(id, 42).unwrap(), 42);
+        t.push(42);
+        assert!(w.finish_with_prefix(id, &t, true).unwrap().is_some());
+    }
+    assert_eq!(w.kv().page_holder_count(path[0]), 4);
+    assert_eq!(w.finish_with_prefix(1, &root, true).unwrap(), Some(key));
+    let mut t = root.clone();
+    t.extend([2, 42, 9]);
+    for id in [4, 5] {
+        assert_eq!(
+            w.begin_cached(id, NS, &t, None).unwrap().unwrap().restored,
+            130
+        );
+    }
+    let kv = w.kv();
+    assert_ne!(kv.page_ids(4).unwrap()[2], kv.page_ids(5).unwrap()[2]);
+    assert_eq!(w.finish_with_prefix(4, &root, true).unwrap(), None);
+    w.finish(5).unwrap();
+    let wrong = Namespace {
+        namespace_epoch: 2,
+        ..NS
+    };
+    assert!(!w.vram_drop(901, key, wrong));
+    assert!(!w.vram_pin(900, key, NS, Instant::now() + Duration::from_secs(10)));
+    assert!(w.vram_pin(901, key, NS, Instant::now() + Duration::from_secs(10)));
+    assert_eq!(w.vram_stats().pinned_vram_pages, 4);
+    assert!(w.vram_pin(901, key, NS, Instant::now()));
+    w.vram_refresh_expired_pins();
+    assert_eq!(w.vram_stats().pinned_vram_pages, 0);
+    assert_eq!(
+        w.begin_cached(6, wrong, &root, None)
+            .unwrap()
+            .unwrap()
+            .restored,
+        0
+    );
+    w.finish(6).unwrap();
+    w.vram_reset_ns(wrong);
+    w.vram_reset_ns(NS);
+    assert_eq!(w.free_ratio(), 1.0);
+}
+#[test]
+fn tiered_shared_save_and_ram_fallback() {
+    let mut w = cache_worker(PrefixCacheMode::VramRam, 2);
+    let t = vec![13; 8193];
+    let a = w.begin_cached(1, NS, &t[..4096], None).unwrap().unwrap();
+    assert!(a.checkpoint.is_some());
+    let b = w.begin_cached(2, NS, &t, a.checkpoint).unwrap().unwrap();
+    assert_eq!(b.restored, 4096);
+    assert_eq!(w.vram_stats().hits, 1);
+    let ram = b.checkpoint.unwrap();
+    assert_eq!(ram.len_tokens(), 8192);
+    w.finish(1).unwrap();
+    w.finish(2).unwrap();
+    w.vram_reset_ns(NS);
+    for id in 3..6 {
+        let c = w
+            .begin_cached(id, NS, &t, Some(ram.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.restored, 8192);
+        assert_eq!(w.token(id, 11).unwrap(), 11);
+        w.finish(id).unwrap();
+    }
+    assert_eq!(w.vram_stats().hits, 1);
+}
+#[test]
+fn disabled_ram_has_no_checkpoint_file() {
+    for mode in [PrefixCacheMode::Off, PrefixCacheMode::Vram] {
+        let mut w = cache_worker(mode, 1);
+        for id in 1..=2 {
+            let a = w.begin_cached(id, NS, &[1; 4096], None).unwrap().unwrap();
+            assert!(a.checkpoint.is_none());
+            assert_eq!(
+                a.restored,
+                if id == 2 && mode.vram_enabled() {
+                    4096
+                } else {
+                    0
+                }
+            );
+            w.finish(id).unwrap();
+        }
+        assert_eq!(w.reclaim_dead_checkpoints().unwrap(), 0);
+        assert_eq!(w.checkpoint_stats().budget_bytes, 0);
+        #[cfg(target_os = "linux")]
+        for fd in std::fs::read_dir(format!("/proc/{}/fd", w.pid()))
+            .unwrap()
+            .flatten()
+        {
+            if let Ok(link) = fd.path().read_link() {
+                assert!(!link.to_string_lossy().contains("hdlab-checkpoints"))
+            }
+        }
+    }
+}
+#[test]
+fn vram_floor_anti_wipe_and_pin_cap() {
+    let mut w = cache_worker(PrefixCacheMode::Vram, 1);
+    let t = vec![1; 64 * 600];
+    assert!(w.begin(1, NS, &t).unwrap());
+    let key = w.finish_with_prefix(1, &t, true).unwrap().unwrap();
+    assert!(!w.vram_pin(901, key, NS, Instant::now() + Duration::from_secs(60)));
+    assert_eq!(w.vram_stats().reclaimable_pages, 602);
+    assert!(!w.begin(2, NS, &vec![2; 64 * 1000]).unwrap());
+    assert_eq!(w.vram_stats().evictions, 0);
+    assert!(w.begin(3, NS, &vec![2; 64 * 400]).unwrap());
+    assert_eq!(w.vram_stats().evictions, 1);
+    w.finish(3).unwrap();
+    let tight = vec![2; 64 * 900];
+    assert!(w.begin(4, NS, &tight).unwrap());
+    assert!(w.finish_with_prefix(4, &tight, true).unwrap().is_none());
+    assert_eq!(w.free_ratio(), 1.);
+}
+
+#[test]
+fn decode_evicts_only_when_reservation_exhausts_pool() {
+    let mut w = cache_worker(PrefixCacheMode::Vram, 1);
+    let root = vec![1; 64 * 100];
+    w.begin(1, NS, &root).unwrap();
+    w.finish_with_prefix(1, &root, true).unwrap();
+    let prompt = vec![3; 64 * 869];
+    assert!(w.begin(2, NS, &prompt).unwrap());
+    assert_eq!(w.kv().free_pages(), 53);
+    for _ in 0..53 * 64 {
+        assert_eq!(w.token(2, 5).unwrap(), 5);
+    }
+    assert_eq!(w.kv().free_pages(), 0);
+    assert_eq!(w.vram_stats().evictions, 0);
+    assert_eq!(w.token(2, 6).unwrap(), 6);
+    assert_eq!(w.vram_stats().evictions, 1);
+    w.finish(2).unwrap();
+    assert_eq!(w.free_ratio(), 1.);
+}
+
+#[test]
+fn anti_wipe_excludes_active_shared_holders() {
+    let mut w = cache_worker(PrefixCacheMode::Vram, 2);
+    let prompt = vec![3; 64 * 600];
+    let a = w.begin_cached(1, NS, &prompt, None).unwrap().unwrap();
+    assert!(a.vram_id.is_some());
+    assert_eq!(w.vram_stats().reclaimable_pages, 2);
+    assert!(!w.begin(2, NS, &vec![4; 64 * 1400]).unwrap());
+    assert_eq!(w.vram_stats().evictions, 0);
+    w.finish(1).unwrap();
+    assert!(w.begin(3, NS, &vec![4; 64 * 1400]).unwrap());
+    assert_eq!(w.vram_stats().evictions, 1);
+    w.finish(3).unwrap();
+}
+
+#[test]
+fn vram_save_evicts_idle_entry_but_keeps_pin() {
+    let mut w = cache_worker(PrefixCacheMode::Vram, 1);
+    let mut save = |id, token| {
+        let prompt = [token; 64];
+        assert!(w.begin(id, NS, &prompt).unwrap());
+        w.finish_with_prefix(id, &prompt, true).unwrap().unwrap()
+    };
+    let pinned = save(1, 1);
+    let idle = save(2, 2);
+    assert!(w.vram_pin(901, pinned, NS, Instant::now() + Duration::from_secs(60)));
+    let kv = w.kv();
+    let prompt = vec![3; ((kv.free_pages() - kv.high()) * 64) as usize];
+    assert!(w.begin(3, NS, &prompt).unwrap());
+    assert_eq!(w.vram_stats().evictions, 0);
+    let new = w.finish_with_prefix(3, &prompt, true).unwrap().unwrap();
+    assert_eq!(w.vram_stats().evictions, 1);
+    assert!(w.vram_contains(901, pinned, NS));
+    assert!(!w.vram_contains(901, idle, NS));
+    assert!(w.vram_contains(901, new, NS));
+    w.vram_reset_ns(NS);
+    assert_eq!(w.free_ratio(), 1.);
 }

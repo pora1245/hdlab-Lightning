@@ -55,7 +55,9 @@ __device__ __forceinline__ uint8_t* route_ranks(Queue* queue,unsigned slots) {
 
 template<unsigned experts,unsigned top_k>
 __global__ void route_counts(const Route* routes,unsigned slots,Queue* queue) {
-    static_assert(top_k >= 4 && experts <= 512 && experts%32 == 0 && experts >= 32*top_k);
+    static_assert(top_k >= 4 && experts <= 512 && experts%32 == 0);
+    // Histogram passes are strided by expert, unlike the one-thread-per-route decode pass.
+    if (threadIdx.x >= experts) return;
     __shared__ unsigned masks[4][experts];
     const unsigned t = threadIdx.x, first = blockIdx.x*route_chunk<top_k>;
 #pragma unroll
@@ -108,6 +110,7 @@ __global__ void group_routes(const Route* routes,unsigned slots,Queue* queue,
                              ,unsigned* active = nullptr, bool sched_v2 = false
 #endif
                              ) {
+    if (threadIdx.x >= experts) return;
     __shared__ unsigned counts[experts], starts[experts];
     // At most one partial job per expert plus floor(UINT16_MAX/64) full jobs.
     __shared__ uchar2 tags[experts + 1024];
@@ -136,7 +139,7 @@ __global__ void group_routes(const Route* routes,unsigned slots,Queue* queue,
     }
     // Scan slot and task counts together. Tasks never outnumber slots,
     // and routed_bytes limits slots to UINT16_MAX, so the fields cannot carry into each other.
-    static_assert(top_k >= 4 && experts <= 512 && experts%32 == 0 && experts >= 32*top_k);
+    static_assert(top_k >= 4 && experts <= 512 && experts%32 == 0);
     __shared__ unsigned totals[experts/32];
     const unsigned lane = id%32, warp = id/32;
     // Only Fast prefill supplies a bucket table. The T=32 unbucketed
@@ -360,6 +363,9 @@ __device__ __forceinline__ unsigned* rs_counters(Queue* queue,unsigned slots) {
 
 // The router emits distinct experts per token, in row-major order. With
 // at most 32 tokens, one word per expert encodes both count and slot rank.
+template<unsigned experts, unsigned top_k>
+inline constexpr unsigned decode_threads = experts > 32*top_k ? experts : 32*top_k;
+
 template<unsigned experts,unsigned top_k,unsigned T,unsigned gu_chunks = 0>
 __global__ void group_decode_routes(const Route* routes,unsigned slots,Queue* queue,
                                     const ExpertDesc* table
@@ -368,23 +374,25 @@ __global__ void group_decode_routes(const Route* routes,unsigned slots,Queue* qu
 #endif
                                     ) {
     static_assert(T == 8 || T == 16);
-    static_assert(top_k >= 4 && experts <= 512 && experts%32 == 0 && experts >= 32*top_k);
-    static_assert(gu_chunks*sizeof(unsigned) <= lists*sizeof(uint16_t));
+    static_assert(top_k >= 4 && experts <= 512 && experts%32 == 0);
+    // The projection disables split jobs when counters cannot share list storage.
+    constexpr unsigned counters = gu_chunks*sizeof(unsigned) <= lists*sizeof(uint16_t) ? gu_chunks : 0;
+    constexpr unsigned threads = decode_threads<experts,top_k>;
     __shared__ unsigned masks[experts], starts[experts];
-    __shared__ unsigned totals[experts/32], bins[32];
+    __shared__ unsigned totals[threads/32], bins[32];
     const unsigned id = threadIdx.x, lane = id%32, warp = id/32;
     const unsigned expert = id < slots ? routes[id].expert : 0;
     const unsigned bit = 1u << ((id/top_k) & 31u);
-    masks[id] = 0;
+    if (id < experts) masks[id] = 0;
     if (id < 32) bins[id] = 0;
     __syncthreads();
     if (id < slots && expert < experts) atomicOr(masks+expert,bit);
     __syncthreads();
 
-    const unsigned n = __popc(masks[id]);
+    const unsigned n = id < experts ? __popc(masks[id]) : 0;
 #if HDLAB_FAST_FMAD
     // An expert with more than 16 routes contributes two jobs but one vote.
-    __shared__ unsigned votes[experts/32];
+    __shared__ unsigned votes[threads/32];
     if (active) {
         const unsigned count = __popc(__ballot_sync(0xffffffffu,n != 0));
         if (!lane) votes[warp] = count;
@@ -413,7 +421,7 @@ __global__ void group_decode_routes(const Route* routes,unsigned slots,Queue* qu
     if (lane == 31) totals[warp] = p;
     __syncthreads();
     const unsigned base = p-n + __reduce_add_sync(0xffffffffu,lane < warp ? totals[lane & 15u] : 0u);
-    starts[id] = base;
+    if (id < experts) starts[id] = base;
     if (warp == 0) {
 #if HDLAB_FAST_FMAD
         if (active) {
@@ -440,8 +448,8 @@ __global__ void group_decode_routes(const Route* routes,unsigned slots,Queue* qu
         if (n > 16*i) {
             const unsigned job = bins[key[i]]+ticket[i];
             queue->tasks(slots)[job] = {id,base+16*i,min(n-16*i,16u)};
-            for (unsigned j = 0; j != gu_chunks; ++j)
-                rs_counters(queue,slots)[job*gu_chunks+j] = 0;
+            for (unsigned j = 0; j != counters; ++j)
+                rs_counters(queue,slots)[job*counters+j] = 0;
         }
     }
 }

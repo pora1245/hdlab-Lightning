@@ -11,7 +11,7 @@ const Graph* pick_bucket(const Graph* table, std::size_t count, unsigned rows,
     for (std::size_t i = 0; i < count; ++i) {
         const auto& g = table[i];
         if (!g.exec || g.long_context != long_context || g.rows < rows ||
-            (g.rows != rows && g.rows > pad_limit) || !fits(g.rows)) continue;
+            (g.rows != rows && g.rows > pad_limit) || !fits(g)) continue;
         if (!best || g.rows < best->rows) best = &g;
     }
     return best;

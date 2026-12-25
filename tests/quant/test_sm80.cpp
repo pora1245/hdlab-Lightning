@@ -4,9 +4,7 @@
 #endif
 #include "quant/fitq10/fitq10_loader.hpp"
 #include "quant/fitq10/fitq10_sm80.cuh"
-#if HDLAB_FAST_FMAD && !defined(__CUDACC__)
 #include "quant/fitq10/fitq10_linear.cuh"
-#endif
 
 #include <algorithm>
 #include <cstring>
@@ -264,8 +262,61 @@ static void decode_devices(Code code) {
     sm80::set_test_decode_device(0, 0);
 }
 
+static void mixed_stream_weights() {
+    Sm80Weight w{};
+    w.rot_out = 128;
+    for (auto code : {Code::plain8, Code::t2, Code::t3, Code::t4, Code::t5, Code::t6}) {
+        w.layout = {128, 6656, code};
+        CHECK(sm80::mixed_stream_weight(w));
+    }
+    w.layout.code = Code::t2p5;
+    CHECK(!sm80::mixed_stream_weight(w));
+    CHECK(sm80::stream_code(w.layout.code, true));
+    w.layout = {192, 6656, Code::t2};
+    CHECK(!sm80::mixed_stream_weight(w));
+    w.layout.rows = 256;
+    w.rot_out = 256;
+    CHECK(!sm80::mixed_stream_weight(w));
+}
+
 static void packed_wave_splits() {
     alignas(16) uint8_t data[16]{};
+    for (unsigned sms : {28u, 108u}) {
+        for (auto dtype : {Dtype::F32, Dtype::Bf16}) {
+            Sm80Weight w{{6656, 6656, Code::t2}, 512, 1, 1.f, false, {}, data};
+            SegTab tab;
+            CHECK(tab.append(w.group(1, 0, 0), {w, matrix(data, 1, 6656, dtype)}) == S::Ok);
+            const unsigned splits = sms == 28 ? 1 : 2;
+            CHECK(sm80::packed_stream_splits(tab, sms, UINT64_MAX) == splits);
+            CHECK(fitq10_lin::choose_splits(tab, 1, UINT64_MAX, sms, Mode::Fast) == splits);
+            CHECK(sm80::stream_wk(sms, 52 * splits, 104 / splits, 8, Code::t2) == (sms == 28 ? 2 : 4));
+
+            for (auto code : {Code::t2, Code::t3}) {
+                for (unsigned rows = 1; rows <= 32; ++rows) {
+                    SegTab mixed;
+                    for (unsigned n : {4096u, 256u, 256u, 4096u}) {
+                        w.layout = {n, 6656, n == 256 ? Code::t4 : code};
+                        CHECK(mixed.append(w.group(1, 0, 0), {w, matrix(data, rows, n, dtype)}) == S::Ok);
+                    }
+                    const unsigned sk = sms == 28 ? 1 : rows <= 16 ? 4 : 2;
+                    const unsigned blocks = rows <= 16 ? 68 : 136;
+                    const unsigned tile = sm80::dense_tile(rows, 68);
+                    CHECK(sm80::dense_code(mixed) == Code::invalid);
+                    CHECK(sm80::packed_stream_splits(mixed, sms, UINT64_MAX) == 0);
+                    CHECK(sm80::stream_wk(sms, blocks * sk, 104 / sk, tile, Code::invalid) == 1);
+                    CHECK(fitq10_lin::choose_splits(mixed, rows, UINT64_MAX, sms, Mode::Fast) == sk);
+                    const auto bytes = workspace_bytes(mixed, {Mode::Fast, sk});
+                    if (sk > 1)
+                        CHECK(fitq10_lin::choose_splits(mixed, rows, bytes - 1, sms, Mode::Fast) == sk - 1);
+                    CHECK(fitq10_lin::choose_splits(mixed, rows, bytes, sms, Mode::Fast) == sk);
+                    const auto plan = sm80::prequant_plan(mixed, {data, bytes}, {Mode::Fast, sk});
+                    CHECK(plan.ok && plan.splits == sk);
+                    CHECK(plan.num_cnt == (sk > 1 ? blocks : 0u));
+                    CHECK(!sm80::prequant_plan(mixed, {data, bytes - 1}, {Mode::Fast, sk}).ok);
+                }
+            }
+        }
+    }
     // Two BF16 gate/up segments share one 312-CTA grid at 32 rows.
     // Splitting K would add waves even with the narrowest WK team.
     sm80::set_test_decode_device(128, 40u << 20);
@@ -276,10 +327,33 @@ static void packed_wave_splits() {
             CHECK(tab.append(w.group(1, 0, 0), {w, matrix(data, rows, 19968, Dtype::Bf16)}) == S::Ok);
         CHECK(sm80::packed_stream_splits(tab, 0, 64ull << 20) == 1);
     }
+    // Glimmer O skips the split and join for 6-16 rows on SM120 with 84 SMs.
+    for (auto code : {Code::t2, Code::t3, Code::t4}) {
+        Sm80Weight w{{6656, 4096, code}, 512, 128, 1.f, false, {}, data};
+        auto splits = [&](unsigned rows) {
+            SegTab tab;
+            CHECK(tab.append(w.group(1, 0, 0), {w, matrix(data, rows, 6656, Dtype::Bf16)}) == S::Ok);
+            return sm80::packed_stream_splits(tab, 0, UINT64_MAX);
+        };
+        sm80::set_test_decode_device(84, 6u << 20, 1800, 360, 120);
+        CHECK(splits(5) > 1);
+        CHECK(splits(6) == 1);
+        CHECK(splits(16) == 1);
+        // At 17 rows the normal planner also chooses one split. Compare with SM86.
+        const auto splits17 = splits(17);
+        for (unsigned sms : {83u, 85u}) {
+            sm80::set_test_decode_device(sms, 6u << 20, 1800, 360, 120);
+            CHECK(splits(16) > 1);
+        }
+        sm80::set_test_decode_device(84, 6u << 20, 1800, 360, 86);
+        CHECK(splits(16) > 1);
+        CHECK(splits17 == splits(17));
+    }
+    sm80::set_test_decode_device(0, 0);
     // Planning reads descriptors only. Vary CTA count independently of K.
     for (unsigned sms : {28u, 84u, 108u, 126u, 170u}) {
         sm80::set_test_decode_device(sms, 6u << 20, 1800, 360, 86);
-        for (auto code : {Code::t3, Code::t4}) {
+        for (auto code : {Code::t2, Code::t3, Code::t4}) {
             for (unsigned rows : {7u, 16u, 17u, 32u}) {
                 for (unsigned chunks : {8u, 52u, 68u, 312u}) {
                     const unsigned cols = chunks * 128;
@@ -799,6 +873,20 @@ static void routed(const Container& file, std::span<uint8_t> strip) {
         for (unsigned c = 0; c < hidden; ++c) ref[row + c] += selection[i].weight * y[c];
     }
     CHECK(std::memcmp(actual.data(), ref.data(), actual.size() * 4) == 0);
+    // Remote routes can appear before valid slots and must not read stale partials.
+    auto mixed = selection;
+    for (unsigned i = 0; i < mixed.size(); ++i)
+        mixed[i].expert = i % 2 ? UINT32_MAX : unsigned(experts.size());
+    mixed[1] = selection[1];
+    CHECK(routed_moe(input, table, mixed, output, queues, ws) == S::Ok);
+    const auto& e = experts[mixed[1].expert];
+    project(e.gate_up, matrix(x.data(), 1, hidden), matrix(h.data(), 1, ff), true);
+    project(e.down, matrix(h.data(), 1, ff), matrix(y.data(), 1, hidden), false);
+    for (unsigned c = 0; c < actual.size(); ++c)
+        CHECK(actual[c] == (c < hidden ? mixed[1].weight * y[c] : 0.f));
+    mixed[1].expert = UINT32_MAX;
+    CHECK(routed_moe(input, table, mixed, output, queues, ws) == S::Ok);
+    for (auto value : actual) CHECK(value == 0.f);
     --queues.bytes;
     CHECK(routed_moe(input, table, selection, output, queues, ws) == S::Capacity);
     ++queues.bytes;
@@ -1044,7 +1132,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
 #else
     CHECK(init_sm80() == S::Unsupported);
 #endif
-    for (auto code : {Code::plain8, Code::t3, Code::t4, Code::t5, Code::t6})
+    for (auto code : {Code::plain8, Code::t2, Code::t3, Code::t4, Code::t5, Code::t6})
         dense_parity(code, 1024, 64, 192);
     for (auto code : {Code::t3, Code::t4})
         dense_parity(code, 1024, 64);
@@ -1075,6 +1163,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
 static void host_fixtures(int argc, char** argv) {
     CHECK(argc == 2);
     banks();
+    mixed_stream_weights();
     packed_wave_splits();
     small_batch_splits();
     decode_devices(Code::plain8);

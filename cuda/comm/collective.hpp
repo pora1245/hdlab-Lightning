@@ -3,9 +3,13 @@
 #include "hdlab/comm_iface.hpp"
 #include "topology_probe.hpp"
 #include <bit>
+#include <cstddef>
 #include <cmath>
 
 namespace hdlab::comm {
+
+// Keep up to five rows graph-capturable. Staged peer copies start at six rows.
+inline constexpr uint32_t bf16_staged_min_rows = 6;
 
 struct Config {
     Topology topology{Topology::Tp1Local};
@@ -15,10 +19,12 @@ struct Config {
     // Optional two-rank exchanges share the reduction banks. Zero limits
     // disable the corresponding operation. Degree one never takes a ticket.
     uint32_t shard_degree{1}, topk_stride{}, max_heads{}, max_head_dim{};
+    bool allow_bf16_override{false};
+    uint32_t allgather_bytes_per_row{0};
 };
 
 enum class Path : uint32_t {
-    Invalid, Local, Bf16, FullFloat, SplitFloat, BlockInt8, TopkPairs, HeadBf16, HeadFloat
+    Invalid, Local, Bf16, FullFloat, SplitFloat, BlockInt8, TopkPairs, HeadBf16, HeadFloat, AllGather, Bf16Staged, AllGatherStaged
 };
 Path path_for(const Config&, const Collective&);
 
@@ -43,6 +49,11 @@ struct HeadPartials {
 #else
 #define COMM_INLINE inline
 #endif
+
+COMM_INLINE constexpr bool uses_staging(uint32_t count, Path path) {
+    return count >= 3 && (path == Path::BlockInt8 || path == Path::Bf16Staged ||
+                          path == Path::AllGatherStaged);
+}
 
 namespace detail {
 COMM_INLINE uint32_t bits(float x) {
@@ -123,7 +134,7 @@ struct Layout {
 bool plan_collective(const Config&, Layout&);
 
 // One arena slice per rank. The first field of each nonempty slice is its
-// DeviceSequence. TP4 and two-rank exchanges borrow a dedicated copy stream
+// DeviceSequence. TP3/TP4 and two-rank exchanges borrow a dedicated copy stream
 // and two events per rank.
 // The caller owns all resources until the last operation drains.
 struct RankBuffers {
@@ -141,6 +152,8 @@ bool initialize_rank(const Config&, const RankBuffers&, uint64_t epoch, uint64_t
 
 class Transport final : public CommIface {
 public:
+    // The caller updates this scalar on the compute stream before replay.
+    void set_graph_seq_base(const uint64_t* dev_base_seq) { base_seq_ = dev_base_seq; }
     bool bind(const Config&, const ProbeTable&, uint32_t rank,
               std::span<const RankBuffers> buffers);
     Topology topology() const noexcept override { return config_.topology; }
@@ -151,6 +164,11 @@ public:
     // Check every rank's error and next sequence after draining before commit.
     // The host implementation runs synchronously on one thread per rank.
     bool enqueue(const Collective&, void* values, DeviceSequence*, void* stream) override;
+
+    // op.columns is bytes per row, a multiple of eight. Output is rank-major.
+    // All ranks, including a singleton, take a ticket for this operation.
+    bool hdlab_comm_allgather_bytes(const Collective&, std::span<const std::byte> send,
+                                    std::span<std::byte> recv, DeviceSequence*, void* stream);
 
     // Same ordering and lifetime as enqueue. Degree one leaves every buffer
     // untouched. All data pointers, including received, are device pointers
@@ -169,6 +187,7 @@ public:
 
 private:
     bool submit(detail::Batch&, const detail::Exchange&, DeviceSequence*, void* stream);
+    const uint64_t* base_seq_{};
     Config config_{};
     Layout layout_{};
     RankBuffers buffers_[max_ranks]{};

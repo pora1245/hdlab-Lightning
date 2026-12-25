@@ -10,6 +10,11 @@ mod bindings;
 pub mod files;
 pub mod timetable;
 pub use bindings::*;
+
+/// Width of the rank-indexed arrays in the current backend ABI.
+pub const fn supported_abi_ranks(n: u32) -> bool {
+    matches!(n, 1..=4)
+}
 #[cfg(unix)]
 pub use std::os::fd::BorrowedFd as BorrowedOsHandle;
 #[cfg(windows)]
@@ -182,7 +187,7 @@ impl GroupHandle {
     ) -> Result<Self> {
         // SAFETY: all calls in this module use initialized ABI records. Pointers come
         // from live borrows, and probe duplicates descriptors before returning.
-        if unsafe { hdlab_abi_version() } != HDLAB_ABI_VERSION || !matches!(ids.len(), 1 | 2 | 4) {
+        if unsafe { hdlab_abi_version() } != HDLAB_ABI_VERSION || !supported_abi_ranks(len(ids)?) {
             return Err(invalid(1));
         }
         let (manifest_fd, manifest_bytes) = abi_file(manifest)?;
@@ -367,7 +372,15 @@ impl GroupHandle {
             {
                 return Err(invalid(1));
             }
+            // Preserve the integer lease for raw patch staging. Never forward
+            // a caller-supplied address, memory space, rank or byte count.
+            let lease = if span.encoding == 1 {
+                span.data.lease
+            } else {
+                0
+            };
             span.data = host_buffer(v.bf16);
+            span.data.lease = lease;
             span.positions = host_buffer(v.positions);
             vision.push(span);
         }
@@ -538,7 +551,7 @@ impl Backend {
         generation: u64,
         tp: usize,
         manifest: (BorrowedOsHandle<'_>, u64),
-        bundle: (BorrowedOsHandle<'_>, u64),
+        bundle: Option<(BorrowedOsHandle<'_>, u64)>,
     ) -> Result<Self> {
         if !NATIVE_BACKEND || manifest.1 == 0 {
             return Err(invalid(2));
@@ -549,7 +562,7 @@ impl Backend {
             ids.get(..tp).ok_or_else(|| invalid(1))?,
             0,
             Some(manifest),
-            Some(bundle),
+            bundle,
         )?;
         Ok(Self { group })
     }

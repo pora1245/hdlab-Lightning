@@ -18,6 +18,7 @@ struct Bucket {
     const unsigned* slots;
     unsigned fanout;
     bool fast_fwht = true; // A bucket may opt out of the process-wide Fast setting.
+    unsigned local_experts = UINT32_MAX;
 };
 bool configure();
 bool eligible(const SegTab& table);

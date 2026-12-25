@@ -35,18 +35,21 @@ struct Fixture {
     static constexpr int32_t prune[] = {9,10,20};
 
     Fixture(uint32_t mask, bool vision = false, HostTableDescriptor* table = nullptr,
-            float threshold = 0, RhtKvPolicy policy = {})
+            float threshold = 0, RhtKvPolicy policy = {}, unsigned pages = 8,
+            bool dspark = false, bool skip_multi_ingest = false)
         : driver(DriverOptions{.kv_format=policy.kv_format,.v_rot_enabled=policy.v_rot_enabled,
               .sign_mask_version=policy.sign_mask_version,.draft_kv_format=policy.draft_kv_format,
               .draft_window_cap=policy.draft_window_cap,.draft_sink_tokens=policy.draft_sink_tokens,
-              .draft_kv_offload=policy.draft_kv_offload,.table=table,
-              .confidence_threshold=threshold,.draft_ids = prune}) {
+              .draft_kv_offload=policy.draft_kv_offload,.dspark_skip_multi_ingest=skip_multi_ingest,
+              .table=table,
+              .confidence_threshold=threshold,.draft_ids=prune,.synthetic_dspark=dspark}) {
         abi::install_driver(&driver);
         int32_t device = 0;
         auto o = record<OpenC>();
         o.device_count = o.generation = 1;
         o.device_ids = &device;
         o.manifest_fd = o.bundle_fd = -1;
+        o.required_features = abi::HDLAB_FEATURE_VRAM_PREFIX_CACHE;
         if (vision || mask == 8) {
             file = std::tmpfile();
             CHECK(file);
@@ -59,6 +62,7 @@ struct Fixture {
         probe.devices = &dev;
         probe.device_capacity = 1;
         CHECK(!hdlab_backend_probe(&o,&g,&probe).code);
+        CHECK(probe.feature_bits & abi::HDLAB_FEATURE_VRAM_PREFIX_CACHE);
         c.n_active = 2;
         c.n_transit = 1;
         c.n_pm = 1;
@@ -78,7 +82,7 @@ struct Fixture {
         CHECK(!hdlab_query_model_caps(&g,&c,&caps).code);
         CHECK(rank.page_count == 0 && caps.vocab == vocab && caps.rank_count == 1);
         auto previous = caps.layout_id;
-        c.pages = 8;
+        c.pages = pages;
         CHECK(!hdlab_query_model_caps(&g,&c,&caps).code && previous != caps.layout_id);
         auto layout = record<ArenaLayoutC>();
         layout.rank_capacity = 1;
@@ -470,9 +474,62 @@ void block_draft() {
     f.build(3,{8});
     f.run(8);
 }
-void ring_bundle(bool export_ring) {
+void dspark_batch(bool skip) {
+    Fixture f(8,false,nullptr,0,{},8,true,skip);
+    auto* client = static_cast<drafter::BlockTapDrafter*>(f.driver.descriptor()->model.drafter);
+    auto other = [](SlotStepDescC& d) {
+        d.slot_id = 1;
+        d.state_slot_id = d.conv_state_slot = 0;
+        d.seq_id = 18;
+    };
+    f.build(0,{});
+    other(f.d);
+    f.d.op = 1;
+    f.run();
+
+    f.build(2,{13,14});
+    f.d.row_count = f.d.token_count = 1;
+    SlotStepDescC slots[] = {f.d,f.d};
+    other(slots[1]);
+    slots[1].row_start = slots[1].token_offset = slots[1].page_start = 1;
+    PageRefC pages[] = {f.page,f.page};
+    pages[1].id = 1;
+    f.r[0].sample = 1;
+    f.r[1].position = 0;
+    f.r[1].slot_index = 1;
+    f.p.slots = slots;
+    f.p.flat_page_ids = pages;
+    f.p.flat_page_ids_len = f.p.num_slots = 2;
+    SlotResultC results[] = {f.res,f.res};
+    f.out.results = results;
+    f.out.capacity = 2;
+    CHECK(!hdlab_run_step(&f.g,&f.p,&f.out).code && f.out.num_tokens == 2);
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(client->ring(i)->committed() == unsigned(!skip));
+    CHECK(f.driver.counters().taps == (skip ? 0 : 5));
+    f.res = results[0];
+    f.consume({13});
+    f.build(3,{15});
+    f.run();
+    CHECK(!f.res.slot_error && f.res.token_count == (skip ? 0 : 2));
+    CHECK(f.driver.counters().dspark_stale_slots == unsigned(skip));
+    CHECK(f.driver.counters().dspark_proposals == unsigned(!skip));
+    f.decode(15);
+    CHECK(client->ring(0)->committed() == (skip ? 0 : 2));
+    CHECK(f.driver.counters().taps == (skip ? 0 : 10));
+
+    // A stale slot still captures prefill taps, but cannot append across a gap.
+    client->ring(0)->reset();
+    const auto taps = f.driver.counters().taps;
+    f.build(1,{16,17});
+    f.run();
+    f.consume({16,17});
+    CHECK(f.driver.counters().taps == taps+5 && !client->ring(0)->committed());
+}
+
+void ring_bundle(bool export_ring,bool ringless = false) {
     RhtKvPolicy policy{.draft_window_cap=2048,.draft_sink_tokens=4,.draft_kv_offload=export_ring};
-    Fixture f(8,false,nullptr,0,policy);
+    Fixture f(8,false,nullptr,0,policy,8,ringless,true);
     f.decode(13);
     const auto* desc = f.driver.descriptor();
     CHECK(desc->draft_bundle_bytes == (export_ring ? 2048*10560 : 0));
@@ -481,10 +538,19 @@ void ring_bundle(bool export_ring) {
     std::vector<std::byte> before(2048*10560), after(before.size());
     CHECK(ring->transfer(before,1,false));
     state_checksums(f);
+    if (ringless) {
+        // Overwrite a populated snapshot to catch leftover draft bytes.
+        ring->reset();
+        state_checksums(f);
+        std::fill(after.begin(),after.end(),std::byte{1});
+        CHECK(pread(fileno(f.file),after.data(),after.size(),desc->state_offset+desc->model.S_slot)
+              == ssize_t(after.size()));
+        CHECK(std::all_of(after.begin(),after.end(),[](auto x) { return x == std::byte{}; }));
+    }
     BundleHeader original{};
     const int fd = fileno(f.file);
     CHECK(pread(fd,&original,sizeof(original),0) == sizeof(original));
-    CHECK(original.kv_policy == policy_key(policy) && bool(original.draft_checksum) == export_ring);
+    CHECK(original.kv_policy == policy_key(policy) && bool(original.draft_checksum) == (export_ring && !ringless));
     std::vector<uint8_t> directory(original.sections*sizeof(SectionEntry));
     CHECK(pread(fd,directory.data(),directory.size(),sizeof(original)) == ssize_t(directory.size()));
     f.abort();
@@ -531,9 +597,136 @@ void ring_bundle(bool export_ring) {
     page.id = 0;
     ++page.generation;
     CHECK(pwrite(fd,&original,sizeof(original),0) == sizeof(original));
+    if (ringless) ring->restore_committed(9);
     restore(1);
+    if (ringless) {
+        CHECK(!ring->committed() && f.driver.counters().dspark_ringless_restores == 1);
+        return;
+    }
     CHECK(ring->committed() == 1 && ring->transfer(after,1,false) && before == after);
 }
+void vram_bundle(bool tail,bool ringless = false) {
+    Fixture f(ringless ? 8 : 0,false,nullptr,0,{},512,ringless,true);
+    auto* client = static_cast<drafter::BlockTapDrafter*>(f.driver.descriptor()->model.drafter);
+    CHECK(f.caps.feature_bits & abi::HDLAB_FEATURE_VRAM_PREFIX_CACHE);
+    for (unsigned i = 0; i < 8; ++i) {
+        f.build(1,{11,11,11,11,11,11,11,11});
+        f.run();
+        f.consume({11,11,11,11,11,11,11,11});
+    }
+    if (tail) {
+        f.build(1,{11});
+        f.page.id = 1;
+        f.p.flat_page_ids = &f.page;
+        f.d.page_count = f.p.flat_page_ids_len = 1;
+        f.run();
+        f.consume({11});
+    }
+    auto o = record<OffloadC>();
+    o.layout_id = f.caps.layout_id;
+    o.cache_salt = 33;
+    o.namespace_epoch = 4;
+    o.anchor_pos = f.cut;
+    o.slot_generation = o.state_generation = o.state_slot_id = 1;
+    o.bundle_id = o.bundle_generation = 1;
+    o.shm_bytes = f.caps.bundle_state_bytes[0];
+    auto ref = [](uint64_t id) {
+        auto r = record<PageRefC>();
+        r.id = id;
+        r.generation = 1;
+        return r;
+    };
+    std::vector<PageRefC> refs;
+    if (tail) refs = {ref(1),ref(2)};
+    for (unsigned i = 0; i < ceil_div(o.shm_bytes,f.rank.page_bytes); ++i)
+        refs.push_back(ref(4+i));
+    auto run = [&](unsigned expected) {
+        o.pages = refs.data();
+        o.page_count = refs.size();
+        auto id = record<TransferIdC>();
+        CHECK(!hdlab_offload_enqueue(&f.g,&o,&id).code);
+        auto comp = record<CompletionC>();
+        comp.id = record<TransferIdC>();
+        comp.result = record<StatusC>();
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        do {
+            CHECK(!hdlab_offload_poll(&f.g,&id,&comp).code);
+            CHECK(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        } while (!comp.state);
+        CHECK(comp.state == expected);
+        if (expected == 1) CHECK(comp.bytes_done == o.shm_bytes);
+    };
+    auto reject = [&](unsigned code) {
+        auto id = record<TransferIdC>();
+        o.pages = refs.data();
+        o.page_count = refs.size();
+        CHECK(hdlab_offload_enqueue(&f.g,&o,&id).code == code);
+    };
+    if (ringless) {
+        CHECK(client->ring(0)->committed() == f.cut);
+        client->ring(0)->reset();
+    }
+    o.direction = 2;
+    o.shm_offset = tail;
+    --o.shm_bytes;
+    reject(1);
+    ++o.shm_bytes;
+    const auto last = refs.back();
+    refs.back() = ref(0);
+    reject(5);
+    refs.back() = last;
+    run(1);
+    const auto saved_tail = f.tail;
+    f.cut = 0;
+    f.tail = {};
+    auto other = [&] {
+        f.d.slot_id = 1;
+        f.d.state_slot_id = f.d.conv_state_slot = 0;
+        f.run();
+    };
+    f.build(0,{});
+    f.d.op = 1;
+    other();
+    o.slot_id = 1;
+    o.state_slot_id = 0;
+    o.direction = 3;
+    o.shm_offset = 1+tail;
+    if (tail) refs[0] = ref(3);
+    refs.insert(refs.begin(),ref(0));
+    ++refs.back().generation;
+    reject(5);
+    --refs.back().generation;
+    ++o.bundle_generation;
+    run(3);
+    --o.bundle_generation;
+    if (tail) ++refs[1].generation;
+    if (ringless) client->ring(1)->restore_committed(9);
+    run(1);
+    if (ringless) CHECK(!client->ring(1)->committed() && f.driver.counters().dspark_ringless_restores == 1);
+    f.cut = o.anchor_pos;
+    f.tail = saved_tail;
+    f.build(0,{});
+    f.d.op = 2;
+    f.run(); // Drop the original slot before seeding the shared prefix.
+    std::vector<int32_t> history(f.cut,11);
+    for (size_t start = 0; start < history.size(); start += 64) {
+        f.build(0,{});
+        f.d.op = 3;
+        f.p.history = history.data()+start;
+        f.p.history_len = f.d.sampler.history_count = std::min<size_t>(64,history.size()-start);
+        other();
+    }
+    f.build(2,{12});
+    if (!tail) {
+        f.page.id = 1;
+        f.p.flat_page_ids = &f.page;
+        f.d.page_count = f.p.flat_page_ids_len = 1;
+    }
+    other();
+    f.consume({12});
+}
+
 void bundle() {
     Fixture f(4,true);
     f.build(1,{image_id,image_id,image_id,image_id,56,image_id,55});
@@ -681,7 +874,26 @@ static void proposal_key() {
     CHECK(!key.matches(plan,12));
 }
 
+static void image_coordinates() {
+    // Image one spans two chunks. A restored second chunk has only the
+    // absolute cursor, prior delta, grid and merged-row offset.
+    int32_t axes[18]{};
+    int64_t delta=0;
+    CHECK(vit::coordinates(10,delta,0,2,4,6,0,axes));
+    CHECK(vit::coordinates(12,delta,2,4,4,6,-3,axes+6));
+    for (int i=0;i<6;++i) {
+        CHECK(axes[i*3]==10);
+        CHECK(axes[i*3+1]==10+i/3);
+        CHECK(axes[i*3+2]==10+i%3);
+    }
+    CHECK(delta==-3 && 16+delta==13);
+    CHECK(!vit::coordinates(20,delta,0,6,6,4,-3,axes));
+    CHECK(vit::coordinates(20,delta,0,6,6,4,-6,axes));
+    CHECK(axes[15]==17 && axes[16]==19 && axes[17]==18 && 26+delta==20);
+}
+
 int main() {
+    image_coordinates();
     proposal_eligibility();
     proposal_key();
     ordinary();
@@ -691,7 +903,13 @@ int main() {
     floor_and_throttle();
     block_draft();
     bundle();
+    vram_bundle(false);
+    vram_bundle(true);
     ring_bundle(false);
     ring_bundle(true);
+    dspark_batch(false);
+    dspark_batch(true);
+    ring_bundle(true,true);
+    vram_bundle(true,true);
     std::puts("ABI, staging, COW, target-only parity, taps, MTP, vision and bundle checks passed");
 }

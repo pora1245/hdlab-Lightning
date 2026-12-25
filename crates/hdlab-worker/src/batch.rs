@@ -16,33 +16,77 @@ pub(super) enum Delivery {
 }
 
 pub(super) struct Input {
+    pub images: Option<std::sync::Arc<crate::wire::Images>>,
     pub delivery: Delivery,
+    pub lora_pack: u32,
     pub desc: SlotStepDescC,
     pub ids: Vec<u32>,
     pub mask: Vec<u32>,
     pub use_cached_mask: bool,
     pub depth: u32,
+    pub tree_roots: u32,
     pub min_confidence: f32,
     pub min_cumulative_confidence: f32,
     pub eos: Vec<u32>,
+    pub probabilistic: bool,
+    pub chain_reply: bool,
 }
 
 impl Input {
+    pub(super) fn configure_draft(&mut self, batched: bool, exact: bool, with_lora: bool) {
+        // The row ABI packs the adapter slot and scale in thousandths.
+        let active = self.lora_pack & 0xffff != 0 && self.lora_pack >> 16 != 0;
+        if !batched && active && !with_lora {
+            self.depth = 0;
+        }
+        self.probabilistic = self.depth > 0 && !exact && self.desc.sampler.temperature > 0.0;
+    }
+
+    fn proposal_stops(&self, d: &mut SlotStepDescC, stops: &mut Vec<i32>) -> Result<()> {
+        if self.probabilistic {
+            d.sampler.stop_start = stops.len().try_into()?;
+            d.sampler.stop_count = self.eos.len().try_into()?;
+            for &id in &self.eos {
+                stops.push(id.try_into()?);
+            }
+        }
+        Ok(())
+    }
+
+    // The decision to verify a random draw must be independent of that
+    // draw. Its confidence can prune the next position, including cumulatively.
+    fn confidence(&self, logprob: f32, previous: &mut f32) -> f32 {
+        if !self.needs_confidence() {
+            return 1.0;
+        }
+        let current = logprob.exp();
+        if self.probabilistic {
+            std::mem::replace(previous, current)
+        } else {
+            current
+        }
+    }
+
     fn needs_confidence(&self) -> bool {
         self.min_confidence > 0.0 || self.min_cumulative_confidence > 0.0
     }
 
     pub fn new(desc: SlotStepDescC) -> Self {
         Self {
+            images: None,
             delivery: Delivery::Normal,
+            lora_pack: 0,
             desc,
             ids: Vec::new(),
             mask: Vec::new(),
             use_cached_mask: false,
             depth: 0,
+            tree_roots: 0,
             min_confidence: 0.0,
             min_cumulative_confidence: 0.0,
             eos: Vec::new(),
+            probabilistic: false,
+            chain_reply: false,
         }
     }
 }
@@ -63,6 +107,7 @@ impl Coordinator<'_> {
         let mut masks: Vec<&[u32]> = Vec::new();
         let mut tail = Vec::new();
         let mut history = Vec::new();
+        let mut vision = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             let mut d = input.desc;
             let slot = d.slot_id as usize;
@@ -110,6 +155,9 @@ impl Coordinator<'_> {
             };
             d.token_count = ids.len() as u32 - d.token_offset;
             d.row_count = d.token_count;
+            if let Some(images) = &input.images {
+                images.append(&mut vision, index as u32, &d);
+            }
             for i in 0..d.row_count {
                 let position = d.committed_pos + u64::from(i);
                 ensure!(position < CONTEXT);
@@ -118,7 +166,7 @@ impl Coordinator<'_> {
                         id: *self.pages[slot]
                             .get((position / 64) as usize)
                             .context("missing KV page")?,
-                        generation: d.slot_generation,
+                        generation: 0,
                         ..Default::default()
                     });
                 }
@@ -130,6 +178,7 @@ impl Coordinator<'_> {
                     sample: u32::from(kind == 2),
                     slot_generation: d.slot_generation,
                     cache_salt: d.cache_salt,
+                    reserved: input.lora_pack,
                     grammar_index,
                     parent_row: HDLAB_NONE,
                     ..Default::default()
@@ -148,7 +197,8 @@ impl Coordinator<'_> {
         let mut results = vec![SlotResultC::default(); count];
         let mut tokens = vec![TokenResultC::default(); draws];
         let mut scores = vec![LogprobC::default(); draws * 20];
-        let (_, n, k) = self.backend.group.run(
+        let (_, n, k) = self.gens.run(
+            &mut self.backend.group,
             Step {
                 kind,
                 bucket_rows: rows.len().try_into()?,
@@ -159,6 +209,7 @@ impl Coordinator<'_> {
                 rows: &rows,
                 pages: &pages,
                 masks: &masks,
+                vision: &vision,
                 ..Default::default()
             },
             Output {
@@ -204,13 +255,16 @@ impl Coordinator<'_> {
             }
             let slot = d.slot_id as usize;
             if d.op == 1 {
-                self.tails[slot] = Default::default();
+                self.tails[slot].reset();
             } else if self.live && d.op == 3 {
                 let start = d.sampler.history_start as usize;
                 self.tails[slot].extend(&history[start..start + d.sampler.history_count as usize]);
             } else if self.live && kind != 0 {
                 let start = d.token_offset as usize;
                 self.tails[slot].extend(&ids[start..start + d.token_count as usize]);
+            }
+            if matches!(d.op, 1 | 2) {
+                self.dspark_ring_stale[slot] = false;
             }
             let abort = d.op == 2;
             d.op = 0;
@@ -242,7 +296,8 @@ impl Coordinator<'_> {
             &mut self.tails[slot],
             |step, out| {
                 let verify = step.kind == 4;
-                let counts = self.backend.group.run(
+                let counts = self.gens.run(
+                    &mut self.backend.group,
                     step,
                     Output {
                         slots: out.slots,
@@ -290,7 +345,7 @@ fn run_chain(
     let mut d = input.desc;
     // Only tokenizer EOS IDs end this request. Exclude them from the
     // proposed prefix so the last target draw is always pending.
-    if !input.eos.contains(&crate::profile::EOS_ID) {
+    if !input.eos.contains(&history.eos()) {
         d.sampler.stop_flags = 0;
     }
     d.row_start = 0;
@@ -308,11 +363,13 @@ fn run_chain(
     // private until the accepted cut is known, including across rejection.
     let lookahead = crate::dspark::lookahead_page(pages, d.committed_pos, d.slot_generation);
     d.draft_k = input.depth;
+    d.verify_kind = input.tree_roots;
     let tail = history.apply(&mut d);
     let row = RowC {
         position: d.committed_pos,
         slot_generation: d.slot_generation,
         cache_salt: d.cache_salt,
+        reserved: input.lora_pack,
         write_mask: 1,
         grammar_index: HDLAB_NONE,
         parent_row: HDLAB_NONE,
@@ -325,12 +382,15 @@ fn run_chain(
     let mut proposal = d;
     proposal.sampler.logprobs_requested = u32::from(input.needs_confidence());
     proposal.sampler.logprobs_k = 0;
+    let mut stops = Vec::new();
+    input.proposal_stops(&mut proposal, &mut stops)?;
     let (_, n, k) = run(
         Step {
             kind: 3,
             draft_strategy: 8,
             bucket_rows: 1,
             slots: &[proposal],
+            stops: &stops,
             ids: &[root.try_into()?],
             tail,
             rows: &[row],
@@ -355,21 +415,22 @@ fn run_chain(
     let proposed = n as u32;
     let mut candidates = [(0, 1.0); DFLASH2_MAX_K as usize];
     let mut count = 0;
+    let mut previous = 1.0;
     for t in &tokens[..n] {
         ensure!(t.flags == 4 && t.source_row == 0 && (t.token_id as u32) < vocab);
         let id = t.token_id as u32;
         // Never match a terminal child. EOS can only be a pending draw.
-        if input.eos.contains(&id) {
+        let is_eos = input.eos.contains(&id);
+        if is_eos && input.tree_roots == 0 {
             break;
         }
         // Fast DSpark proposals report log confidence. A zero threshold
         // preserves the legacy path without a per-token exponential.
-        let confidence = if input.needs_confidence() {
-            t.logprob.exp()
-        } else {
-            1.0
-        };
-        candidates[count] = (id, confidence);
+        if input.tree_roots & (1 << count) != 0 {
+            previous = 1.0;
+        }
+        let confidence = input.confidence(t.logprob, &mut previous);
+        candidates[count] = (if is_eos { u32::MAX } else { id }, confidence);
         count += 1;
     }
     if count == 0 {
@@ -386,6 +447,7 @@ fn run_chain(
     else {
         return Ok(None);
     };
+    plan.set_lora(input.lora_pack);
     // This mask is the tokenizer's immutable vocabulary mask. Stateful
     // grammar and language masks always take the single-token path.
     let mask_slice = if input.use_cached_mask {
@@ -508,7 +570,7 @@ impl Coordinator<'_> {
             let verify = step.kind == 4;
             let width = step.slots.len();
             let rows = step.rows.len();
-            let counts = self.backend.group.run(step, out)?;
+            let counts = self.gens.run(&mut self.backend.group, step, out)?;
             if verify {
                 ep.record_step(false, width, rows, false);
             }
@@ -608,11 +670,12 @@ impl DraftBatch<'_> {
             crate::timetable::plan();
             let width = chunk.len();
             let mut slots = Vec::with_capacity(width);
+            let mut stops = Vec::new();
             let mut ids = Vec::with_capacity(width);
             let mut rows = Vec::with_capacity(width);
             for (s, input) in chunk.iter().enumerate() {
                 let mut d = input.desc;
-                if !input.eos.contains(&crate::profile::EOS_ID) {
+                if !input.eos.contains(&self.tails[d.slot_id as usize].eos()) {
                     d.sampler.stop_flags = 0;
                 }
                 d.row_start = s as u32;
@@ -622,13 +685,14 @@ impl DraftBatch<'_> {
                 d.page_start = 0;
                 d.page_count = 0;
                 d.draft_k = depth;
-                d.verify_kind = 0;
+                d.verify_kind = input.tree_roots;
                 d.valid_tail_tokens = d
                     .committed_pos
                     .checked_sub(1)
                     .map_or(0, |n| (n % 64 + 1) as u32);
                 d.sampler.logprobs_requested = u32::from(input.needs_confidence());
                 d.sampler.logprobs_k = 0;
+                input.proposal_stops(&mut d, &mut stops)?;
                 slots.push(d);
                 ids.push(i32::try_from(input.ids[0])?);
                 rows.push(RowC {
@@ -637,6 +701,7 @@ impl DraftBatch<'_> {
                     position: d.committed_pos,
                     slot_generation: d.slot_generation,
                     cache_salt: d.cache_salt,
+                    reserved: input.lora_pack,
                     write_mask: 1,
                     grammar_index: HDLAB_NONE,
                     parent_row: HDLAB_NONE,
@@ -650,6 +715,7 @@ impl DraftBatch<'_> {
                     kind: 3,
                     draft_strategy: 8,
                     bucket_rows: width as u32,
+                    stops: &stops,
                     slots: &slots,
                     ids: &ids,
                     rows: &rows,
@@ -678,31 +744,36 @@ impl DraftBatch<'_> {
                 );
                 output.replies[index].1.proposed(r.token_count);
                 let mut cum = 1.0_f32;
+                let mut previous = 1.0;
                 let mut candidates = Vec::with_capacity(r.token_count as usize);
                 for t in &tokens[used..end] {
                     let id = t.token_id as u32;
                     ensure!(t.flags == 4 && t.source_row == d.row_start && id < self.vocab);
-                    if input.eos.contains(&id) {
+                    let is_eos = input.eos.contains(&id);
+                    if is_eos && input.tree_roots == 0 {
                         break;
                     }
-                    let confidence = if input.needs_confidence() {
-                        t.logprob.exp()
-                    } else {
-                        1.0
-                    };
+                    if input.tree_roots & (1 << candidates.len()) != 0 {
+                        previous = 1.0;
+                    }
+                    let confidence = input.confidence(t.logprob, &mut previous);
                     ensure!((0.0..=1.0).contains(&confidence));
-                    if !crate::dspark::accept_confidence(
-                        confidence,
-                        input.min_confidence,
-                        input.min_cumulative_confidence,
-                        &mut cum,
-                    ) {
+                    if input.tree_roots == 0
+                        && !crate::dspark::accept_confidence(
+                            confidence,
+                            input.min_confidence,
+                            input.min_cumulative_confidence,
+                            &mut cum,
+                        )
+                    {
                         break;
                     }
-                    candidates.push((id, confidence));
+                    candidates.push((if is_eos { u32::MAX } else { id }, confidence));
                 }
                 used = end;
                 // Restore the target's logprob request before verification.
+                d.sampler.stop_start = input.desc.sampler.stop_start;
+                d.sampler.stop_count = input.desc.sampler.stop_count;
                 d.sampler.logprobs_requested = input.desc.sampler.logprobs_requested;
                 d.sampler.logprobs_k = input.desc.sampler.logprobs_k;
                 verify.push(Proposal {
@@ -755,6 +826,7 @@ impl DraftBatch<'_> {
                 input.min_confidence,
                 input.min_cumulative_confidence,
             )?;
+            plan.set_lora(input.lora_pack);
             plan.slot.page_start = pages.len() as u32;
             if plan.slot.page_count != 0 {
                 pages.push(
@@ -904,6 +976,7 @@ mod tests {
                         committed_pos: 60,
                         ..Default::default()
                     });
+                    input.lora_pack = if i == 0 { 0 } else { i | ((700 + i) << 16) };
                     input.desc.sampler.temperature = 1.0;
                     input.desc.sampler.rng_offset = 30;
                     input.desc.sampler.logprobs_requested = 1;
@@ -943,6 +1016,10 @@ mod tests {
                 tails: &mut tails,
             }
             .run_chains_batched(&inputs, 15, |step, out| {
+                for row in step.rows {
+                    let i = (step.slots[row.slot_index as usize].seq_id - 100) as u32;
+                    assert_eq!(row.reserved, if i == 0 { 0 } else { i | ((700 + i) << 16) });
+                }
                 assert_eq!(step.draft_strategy, 8);
                 assert_eq!(step.bucket_rows as usize, step.rows.len());
                 assert_eq!(step.ids.len(), step.rows.len());
@@ -1177,6 +1254,126 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dspark_sampling_and_adapter_policy() {
+        for (pack, with_lora, depth) in [
+            (0, false, 6),
+            (1, false, 6),
+            (1000 << 16, false, 6),
+            ((1000 << 16) | 1, false, 0),
+            ((1000 << 16) | 1, true, 6),
+        ] {
+            for (temperature, exact) in [(0.7, false), (0.7, true), (0.0, false)] {
+                let mut input = Input::new(SlotStepDescC::default());
+                input.depth = 6;
+                input.lora_pack = pack;
+                input.desc.sampler.temperature = temperature;
+                input.configure_draft(false, exact, with_lora);
+                assert_eq!(input.depth, depth);
+                assert_eq!(
+                    input.probabilistic,
+                    depth > 0 && temperature > 0.0 && !exact
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_dspark_eos_remains_pending() -> Result<()> {
+        let mut input = Input::new(SlotStepDescC {
+            committed_pos: 2,
+            ..Default::default()
+        });
+        input.ids.push(9);
+        input.eos.push(1);
+        input.depth = 5;
+        input.desc.sampler.stop_flags = 1;
+        input.desc.sampler.remaining_tokens = 32;
+        let mut history = crate::profile::Tail::default();
+        history.deepseek = true;
+        history.extend(&[0, 8]);
+        let (reply, next, rows) = run_chain(&input, 32, &[55], &[], &mut history, |s, out| {
+            let r = &mut out.slots[0];
+            if s.kind == 3 {
+                assert_eq!(s.slots[0].sampler.stop_flags, 1);
+                r.token_count = 5;
+                r.new_committed_pos = 2;
+                for (t, id) in out.tokens.iter_mut().zip([10, 1, 12, 13, 14]) {
+                    t.flags = 4;
+                    t.token_id = id;
+                }
+                return Ok((1, 5, 0));
+            }
+            assert_eq!(s.kind, 4);
+            assert_eq!(s.ids, &[9, 10]);
+            r.token_count = 2;
+            r.accepted_count = 1;
+            r.pending_index = 1;
+            r.new_committed_pos = 4;
+            r.rollback_token_cursor = 4;
+            r.state_restore_cursor = 4;
+            out.tokens[0].flags = 1;
+            out.tokens[0].token_id = 10;
+            out.tokens[1].flags = 2;
+            out.tokens[1].source_row = 1;
+            out.tokens[1].token_id = 1;
+            Ok((1, 2, 0))
+        })?
+        .unwrap();
+        assert_eq!(
+            (reply.proposed_count(), next.committed_pos, rows),
+            (5, 4, 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stochastic_pruning_verifies_the_draw_that_triggered_it() -> Result<()> {
+        let mut input = Input::new(SlotStepDescC::default());
+        input.ids.push(9);
+        input.eos.push(31);
+        input.depth = 2;
+        input.min_confidence = 0.75;
+        input.desc.sampler.temperature = 0.7;
+        input.configure_draft(false, false, false);
+        input.desc.sampler.rng_seed = 42;
+        input.desc.sampler.rng_offset = 100;
+        input.desc.sampler.remaining_tokens = 4;
+        let mut history = crate::profile::Tail::default();
+        let result = run_chain(&input, 32, &[55], &[], &mut history, |s, out| {
+            let sampler = s.slots[0].sampler;
+            assert_eq!(sampler.temperature, 0.7);
+            assert_eq!((sampler.rng_seed, sampler.rng_offset), (42, 100));
+            let r = &mut out.slots[0];
+            if s.kind == 3 {
+                assert_eq!(s.stops, &[31]);
+                assert_eq!(sampler.stop_count, 1);
+                r.token_count = 2;
+                r.next_rng_offset = 100;
+                for t in &mut out.tokens[..2] {
+                    t.flags = 4;
+                    t.token_id = 10;
+                    t.logprob = 0.5_f32.ln();
+                }
+                return Ok((1, 2, 0));
+            }
+            assert_eq!(s.kind, 4);
+            assert_eq!(s.ids, &[9, 10]);
+            assert_eq!(sampler.stop_count, 0);
+            r.token_count = 1;
+            r.next_rng_offset = 101;
+            r.new_committed_pos = 1;
+            r.rollback_token_cursor = 1;
+            r.state_restore_cursor = 1;
+            out.tokens[0].flags = 2;
+            out.tokens[0].token_id = 11;
+            out.tokens[0].rng_offset = 101;
+            Ok((1, 1, 0))
+        })?;
+        assert!(result.is_some());
         Ok(())
     }
 

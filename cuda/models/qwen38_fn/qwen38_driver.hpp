@@ -18,6 +18,7 @@ struct DriverOptions {
     KvFormat draft_kv_format{KvFormat::RhtInt8Kv};
     uint32_t draft_window_cap{4096}, draft_sink_tokens{16};
     bool draft_kv_offload{};
+    bool dspark_skip_multi_ingest{false};
     RhtKvPolicy policy() const {
         return {kv_format,v_rot_enabled,sign_mask_version,draft_kv_format,
                 draft_window_cap,draft_sink_tokens,draft_kv_offload};
@@ -38,11 +39,15 @@ struct DriverOptions {
     ExecMode exec_mode{ExecMode::Strict};
     bool bf16_state{};
     std::span<const int32_t> draft_ids{};
+#ifdef HDLAB_QWEN38_HOST_TEST
+    bool synthetic_dspark{};
+#endif
 };
 bool model_name(std::string_view);
 bool configure(const abi::ManifestSpec&, DriverOptions&);
 struct Counters {
     uint64_t dspark_proposals{}, dspark_proposed_tokens{}, dspark_accepted_tokens{};
+    uint64_t dspark_stale_slots{}, dspark_ringless_restores{};
     uint64_t replay_rows{}, shadow_commits{}, tree_rows{}, ple_gathers{};
     uint64_t device_walks{}, streamed_prefixes{}, ple_uva_hits{}, ple_ahead_hits{};
     uint64_t rows{}, prefill_queries{}, decode_queries{}, vision{}, taps{}, proposals{};

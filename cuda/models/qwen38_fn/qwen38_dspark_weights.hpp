@@ -16,9 +16,11 @@ namespace hdlab::qwen38 {
 struct DSparkMatrix {
     uint64_t offset{};
     fitq10::Sm80Weight plan{};
-    fitq10::Sm80Weight bind(const uint8_t* base) const {
-        auto w = plan;
-        w.data = base + offset;
+    bool exact{};
+    dspark::Weight bind(const uint8_t* base) const {
+        dspark::Weight w{plan};
+        if (exact) w.bf16_data = reinterpret_cast<const uint16_t*>(base + offset);
+        else w.data = base + offset;
         return w;
     }
 };
@@ -111,7 +113,7 @@ struct Record {
 inline DSparkWeights plan(const fitq10::Container& file, fitq10::RepackOptions options,
                           std::vector<Record>& records) {
     validate_meta(file.meta);
-    check(file.tensors.size() == 98, "expected 98 tensors");
+    size_t sign_count = 0;
     DSparkWeights w;
     auto take = [&](const std::string& name, QuantFormatId format,
                     std::vector<uint64_t> shape) -> const fitq10::Tensor& {
@@ -127,17 +129,6 @@ inline DSparkWeights plan(const fitq10::Container& file, fitq10::RepackOptions o
         check(checked_add(offset, bytes, w.bytes) && align_up(w.bytes, 16, w.bytes), "W overflow");
         return offset;
     };
-    auto matrix = [&](const std::string& stem, unsigned rows, unsigned cols, unsigned rot = 512) {
-        const auto name = stem + ".weight";
-        const auto& t = take(name, QuantFormatId::FitqPacked, {rows, cols});
-        const auto signs = "DRAFT.in." + stem;
-        check(t.code == fitq10::Code::t5 && t.input_rotation == rot && t.output_rotation == 1 &&
-              t.sign_in == signs, "wrong code, rotation or signs for " + name);
-        check(take(signs, QuantFormatId::Signs, {cols}).block == rot, "wrong block for " + signs);
-        // repack_sm80 appends this matrix's own sign bits after the row scales.
-        const auto p = file.sm80_plan(name, options);
-        return DSparkMatrix{reserve(name, p.bytes()), p};
-    };
     auto exact = [&](const std::string& name, unsigned cols, unsigned rows = 0) {
         std::vector<uint64_t> shape;
         if (rows) shape.push_back(rows);
@@ -149,9 +140,35 @@ inline DSparkWeights plan(const fitq10::Container& file, fitq10::RepackOptions o
             throw std::runtime_error("nonfinite BF16 in " + name);
         return DSparkBf16{reserve(name, part.byte_size()), rows ? rows : 1, cols};
     };
+    auto matrix = [&](const std::string& stem, unsigned rows, unsigned cols, unsigned rot = 512) {
+        using fitq10::Code;
+        const auto name = stem + ".weight";
+        const auto it = file.tensors.find(name);
+        check(it != file.tensors.end(), "missing " + name);
+        const auto& t = it->second;
+        if (t.format == QuantFormatId::Exact) {
+            DSparkMatrix m{exact(name, cols, rows).offset, {}, true};
+            m.plan.layout.rows = rows;
+            m.plan.layout.columns = cols;
+            return m;
+        }
+        const bool packed = t.format == QuantFormatId::FitqPacked &&
+            (t.code == Code::t4 || t.code == Code::t5 || t.code == Code::t6) && t.input_rotation == rot;
+        check((packed || t.format == QuantFormatId::Plain8) && t.output_rotation == 1 &&
+              t.input_rotation >= 1 && t.shape == std::vector<uint64_t>{rows, cols},
+              "wrong format, shape or rotation for " + name);
+        if (t.input_rotation > 1) {
+            const auto signs = "DRAFT.in." + stem;
+            check(t.sign_in == signs && take(signs, QuantFormatId::Signs, {cols}).block == t.input_rotation,
+                  "wrong signs for " + name);
+            ++sign_count;
+        }
+        const auto p = file.sm80_plan(name, options);
+        return DSparkMatrix{reserve(name, p.bytes()), p};
+    };
     static_cast<DSparkMatrix&>(w.fc) = matrix("fc", 2560, 12800);
     w.hidden_norm = exact("hidden_norm.weight", 2560);
-    // The five T5 layers exceed L2. Put their twice-used K/V projections
+    // The five layers exceed L2. Put their twice-used K/V projections
     // together for Fast so one access window covers ingest and proposal.
     if (options.mode == fitq10::Mode::Fast) {
         for (size_t i = 0; i < w.layers.size(); ++i) {
@@ -183,6 +200,7 @@ inline DSparkWeights plan(const fitq10::Container& file, fitq10::RepackOptions o
     w.markov_w2 = exact("markov_head.markov_w2.weight", 256, 248320);
     w.confidence_weight = exact("confidence_head.proj.weight", 2816, 1);
     w.confidence_bias = exact("confidence_head.proj.bias", 1);
+    check(file.tensors.size() == 62 + sign_count, "unexpected tensor count");
     check(align_up(w.bytes, 256, w.bytes), "W extent overflow");
     return w;
 }
@@ -273,7 +291,7 @@ public:
                 auto it = by_name.find(name);
                 if (it == by_name.end()) return sp;
                 sp.user = const_cast<dspark_detail::Record*>(it->second);
-                if (t.format == QuantFormatId::FitqPacked) {
+                if (t.format != QuantFormatId::Exact) {
                     sp.action = fitq10::Container::StreamAction::RepackSm80;
                     sp.repack_options = options_;
                 } else {
@@ -293,7 +311,7 @@ public:
         } else {
             for (const auto& [name, offset] : records_) {
                 const auto& t = file_.tensors.at(name);
-                if (t.format == QuantFormatId::FitqPacked) {
+                if (t.format != QuantFormatId::Exact) {
                     file_.repack_sm80(name, strip, [&](uint64_t relative, fitq10::Bytes data) {
                         return write(offset + relative, data);
                     }, options_);

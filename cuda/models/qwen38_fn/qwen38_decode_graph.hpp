@@ -36,11 +36,15 @@ inline bool decode_graph_pad() {
 
 template<class Graph, size_t N>
 const Graph* decode_graph(const std::array<Graph,N>& graphs,unsigned n,bool long_context,
-                          size_t capacity,size_t logits,size_t rows,size_t pages,size_t staging) {
+                          size_t capacity,size_t logits,size_t rows,size_t pages,size_t staging,
+                          bool need_taps = false) {
     if (pages > staging/sizeof(uint8_t*)) return nullptr;
     const size_t available = (staging-pages*sizeof(uint8_t*))/sizeof(BatchRow);
     return pick_bucket(graphs.data(),N,n,long_context,decode_graph_pad() ? 32 : 0,
-        [&](unsigned b) { return b <= capacity && b <= logits && b <= rows && b <= available; });
+        [&](const Graph& g) {
+            const unsigned b = g.rows;
+            return (!need_taps || g.has_taps) && b <= capacity && b <= logits && b <= rows && b <= available;
+        });
 }
 
 inline void stage_decode_rows(uint8_t* dst,const BatchRow* rows,unsigned n,unsigned uploaded) {

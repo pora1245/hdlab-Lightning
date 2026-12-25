@@ -165,7 +165,7 @@ pub fn bind_layout(caps: &mut ModelCapsC, execution: Execution) -> Result<Bundle
     let mut bound = *caps;
     if reported == 0 && degree > 1 {
         ensure!(
-            caps.rank_count as usize <= caps.bundle_align.len(),
+            hdlab_sys::supported_abi_ranks(caps.rank_count),
             "rank count exceeds backend ABI"
         );
         let n = caps.rank_count as usize;
@@ -216,9 +216,10 @@ impl Search<'_> {
         execution: Execution,
         mut query: impl FnMut(&ArenaConfigC) -> Result<(ModelCapsC, Vec<RankCapsC>)>,
     ) -> Result<Plan> {
-        execution.validate_for_ranks(self.devices.len().try_into()?)?;
+        let ranks = self.devices.len().try_into()?;
+        execution.validate_for_ranks(ranks)?;
         ensure!(
-            matches!(self.devices.len(), 1 | 2 | 4 | 8)
+            hdlab_sys::supported_abi_ranks(ranks)
                 && self.min_active > 0
                 && self.min_context > 0
                 && self.min_chunk > 0
@@ -347,7 +348,7 @@ impl Host {
 }
 pub fn bundle_extent(c: &ModelCapsC, t: u64, offset: u64) -> Result<u64> {
     let n = c.rank_count as usize;
-    ensure!(matches!(n, 1 | 2 | 4));
+    ensure!(hdlab_sys::supported_abi_ranks(c.rank_count));
     let alignments = &c.bundle_align[..n];
     ensure!(alignments.iter().all(|&a| a >= 64 && a.is_power_of_two()));
     let a = *alignments.iter().max().unwrap();
@@ -436,6 +437,8 @@ fn deserialize_draft_max_k<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default)]
+    pub prefix_cache_mode: Option<PrefixCacheMode>,
     #[serde(flatten)]
     pub execution: Execution,
     #[serde(flatten)]
@@ -451,6 +454,15 @@ pub struct Profile {
     pub min_context: u64,
     pub guard_bytes: u64,
     pub boundary: u64,
+    /// Maximum host-RAM bytes retained by prefix-cache checkpoints (0 disables saves).
+    #[serde(default)]
+    pub checkpoint_budget_bytes: Option<u64>,
+    /// Idle TTL in seconds before unpinned checkpoints are reclaimed (0 disables).
+    #[serde(default)]
+    pub checkpoint_idle_ttl_secs: Option<u64>,
+    /// Short TTL in seconds for unpinned linear ancestor checkpoints (0 disables).
+    #[serde(default)]
+    pub checkpoint_ancestor_ttl_secs: Option<u64>,
     pub table_mode: String,
     pub ple_table: Option<String>,
     pub available_bytes: Option<u64>,
@@ -478,6 +490,8 @@ pub struct Profile {
     #[serde(default)]
     pub draft_min_accept_ema: Option<f32>,
     pub drafter_path: Option<String>,
+    #[serde(default)]
+    pub vision_path: Option<String>,
     pub vision: bool,
     pub max_vision_pixels: u32,
     pub max_image_tiles: u32,
@@ -486,16 +500,36 @@ pub struct Profile {
     pub graph_rows: [u32; 2],
 }
 impl Profile {
+    pub fn deepseek_v41(&self) -> bool {
+        matches!(
+            self.model.as_str(),
+            "deepseek-v4.1-flash"
+                | "deepseek-v41-flash"
+                | "deepseek_v41_flash"
+                | "deepseek-v4.1-flash-1214"
+        )
+    }
+    pub fn gemma4(&self) -> bool {
+        matches!(
+            self.model.as_str(),
+            "gemma-4-31b" | "gemma4-31b" | "gemma4" | "gemma-4-31b-it" | "gemma-4-31b-bf16"
+        )
+    }
+    pub fn glimmer(&self) -> bool {
+        matches!(
+            self.model.as_str(),
+            "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
+        )
+    }
     pub fn dspark(&self) -> bool {
-        matches!(self.draft.as_str(), "block-tap" | "dspark" | "dflash2")
+        matches!(
+            self.draft.as_str(),
+            "block-tap" | "dspark" | "dflash2" | "native-dspark"
+        )
     }
     pub fn load(source: &str) -> Result<Self> {
         let mut p: Self = toml::from_str(source)?;
-        if matches!(
-            p.model.as_str(),
-            "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
-        ) && std::env::var("HDLAB_GLIMMER_KV_BF16").as_deref() == Ok("1")
-        {
+        if p.glimmer() && std::env::var("HDLAB_GLIMMER_KV_BF16").as_deref() == Ok("1") {
             p.execution.kv_format = crate::state::KvFormat::Bf16;
             p.execution.draft_kv_format = crate::state::KvFormat::Bf16;
             p.execution.v_rot_enabled = false;
@@ -538,7 +572,8 @@ impl Profile {
         self.watermarks.validate()?;
         ensure!(
             !self.model.trim().is_empty()
-                && matches!(self.quant.as_str(), "fitq10" | "bf16" | "fractional_q4")
+                && (matches!(self.quant.as_str(), "fitq10" | "bf16" | "fractional_q4")
+                    || (self.deepseek_v41() && self.quant == "fitq_hybrid"))
         );
         ensure!(self.graph_count <= 2);
         let (active, unused) = self.graph_rows.split_at(self.graph_count as usize);
@@ -575,8 +610,20 @@ impl Profile {
                 && self.n_verify_cap <= self.n_active
                 && (self.draft != "off" || self.n_verify_cap == 0)
         );
+        if let Some(path) = &self.vision_path {
+            ensure!(self.model == "qwen38-fn" && self.vision && !path.trim().is_empty());
+        }
         if let Some(path) = &self.drafter_path {
             ensure!(self.draft != "off" && !path.trim().is_empty());
+        }
+        if self.gemma4() {
+            ensure!(
+                self.quant == "bf16"
+                    && self.tp == 1
+                    && self.draft == "off"
+                    && !self.vision
+                    && self.execution.kv_format == crate::state::KvFormat::Bf16
+            );
         }
         if self.model == "qwen4-35b-a3b" {
             ensure!(
@@ -585,7 +632,27 @@ impl Profile {
                     && self.tp == 1
             );
         }
-        if self.draft == "dflash2" {
+        if self.deepseek_v41() {
+            ensure!(
+                self.quant == "fitq_hybrid"
+                    && self.tp == 3
+                    && !self.vision
+                    && self.graph_count == 0
+                    && self.execution.cp_kv_degree == 1
+                    && self.n_active <= 16
+                    && self.n_pm <= 1
+                    && self.chunk_tokens <= 3072
+                    && self.execution.kv_format == crate::state::KvFormat::RhtInt8Kv
+                    && matches!(self.table_mode.as_str(), "hybrid" | "nvme-cache" | "ram")
+                    && self.drafter_path.is_none()
+                    && (self.draft == "off"
+                        || (self.draft == "native-dspark"
+                            && (1..=5).contains(&self.draft_max_k)
+                            && self.n_verify_cap > 0
+                            && self.draft_auto_max_active <= 16)),
+                "invalid DeepSeek V4.1 profile"
+            );
+        } else if self.draft == "dflash2" {
             ensure!(matches!(
                 self.model.as_str(),
                 "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
@@ -601,18 +668,26 @@ impl Profile {
             ));
         } else if self.dspark() {
             ensure!(self.draft_max_k <= DSPARK_MAX_K);
-            ensure!(self.model == "qwen38-fn" && self.tp == 1 && self.n_verify_cap > 0);
+            ensure!(
+                self.draft != "native-dspark"
+                    && self.model == "qwen38-fn"
+                    && self.tp == 1
+                    && self.n_verify_cap > 0
+            );
             ensure!(self.drafter_path.is_some(), "DSpark requires drafter_path");
             ensure!(self.execution.draft_kv_format == crate::state::KvFormat::RhtInt8Kv);
         }
-        ensure!(
-            self.vision == (self.max_vision_pixels > 0)
-                && self.vision == (self.max_image_tiles > 0)
-        );
+        // Glimmer can enable its sidecar at launch and default either limit independently.
+        if !self.glimmer() {
+            ensure!(
+                self.vision == (self.max_vision_pixels > 0)
+                    && self.vision == (self.max_image_tiles > 0)
+            );
+        }
         Ok(())
     }
     pub fn validate_build(&self) -> Result<()> {
-        ensure!(cfg!(feature = "quant-fitq10"));
+        ensure!(self.gemma4() || cfg!(feature = "quant-fitq10"));
         ensure!(!self.vision || cfg!(feature = "capability-vision"));
         ensure!(self.draft == "off" || cfg!(feature = "capability-drafter"));
         Ok(())
@@ -645,6 +720,28 @@ impl Profile {
 #[cfg(test)]
 mod draft_tests {
     use super::*;
+
+    #[test]
+    fn three_rank_layout_and_backend() -> Result<()> {
+        let exec = Execution::default();
+        exec.validate_for_ranks(3)?;
+        crate::launch::Launch::Mock(exec).validate(3, 1)?;
+        let (backend, mut caps) = hdlab_sys::ChaosMockBackend::with_bundle(1, 3, 1, None)?;
+        assert_eq!(backend.group.devices().len(), 3);
+        assert_eq!(caps.rank_count, 3);
+        bind_layout(&mut caps, exec)?;
+        caps.bundle_align = [64, 64, 64, 0];
+        caps.bundle_state_bytes = [64, 64, 64, 0];
+        caps.bundle_page_bytes = [64, 64, 64, 0];
+        assert_eq!(bundle_extent(&caps, 64, 0)?, 384);
+        for n in [0, 5, 6, 7, 8, 9] {
+            assert_eq!(exec.validate_for_ranks(n).is_ok(), n == 8);
+            assert!(!hdlab_sys::supported_abi_ranks(n));
+            caps.rank_count = n;
+            assert!(bundle_extent(&caps, 64, 0).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn tp_eight_is_valid_for_planning_but_respects_current_abi_width() {
@@ -718,6 +815,25 @@ mod draft_tests {
 }
 
 #[test]
+fn profile_checkpoint_ttl_fields_optional_and_parsed() -> Result<()> {
+    let base = include_str!("../../../configs/qwen4_35b_fitq10_tp1.toml");
+    let p_default = Profile::load(base)?;
+    assert_eq!(p_default.checkpoint_idle_ttl_secs, None);
+    assert_eq!(p_default.checkpoint_ancestor_ttl_secs, None);
+    let with_ttl =
+        format!("{base}\ncheckpoint_idle_ttl_secs = 120\ncheckpoint_ancestor_ttl_secs = 30\n");
+    let p_ttl = Profile::load(&with_ttl)?;
+    assert_eq!(p_ttl.checkpoint_idle_ttl_secs, Some(120));
+    assert_eq!(p_ttl.checkpoint_ancestor_ttl_secs, Some(30));
+    let disabled =
+        format!("{base}\ncheckpoint_idle_ttl_secs = 0\ncheckpoint_ancestor_ttl_secs = 0\n");
+    let p_off = Profile::load(&disabled)?;
+    assert_eq!(p_off.checkpoint_idle_ttl_secs, Some(0));
+    assert_eq!(p_off.checkpoint_ancestor_ttl_secs, Some(0));
+    Ok(())
+}
+
+#[test]
 fn qwen4_profile() -> Result<()> {
     let mut p = Profile::load(include_str!("../../../configs/qwen4_35b_fitq10_tp1.toml"))?;
     p.validate()?;
@@ -731,4 +847,87 @@ fn qwen4_profile() -> Result<()> {
     p.draft = "external-mtp".into();
     assert!(p.validate().is_err());
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrefixCacheMode {
+    #[default]
+    Vram,
+    #[serde(rename = "vram+ram")]
+    VramRam,
+    Ram,
+    Off,
+}
+impl PrefixCacheMode {
+    pub fn vram_enabled(self) -> bool {
+        matches!(self, Self::Vram | Self::VramRam)
+    }
+    pub fn ram_enabled(self) -> bool {
+        matches!(self, Self::Ram | Self::VramRam)
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vram => "vram",
+            Self::VramRam => "vram+ram",
+            Self::Ram => "ram",
+            Self::Off => "off",
+        }
+    }
+    pub fn resolve(
+        base: Option<Self>,
+        mode: Option<&str>,
+        legacy: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        if let Some(m) = mode {
+            return Ok(serde_json::from_value(serde_json::Value::String(
+                m.trim().to_ascii_lowercase(),
+            ))?);
+        }
+        let b = base.unwrap_or_default();
+        let Some(l) = legacy else { return Ok(b) };
+        let ram = match l.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => false,
+            "1" | "true" | "on" | "yes" => true,
+            _ => anyhow::bail!("invalid HDLAB_CHECKPOINT_OFFLOAD"),
+        };
+        Ok(match (b.vram_enabled(), ram) {
+            (true, true) => Self::VramRam,
+            (true, false) => Self::Vram,
+            (false, true) => Self::Ram,
+            _ => Self::Off,
+        })
+    }
+    pub fn for_topology(self, tp: usize, cp: u8) -> Self {
+        if tp > 1 || cp > 1 {
+            if self.ram_enabled() {
+                Self::Ram
+            } else {
+                Self::Off
+            }
+        } else {
+            self
+        }
+    }
+}
+
+#[test]
+fn gemma4_profile() {
+    let p = Profile::load(include_str!("../../../configs/gemma4_31b_bf16_tp1.toml")).unwrap();
+    for alias in [
+        "gemma-4-31b",
+        "gemma4-31b",
+        "gemma4",
+        "gemma-4-31b-it",
+        "gemma-4-31b-bf16",
+    ] {
+        let mut p = p.clone();
+        p.model = alias.into();
+        assert!(p.gemma4() && p.validate().is_ok());
+        p.quant = "fitq10".into();
+        assert!(p.validate().is_err());
+        p.quant = "bf16".into();
+        p.execution.kv_format = crate::state::KvFormat::RhtInt8Kv;
+        assert!(p.validate().is_err());
+    }
 }

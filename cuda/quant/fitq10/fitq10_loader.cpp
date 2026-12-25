@@ -870,6 +870,11 @@ struct StreamItem {
 };
 
 } // namespace
+SignDigest sign_digest(std::span<const uint8_t> bits) {
+    Sha256 sha;
+    sha.update(bits.data(), bits.size());
+    return sha.finish_bytes();
+}
 
 gpu_loader::GpuVerifyErr gpu_loader::detail::verify_gaps_and_sha256_one(
         const GpuTensorDesc& d, std::span<const uint8_t> slab, uint64_t slot_off) {

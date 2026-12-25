@@ -187,6 +187,7 @@ struct SwigluInput {
     const __nv_bfloat16* gate;
     const __nv_bfloat16* up;
     unsigned columns;
+    float clamp_limit;
 };
 
 template<bool Full512>
@@ -196,8 +197,8 @@ __device__ __forceinline__ void rht_warp512_load(SwigluInput input, const Sm80We
         const size_t i = size_t(row) * (input.columns / 4) + q;
         const uint2 g = __ldg(reinterpret_cast<const uint2*>(input.gate) + i);
         const uint2 u = __ldg(reinterpret_cast<const uint2*>(input.up) + i);
-        const float4 y{rht_swiglu_value(g.x, u.x), rht_swiglu_value(g.x >> 16, u.x >> 16),
-                       rht_swiglu_value(g.y, u.y), rht_swiglu_value(g.y >> 16, u.y >> 16)};
+        const float4 y{rht_swiglu_value(g.x, u.x, input.clamp_limit), rht_swiglu_value(g.x >> 16, u.x >> 16, input.clamp_limit),
+                       rht_swiglu_value(g.y, u.y, input.clamp_limit), rht_swiglu_value(g.y >> 16, u.y >> 16, input.clamp_limit)};
         return w.rot_in > 1 ? apply_signs4(y, w.data + w.in_offset(), q) : y;
     };
     v0 = load(base4 + lane);
@@ -995,7 +996,7 @@ void plain8_gemv_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK 
                 if (w.rot_out > 1) y = fneg_if(y, w.data + w.out_offset(), r);
                 if (seg.swiglu) {
                     if (!pass) { gate[t][r - part.first] = y; continue; }
-                    y = SwiGLUEpilogue{}.combine(gate[t][r - part.first], y);
+                    y = OptionalSwiGLU{seg.weight.clamp_limit}.combine(gate[t][r - part.first], y);
                 }
                 quant::write_output(seg.output, t, r - (pass ? seg.output.columns : 0), y);
             }

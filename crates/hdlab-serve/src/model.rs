@@ -13,6 +13,10 @@ pub(crate) struct Model {
     pub valid_ids: Arc<[u32]>,
     pub chatml: bool,
     pub muse_glimmer: bool,
+    pub qwen38: bool,
+    pub gemma4: bool,
+    pub deepseek_v41: bool,
+    pub literal: Option<hdlab_core::grammar::LiteralEncoder>,
     pub thinking_template: bool,
     pub reasoning_efforts: Vec<String>,
     pub think_end: Option<u32>,
@@ -29,6 +33,10 @@ impl Model {
             valid_ids: Arc::from([]),
             chatml: false,
             muse_glimmer: false,
+            qwen38: false,
+            gemma4: false,
+            deepseek_v41: false,
+            literal: None,
             thinking_template: false,
             reasoning_efforts: Vec::new(),
             think_end: None,
@@ -66,7 +74,8 @@ impl Model {
         // Original Qwen4 ships the HuggingFace JSON tokenizer alongside its
         // template in tokenizer-compat, with a tiktoken model at the root.
         let compat = dir.join("tokenizer-compat");
-        let dir = if !dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists() {
+        let dir = if !dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists()
+        {
             compat.as_path()
         } else {
             dir
@@ -84,11 +93,44 @@ impl Model {
                 Err(e) => return Err(e.into()),
             }
         }
+        if let Some(source) = config["chat_template"].as_str()
+            && source.contains("<|turn>")
+            && source.contains("<turn|>")
+            && dir.join("config.json").is_file()
+        {
+            let checkpoint: Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+            if let Some(ids) = checkpoint.get("eos_token_id") {
+                config["eos_token_id"] = ids.clone();
+            }
+        }
         Self::from_bytes(name, &bytes, &config)
     }
 
+    pub fn bind_deepseek(&mut self) -> Result<()> {
+        use hdlab_worker::profile::{DEEPSEEK_BOS_ID, DEEPSEEK_EOS_ID, DEEPSEEK_PAD_ID};
+        self.deepseek_v41 = true;
+        self.thinking_template = true;
+        self.reasoning_efforts = crate::deepseek::LEVELS.map(str::to_owned).to_vec();
+        if self.live {
+            ensure!(
+                self.vocab.tokenizer.token_to_id("<｜begin▁of▁sentence｜>")
+                    == Some(DEEPSEEK_BOS_ID)
+                    && self.vocab.tokenizer.token_to_id(crate::deepseek::EOS)
+                        == Some(DEEPSEEK_EOS_ID)
+                    && self.vocab.tokenizer.token_to_id("<｜▁pad▁｜>") == Some(DEEPSEEK_PAD_ID),
+                "incompatible DeepSeek tokenizer"
+            );
+            self.vocab.eos = DEEPSEEK_EOS_ID;
+            self.eos = vec![DEEPSEEK_EOS_ID];
+            // tokenizer_config aliases padding to EOS. Engram and config.json use ID 2.
+            self.pad = Some(DEEPSEEK_PAD_ID);
+            self.think_end = self.vocab.tokenizer.token_to_id("</think>");
+            self.literal = Some(hdlab_core::grammar::LiteralEncoder::new(&self.vocab)?);
+        }
+        Ok(())
+    }
     pub fn supports_chat(&self) -> bool {
-        !self.live || self.chatml || self.muse_glimmer
+        !self.live || self.chatml || self.muse_glimmer || self.gemma4 || self.deepseek_v41
     }
 
     fn has_thinking(template: &str) -> bool {
@@ -99,6 +141,7 @@ impl Model {
             "Reasoning strength",
             "<|channel|>analysis",
             "<think>",
+            "<|think|>",
         ]
         .iter()
         .any(|marker| template.contains(marker))
@@ -179,18 +222,27 @@ impl Model {
         }
         let thinking_template = sources.iter().any(|s| Self::has_thinking(s));
         let reasoning_efforts = Self::reasoning_efforts(&sources);
+        let gemma4 = source.contains("<|turn>") && source.contains("<turn|>");
         let muse_glimmer = source.contains("<|start|>")
             && source.contains("<|message|>")
             && source.contains("<|eot|>");
         let lookup = |name: &str| vocab.tokenizer.token_to_id(name);
-        let think_end = if thinking_template && !muse_glimmer {
+        let qwen38 = lookup("<|vision_start|>") == Some(248053)
+            && lookup("<|vision_end|>") == Some(248054)
+            && lookup("<|image_pad|>") == Some(248056);
+        let think_end = if thinking_template && gemma4 {
+            lookup("<channel|>")
+        } else if thinking_template && !muse_glimmer {
             lookup("</think>")
         } else {
             None
         };
         // For Muse-Glimmer, <|eom|> is an inter-channel delimiter (e.g. to=self -> to=user),
         // NOT end-of-turn. Only <|eot|> (and <|end_of_text|> from config) terminates generation.
-        let stop_tags: &[&str] = if muse_glimmer {
+        let stop_tags: &[&str] = if gemma4 {
+            eos.retain(|&id| id == 1 || id == 106);
+            &["<turn|>", "<eos>"]
+        } else if muse_glimmer {
             &["<|im_end|>", "<|eot|>"]
         } else {
             &["<|im_end|>", "<|eot|>", "<|eom|>"]
@@ -207,6 +259,9 @@ impl Model {
                     .filter_map(lookup),
             );
         }
+        if gemma4 {
+            eos.sort_unstable();
+        }
         eos.dedup();
         let pad = ["pad_token_id", "pad_token"]
             .into_iter()
@@ -214,7 +269,8 @@ impl Model {
             .find(|v| !v.is_null())
             .map(resolve)
             .transpose()?;
-        let chatml = !muse_glimmer
+        let chatml = !gemma4
+            && !muse_glimmer
             && (template.is_null()
                 || (template["turn_start"] == "<|im_start|>"
                     && template["turn_end"] == "<|im_end|>")
@@ -237,6 +293,10 @@ impl Model {
             width,
             chatml,
             muse_glimmer,
+            qwen38,
+            gemma4,
+            deepseek_v41: false,
+            literal: None,
             thinking_template,
             reasoning_efforts,
             think_end,
@@ -253,6 +313,62 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn gemma_template() {
+        let bytes = Vocabulary::byte_level()
+            .unwrap()
+            .tokenizer
+            .to_string(false)
+            .unwrap();
+        let m = Model::from_bytes(
+            "gemma4".into(),
+            bytes.as_bytes(),
+            &json!({"chat_template":"<|turn><turn|>","eos_token_id":[1,106,50]}),
+        )
+        .unwrap();
+        assert!(m.gemma4 && m.supports_chat() && !m.chatml);
+        assert_eq!(m.eos, [1, 106]);
+    }
+    #[test]
+    fn gemma_special_channels() {
+        let mut spec: Value = serde_json::from_str(
+            &Vocabulary::byte_level()
+                .unwrap()
+                .tokenizer
+                .to_string(false)
+                .unwrap(),
+        )
+        .unwrap();
+        let added = spec["added_tokens"].as_array_mut().unwrap();
+        let base = added
+            .iter()
+            .filter_map(|v| v["id"].as_u64())
+            .max()
+            .unwrap_or(255)
+            + 1;
+        for (i, token) in ["<|channel>", "<channel|>", "<turn|>", "<eos>"]
+            .iter()
+            .enumerate()
+        {
+            added.push(json!({"id":base+i as u64,"content":token,"special":true,"normalized":false,"single_word":false,"lstrip":false,"rstrip":false}));
+        }
+        let model = Model::from_bytes(
+            "gemma4".into(),
+            spec.to_string().as_bytes(),
+            &json!({"chat_template":"<|turn><|think|><turn|>"}),
+        )
+        .unwrap();
+        assert_eq!(model.think_end, Some(base as u32 + 1));
+        let raw = "<|channel>thought\nplan<channel|>reply";
+        let mut decoder = IncrementalDecoder::default();
+        let mut decoded = String::new();
+        for id in model.vocab.encode(raw).unwrap() {
+            if let Some(piece) = decoder.push_with_specials(&model.vocab, id, true).unwrap() {
+                decoded.push_str(&piece);
+            }
+        }
+        assert_eq!(decoded, raw);
+    }
+    #[test]
     fn independent_thinking_markers_and_explicit_efforts() {
         for marker in [
             "{{ reasoning_effort }}",
@@ -261,6 +377,7 @@ mod tests {
             "Reasoning strength: 32.",
             "<|channel|>analysis",
             "<think>",
+            "<|think|>",
         ] {
             assert!(Model::has_thinking(marker), "{marker}");
             assert!(Model::reasoning_efforts(&[marker]).is_empty(), "{marker}");

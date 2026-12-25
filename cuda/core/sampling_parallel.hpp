@@ -18,5 +18,5 @@ inline unsigned sampling_parts(unsigned rows) {
     return rows <= 4 ? 64 : rows <= 256 ? 256 / rows : 1;
 }
 cudaError_t launch_sample_parallel(const SampleInput*, const SampleBuffers*, SampleOutput*,
-                                   SampleStatus*, unsigned rows, cudaStream_t);
+                                   SampleStatus*, unsigned rows, cudaStream_t, bool has_proposal = true);
 } // namespace hdlab

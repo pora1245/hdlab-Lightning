@@ -11,12 +11,26 @@ use hdlab_sys::files::FileExt;
 use hdlab_sys::{ModelCapsC, OffloadC};
 use std::fs::File;
 
+fn gemma4_ring_bytes(chunk_tokens: u32) -> u64 {
+    50 * 2 * (1023 + u64::from(chunk_tokens.max(32))) * 16 * 256 * 2
+}
+
 /// OpenC maps and seals the sparse backing before the backend can report
 /// page counts or padded strides. Use a conservative catalog for that
 /// mapping only. The actual catalog determines every checkpoint offset.
 pub fn mapping_budget(profile: &hdlab_core::planner::Profile, slots: u32) -> Result<u64> {
     use hdlab_core::planner::{GIB, align};
     let kv = crate::profile::profile_kv(profile)?;
+    if profile.deepseek_v41() {
+        // Three complete rank images, including 128 rows of every ring and carry.
+        return Ok(2 * u64::from(slots) * 3 * ((4 << 20) + CONTEXT * 1152));
+    }
+    if profile.gemma4() {
+        let ring = gemma4_ring_bytes(profile.chunk_tokens);
+        return (4096 + ring + 2048 * 64 * kv.target)
+            .checked_mul(2 * u64::from(slots))
+            .context("Gemma checkpoint mapping overflow");
+    }
     if matches!(
         profile.model.as_str(),
         "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
@@ -84,6 +98,7 @@ pub struct Bundles {
     pub header: BundleHeader,
     scratch: u64,
     stride: u64,
+    allocated: Vec<u64>,
 }
 
 impl Bundles {
@@ -101,7 +116,7 @@ impl Bundles {
         if driver.context_tokens != 0 {
             tokens = tokens.min(u64::from(driver.context_tokens));
         }
-        let stride = bundle_extent(&catalog, tokens, 0)?;
+        let raw_stride = bundle_extent(&catalog, tokens, 0)?;
         let scratch = if catalog.bundle_state_bytes == driver.bundle_state_bytes {
             0
         } else {
@@ -114,6 +129,20 @@ impl Bundles {
                 );
             }
             bundle_extent(&driver, tokens, 0)?
+        };
+        // Prefer page-aligned slot strides when they fit the pre-allocated mapping budget,
+        // so hole-punching can reclaim every page of an evicted slot without crossing boundaries.
+        let aligned_stride = raw_stride
+            .checked_next_multiple_of(4096)
+            .unwrap_or(raw_stride);
+        let stride = if aligned_stride
+            .checked_mul(2 * u64::from(slots))
+            .and_then(|n| n.checked_add(scratch))
+            .is_some_and(|n| n <= budget)
+        {
+            aligned_stride
+        } else {
+            raw_stride
         };
         let size = stride
             .checked_mul(2 * u64::from(slots))
@@ -130,15 +159,54 @@ impl Bundles {
             header,
             scratch,
             stride,
+            allocated: vec![0; 2 * slots as usize],
         })
+    }
+
+    pub fn slot_offset(&self, index: u64) -> Result<u64> {
+        index
+            .checked_mul(self.stride)
+            .and_then(|n| n.checked_add(self.scratch))
+            .context("checkpoint offset")
+    }
+
+    /// Return `(base_state_bytes, per_page_bytes)` for host-side byte budgeting.
+    /// Exact when each rank's page stride is alignment-multiple (true for Qwen/Glimmer).
+    /// Actual `slot.bytes` is always updated from the authoritative `SAVE` reply.
+    pub fn base_and_page_bytes(&self) -> Result<(u64, u64)> {
+        let base = bundle_extent(&self.catalog, 0, 0)?;
+        let one_page = bundle_extent(&self.catalog, 64, 0)?;
+        Ok((base, one_page.saturating_sub(base)))
+    }
+
+    /// Compute the memfd byte range for a slot reclaim without modifying `allocated`.
+    pub fn reclaim_range(&self, index: u64) -> Result<Option<(u64, u64, u64)>> {
+        let slot = usize::try_from(index)?;
+        ensure!(slot < self.allocated.len(), "checkpoint slot out of range");
+        let prev = self.allocated[slot];
+        if prev == 0 {
+            return Ok(None);
+        }
+        let offset = self.slot_offset(index)?;
+        let len = prev
+            .checked_next_multiple_of(4096)
+            .unwrap_or(self.stride)
+            .min(self.stride);
+        Ok(Some((offset, len, prev)))
+    }
+
+    pub fn finish_reclaim(&mut self, index: u64, ok: bool) {
+        if ok
+            && let Ok(slot) = usize::try_from(index)
+            && slot < self.allocated.len()
+        {
+            self.allocated[slot] = 0;
+        }
     }
 
     /// Return the published extent separately from the driver's transfer.
     pub fn prepare(&self, index: u64, op: &mut OffloadC, path: &[u64]) -> Result<(u64, u64)> {
-        let offset = index
-            .checked_mul(self.stride)
-            .and_then(|n| n.checked_add(self.scratch))
-            .context("checkpoint offset")?;
+        let offset = self.slot_offset(index)?;
         let bytes = bundle_extent(&self.catalog, op.anchor_pos, offset)?;
         ensure!(bytes <= self.stride, "checkpoint exceeds physical pages");
         op.shm_offset = if self.scratch == 0 { offset } else { 0 };
@@ -149,11 +217,52 @@ impl Bundles {
         Ok((offset, bytes))
     }
 
-    pub fn complete(&self, op: &OffloadC, path: &[u64], offset: u64, bytes: u64) -> Result<()> {
+    pub fn complete(
+        &mut self,
+        index: u64,
+        op: &OffloadC,
+        path: &[u64],
+        offset: u64,
+        bytes: u64,
+    ) -> Result<()> {
         if self.scratch != 0 && op.direction == 0 {
             self.stage(path, op.shm_bytes, offset, bytes, false)?;
         }
+        if op.direction == 0 {
+            let slot = usize::try_from(index)?;
+            ensure!(slot < self.allocated.len(), "checkpoint slot out of range");
+            let prev = self.allocated[slot];
+            if prev > bytes {
+                let tail_end = prev.min(self.stride);
+                if let Err(err) =
+                    hdlab_sys::files::punch_hole(&self.file, offset + bytes, tail_end - bytes)
+                {
+                    eprintln!(
+                        "hdlab-worker: checkpoint tail punch_hole failed (slot={slot}, off={}, len={}): {err}",
+                        offset + bytes,
+                        tail_end - bytes
+                    );
+                    // Retain the larger high-water mark so a later reclaim retries.
+                    return Ok(());
+                }
+            }
+            self.allocated[slot] = bytes;
+        }
         Ok(())
+    }
+
+    /// Release all backing pages owned by an evicted checkpoint slot (best-effort).
+    #[cfg(test)]
+    pub fn reclaim_slot(&mut self, index: u64) -> Result<u64> {
+        let Some((offset, len, prev)) = self.reclaim_range(index)? else {
+            return Ok(0);
+        };
+        if let Err(err) = hdlab_sys::files::punch_hole(&self.file, offset, len) {
+            eprintln!("hdlab-worker: checkpoint reclaim punch_hole failed (slot={index}): {err}");
+            return Ok(0);
+        }
+        self.finish_reclaim(index, true);
+        Ok(prev)
     }
 
     fn stage(
@@ -294,4 +403,71 @@ fn glimmer_checkpoint_capacity() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn reclaim_and_shrink_punch_memfd_pages() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let execution = Execution::default();
+    let mut caps = ModelCapsC {
+        rank_count: 1,
+        layout_id: 1,
+        ..Default::default()
+    };
+    caps.bundle_state_bytes[0] = 4 << 20;
+    caps.bundle_page_bytes[0] = 1 << 20;
+    caps.bundle_align[0] = 4096;
+    let budget = mapping_budget_for_test(&caps, 1, 16)?;
+    let file = hdlab_sys::files::temporary(c"hdlab-bundles-punch")?;
+    file.set_len(budget)?;
+    let mut bundles = Bundles::new(file, caps, execution, 1, 16, budget)?;
+    let (base, page) = bundles.base_and_page_bytes()?;
+    assert_eq!((base, page), (4 << 20, 1 << 20));
+    let pages: Vec<u64> = (0..8).collect();
+    let mut op = OffloadC {
+        direction: 0,
+        anchor_pos: 8 * 64,
+        ..Default::default()
+    };
+    let (off0, bytes0) = bundles.prepare(0, &mut op, &pages)?;
+    let data = vec![0xABu8; bytes0 as usize];
+    bundles.file.write_all_at(&data, off0)?;
+    bundles.complete(0, &op, &pages, off0, bytes0)?;
+    assert_eq!(bundles.allocated[0], bytes0);
+    assert!(bundles.file.metadata()?.blocks() * 512 >= bytes0);
+    // Shrink-overwrite slot 0 with a smaller checkpoint (2 pages = 6 MiB).
+    op.anchor_pos = 2 * 64;
+    let (off_s, bytes_s) = bundles.prepare(0, &mut op, &pages[..2])?;
+    assert_eq!(off_s, off0);
+    bundles.complete(0, &op, &pages[..2], off_s, bytes_s)?;
+    let after_shrink = bundles.file.metadata()?.blocks() * 512;
+    assert!(
+        after_shrink <= bytes_s + (512 << 10),
+        "after_shrink={after_shrink}, bytes_s={bytes_s}"
+    );
+    // Full reclaim frees all pages for slot 0.
+    assert_eq!(bundles.reclaim_slot(0)?, bytes_s);
+    assert_eq!(bundles.allocated[0], 0);
+    assert_eq!(bundles.file.metadata()?.blocks() * 512, 0);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn mapping_budget_for_test(caps: &ModelCapsC, slots: u32, pages: u64) -> Result<u64> {
+    let stride = bundle_extent(caps, pages * 64, 0)?.next_multiple_of(4096);
+    Ok(stride * 2 * u64::from(slots))
+}
+
+#[test]
+fn gemma4_profile() {
+    let p = hdlab_core::planner::Profile::load(include_str!(
+        "../../../configs/gemma4_31b_bf16_tp1.toml"
+    ))
+    .unwrap();
+    assert_eq!(
+        mapping_budget(&p, 1).unwrap(),
+        2 * (4096 + 819200 * 1535 + 2048 * 5242880u64)
+    );
+    assert_eq!(gemma4_ring_bytes(1), 819200 * 1055);
 }

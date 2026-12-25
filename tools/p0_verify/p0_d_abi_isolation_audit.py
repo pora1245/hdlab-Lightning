@@ -94,8 +94,10 @@ def audit(tmp):
                CARGO_BUILD_JOBS="12", RUST_TEST_NOCAPTURE="1")
     env.pop("HDLAB_BACKEND_LIB_DIR", None)
     script = "tests/abi/abi_parity.sh"
-    # Preserve $0, cwd, every command and assertion using caller CARGO_TARGET_DIR.
-    body = (ROOT / script).read_text()
+    # Wave 1 hard-codes its target. Preserve $0, cwd, every command and assertion.
+    body = (ROOT / script).read_text().replace(
+        "export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/hdlab-cargo-target}"",
+        'export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?}"')
     require("/dev/shm/" not in body, "unexpected ABI scratch path")
     run(["bash", "-c", body, script], env, ["staging_control_and_decode", "transfer_lifetime_and_generation"])
     run(["bash", "tests/core/run_host.sh"], env)

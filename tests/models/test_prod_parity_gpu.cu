@@ -66,6 +66,7 @@ bool test_rs_projection(const Route*,unsigned,void*,const fitq10::ExpertDesc*,fi
 bool test_store_kv_tiny(BatchRow*,const float*,const float*,bool);
 bool test_hc_down_finish16(const float*,float*,float*,unsigned,unsigned);
 #if HDLAB_FAST_FMAD
+bool test_gdn_rht128(unsigned,float*,float*,const float*,Tensor,fitq10::Sm80Weight,fitq10::sm80::RhtRows,bool);
 bool test_gdn_rht_pair(unsigned,const float*,const float*,Tensor,fitq10::Sm80Weight,
                        fitq10::sm80::RhtRows,fitq10::sm80::RhtRows,bool);
 bool test_conv_bf16_pair(unsigned,BatchRow*,float*,Tensor,float*,float*);
@@ -2323,7 +2324,42 @@ void decode_fast_parity() {
 #endif
 
 #if HDLAB_FAST_FMAD
+void gdn_rht128_parity() {
+    constexpr unsigned k = 48*128, m = 128;
+    Packed weight(m,k,128,fitq10::Code::plain8,128);
+    for (unsigned n : {1u,33u,65u}) {
+        const bool compact = n == 65;
+        Buffer<float> gain(n == 33 ? k : 128), ref(n*k), recur(n*k), gate(n*k), y(n*m);
+        const auto norm = vector_weight(gain);
+        randomize(ref.p,ref.size);
+        randomize(gate.p,gate.size);
+        if (n > 1) std::fill_n(ref.p,k,0.f);
+        if (compact) {
+            auto* packed = reinterpret_cast<uint16_t*>(recur.p);
+            for (size_t i = 0; i < ref.size; ++i) {
+                packed[i] = quant::to_bf16(ref[i]);
+                ref[i] = quant::from_bf16(packed[i]);
+            }
+        } else std::copy_n(ref.p,ref.size,recur.p);
+        Buffer<int8_t> codes(n*(k+8));
+        fitq10::sm80::RhtRows out{codes.p,reinterpret_cast<float*>(codes.p+n*k),
+                                  reinterpret_cast<int*>(codes.p+n*k+4*n),k,n};
+        auto view = [n](float* p,unsigned cols) -> MatrixView {
+            return {p,n*cols*sizeof(float),cols*sizeof(float),n,cols,4,Dtype::F32};
+        };
+        fitq10::SegTab table;
+        CHECK(table.append(weight.w.group(uintptr_t(ref.p),0,0),{weight.w,view(y.p,m)}) == DispatchStatus::Ok);
+        Buffer<uint8_t> work(fitq10::workspace_bytes(table));
+        CHECK(test_gdn_rht128(n,ref.p,recur.p,gate.p,norm,weight.w,out,compact));
+        CHECK(fitq10::integer_mma(view(ref.p,k),table,{work.p,work.size,nullptr}) == DispatchStatus::Ok);
+        gpu(cudaDeviceSynchronize());
+        CHECK(!std::memcmp(codes.p,work.p,codes.size));
+        if (!compact) CHECK(!std::memcmp(ref.p,recur.p,ref.size*sizeof(float)));
+    }
+}
+
 void gdn_fast_parity() {
+    gdn_rht128_parity();
     constexpr unsigned k = 48*128;
     Packed weight(2560,k,2048,fitq10::Code::t5,128);
     Buffer<float> gain(128);
@@ -3105,6 +3141,8 @@ int main() {
     for (auto code : {fitq10::Code::t5,fitq10::Code::t6,fitq10::Code::plain8})
         dense_rht_parity(3072,1024,code,128);
     dense_rht_parity(2688,128);
+    dense_rht_parity(6144,128,fitq10::Code::plain8,128,2560);
+    dense_rht_parity(8192,128,fitq10::Code::t4,128,128);
     dense_rht_parity(2560,256);
     dense_rht_parity(6144,1024);
     dense_rht_parity(4096,4096);

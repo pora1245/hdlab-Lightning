@@ -8,10 +8,48 @@ use hdlab_core::{
 use hdlab_sys::{ArenaConfigC, GroupHandle, ModelCapsC};
 
 pub const QWEN_DRAFT_K: u32 = 7;
-pub(crate) const EOS_ID: u32 = 248044;
+pub const DEEPSEEK_BOS_ID: u32 = 0;
+pub const DEEPSEEK_EOS_ID: u32 = 1;
+pub const DEEPSEEK_PAD_ID: u32 = 2;
+const QWEN_EOS_ID: u32 = 248044;
 const IMAGE_ID: u32 = 248056;
 
+pub fn qwen38_vision(p: &Profile) -> bool {
+    cfg!(all(
+        feature = "capability-vision",
+        any(target_os = "linux", windows)
+    )) && p.model == "qwen38-fn"
+        && p.vision
+        && p.max_image_tiles > 0
+        && p.max_vision_pixels >= 1024
+}
+
+pub fn glimmer_vision(p: &Profile) -> bool {
+    cfg!(all(
+        feature = "capability-vision",
+        any(target_os = "linux", windows)
+    )) && p.glimmer()
+        && (p.vision || std::env::var_os("HDLAB_GLIMMER_VISION_DIR").is_some_and(|v| !v.is_empty()))
+}
+
 pub fn profile_kv(profile: &Profile) -> Result<Kv> {
+    if profile.deepseek_v41() {
+        profile.validate()?;
+        // Three half-rate and one full-rate KV/index pair. SWA and MTP live in S_slot.
+        return Ok(Kv {
+            target: (384 + 68) * 5 / 2,
+            draft: 0,
+            separate_draft: 0,
+        });
+    }
+    if profile.gemma4() {
+        profile.validate()?;
+        return Ok(Kv {
+            target: 10 * 2 * 4 * (512 * 2),
+            draft: 0,
+            separate_draft: 0,
+        });
+    }
     if matches!(
         profile.model.as_str(),
         "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
@@ -99,13 +137,15 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
         } else {
             mode.max_k
         },
-        logits_rows: if p.draft == "dflash2" && p.draft_verify_row_budget > 0 {
+        logits_rows: if p.gemma4() {
+            decode_rows + p.n_transit
+        } else if p.draft == "dflash2" && p.draft_verify_row_budget > 0 {
             decode_rows.max(p.draft_verify_row_budget)
         } else {
             decode_rows
         },
         logprobs_k: 20,
-        vision: p.vision.into(),
+        vision: (p.vision || glimmer_vision(p)).into(),
         max_vision_pixels: p.max_vision_pixels,
         max_image_tiles: p.max_image_tiles,
         draft_mask: mode.draft_mask,
@@ -125,7 +165,7 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     ensure!(stride >= kv.kv_tok()?, "undersized KV stride");
     kv.target = stride - kv.draft;
     let devices = group.devices().to_vec();
-    let plan = Search {
+    let search = Search {
         devices: &devices,
         ceiling: p.available_bytes.unwrap_or(80 * GIB),
         kv,
@@ -133,8 +173,40 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
         min_chunk: p.chunk_tokens,
         min_context: p.min_context,
         extra_pages: 0,
-    }
-    .choose_with_execution(config, p.execution, |a| Ok(group.query(a)?))?;
+    };
+    // Explicit P bypasses native auto-sizing. Try the graph budget first,
+    // keeping the original minimum context and retrying before any allocation.
+    let mut choose =
+        |config| search.choose_with_execution(config, p.execution, |a| Ok(group.query(a)?));
+    let graph_guard = 320 << 20;
+    // Auto retries the same min_context and graph budget with host weights.
+    let mut fit = |cfg: ArenaConfigC| {
+        choose(cfg).or_else(|err| {
+            if glimmer_vision(p)
+                && std::env::var("HDLAB_GLIMMER_VISION_MODE").unwrap_or_else(|_| "auto".into())
+                    == "auto"
+            {
+                choose(ArenaConfigC { vision: 2, ..cfg })
+            } else {
+                Err(err)
+            }
+        })
+    };
+    let plan = if p.draft == "dflash2"
+        && config.guard_bytes > 0
+        && config.guard_bytes < graph_guard
+        && !matches!(
+            std::env::var("HDLAB_GLIMMER_GRAPH").as_deref(),
+            Ok("0" | "off" | "OFF")
+        ) {
+        fit(ArenaConfigC {
+            guard_bytes: graph_guard,
+            ..config
+        })
+        .or_else(|_| fit(config))?
+    } else {
+        fit(config)?
+    };
     plan.init_and_seal(group)?;
     let r = &plan.ranks[0];
     let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
@@ -156,16 +228,30 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
 /// The text driver checks these companion cursors against its committed cut.
 #[derive(Clone, Default)]
 pub(crate) struct Tail {
+    pub deepseek: bool,
     position: u64,
     last_eos: Option<u64>,
     ids: [i32; 2],
     count: usize,
 }
 impl Tail {
+    pub fn reset(&mut self) {
+        *self = Self {
+            deepseek: self.deepseek,
+            ..Default::default()
+        };
+    }
+    pub fn eos(&self) -> u32 {
+        if self.deepseek {
+            DEEPSEEK_EOS_ID
+        } else {
+            QWEN_EOS_ID
+        }
+    }
     pub fn extend(&mut self, input: &[i32]) {
         for &id in input {
             match id as u32 {
-                EOS_ID => {
+                token if token == self.eos() => {
                     self.last_eos = Some(self.position);
                     self.count = 0;
                 }
@@ -344,4 +430,13 @@ fn qwen4_kv_stride() -> Result<()> {
     let direct = Profile::load(include_str!("../../../configs/qwen4_35b_bf16_tp1.toml"))?;
     assert_eq!(profile_kv(&direct)?.target, kv.target);
     Ok(())
+}
+
+#[test]
+fn gemma4_profile() {
+    let p = hdlab_core::planner::Profile::load(include_str!(
+        "../../../configs/gemma4_31b_bf16_tp1.toml"
+    ))
+    .unwrap();
+    assert_eq!(profile_kv(&p).unwrap().target, 81920);
 }

@@ -12,6 +12,8 @@ struct PageRef {
 struct PageLease {
     uint64_t generation{};
     bool live{}, reserved{}, immutable{};
+    uint32_t refs{};
+    bool writable{};
 };
 struct PageCopy {
     uint32_t slot_index{}, page_index{}, valid_tokens{};

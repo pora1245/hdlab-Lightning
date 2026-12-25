@@ -19,7 +19,24 @@ set_target_properties(test_glimmer15_e1 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${C
 
 if(BUILD_TESTING)
   # Opt-in only, like test_sampling_parallel_gpu.
+  add_executable(test_glimmer15_top16_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_glimmer15_top16_gpu.cu" ${hdlab_exe_manifest})
+  target_link_libraries(test_glimmer15_top16_gpu PRIVATE hdlab_glimmer15 hdlab_abi_shim hdlab_quant_fitq10 hdlab_core)
+  add_executable(test_glimmer15_reject_sampling_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_glimmer15_reject_sampling_gpu.cu"
+    ${hdlab_exe_manifest})
+  target_link_libraries(test_glimmer15_reject_sampling_gpu PRIVATE hdlab_glimmer15 hdlab_abi_shim hdlab_quant_fitq10 hdlab_core)
+  add_executable(test_glimmer15_phase1_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_glimmer15_phase1_gpu.cu"
+    ${hdlab_exe_manifest})
+  target_link_libraries(test_glimmer15_phase1_gpu PRIVATE hdlab_glimmer15 hdlab_abi_shim hdlab_quant_fitq10 hdlab_core)
   add_executable(test_glimmer15_ingest_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_glimmer15_ingest_gpu.cu"
     ${hdlab_exe_manifest})
   target_link_libraries(test_glimmer15_ingest_gpu PRIVATE hdlab_glimmer15 hdlab_quant_fitq10 hdlab_core)
+endif()
+
+if(HDLAB_ENABLE_VISION)
+  target_compile_definitions(hdlab_glimmer15 PRIVATE HDLAB_ENABLE_VISION=1)
+  if(BUILD_TESTING)
+    add_executable(test_glimmer15_vision_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_glimmer15_vision_gpu.cu"
+      ${hdlab_exe_manifest})
+    target_link_libraries(test_glimmer15_vision_gpu PRIVATE hdlab_glimmer15 hdlab_abi_shim hdlab_quant_fitq10 hdlab_core)
+  endif()
 endif()

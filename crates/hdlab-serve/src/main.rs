@@ -9,6 +9,7 @@ use hdlab_serve::{Gateway, vision::Bounds};
 use std::{path::PathBuf, time::Duration};
 
 struct Options {
+    loras: Vec<String>,
     launch: Launch,
     model: Option<String>,
     key: Option<String>,
@@ -16,6 +17,7 @@ struct Options {
 }
 impl Options {
     fn parse(args: &[String]) -> Result<Self> {
+        let mut loras = Vec::new();
         let mut mock = false;
         let mut profile = None;
         let mut checkpoint = None;
@@ -33,6 +35,10 @@ impl Options {
                 .next()
                 .with_context(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
+                "--lora" => {
+                    ensure!(!value.contains(','));
+                    loras.push(value.clone())
+                }
                 "--profile" => profile = Some(Profile::load(&std::fs::read_to_string(value)?)?),
                 "--checkpoint" => checkpoint = Some(PathBuf::from(value)),
                 "--listen" => listen = value.clone(),
@@ -64,7 +70,7 @@ impl Options {
             key.as_ref().is_none_or(|k| !k.trim().is_empty()),
             "empty API key"
         );
-        let launch = if let Some(mut profile) = profile {
+        let mut launch = if let Some(mut profile) = profile {
             if let Some(mode) = mode {
                 profile.execution.exec_mode = mode;
             }
@@ -83,11 +89,13 @@ impl Options {
                 ..Default::default()
             })
         };
+        launch.resolve_env()?;
         Ok(Self {
             launch,
             model,
             key,
             listen,
+            loras,
         })
     }
 }
@@ -109,8 +117,14 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let _trace = hdlab_worker::timetable::init(false)?;
     let options = Options::parse(&args)?;
+    if !options.loras.is_empty() {
+        let spec = options.loras.join(",");
+        hdlab_serve::lora::registry(&spec)?;
+        // SAFETY: single-threaded startup before tracing, worker spawn and Tokio.
+        unsafe { std::env::set_var("HDLAB_LORA_REGISTRY", spec) }
+    }
+    let _trace = hdlab_worker::timetable::init(false)?;
     let keys = options.key.as_deref().into_iter().collect::<Vec<_>>();
     let gateway = Gateway::from_launch(&exe, &keys, 1, options.launch, options.model)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -232,7 +246,8 @@ mod tests {
         let child = Launch::decode(&encoded).unwrap();
         let v: Value = serde_json::from_slice(&child.manifest().unwrap()).unwrap();
         assert!(v.get("mock").is_none());
-        assert_eq!(v.as_object().unwrap().len(), 19);
+        assert_eq!(v.as_object().unwrap().len(), 20);
+        assert_eq!(v["dspark_skip_multi_ingest"], false);
         assert_eq!(v["router_precision"], "fp32");
         assert_eq!(v["linear_state_dtype"], "fp32");
         assert_eq!(v["hw_fp8"], false);
