@@ -140,6 +140,11 @@ __device__ double temperature(const SampleInput& in) {
 __device__ double minimum(const SampleInput& in) {
     return in.params.temperature ? in.params.min_p : 0.;
 }
+// Keep the exact double comparison around the inclusive min-p boundary.
+__device__ double min_log_weight(const SampleInput& in) {
+    const double p = minimum(in);
+    return p > 0 ? log(p) - 1e-6 : -INFINITY;
+}
 __device__ unsigned bucket(double scaled) {
     return unsigned(fmin(255.,-scaled*16.));
 }
@@ -160,6 +165,7 @@ __device__ bool histogram(const SampleInput& in, double peak, unsigned part, uns
     h[threadIdx.x] = {};
     __syncthreads();
     const double temp = temperature(in);
+    const double cutoff = min_log_weight(in);
     visit_scores(in,part,n,[&](unsigned, double s) {
         same &= s == peak;
         if (s == -INFINITY) return;
@@ -177,6 +183,7 @@ __device__ bool histogram(const SampleInput& in, double peak, unsigned part, uns
             return;
         }
         double d = (s-peak)/temp;
+        if (d < cutoff) return;
         double w = exp(d);
         if (!kept_weight(in.params, w)) return;
         unsigned bin = bucket(d);
@@ -278,11 +285,12 @@ __global__ void collect(const SampleInput* inputs, const SampleBuffers* buffers)
     const double temp = temperature(in);
     // end * temperature / 16 is exact for a float temperature and an
     // eight-bit bin index. Keep the division for rounding at the boundary.
+    const double cutoff = min_log_weight(in);
     const double gap = end < bins ? double(end)*temp*0.0625 : INFINITY;
     visit_scores(in,blockIdx.x,n,[&](unsigned i, double s) {
         if (best.score-s >= gap) return;
         double d = (s-best.score)/temp;
-        if (bucket(d)>=end || !kept_weight(in.params,exp(d))) return;
+        if (d < cutoff || bucket(d)>=end || !kept_weight(in.params,exp(d))) return;
         unsigned active = __activemask();
         unsigned lane = threadIdx.x&31;
         unsigned start = 0;
@@ -368,6 +376,7 @@ __device__ void select(State& st, const SampleInput& in, double peak,
     __syncthreads();
     locate(st,st.coarse,rank,target,draw);
     unsigned group = st.group;
+    const double cutoff = min_log_weight(in);
     U64 bits = 0, mask = 0;
     unsigned ids = 0, idmask = 0;
     for (int digit=7; ; --digit) {
@@ -380,7 +389,7 @@ __device__ void select(State& st, const SampleInput& in, double peak,
             double s = score(in,i);
             if (s == -INFINITY || (key(s)&mask)!=bits) continue;
             double d = (s-peak)/temperature(in);
-            if (bucket(d)!=group) continue;
+            if (d < cutoff || bucket(d)!=group) continue;
             double w = exp(d);
             if (!kept_weight(in.params, w)) continue;
             if (residual) {
@@ -643,12 +652,14 @@ __global__ void finish(const SampleInput* inputs, const SampleBuffers* buffers,
             return;
         }
         const Residual residual{q,last,mass};
+        const double cutoff = min_log_weight(in);
         __syncthreads(); // All lanes must finish reading the original bins.
         st.coarse[t] = {};
         __syncthreads();
         for (size_t i=t; i<in.vocab; i+=256) {
             const double s = score(in,i);
             const double d = (s-best.score)/temperature(in);
+            if (d < cutoff) continue;
             const double w = exp(d);
             if (!kept_weight(p,w)) continue;
             const double v = residual.weight({s,unsigned(i)},w);
@@ -707,9 +718,11 @@ __global__ void residual_parts(const SampleInput* inputs, const SampleBuffers* b
         __shared__ Bin hist[bins];
         hist[t] = {};
         __syncthreads();
+        const double cutoff = min_log_weight(in);
         visit_scores(in,blockIdx.x,n,[&](unsigned i,double s) {
             if (s == -INFINITY || winner({s,i},residual.last).id!=i) return;
             double d = (s-best.score)/temperature(in);
+            if (d < cutoff) return;
             double weight = exp(d);
             if (!kept_weight(p,weight)) return;
             double v = residual.q->residual(i,weight/residual.mass);
@@ -751,10 +764,11 @@ __global__ void residual_parts(const SampleInput* inputs, const SampleBuffers* b
 } // namespace parallel_sampling
 
 cudaError_t launch_sample_parallel(const SampleInput* in, const SampleBuffers* b, SampleOutput* out,
-                                   SampleStatus* status, unsigned rows, cudaStream_t stream, bool has_proposal) {
+                                   SampleStatus* status, unsigned rows, cudaStream_t stream, bool has_proposal,
+                                   unsigned sms) {
     using namespace parallel_sampling;
     if (!rows || rows>65535 || !in || !b || !out || !status) return cudaErrorInvalidValue;
-    dim3 grid(sampling_parts(rows),rows);
+    dim3 grid(sampling_parts(rows,sms),rows);
     maxima<<<grid,256,0,stream>>>(in,b);
     if (auto e = cudaGetLastError(); e != cudaSuccess) return e;
     masses<<<grid,256,0,stream>>>(in,b);

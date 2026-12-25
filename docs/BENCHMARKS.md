@@ -370,11 +370,29 @@ Measured serially on a physical RTX 3060 12 GB with Golden `3L` / `5L` drafters 
 
 | Budget Tier | Model + Drafter | Peak VRAM | KV Pool | Live Verified Max Ctx | `T=0.0` tok/s | `T=0.6` tok/s | Vision E2E |
 |---|---|---:|---:|---:|---:|---:|:---:|
-| `8 GB Linux` (`7,434M`) | `t2-max` + NoDraft / **3L** / **5L** | 7,433 MiB | 227K / 161K / 95K | — | 44.9 / 97.7 / **115.0** *(115.7\*)* | 44.2 / 97.3 / **111.2** *(114.2\*)* | PASS |
+| `8 GB Linux` (`7,434M`) | `t2-max` + NoDraft / **3L** / **5L** | 7,433 MiB | 227K / 161K / 95K | **131,072** / **131,072** / **90,432** | 44.9 / 97.7 / **115.0** *(115.7\*)* | 44.2 / 97.3 / **111.2** *(114.2\*)* | PASS |
 | `8 GB Win11 Clean` (`7,190M`) | `t2-max` + **3L** / **5L** | 7,189 MiB | 124.1K / 57.9K | **117,888** / **54,976** | 97.7 / **115.0** | 97.3 / **111.2** | PASS |
 | `8 GB Win11 Strict` (`6,554M`) | `t2-max` + NoDraft / **3L** | 6,553 MiB | 92.7K / 26.9K | **88,064** / **21,504** | 44.9 / **97.7** | 44.2 / **97.3** | PASS |
-| `12 GB Linux` (`11,530M`) | `t3-max` + NoDraft / **3L** / **5L** | 11,527 MiB | 252K / 186K / 120K | — | 29.4 / 69.9 / **89.8** *(91.5\*)* | 29.1 / 65.0 / **93.1** *(91.8\*)* | PASS |
+| `12 GB Linux` (`11,530M`) | `t3-max` + NoDraft / **3L** / **5L** | 11,527 MiB | 252K / 186K / 120K | **131,072** / **131,072** / **113,920** | 29.4 / 69.9 / **89.8** *(91.5\*)* | 29.1 / 65.0 / **93.1** *(91.8\*)* | PASS |
 | `12 GB Win11 Clean` (`11,286M`) | `t3-max` + **3L** / **5L** | 11,285 MiB | 149.1K / 82.9K | **131,072** / **78,784** | 69.9 / **89.8** | 65.0 / **93.1** | PASS |
 | `12 GB Win11 Strict` (`10,650M`) | `t3-max` + NoDraft / **3L** | 10,649 MiB | 117.8K / 51.9K | **111,872** / **49,280** | 29.4 / **69.9** | 29.1 / **65.0** | PASS |
 
 *(\* With cumulative draft confidence threshold `0.05` enabled. Full unified checkpoint suite and raw logs: [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning).)*
+
+## Engine v5.3 — Universal NVIDIA GPU Compatibility & Hardware-Agnostic Auto-Tuning
+
+Key upgrades over `v5.2` (strictly `0 MiB` additional VRAM):
+- **Universal SM 8.0+ architecture & fatbin support:** unlocks Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_100`, `sm_120`), and `-virtual` PTX forward compatibility (`80-real;86-real;89-real;90-real;120-real;120-virtual`), with runtime `cudaFuncGetAttributes` image validation and clean pre-Ampere (`sm_75`) rejection.
+- **Hardware-agnostic auto-tuning (zero single-card overrides):** replaces `v5.2`'s `sm_120`/`84 SM` special cases with a physical Split-K wave + join-cost model, generalized 2D-grid wide RHT, **52-layer 2D-tiled SwiGLU+RHT** (zero register spills across all 5 SASS targets), dynamic L2 prefill band sizing (`1..16`), `< 75%` SM prefill retiling, `sm_86/87/89/120+` launch bounds, DFlash-2 fused QKV SM-fill guard, and `attention_splits` scaling up to `16` within existing verify scratch.
+- **OS & memory robustness:** wires Windows DXGI local VRAM budget clamping (`Budget - CurrentUsage`) directly into Glimmer initialization, removes the hardcoded `80 GiB` ceiling for `96 GB+` cards, switches host `embed_tokens` to 64B-aligned pageable memory with pinned DMA staging (Docker `RLIMIT_MEMLOCK`-safe), adds graceful VRAM fallback if host-mapped DFlash-2 codebooks are unavailable, and eliminates the GeForce FP64 `exp()` cliff when `min_p > 0`.
+
+### Head-to-Head `v5.2 → v5.3` Verification (`0.0 MiB` VRAM Delta, `100%` Strict Parity)
+
+- **RTX 5080 16 GB (Windows 11, `sm_120`, 8 prompts × 192 tok):** faster `ms/round` in **11/12** conditions with zero card-specific hardcoding, **6/6** `Mode::Strict` SHA-256 identical, **5/5** arena peaks identical (`0.0 MiB` delta):
+  - `16G t4-max + 5L`: `T=0` `22.66 → 22.29 ms/r` (**`-1.62%`**), `T=0.6` `23.13 → 22.76 ms/r` (**`-1.60%`**, tiled SwiGLU+RHT alone saves `-0.41 ms/r`).
+  - `16G t3-max + 5L`: `T=0` `18.13 → 17.90 ms/r` (`-1.25%`, `226.4 tok/s`), `T=0.6` `18.52 → 18.36 ms/r` (`-0.89%`, `232.7 tok/s`), `T=0.6 + min_p=0.05` `18.85 → 18.48 ms/r` (**`-1.99%`**, `240.2 tok/s`).
+  - `16G t2-max + 5L`: `T=0` `13.26 → 13.15 ms/r` (`-0.79%`, `273.7 tok/s`), `T=0.6 + min_p=0.05` `13.92 → 13.72 ms/r` (**`-1.45%`**).
+- **RTX 3060 12 GB (Linux, `sm_86`, 3 prompts × 128 tok):** **6/6** Fast conditions improved (`18/18` identical text), **4/4** `Mode::Strict` identical, `0.0 MiB` VRAM delta:
+  - `8G sim t2-max + 5L`: `T=0/0.6` `+0.51%`, `T=0.6 + min_p=0.05` `103.1 → 105.5 tok/s` (**`+2.32%`**).
+  - `12G t3-max + 5L`: `T=0/0.6` `+0.23% / +0.14%`, `T=0.6 + min_p=0.05` `86.9 → 88.3 tok/s` (**`+1.66%`**).
+- **10-GPU host scheduler sweep (`24–170 SMs`, `3–96 MiB L2`, `sm_80/86/89/90/120`):** verified unsplit `O` on RTX 4060/3060/4070/4080/5080, unsplit `Gate+Up` across all 10 cards, multi-split `Down`/`Draft FC` on A100/4090/H100/5090, and L2-bounded prefill bands (`1` on 3–6 MiB L2 → `4` on 24–36 MiB → `8` on 40–72 MiB → `16` on 96 MiB).

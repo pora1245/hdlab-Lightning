@@ -7,7 +7,7 @@
 namespace hdlab::fitq10 {
 // Relax the register cap by one CTA only for tiles that spill with CUDA 13.
 HDLAB_HD constexpr unsigned sm120_min_blocks(unsigned blocks, [[maybe_unused]] bool relax = true) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
     return relax && blocks > 1 ? blocks - 1 : blocks;
 #else
     return blocks;
@@ -175,8 +175,10 @@ static DecodeDevice decode_device() {
         const auto bus_bytes = attr(cudaDevAttrGlobalMemoryBusWidth) / 8;
         const auto mem_khz = attr(cudaDevAttrMemoryClockRate);
         const auto gbps = unsigned(2ull * bus_bytes * mem_khz / 1000000);
-        entry.props = {unsigned(prop.multiProcessorCount), unsigned(prop.l2CacheSize),
-                       attr(cudaDevAttrClockRate) / 1000, gbps, unsigned(prop.major * 10 + prop.minor)};
+        const unsigned sms = unsigned(prop.multiProcessorCount);
+        const unsigned mhz = attr(cudaDevAttrClockRate) / 1000;
+        entry.props = {sms, unsigned(prop.l2CacheSize), mhz ? mhz : 1600u,
+                       gbps ? gbps : std::max(256u, sms * 11u), unsigned(prop.major * 10 + prop.minor)};
         entry.ordinal = device;
     }
     return entry.props;
@@ -323,28 +325,44 @@ unsigned packed_stream_splits(const SegTab& table, unsigned sms, uint64_t bytes)
         return small_batch_splits(table, sms, bytes);
 #endif
     const unsigned kt = first.weight.layout.k_tiles();
-    // For Glimmer O, one WK=2 CTA per output chunk avoids the
-    // partial-store and join cost of splitting the short K dimension.
-    if (sms == 84 && rows >= 6 && rows <= 16 && table.count == 1 &&
-        first.weight.layout.rows == 6656 && first.weight.layout.columns == 4096 &&
-        first.output.dtype == Dtype::Bf16 && decode_device().arch == 120)
-        return 1;
     // Masked split WK=1 uses three CTAs/SM at T>=16 (stream_min_blocks).
     const bool masked = p.tile >= 16 && (first.output.dtype == Dtype::Bf16 || rows % p.tile);
     const uint64_t resident = (masked ? 3ull : 4ull) * sms;
     // T2/T3/T4 keep the same tile and counter count for every split count.
     const uint64_t capacity = (bytes - (p.total - p.partial_bytes)) / (p.partial_bytes / 2);
-    // Additional waves pay for partial writes and joins on every split.
-    // Fill one resident wave and prefer fewer joins for equal K slices.
     const unsigned limit = std::min<uint64_t>({8u, kt / 12u, resident / blocks, capacity});
+    const auto dev = decode_device();
+    const double mhz = dev.sm_mhz ? dev.sm_mhz : 1600u;
+    const double bw = dev.mem_gbps ? dev.mem_gbps : std::max(256u, sms * 11u);
+    const unsigned bits = code == Code::t2 ? 2 : code == Code::t3 ? 3 : 4;
+    const uint64_t logical_rows = p.partial_bytes / (8ull * rows);
+    const double weights = double(logical_rows) * kt * (8 * bits + 2);
+    // Approximate 6.5 bytes per active SM-cycle up to peak DRAM bandwidth.
+    // Additional row tiles can reuse a cache-resident weight matrix.
+    const double s_sat = std::min<double>(sms, bw * 1000 / (6.5 * mhz));
+    const double traffic = weights * (weights <= dev.l2_bytes / 2 ? 1 : p.tiles);
+    auto eval_ns = [&](unsigned n) {
+        const auto grid = blocks * n;
+        const unsigned wk = stream_wk(sms, grid, kt / n, p.tile, code);
+        const unsigned slots_per_sm = masked ? 3u : 4u;
+        const unsigned ctas_per_sm = std::max(1u, slots_per_sm / wk);
+        const auto waves_sm = ceil_div(grid, uint64_t(sms) * ctas_per_sm);
+        // Latency of a 64-column unpack + IMMA step, in SM clocks.
+        const double compute = waves_sm * ceil_div(kt, n * wk) * (240 + 48 * bits) * 1000.0 / mhz;
+        const double dram = traffic / bw * std::max(1.0, s_sat / grid);
+        const double partial = 2.0 * n * rows * logical_rows * sizeof(float);
+        const double join = n == 1 ? 0 : partial / (partial <= dev.l2_bytes ? 2 * bw : bw)
+                                           + (3200 + 256 * n) * 1000.0 / mhz;
+        return std::max(compute, dram) + join;
+    };
     unsigned best = 1;
-    unsigned cost = ceil_div(kt, stream_wk(sms, blocks, kt, p.tile, code));
+    double cost = eval_ns(1) * 0.95;
     for (unsigned n = 2; n <= limit; ++n) {
-        const unsigned wk = stream_wk(sms, blocks * n, kt / n, p.tile, code);
-        const unsigned candidate = ceil_div(kt, n * wk);
-        if (candidate >= cost) continue;
-        best = n;
-        cost = candidate;
+        const double candidate = eval_ns(n);
+        if (candidate < cost) {
+            cost = candidate;
+            best = n;
+        }
     }
     return best > 2 && workspace_bytes(table, {Mode::Fast, best}) > bytes ? 1 : best;
 }
@@ -550,24 +568,6 @@ __device__ __forceinline__ void clear_split_counters(uint32_t* split_cnt, uint64
 #include "fitq10_plain8_gemv.cuh"
 #include "fitq10_packed_gemv.cuh"
 
-bool rht_hq_swiglu(cudaStream_t stream, const __nv_bfloat16* gate, const __nv_bfloat16* up,
-                   const Sm80Weight& w, const PrequantPlan& plan, float clamp_limit) {
-    const unsigned k = w.layout.columns;
-    if (!plan.ok || !gate || !up || ((uintptr_t(gate) | uintptr_t(up)) & 7u) ||
-        k != plan.x.stride || k <= 8192 || k > 24576 || (k & 511u) || w.rot_in > 512) return false;
-    const SwigluInput input{gate, up, k, clamp_limit};
-    const unsigned rows = plan.x.rows;
-    // Leave registers for the FP32 activation. Two rounds of 24 warps
-    // cover the whole wide range without the 32-warp register cap.
-    if (rows <= 8 && k >= 24 * 512)
-        rht_reg512_wide_kernel<24, SwigluInput><<<rows, 768, 0, stream>>>(
-            input, w, plan.x, plan.split_cnt, plan.num_cnt, nullptr);
-    else
-        rht_reg512_wide_kernel<16, SwigluInput><<<rows, 512, 0, stream>>>(
-            input, w, plan.x, plan.split_cnt, plan.num_cnt, nullptr);
-    return true;
-}
-
 // Small batches: one CTA per complete rotation. The second launch must
 // still use a single scale across all rotations of the same row.
 template<unsigned Width>
@@ -771,6 +771,51 @@ void rht_quantize(RhtRows rows, unsigned K, const float* rotated,
     }
     sum = __reduce_add_sync(0xffffffff, sum);
     if (!lane) atomicAdd(rows.xsum + row, sum);
+}
+
+// Reuse the register path's exact activation, signs and butterfly order.
+__global__ __launch_bounds__(32)
+void swiglu_tile_kernel(SwigluInput input, const __grid_constant__ Sm80Weight w,
+                        RhtRows x, float* rotated, float* partial) {
+    const unsigned row = blockIdx.y, lane = threadIdx.x, base = blockIdx.x * 128;
+    float4 a, b, c, d;
+    rht_warp512_load<false>(input, w, row, base, lane, a, b, c, d);
+    auto* dst = reinterpret_cast<float4*>(rotated + size_t(row) * x.stride) + base + lane;
+    dst[0] = a;
+    dst[32] = b;
+    dst[64] = c;
+    dst[96] = d;
+    float m = fmaxf(fmaxf(amax4(a), amax4(b)), fmaxf(amax4(c), amax4(d)));
+    m = rht_block_max(m, 0, lane, 1, nullptr);
+    if (!lane) {
+        partial[row * gridDim.x + blockIdx.x] = m;
+        if (!blockIdx.x) x.xsum[row] = 0;
+    }
+}
+
+bool rht_hq_swiglu(cudaStream_t stream, const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                   const Sm80Weight& w, const PrequantPlan& plan, float clamp_limit) {
+    const unsigned k = w.layout.columns;
+    if (!plan.ok || !gate || !up || ((uintptr_t(gate) | uintptr_t(up)) & 7u) ||
+        k != plan.x.stride || k <= 8192 || k > 24576 || (k & 511u) || w.rot_in > 512) return false;
+    const SwigluInput input{gate, up, k, clamp_limit};
+    const unsigned rows = plan.x.rows;
+    if (plan.wide_temp && w.rot_in == 512) {
+        auto* partial = plan.wide_temp + size_t(rows) * k;
+        swiglu_tile_kernel<<<dim3(k / 512, rows), 32, 0, stream>>>(input, w, plan.x, plan.wide_temp, partial);
+        rht_quantize<<<dim3(k / quant_window, rows), 128, 0, stream>>>(
+            plan.x, k, plan.wide_temp, partial, k / 512, plan.split_cnt, plan.num_cnt);
+        return true;
+    }
+    // Leave registers for the FP32 activation. Two rounds of 24 warps
+    // cover the whole wide range without the 32-warp register cap.
+    if (rows <= 8 && k >= 24 * 512)
+        rht_reg512_wide_kernel<24, SwigluInput><<<rows, 768, 0, stream>>>(
+            input, w, plan.x, plan.split_cnt, plan.num_cnt, nullptr);
+    else
+        rht_reg512_wide_kernel<16, SwigluInput><<<rows, 512, 0, stream>>>(
+            input, w, plan.x, plan.split_cnt, plan.num_cnt, nullptr);
+    return true;
 }
 
 template<bool Swizzled = false>
@@ -1919,7 +1964,18 @@ PrequantPlan prequant_plan(const SegTab& table, Workspace scratch, LaunchOptions
     if (!plan(table, options, p) || !scratch.data || scratch.bytes < p.total ||
         uintptr_t(scratch.data) % 16) return {};
     resolve_mid_batch_splits(table, options, scratch.bytes, p);
-    return layout_workspace(table, p, scratch.data, options.splits);
+    auto result = layout_workspace(table, p, scratch.data, options.splits);
+    const auto k = result.x.stride;
+    const auto rows = result.x.rows;
+    const uint64_t tail = (p.total + 15ull) & ~15ull;
+    const uint64_t temp = uint64_t(rows) * (k + k / 512) * sizeof(float);
+    if (options.mode == Mode::Fast && table.segments[0].weight.rot_in == 512 &&
+        k <= 24576 && tail <= scratch.bytes && temp <= scratch.bytes - tail) {
+        const auto dev = decode_device();
+        if (wide_rht(rows, k, dev.sms, dev.l2_bytes, temp))
+            result.wide_temp = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch.data) + tail);
+    }
+    return result;
 }
 } // namespace sm80
 
@@ -2082,14 +2138,11 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
         const bool exact_two_pass = options.splits == 1 && input.rows <= 16 &&
                                     tiles > 1 && temp_bytes == temp;
         const bool fast_rht_ok = options.mode == Mode::Fast && input.columns > 0u && !exact_two_pass;
-        // On the 84-SM 5080 the 33,280-column draft FC and wide MLP
-        // underfill the GPU with one RHT block per row. Use one block per
-        // 512 columns when the existing lease has room after all counters.
         const uint64_t tail = (p.total + 15ull) & ~15ull;
-        const bool wide_tiles = fast_rht_ok && input.rows <= 16 && w.rot_in == 512 &&
-                                input.columns > 8192 && input.columns <= 33280 &&
+        const auto dev = decode_device();
+        const bool wide_tiles = fast_rht_ok && w.rot_in == 512 &&
                                 tail <= scratch.bytes && temp <= scratch.bytes - tail &&
-                                decode_device().sms == 84 && decode_device().arch == 120;
+                                wide_rht(input.rows, input.columns, dev.sms, dev.l2_bytes, temp);
         // Borrow only the following MMA's partials, never live split counters.
         // Leave larger batches and exact-size workspaces on their existing paths.
         const bool tiled = fast_rht_ok && tiles > 1 &&
@@ -2397,13 +2450,13 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
                     if (use64) {
                         dense_packed_imma64_2x2_kernel<C, Bf16, Compact>
                             <<<direct_grid, 128, sizeof(PrefillPacked64Stage), stream>>>(
-                                table_main, x_main, options.skip, decode_device().large_l2());
+                                table_main, x_main, options.skip, decode_device().l2_bytes);
                         return;
                     }
                 }
                 dense_packed_imma128_2x2_kernel<C, Bf16, Compact>
                     <<<direct_grid, 128, sizeof(PrefillPackedStage), stream>>>(
-                        table_main, x_main, options.skip, decode_device().large_l2());
+                        table_main, x_main, options.skip, decode_device().l2_bytes);
             };
             if (w.layout.rows % M_CTA) launch.template operator()<true>();
             else launch.template operator()<false>();
@@ -3082,7 +3135,7 @@ Status init_sm80() {
         !configure(plain8_gemv_k4_kernel<8, false>) || !configure(plain8_gemv_k4_kernel<1, true>) ||
         !configure(plain8_gemv_k4_kernel<4, true>) || !configure(plain8_gemv_k4_kernel<8, true>) ||
         !configure(canonical_i8) || !configure(rht_hq) || !configure(rht_rot_amax) ||
-        !configure(rht_quantize) || !configure(moe_combine) || !configure(independent_rht) ||
+        !configure(swiglu_tile_kernel) || !configure(rht_quantize) || !configure(moe_combine) || !configure(independent_rht) ||
         !configure(mma_kernel<8, Code::t5, false, true>, sizeof(Stage<8>)) ||
         !configure(mma_kernel<8, Code::t5, true, true>, sizeof(Stage<8>) + dense_prefix<Code::t5>()) ||
         !configure_dense.template operator()<Code::plain8>() ||

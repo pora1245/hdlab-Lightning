@@ -9,6 +9,14 @@ using namespace hdlab::glimmer15;
 using BF = __nv_bfloat16;
 
 static void geometry() {
+    static_assert(attention_splits(28, 32, 1) == 1);
+    static_assert(attention_splits(46, 32, 1) == 2);
+    static_assert(attention_splits(84, 32, 1) == 3);
+    static_assert(attention_splits(108, 32, 1) == 4);
+    static_assert(attention_splits(128, 32, 1) == 4);
+    static_assert(attention_splits(170, 32, 1) == 4);
+    static_assert(attention_splits(170, 32, 1, 16) == 6);
+    static_assert(attention_splits(170, 32, 2, 16) == 3);
     ModelConfig target;
     target.num_attention_heads = 32;
     target.num_key_value_heads = 2;
@@ -569,7 +577,7 @@ void DriverFixture::verify_tc_attention() {
         CHECK(!std::memcmp(reference, fp, bytes));
         b.opt_decode = false;
         // Make ignoring splits == 0 observable even on a one-split device.
-        b.decode_split_limit = attention_splits(82, heads, 1);
+        b.decode_split_limit = attention_splits(82, heads, 1, 4);
         CHECK(cudaMemsetAsync(fp, 0xff, bytes, stream) == cudaSuccess);
         dispatch(1, fp, nullptr);
         CHECK(cudaStreamSynchronize(stream) == cudaSuccess);

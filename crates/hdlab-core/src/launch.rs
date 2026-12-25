@@ -2,7 +2,7 @@
 //! The HTTP credential and served model alias never cross this boundary.
 pub use crate::planner::PrefixCacheMode;
 use crate::{
-    planner::{GIB, Profile},
+    planner::Profile,
     state::Execution,
 };
 use anyhow::{Result, ensure};
@@ -121,7 +121,7 @@ impl Launch {
             "ple_table": p.and_then(|p| p.ple_table.as_deref()).unwrap_or("int8row"),
             "vision": p.is_some_and(|p| p.vision),
             "drafter": p.map_or("off", |p| if p.dspark() && !p.deepseek_v41() { "block-tap" } else { p.draft.as_str() }),
-            "available_bytes": p.and_then(|p| p.available_bytes).unwrap_or(80 * GIB),
+            "available_bytes": p.and_then(|p| p.available_bytes).unwrap_or(0),
             "exec_mode": e.exec_mode,
             "router_precision": e.router_precision,
             "linear_state_dtype": e.linear_state_dtype,
@@ -166,6 +166,23 @@ impl Launch {
         }
         Ok(serde_json::to_vec(&value)?)
     }
+}
+
+#[test]
+fn glimmer_memory_ceiling() -> Result<()> {
+    for limit in [None, Some(96 * crate::planner::GIB)] {
+        let mut profile = Profile::load(include_str!(
+            "../../../configs/glimmer15_fitq10_tp1_a100.toml"
+        ))?;
+        profile.available_bytes = limit;
+        let launch = Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: None,
+        };
+        let manifest: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+        assert_eq!(manifest["available_bytes"], limit.unwrap_or(0));
+    }
+    Ok(())
 }
 
 #[test]

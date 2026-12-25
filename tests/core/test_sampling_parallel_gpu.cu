@@ -25,6 +25,12 @@ enum class Case { Filtered, Uniform, Nan, Inf, Empty, Ties, Boundary };
 constexpr unsigned max_rows = 32, width = 2048, wide = 32768, k = 5;
 
 int main() {
+    for (unsigned sms : {24u,28u,46u,76u,82u,84u,108u,128u,132u,170u}) {
+        for (unsigned rows = 1; rows <= 256; ++rows) {
+            unsigned n = sampling_parts(rows,sms);
+            CHECK(n && n <= sampling_parts(rows) && rows*n <= 256);
+        }
+    }
     Managed<float> logits(wide);
     Managed<unsigned> counts(wide), guard(wide/32), masks(max_rows*wide/32);
     Managed<SampleInput> inputs(max_rows);
@@ -71,7 +77,7 @@ int main() {
             codes[r] = SampleStatus::Capacity;
             results[r] = {};
         }
-        check(launch_sample_parallel(inputs.data,buffers.data,results.data,codes.data,rows,nullptr));
+        check(launch_sample_parallel(inputs.data,buffers.data,results.data,codes.data,rows,nullptr,true,tests % 2 ? 28 : 0));
         check(cudaDeviceSynchronize());
         auto equal = [](Logprob a, Logprob b) {
             return a.token == b.token && std::abs(a.logprob-b.logprob) < 1e-4f;

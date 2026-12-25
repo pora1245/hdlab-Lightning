@@ -27,8 +27,8 @@ neither set, all live requests share an unauthenticated tenant, including
 KV administration.
 
 The worker passes sealed JSON through `OpenC.manifest_fd`. The profile can
-override `ple_table` (default `int8row`) and `available_bytes` (default
-80 GiB). Probed device and rank limits still apply. A build using the
+override `ple_table` (default `int8row`) and `available_bytes` (default `0`,
+meaning use probed device memory). Probed device and rank limits still apply. A build using the
 bundled CPU fixture rejects live launches. The native loader must accept
 the JSON manifest and verify the checkpoint. Backend errors stop startup.
 

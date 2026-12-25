@@ -184,8 +184,45 @@ static void fallbacks() {
     run(Mode::Fast, 8, 0, 2);
 }
 
+static void wide_swiglu_parity() {
+    Fixture f;
+    constexpr unsigned k = 19968, max_rows = 16;
+    Sm80Weight w{{128,k,Code::t3},512,1,1.f,false,{},nullptr};
+    auto data = f.array<uint8_t>(w.bytes());
+    w.data = data;
+    std::mt19937 rng(507);
+    for (size_t i = 0; i < w.bytes(); ++i) data[i] = uint8_t(rng());
+    auto gate = f.array<BF>(max_rows * k), up = f.array<BF>(max_rows * k);
+    for (unsigned i = 0; i < max_rows * k; ++i) {
+        gate[i] = float(int(rng() % 4097) - 2048) / 256.f;
+        up[i] = float(int(rng() % 4097) - 2048) / 256.f;
+    }
+    for (unsigned rows : {1u, 4u, 8u, 12u, 16u}) {
+        auto make = [&] {
+            sm80::PrequantPlan p{};
+            p.ok = true;
+            p.x = {f.array<int8_t>(k * rows), f.array<float>(rows), f.array<int>(rows), k, rows};
+            p.split_cnt = f.array<unsigned>(52);
+            p.num_cnt = 52;
+            std::memset(p.split_cnt, 0xff, 52 * sizeof(unsigned));
+            return p;
+        };
+        auto ref = make(), tiled = make();
+        tiled.wide_temp = f.array<float>(rows * (k + k / 512));
+        CHECK(sm80::rht_hq_swiglu(f.stream, gate, up, w, ref));
+        CHECK(sm80::rht_hq_swiglu(f.stream, gate, up, w, tiled));
+        CHECK(cudaStreamSynchronize(f.stream) == cudaSuccess);
+        CHECK(!std::memcmp(ref.x.xq, tiled.x.xq, rows * k));
+        CHECK(!std::memcmp(ref.x.xamax, tiled.x.xamax, rows * sizeof(float)));
+        CHECK(!std::memcmp(ref.x.xsum, tiled.x.xsum, rows * sizeof(int)));
+        for (unsigned i = 0; i < 52; ++i) CHECK(!tiled.split_cnt[i]);
+    }
+    std::cout << "SwiGLU 512-wide tiled vs register path bit parity passed\n";
+}
+
 int main() {
     CHECK(init_sm80() == DispatchStatus::Ok);
+    wide_swiglu_parity();
     fallbacks();
     parity(Code::t2, false);
     parity(Code::t2, true);

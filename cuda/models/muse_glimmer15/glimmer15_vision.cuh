@@ -134,6 +134,7 @@ class GlimmerVisionTower {
     cudaStream_t copy{};
     cudaEvent_t ready[2]{},done[2]{};
     B* large{};
+    B* large_host{};
     uint64_t large_bytes{};
     // A full Exact BF16 block takes ~71 MiB. Use one bank on the compute
     // stream when two would exceed the 130 MiB tail including page rounding.
@@ -146,7 +147,7 @@ public:
         if(copy)cudaStreamDestroy(copy);
         for(int i=0;i<2;++i){if(ready[i])cudaEventDestroy(ready[i]);if(done[i])cudaEventDestroy(done[i]);}
         if(host)cudaFreeHost(host);
-        if(large)cudaFreeHost(large);
+        if(large_host)cudaFreeHost(large_host);
     }
     void sync_copy() { if (copy) cudaStreamSynchronize(copy); }
     uint64_t pinned_weights()const{return streaming?layout.bytes:0;}
@@ -173,8 +174,17 @@ public:
         // Keep the repeatedly scanned attention planes in device memory
         // ahead of Q and X, which are read only once per layer.
         large_bytes=uint64_t(max_tokens)*4*D*8;
-        if(max_tokens>1024 && large_bytes/4*3>c_bytes)
-            check(cudaHostAlloc(&large,large_bytes,cudaHostAllocMapped));
+        if(max_tokens>1024 && large_bytes/4*3>c_bytes){
+            int device{};
+            cudaDeviceProp prop{};
+            check(cudaGetDevice(&device));
+            check(cudaGetDeviceProperties(&prop,device));
+            if(!prop.canMapHostMemory)throw std::runtime_error("vision overflow needs mapped host memory");
+            check(cudaHostAlloc(&large_host,large_bytes,cudaHostAllocMapped));
+            void* mapped=nullptr;
+            check(cudaHostGetDevicePointer(&mapped,large_host,0));
+            large=static_cast<B*>(mapped);
+        }
     }
     B* encode(cudaStream_t st,qlinear::Context ctx,const B* patches,Grid grid,B* output,
               B* text_c=nullptr,uint64_t c_bytes=0){
@@ -246,10 +256,10 @@ public:
             if(!i){
                 const auto bytes=size_t(n)*1176*2;
                 if(v==large) {
-                    // Mapped overflow rows are host addresses. Drain any
+                    // Use the CPU alias of the mapped plane. Drain any
                     // preceding image access before writing them on the CPU.
                     check(cudaStreamSynchronize(st));
-                    std::memcpy(v,patches,bytes);
+                    std::memcpy(large_host,patches,bytes);
                 } else {
                     check(cudaMemcpyAsync(v,patches,bytes,cudaMemcpyHostToDevice,st));
                 }

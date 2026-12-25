@@ -1,6 +1,6 @@
 # HDLab Lightning
 
-Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 1.0` mixed-precision trellis (`t2`, `t3`, `t3p5`, `t4`, `t5`, `plain8`), `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, tree-verified speculative decoding (`DFlash-2` v5.2 with exact stochastic `T>0` Top-4 tree, `DSpark`), RAM-streaming multimodal vision (14 pure-Rust image formats, `0 MiB` permanent GPU weights), CUDA Graph decode/prefill execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Tested on NVIDIA Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
+Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 1.0` mixed-precision trellis (`t2`, `t3`, `t3p5`, `t4`, `t5`, `plain8`), `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, tree-verified speculative decoding (`DFlash-2` v5.3 with exact stochastic `T>0` Top-4 tree, `DSpark`), RAM-streaming multimodal vision (14 pure-Rust image formats, `0 MiB` permanent GPU weights), hardware-agnostic SM/L2/bandwidth auto-tuning (zero single-card overrides), CUDA Graph decode/prefill execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports NVIDIA Ampere (`sm_80`, `sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_120` + PTX forward compatibility); physically verified on Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
 
 ## Footprint
 
@@ -37,7 +37,8 @@ The CUDA backend pre-allocates and seals all weight, activation, and paged KV ar
 Requires Linux x86-64, CUDA Toolkit (12.x/13.x), CMake `>= 3.24`, a C++20 compiler, Python `>= 3.10`, and Rust matching [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```bash
-# CUDA backend and tools (sm_80 + sm_86; add 120-real for Blackwell)
+# CUDA backend and tools (Ampere sm_80/86; for a universal 5-arch fatbin + PTX pass:
+#   -DCMAKE_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;120-real;120-virtual")
 cmake -S . -B build \
   -DHDLAB_WITH_CUDA=ON \
   -DHDLAB_FAST_FMAD=ON \
@@ -115,11 +116,11 @@ All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOC
 
 | Hardware / OS | Arch | Tested model | Format | `B=1` decode | Peak batch / concurrent | Prefill | Speculative (`C=1`) |
 |---|---|---|---|---:|---:|---:|---:|
-| RTX 5080 16 GB (Windows 11, **v5.2**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4-max` + Golden `5L` + RAM Vision | 55.6 tok/s (NoDraft) | — | — | **194.0 / 167.0 tok/s** (`T=0/0.6`, `82.0K` eff KV) |
-| RTX 5080 16 GB (Windows 11, **v5.2**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3-max` + Golden `5L` + RAM Vision | 72.4 tok/s (NoDraft) | — | — | **223.8 / 216.0 tok/s** (`T=0/0.6`, `585.2K` eff KV) |
-| RTX 5080 16 GB (Windows 11, **v5.2**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2-max` + Golden `5L` + RAM Vision | 103.1 tok/s (NoDraft) | — | — | **271.4 / 252.6 tok/s** (`T=0/0.6`, `1.19M` eff KV) |
-| RTX 3060 12 GB (Linux, **v5.1+**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3-max` + Golden `5L/3L` + RAM Vision | 29.4 tok/s (NoDraft) | — | — | **91.5 / 91.8 tok/s** (`5L`, `119.9K` KV) / **69.9** (`3L`, `186K` KV) |
-| RTX 3060 12 GB (`8 GB` cap, **v5.1+**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2-max` + Golden `5L/3L` + RAM Vision | 44.9 tok/s (NoDraft) | — | — | **115.7 / 114.2 tok/s** (`5L`, `95K` KV) / **97.7** (`3L`, `161K` KV) |
+| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4-max` + Golden `5L` + RAM Vision | 55.6 tok/s (NoDraft) | — | — | **189.1 / 176.6 tok/s** (`-1.6% ms/r` vs v5.2, `82.0K` eff KV) |
+| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3-max` + Golden `5L` + RAM Vision | 72.4 tok/s (NoDraft) | — | — | **226.4 / 232.7 tok/s** (`-1.3% ms/r`, `min_p`: **240.2**, `585.2K` eff KV) |
+| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2-max` + Golden `5L` + RAM Vision | 103.1 tok/s (NoDraft) | — | — | **273.7 / 245.1 tok/s** (`-0.8% ms/r`, `1.19M` eff KV) |
+| RTX 3060 12 GB (Linux, **v5.3**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3-max` + Golden `5L/3L` + RAM Vision | 29.4 tok/s (NoDraft) | — | — | **91.5 / 91.8 tok/s** (`5L`, `119.9K` KV, `min_p` `+1.7%`) / **69.9** (`3L`, `186K` KV) |
+| RTX 3060 12 GB (`8 GB` cap, **v5.3**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2-max` + Golden `5L/3L` + RAM Vision | 44.9 tok/s (NoDraft) | — | — | **115.7 / 114.2 tok/s** (`5L`, `95K` KV, `min_p` `+2.3%`) / **97.7** (`3L`, `161K` KV) |
 | RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `DFlash-2 t2-ldlq` | 53.0 tok/s (NoDraft) | 1,215.4 tok/s (`DFlash-2 C=8`, `151.9/u`) | 5,285 tok/s (`P=512`) | 403.8 tok/s (`82.3K` KV, `0 B` paging) |
 | RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 69.0 tok/s (NoDraft) | 2,011.9 tok/s (`B=80`) / 700.6 (`DFlash-2 C=4`) | 5,209 tok/s (`P=512`) | 373.3 tok/s (`547.3K` KV) |
 | RTX 3060 12 GB (Linux) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 29.3 tok/s (NoDraft) | 534.4 tok/s (`B=30`) / 267.6 (`DFlash-2 C=4`) | 1,388 tok/s (`P=512`) | 166.7 tok/s (`107.8K` KV) |
@@ -128,7 +129,7 @@ All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOC
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `BF16` + `DFlash-2` | 34.7 tok/s | 1,482.3 tok/s (`B=64`) | 2,885 tok/s (`P=1024`, 0 `cuBLASLt`) | 217.2 tok/s (`2.87M` KV) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 142.0 tok/s (`FMAD`) / 110.7 | 1,736.7 tok/s (`C=32`) | 11,263 tok/s (`4K`, 0 `cuBLASLt`) | 129.0 tok/s (`DSpark`) |
 
-Unified `Muse-Glimmer 1.5 30B` checkpoints (`t4-max`, `t3-max`, `t2-max`, Golden `3L`/`5L` drafters, `vision_t4`): [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning). Full concurrency sweeps, Engine v5.2 RTX 5080 and RTX 3060 tables, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Unified `Muse-Glimmer 1.5 30B` checkpoints (`t4-max`, `t3-max`, `t2-max`, Golden `3L`/`5L` drafters, `vision_t4`): [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning). Full concurrency sweeps, Engine v5.2/v5.3 RTX 5080 and RTX 3060 tables, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Host gates
 

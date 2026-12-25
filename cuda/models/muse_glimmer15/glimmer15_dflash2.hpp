@@ -47,15 +47,14 @@ struct DFlash2Fitq {
     bool host_codebooks{};
     bool needs_f32_out{};
 
-    static bool env_host_codebooks() {
+    static bool env_host_codebooks(bool host_embed) {
         if (const char* v = std::getenv("HDLAB_DFLASH2_HOST_CODEBOOK"))
             return std::string(v) != "0";
-        if (const char* e = std::getenv("HDLAB_GLIMMER_HOST_EMBED"))
-            return std::string(e) == "1";
-        return false;
+        return host_embed;
     }
 
-    DFlash2Fitq(const std::string& path, fitq10::Mode mode) : options{mode}, host_codebooks{env_host_codebooks()} {
+    DFlash2Fitq(const std::string& path, fitq10::Mode mode, bool host_embed = false)
+        : options{mode}, host_codebooks{env_host_codebooks(host_embed)} {
         fitq10::ReadOptions ro{};
         ro.verify = fitq10::VerifyMode::Streamed;
         ro.allow_unpinned = true;
@@ -148,7 +147,7 @@ struct DFlash2Config {
     }
 
     static bool load(const std::string& dir, DFlash2Config& out, std::string* err = nullptr,
-                     fitq10::Mode mode = fitq10::Mode::Fast) try {
+                     fitq10::Mode mode = fitq10::Mode::Fast, bool host_embed = false) try {
         out = {};
         std::string txt;
         auto fail = [&](const char* msg) { if (err) *err = msg; return false; };
@@ -157,7 +156,7 @@ struct DFlash2Config {
         const bool direct = dir.ends_with(".fitq");
         const auto path = direct ? dir : dir + "/drafter.fitq";
         if (direct || std::filesystem::exists(path)) {
-            out.fitq = std::make_shared<DFlash2Fitq>(path, mode);
+            out.fitq = std::make_shared<DFlash2Fitq>(path, mode, host_embed);
             Val meta;
             if (!ModelConfig::parse_config(out.fitq->file.meta, meta)) return fail("invalid FITQ metadata");
             const Val* scope = meta.get("drafter");

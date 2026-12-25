@@ -2067,7 +2067,7 @@ static int mladec_run(
             return pick(vec16, [&](auto t3) {
                 return pick(exact_p, [&](auto t4) {
                     return pick(rope != nullptr, [&](auto t5) {
-                        if constexpr (decltype(t2)::value) {
+                        if constexpr (std::remove_reference_t<decltype(t2)>::value) {
                             return pick(use_extra_fp4, [&](auto t6) { return dispatch(t1, t2, t3, t4, t5, t6, std::false_type{}); });
                         } else {
                             return dispatch(t1, t2, t3, t4, t5, std::false_type{}, std::false_type{});

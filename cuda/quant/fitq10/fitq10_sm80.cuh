@@ -182,8 +182,7 @@ HDLAB_HD constexpr unsigned packed_linear_tile(unsigned rows, unsigned chunks, u
     // Share weight reads only if the 64-row grid still fills the device.
     // For taller inputs, subdivide a severely underfilled 128-row grid.
     if (rows <= 64) return policy && reuse && blocks >= sms ? 64 : 32;
-    if (blocks * 3 < sms) return policy && rows <= 128 && reuse ? 64 : 32;
-    if (rows < 96 && blocks < sms) return policy ? 64 : 32;
+    if (blocks * 4 < uint64_t(sms) * 3) return policy && rows <= 128 && reuse ? 64 : 32;
     return 128;
 }
 
@@ -191,6 +190,17 @@ HDLAB_HD constexpr unsigned packed_linear_tile(unsigned rows, unsigned chunks, u
 // of a 32-lane shared packet. The preceding chunks always have 32 lanes.
 HDLAB_HD constexpr unsigned packed_packet_index(unsigned i, unsigned lanes) {
     return (i / 32) * lanes + (i & (lanes - 1));
+}
+
+HDLAB_HD constexpr unsigned l2_band_tiles(unsigned l2, unsigned tile, unsigned k) {
+    unsigned n = 1;
+    while (n < 16 && 4ull * n * tile * k <= l2) n *= 2;
+    return n;
+}
+
+constexpr bool wide_rht(unsigned rows, unsigned k, unsigned sms, unsigned l2, uint64_t temp) {
+    return rows <= 16 && k > 8192 && k <= 33280 &&
+           (k > 24576 || (2u * rows < sms && (2 * temp <= l2 || 4u * rows < sms)));
 }
 
 unsigned decode_sms();
@@ -207,6 +217,7 @@ struct PrequantPlan {
     uint64_t num_cnt{};
     uint32_t splits{1};
     bool ok{};
+    float* wide_temp{};
 };
 PrequantPlan prequant_plan(const SegTab& table, Workspace scratch, LaunchOptions options);
 

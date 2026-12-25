@@ -1,4 +1,8 @@
 #include <bit>
+#include "core/platform_os.hpp"
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include "abi/platform_handle.hpp"
 #include "core/static_arena.hpp"
 #include "models/muse_glimmer15/glimmer15_driver.hpp"
@@ -77,11 +81,26 @@ __global__ void scatter_counts(uint32_t* counts, const PenaltyPair* pairs, uint3
 
 constexpr uint32_t decode_rows = 16u;
 
-// Fill one wave of active query heads, capped by the four-way attention reduction.
-constexpr uint32_t attention_splits(unsigned sms, uint32_t heads, uint32_t rows) {
+// Cover the SMs without exceeding the reserved partial buffer.
+constexpr uint32_t attention_splits(unsigned sms, uint32_t heads, uint32_t rows, uint32_t cap = 4u) {
     const uint64_t blocks = uint64_t(heads) * rows;
     if (!blocks || !sms) return 0;
-    return std::min(4u, 1u + unsigned((sms - 1u) / blocks));
+    return std::min(cap, 1u + unsigned((sms - 1u) / blocks));
+}
+
+bool available_memory(int device, size_t& available, size_t& total) {
+    if (cudaMemGetInfo(&available, &total) != cudaSuccess) return false;
+#ifdef _WIN32
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
+    uint64_t budget{}, used{};
+    if (!prop.tccDriver && platform::query_dxgi_local_vram(
+            reinterpret_cast<const uint8_t*>(prop.luid), budget, used))
+        available = std::min<uint64_t>(available, budget > used ? budget - used : 0);
+#else
+    (void)device;
+#endif
+    return true;
 }
 
 constexpr uint32_t sampler_top = 20;
@@ -224,6 +243,8 @@ struct LinearScratch {
             if (verify_rows && cfg.kv_format == KvFormat::RhtInt8Kv && cfg.num_key_value_heads &&
                 (cfg.num_attention_heads / cfg.num_key_value_heads) % 16u == 0)
                 verify_tc_split_limit = std::max(decode_split_limit, std::min(16u, verify_rows <= 64u ? 16u : 8u));
+            if (mode == ExecMode::Fast && kind == qlinear::QuantKind::Fitq10)
+                decode_split_limit = attention_splits(sms, cfg.num_attention_heads, 1, verify_tc_split_limit);
             split_bytes = uint64_t(std::max(decode_rows, verify_rows)) * cfg.num_attention_heads *
                           std::max(decode_split_limit, verify_tc_split_limit) * sizeof(AttentionPartial);
         }
@@ -255,12 +276,12 @@ bool env_use_graph(const char* name = "HDLAB_GLIMMER_GRAPH") {
     return true;
 }
 
-bool env_host_embed(uint64_t total_vram) {
+bool env_host_embed(uint64_t available) {
     if (const char* v = std::getenv("HDLAB_GLIMMER_HOST_EMBED")) {
         if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0) return true;
         if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) return false;
     }
-    return total_vram > 0 && total_vram <= (20ull << 30);
+    return available <= (20ull << 30);
 }
 
 bool valid_int4_mode() {
@@ -659,7 +680,15 @@ struct Driver::Impl {
     std::vector<ProfRec> prof_recs;
     uint32_t prof_idx{0};
     Driver::StageProfile prof_acc{};
-    std::vector<uint8_t> h_embed_vec;
+    uint8_t* h_tok_embeddings{};
+    void free_host_embeddings() {
+#ifdef _WIN32
+        _aligned_free(h_tok_embeddings);
+#else
+        std::free(h_tok_embeddings);
+#endif
+        h_tok_embeddings = nullptr;
+    }
     __nv_bfloat16* h_embed_stage{};
     uint64_t h_embed_stage_bytes{};
 
@@ -681,7 +710,7 @@ struct Driver::Impl {
         }
         auto& dc = draft.cfg;
         const auto mode = opts.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict;
-        if (!dc.hidden_size && !DFlash2Config::load(opts.draft_dir, dc, &err, mode)) {
+        if (!dc.hidden_size && !DFlash2Config::load(opts.draft_dir, dc, &err, mode, use_host_embed)) {
             dc = {};
             return false;
         }
@@ -689,6 +718,7 @@ struct Driver::Impl {
             err = "FITQ10 targets and drafters must be paired";
             return false;
         }
+        draft.place_codebooks();
         dc.kv_format = opts.draft_kv_format;
         constexpr std::array<uint32_t, 5> tap_layers{1, 13, 25, 37, 49};
         if (dc.hidden_size != cfg.hidden_size || dc.vocab_size != cfg.vocab_size ||
@@ -1186,12 +1216,22 @@ struct Driver::Impl {
             }
         }
 
+        // Only h_embed_stage needs to be pinned for DMA.
+        free_host_embeddings();
         if (use_host_embed) {
-            h_embed_vec.resize(host_embed_bytes);
+#ifdef _WIN32
+            h_tok_embeddings = static_cast<uint8_t*>(_aligned_malloc(host_embed_bytes, 64));
+#else
+            h_tok_embeddings = static_cast<uint8_t*>(std::aligned_alloc(64, align_up(host_embed_bytes, 64)));
+#endif
+            if (!h_tok_embeddings) {
+                if (err) *err = "host embedding allocation failed";
+                return false;
+            }
         }
         for (auto& sl : slots) {
             if (sl.kind == Slot::Embed && use_host_embed) {
-                sl.dst_host = h_embed_vec.data();
+                sl.dst_host = h_tok_embeddings;
             } else {
                 sl.dst_dev = w_buf + reinterpret_cast<uintptr_t>(sl.dst_dev);
             }
@@ -1536,7 +1576,10 @@ struct Driver::Impl {
         uint64_t req_pages = ac.pages ? ac.pages : 0u;
         if (req_pages == 0) {
             size_t free_b = 0, tot_b = 0;
-            cudaMemGetInfo(&free_b, &tot_b);
+            if (!available_memory(device, free_b, tot_b)) {
+                if (err) *err = "cudaMemGetInfo failed during KV sizing";
+                return false;
+            }
             const uint64_t guard = ac.guard_bytes ? ac.guard_bytes : (512ull << 20);
             if (draft.cfg.fitq) {
                 // W, fixed scratch and both rings are already resident. Keep the
@@ -1556,8 +1599,13 @@ struct Driver::Impl {
                     return false;
                 }
             } else {
-                const uint64_t usable_p = (free_b > guard + (1ull << 30)) ? (free_b - guard - (1ull << 30)) : (256ull << 20);
-                req_pages = std::max(uint64_t(64), usable_p / page_bytes);
+                const uint64_t budget = free_b > guard ? free_b - guard : 0;
+                const uint64_t reserve = (1ull << 30) + align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                req_pages = budget > reserve ? (budget - reserve) / page_bytes : 0;
+                if (req_pages < max_slots) {
+                    if (err) *err = "insufficient memory for KV pages and guard";
+                    return false;
+                }
             }
         }
         max_pages = uint32_t(req_pages);
@@ -1652,7 +1700,7 @@ struct Driver::Impl {
         for (uint32_t r = 0; r < rows; ++r) {
             const int32_t tid = host_token_ids[r];
             const uint32_t utid = (tid >= 0 && uint32_t(tid) < V) ? uint32_t(tid) : 0u;
-            std::memcpy(dst + size_t(r) * row_bytes, h_embed_vec.data() + size_t(utid) * row_bytes, row_bytes);
+            std::memcpy(dst + size_t(r) * row_bytes, h_tok_embeddings + size_t(utid) * row_bytes, row_bytes);
         }
         if (!cuda_ok(cudaMemcpyAsync(dest ? dest : d_norm, h_embed_stage, header_bytes + uint64_t(rows) * row_bytes,
                                      cudaMemcpyHostToDevice, stream))) {
@@ -1910,7 +1958,7 @@ struct Driver::Impl {
                                    cfg.num_key_value_heads > 0u &&
                                    cfg.num_attention_heads == cfg.num_key_value_heads * 16u);
             const uint32_t heads = cfg.num_attention_heads;
-            const uint32_t splits = verify ? decode_split_limit : std::min(decode_split_limit, attention_splits(sms, heads, rows));
+            const uint32_t splits = verify ? decode_split_limit : attention_splits(sms, heads, rows, decode_split_limit);
             if (cfg.kv_format == KvFormat::RhtInt8Kv) {
                 launch_rht_attention(rows, sliding, layer_kv, lctx.fitq_in, attn_scale, uniform_slot,
                                      fast_decode ? decode_split_limit : 0u, verify);
@@ -2435,8 +2483,7 @@ struct Driver::Impl {
         prof_recs.clear();
         if (sampler_stage) { cudaFreeHost(sampler_stage); sampler_stage = nullptr; }
         if (h_embed_stage) { cudaFreeHost(h_embed_stage); h_embed_stage = nullptr; h_embed_stage_bytes = 0; }
-        h_embed_vec.clear();
-        h_embed_vec.shrink_to_fit();
+        free_host_embeddings();
         draft.cleanup();
         prof_flush_bucket();
         for (auto ev : prof_events) if (ev) cudaEventDestroy(ev);
@@ -2498,9 +2545,9 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     if (!cuda_ok(cudaSetDevice(impl_->device))) return abi::status(2, "cudaSetDevice failed");
     cudaDeviceProp prop{};
     if (!cuda_ok(cudaGetDeviceProperties(&prop, impl_->device))) return abi::status(2, "cudaGetDeviceProperties failed");
-    if (!((prop.major == 8 && (prop.minor == 0 || prop.minor == 6)) ||
-          (prop.major == 12 && prop.minor == 0)))
-        return abi::status(2, "muse_glimmer15 currently supports SM80/SM86/SM120");
+    const auto sm = std::to_string(prop.major) + "." + std::to_string(prop.minor);
+    if (prop.major < 8)
+        return abi::status(2, ("muse_glimmer15 requires NVIDIA Ampere (SM 8.0) or newer (detected SM " + sm + ")").c_str());
     impl_->sms = unsigned(prop.multiProcessorCount);
     const char* gqa = std::getenv("HDLAB_RHT_GQA_ATTN");
     impl_->rht_gqa = gqa && std::strcmp(gqa, "1") == 0;
@@ -2512,11 +2559,18 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
         return abi::status(2, err.c_str());
 
     impl_->cfg.kv_format = options_.kv_format;
+    // Preserve the pre-module arena baseline. The attribute probe can load
+    // the same module otherwise loaded during kernel configuration.
     size_t free_b = 0, tot_b = 0;
-    if (!cuda_ok(cudaMemGetInfo(&free_b, &tot_b))) return abi::status(2, "cudaMemGetInfo failed");
+    if (!available_memory(impl_->device, free_b, tot_b)) return abi::status(2, "cudaMemGetInfo failed");
+    cudaFuncAttributes attrs{};
+    if (cudaFuncGetAttributes(&attrs, rht_single_kernel) != cudaSuccess) {
+        cudaGetLastError();
+        return abi::status(2, ("muse_glimmer15 binary lacks a compatible CUDA kernel image for SM " + sm).c_str());
+    }
     impl_->total_vram = tot_b;
     if (impl_->cfg.quant_kind == qlinear::QuantKind::Fitq10) {
-        impl_->use_host_embed = env_host_embed(tot_b);
+        impl_->use_host_embed = env_host_embed(options_.available_bytes ? std::min<uint64_t>(options_.available_bytes, free_b) : free_b);
         if (!impl_->plan_fitq10(&err, false)) return abi::status(2, err.c_str());
     }
     if (options_.draft_enabled || !options_.draft_dir.empty()) {
@@ -3209,7 +3263,8 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         if ((num_masks && !upload(b.d_s_mask, b.h_s_mask, size_t(num_masks) * mask_words * sizeof(uint32_t))) ||
             !upload(b.d_s_in, b.h_s_in, gpu_n * sizeof(SampleInput)) ||
             !upload(b.d_s_buf, b.h_s_buf, gpu_n * sizeof(SampleBuffers)) ||
-            !cuda_ok(launch_sample_parallel(b.d_s_in, b.d_s_buf, b.d_s_out, b.d_s_stat, gpu_n, b.stream, has_proposal)) ||
+            !cuda_ok(launch_sample_parallel(b.d_s_in, b.d_s_buf, b.d_s_out, b.d_s_stat, gpu_n, b.stream, has_proposal,
+                                              b.opts.exec_mode == ExecMode::Fast ? b.sms : 0u)) ||
             !download(b.h_s_out, b.d_s_out, gpu_n * sizeof(SampleOutput)) ||
             !download(b.h_s_stat, b.d_s_stat, gpu_n * sizeof(SampleStatus)) ||
             (need_tops && !download(b.h_s_top, b.d_s_top, size_t(gpu_n) * sampler_top * sizeof(Logprob))))

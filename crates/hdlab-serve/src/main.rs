@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(v["attn_kv_shard_mode"], "tp_sharded");
         assert_eq!(v["vision"], false);
         assert_eq!(v["drafter"], "external-mtp");
-        assert_eq!(v["available_bytes"], 80u64 << 30);
+        assert_eq!(v["available_bytes"], 0);
         let mock = Options::parse(&["--mock", "--api-key", "k"].map(String::from)).unwrap();
         let mut fixture: Value = serde_json::from_slice(&mock.launch.manifest().unwrap()).unwrap();
         assert_eq!(

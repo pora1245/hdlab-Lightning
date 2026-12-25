@@ -286,10 +286,10 @@ static void packed_wave_splits() {
             Sm80Weight w{{6656, 6656, Code::t2}, 512, 1, 1.f, false, {}, data};
             SegTab tab;
             CHECK(tab.append(w.group(1, 0, 0), {w, matrix(data, 1, 6656, dtype)}) == S::Ok);
-            const unsigned splits = sms == 28 ? 1 : 2;
+            const unsigned splits = sms == 28 ? 1 : 3;
             CHECK(sm80::packed_stream_splits(tab, sms, UINT64_MAX) == splits);
             CHECK(fitq10_lin::choose_splits(tab, 1, UINT64_MAX, sms, Mode::Fast) == splits);
-            CHECK(sm80::stream_wk(sms, 52 * splits, 104 / splits, 8, Code::t2) == (sms == 28 ? 2 : 4));
+            CHECK(sm80::stream_wk(sms, 52 * splits, 104 / splits, 8, Code::t2) == 2);
 
             for (auto code : {Code::t2, Code::t3}) {
                 for (unsigned rows = 1; rows <= 32; ++rows) {
@@ -327,27 +327,88 @@ static void packed_wave_splits() {
             CHECK(tab.append(w.group(1, 0, 0), {w, matrix(data, rows, 19968, Dtype::Bf16)}) == S::Ok);
         CHECK(sm80::packed_stream_splits(tab, 0, 64ull << 20) == 1);
     }
-    // Glimmer O skips the split and join for 6-16 rows on SM120 with 84 SMs.
-    for (auto code : {Code::t2, Code::t3, Code::t4}) {
-        Sm80Weight w{{6656, 4096, code}, 512, 128, 1.f, false, {}, data};
-        auto splits = [&](unsigned rows) {
-            SegTab tab;
-            CHECK(tab.append(w.group(1, 0, 0), {w, matrix(data, rows, 6656, Dtype::Bf16)}) == S::Ok);
-            return sm80::packed_stream_splits(tab, 0, UINT64_MAX);
-        };
-        sm80::set_test_decode_device(84, 6u << 20, 1800, 360, 120);
-        CHECK(splits(5) > 1);
-        CHECK(splits(6) == 1);
-        CHECK(splits(16) == 1);
-        // At 17 rows the normal planner also chooses one split. Compare with SM86.
-        const auto splits17 = splits(17);
-        for (unsigned sms : {83u, 85u}) {
-            sm80::set_test_decode_device(sms, 6u << 20, 1800, 360, 120);
-            CHECK(splits(16) > 1);
+    struct Device { const char* name; unsigned sms, l2, mhz, gbps, arch; };
+    constexpr Device devices[] = {
+        {"4060",24,24,2460,272,89}, {"3060",28,3,1777,360,86},
+        {"4070",46,36,2475,504,89}, {"4080",76,64,2505,717,89},
+        {"5080",84,64,2617,960,120}, {"A100",108,40,1410,1946,80},
+        {"4090",128,72,2520,1008,89}, {"H100",132,50,1830,3350,90},
+        {"5090",170,96,2407,1792,120}, {"3090",82,6,1695,936,86}
+    };
+    for (auto d : devices) {
+        const unsigned l2 = d.l2 << 20;
+        sm80::set_test_decode_device(d.sms, l2, d.mhz, d.gbps, d.arch);
+        const auto tile = sm80::packed_linear_tile(256, 52, d.sms);
+        CHECK(tile == (d.sms == 170 ? 32u : 128u));
+        const auto band = sm80::l2_band_tiles(l2, 128, 19968);
+        CHECK(band && band <= 16 && !(band & (band - 1)));
+        CHECK(band == 1 || 2ull * band * 128 * 19968 <= l2);
+        CHECK(band == 16 || 4ull * band * 128 * 19968 > l2);
+        for (auto code : {Code::t2, Code::t3, Code::t4}) {
+            for (unsigned rows : {1u, 4u, 8u, 12u, 16u}) {
+                auto splits = [&](unsigned k, std::initializer_list<unsigned> ns) {
+                    SegTab tab;
+                    for (auto n : ns) {
+                        Sm80Weight w{{n, k, code}, 512, 1, 1.f, false, {}, data};
+                        CHECK(tab.append(w.group(1, 0, 0), {w, matrix(data, rows, n, n == 202048 ? Dtype::F32 : Dtype::Bf16)}) == S::Ok);
+                    }
+                    auto n = fitq10_lin::choose_splits(tab, rows, UINT64_MAX, d.sms, Mode::Fast);
+                    CHECK(n && n <= 8);
+                    CHECK(n == fitq10_lin::choose_splits(tab, rows, workspace_bytes(tab, {Mode::Fast, n}), d.sms, Mode::Fast));
+                    unsigned chunks = 0;
+                    for (auto width : ns) chunks += ceil_div(width, 128);
+                    const auto strict = rows > 8 ? 1u : fitq10_lin::packed_splits(d.sms, chunks, k / 64);
+                    CHECK(fitq10_lin::choose_splits(tab, rows, UINT64_MAX, d.sms, Mode::Strict) == strict);
+                    return n;
+                };
+                auto o = splits(4096, {6656}), q = splits(6656, {4096,256,256,4096});
+                auto gu = splits(6656, {19968,19968}), down = splits(19968, {6656});
+                auto fc = splits(33280, {6656}), head = splits(6656, {202048});
+                auto wide = [&](unsigned k) {
+                    return sm80::wide_rht(rows, k, d.sms, l2, 4ull * rows * (k + k / 512));
+                };
+                CHECK(wide(33280));
+                CHECK(wide(19968) == (2 * rows < d.sms));
+                std::cout << "SIM " << d.name << ' ' << (code == Code::t2 ? 2 : code == Code::t3 ? 3 : 4)
+                          << ' ' << rows << ' ' << o << ' ' << q << ' ' << gu << ' ' << down << ' '
+                          << fc << ' ' << head << ' ' << wide(19968) << ' ' << tile << ' ' << band << '\n';
+                if (d.sms <= 84 && d.name != std::string_view("3090")) CHECK(o == 1);
+                CHECK(gu == 1 && head == 1);
+                if (d.sms >= 108) CHECK(down > 1 && fc > 1);
+                // Device IDs alone must never affect scheduling.
+                sm80::set_test_decode_device(d.sms, l2, d.mhz, d.gbps, 0);
+                CHECK(splits(4096, {6656}) == o && splits(19968, {6656}) == down);
+                sm80::set_test_decode_device(d.sms, l2, d.mhz, d.gbps, d.arch);
+            }
         }
-        sm80::set_test_decode_device(84, 6u << 20, 1800, 360, 86);
-        CHECK(splits(16) > 1);
-        CHECK(splits17 == splits(17));
+    }
+    sm80::set_test_decode_device(0, 0);
+    // DFlash selector and convolution: no new split contract for BF16 plain8.
+    for (auto n : {256u, 1664u}) {
+        for (unsigned rows = 1; rows <= 32; ++rows) {
+            Sm80Weight w{{n,6656,Code::plain8},1,1,1.f,false,{},data};
+            SegTab tab;
+            CHECK(tab.append(w.group(1,0,0), {w, matrix(data,rows,n,Dtype::Bf16)}) == S::Ok);
+            CHECK(sm80::packed_stream_splits(tab,128,UINT64_MAX) == 0);
+            if (rows > 8) CHECK(fitq10_lin::choose_splits(tab,rows,UINT64_MAX,128,Mode::Fast) == 1);
+        }
+    }
+    // Exercise exact tail fit, one byte short and the Strict exclusion.
+    sm80::set_test_decode_device(108, 40u << 20, 1410, 1946, 80);
+    for (unsigned n : {1u, 2u, 4u}) {
+        constexpr unsigned k = 19968, rows = 16;
+        Sm80Weight w{{6656,k,Code::t3},512,1,1.f,false,{},data};
+        SegTab tab;
+        CHECK(tab.append(w.group(1,0,0), {w, matrix(data,rows,6656)}) == S::Ok);
+        const auto tail = (workspace_bytes(tab, {Mode::Fast,n}) + 15ull) & ~15ull;
+        const auto size = tail + rows * (k + k / 512) * sizeof(float);
+        std::vector<uint8_t> buf(size);
+        auto plan = [&](Mode mode, uint64_t bytes) {
+            return sm80::prequant_plan(tab, {buf.data(),bytes}, {mode,n});
+        };
+        CHECK(plan(Mode::Fast,size).wide_temp == reinterpret_cast<float*>(buf.data()+tail));
+        CHECK(!plan(Mode::Fast,size-1).wide_temp);
+        CHECK(!plan(Mode::Strict,size).wide_temp);
     }
     sm80::set_test_decode_device(0, 0);
     // Planning reads descriptors only. Vary CTA count independently of K.
@@ -390,8 +451,8 @@ static void small_batch_splits() {
 #if HDLAB_FAST_FMAD && !defined(__CUDACC__)
         const char* gemv = std::getenv("HDLAB_T4_PACKED_GEMV");
         if (n <= 4 && (!gemv || std::strcmp(gemv, "1") != 0)) {
-            // Two WK=4 splits on the default IMMA path, three for opt-in DP4A.
-            CHECK(sm80::packed_stream_splits(projection(6656, 6656), 128, UINT64_MAX) == 2);
+            // Missing clock and bandwidth telemetry uses the conservative device floors.
+            CHECK(sm80::packed_stream_splits(projection(6656, 6656), 128, UINT64_MAX) == 3);
         }
         if (n <= 4 && gemv && std::strcmp(gemv, "1") == 0 && !std::getenv("HDLAB_C1_FAST")) {
             for (unsigned sms : {28u, 84u, 108u, 126u, 170u}) {
@@ -963,17 +1024,19 @@ static void packed_linear_layout() {
         }
         CHECK(sm80::packed_linear_tile(96, chunks - 1, sms) == 64);
         CHECK(sm80::packed_linear_tile(96, chunks - 1, sms, 1, false) == 32);
-        CHECK(sm80::packed_linear_tile(96, chunks, sms) == 128);
+        CHECK(sm80::packed_linear_tile(96, chunks, sms) == 64);
     }
     for (unsigned tile : {32u, 64u, 128u}) {
         CHECK(sm80::packed_linear_tile(32, 52, 108, tile) == 32);
         CHECK(sm80::packed_linear_tile(48, 52, 108, tile) == tile);
         CHECK(sm80::packed_linear_tile(512, 52, 108, tile) == 128);
     }
+    static_assert(sm80::packed_linear_tile(256, 48, 128) == 128);
+    static_assert(sm80::packed_linear_tile(256, 47, 128) == 32);
     static_assert(sm80::packed_linear_tile(80, 68, 108) == 64);
     static_assert(sm80::packed_linear_tile(128, 21, 126) == 64);
-    static_assert(sm80::packed_linear_tile(128, 52, 126) == 128);
-    static_assert(sm80::packed_linear_tile(129, 21, 126) == 128);
+    static_assert(sm80::packed_linear_tile(128, 52, 126) == 64);
+    static_assert(sm80::packed_linear_tile(129, 21, 126) == 32);
     static_assert(sm80::packed_linear_tile(512, 52, 126) == 128);
     // Check the last full and half chunks against the canonical packet
     // offsets at vocabulary width without allocating an entire logits tensor.
@@ -1124,6 +1187,9 @@ static void check_prefill_grid() {
 }
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifndef __CUDACC__
+    packed_wave_splits();
+#endif
     check_prefill_grid();
     packed_t4_layout();
     packed_linear_layout();
@@ -1164,7 +1230,6 @@ static void host_fixtures(int argc, char** argv) {
     CHECK(argc == 2);
     banks();
     mixed_stream_weights();
-    packed_wave_splits();
     small_batch_splits();
     decode_devices(Code::plain8);
     decode_devices(Code::t5);
@@ -1180,7 +1245,7 @@ static void host_fixtures(int argc, char** argv) {
     auto dir = std::filesystem::path(argv[1]) / "sm80-fixtures";
     std::string hash;
     std::ifstream(dir / "digest") >> hash;
-    auto file = Container::open(dir / "matrices.fitq", {hash});
+    auto file = Container::open((dir / "matrices.fitq").string(), {hash});
     std::vector<uint8_t> strip(min_strip_bytes);
     rejects([&] { file.sm80_plan("too_wide"); });
     rejects([&] { file.sm80_plan("too_tall"); });

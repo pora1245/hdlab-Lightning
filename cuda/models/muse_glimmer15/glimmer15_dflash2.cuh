@@ -782,6 +782,9 @@ struct DraftLinear {
     bool fused_qkv(cudaStream_t st, const qlinear::MultiTarget (&targets)[3],
                    const __nv_bfloat16* src, uint32_t rows) const {
         if (mode != fitq10::Mode::Fast) return false;
+        unsigned tiles = 0;
+        for (const auto& target : targets) tiles += target.w->fitq.w.layout.n_tiles();
+        if (uint64_t(tiles) * ((rows + 31) / 32) < sms) return false;
         const uint32_t k = targets[0].w->K();
         const uint64_t elems = uint64_t(rows) * k;
         if (elems > input_elems) return false;
@@ -790,7 +793,6 @@ struct DraftLinear {
         // Keep the three quantized inputs live in disjoint slices of F.
         const uint64_t stride = (workspace_bytes / 3) & ~255ull;
         DraftQkv qkv{};
-        uint32_t tiles = 0;
         for (unsigned i = 0; i < 3; ++i) {
             const auto& w = targets[i].w->fitq.w;
             const uint32_t n = w.layout.rows;
@@ -804,7 +806,6 @@ struct DraftLinear {
             if (fitq10::sm80::launch_prequant_rht(in, table, lease, {mode, 1}, plan) != DispatchStatus::Ok)
                 return false;
             qkv.proj[i] = {w, plan.x, targets[i].out};
-            tiles += w.layout.n_tiles();
         }
         dflash2_qkv_kernel<<<dim3(tiles, (rows + 31) / 32), 256, 0, st>>>(qkv);
         return true;
@@ -951,13 +952,41 @@ struct DFlash2Engine : DraftScratch {
         graphs.clear();
     }
 
-    void cleanup() {
+    // Resolve placement before the worker queries W, retaining a successful
+    // mapping through init. On failure append both books to the device plan.
+    void place_codebooks() {
+        if (!cfg.fitq || !cfg.fitq->host_codebooks || !cfg.fitq->host_bytes || h_cb_buf) return;
+        auto& f = *cfg.fitq;
+        int dev{};
+        cudaDeviceProp prop{};
+        h_cb_bytes = align_up(f.host_bytes, 4096);
+        void* mapped = nullptr;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.canMapHostMemory && cudaHostAlloc(&h_cb_buf, h_cb_bytes, cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer(&mapped, h_cb_buf, 0) == cudaSuccess) {
+            h_cb_dev = static_cast<uint8_t*>(mapped);
+            std::fprintf(stderr, "[DFlash2] mapped %zu bytes of codebooks in host memory\n", size_t(h_cb_bytes));
+            return;
+        }
+        cudaGetLastError();
+        if (h_cb_buf) cudaFreeHost(h_cb_buf);
+        h_cb_buf = h_cb_dev = nullptr;
+        h_cb_bytes = 0;
+        const auto base = align_up(f.bytes, 256);
+        for (auto& entry : f.slots)
+            if (entry.second.codebook) entry.second.offset += base;
+        f.bytes = align_up(base + f.host_bytes, 4096);
+        f.host_bytes = 0;
+        f.host_codebooks = false;
+    }
+
+    void cleanup(bool keep_mapping = false) {
         destroy_graphs();
         h_input.reset();
         h_picks.reset();
         if (w_buf) { cudaFree(w_buf); w_buf = nullptr; }
         if (s_buf) { cudaFree(s_buf); s_buf = nullptr; }
-        if (h_cb_buf) { cudaFreeHost(h_cb_buf); h_cb_buf = nullptr; h_cb_dev = nullptr; h_cb_bytes = 0; }
+        if (!keep_mapping && h_cb_buf) { cudaFreeHost(h_cb_buf); h_cb_buf = nullptr; h_cb_dev = nullptr; h_cb_bytes = 0; }
         w_bytes = s_bytes = 0;
         loaded = false;
     }
@@ -990,8 +1019,9 @@ struct DFlash2Engine : DraftScratch {
     template<class Allocate>
     bool init(const std::string& dir, uint32_t slots, uint32_t max_rows, uint32_t win_cap, uint32_t verify_slots,
               cudaStream_t st, std::string* err, Allocate allocate) {
-        cleanup();
+        cleanup(true);
         if (!cfg.hidden_size && !DFlash2Config::load(dir, cfg, err)) return false;
+        place_codebooks();
         max_slots = std::max(1u, slots);
         max_chunk_rows = std::max(16u, max_rows);
         ring_cap = cfg.ring_capacity(win_cap);
@@ -1011,30 +1041,6 @@ struct DFlash2Engine : DraftScratch {
         }
 
         if (cfg.fitq) {
-            if (cfg.fitq->host_codebooks && cfg.fitq->host_bytes > 0) {
-                int dev = 0;
-                cudaDeviceProp prop{};
-                if (cudaGetDevice(&dev) != cudaSuccess ||
-                    cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
-                    !prop.canMapHostMemory) {
-                    if (err) *err = "device cannot map host memory for DFlash-2 codebooks";
-                    return false;
-                }
-                h_cb_bytes = align_up(cfg.fitq->host_bytes, 4096);
-                void* mapped = nullptr;
-                if (cudaHostAlloc(&h_cb_buf, h_cb_bytes, cudaHostAllocMapped) != cudaSuccess ||
-                    cudaHostGetDevicePointer(&mapped, h_cb_buf, 0) != cudaSuccess) {
-                    if (h_cb_buf) { cudaFreeHost(h_cb_buf); h_cb_buf = nullptr; }
-                    h_cb_dev = nullptr;
-                    h_cb_bytes = 0;
-                    if (err) *err = "cudaHostAllocMapped DFlash-2 codebooks failed";
-                    return false;
-                }
-                h_cb_dev = static_cast<uint8_t*>(mapped);
-                std::printf("DFlash-2 host_codebooks=1 (mapped %.2f MiB in host RAM, freed from VRAM)\n",
-                            double(cfg.fitq->host_bytes) / (1024.0 * 1024.0));
-                std::fflush(stdout);
-            }
             try {
                 cfg.fitq->upload(
                     [&](uint64_t dst, fitq10::Bytes b) {

@@ -167,7 +167,13 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     let devices = group.devices().to_vec();
     let search = Search {
         devices: &devices,
-        ceiling: p.available_bytes.unwrap_or(80 * GIB),
+        ceiling: p.available_bytes.unwrap_or_else(|| {
+            devices
+                .iter()
+                .map(|d| d.total_bytes)
+                .max()
+                .unwrap_or(80 * GIB)
+        }),
         kv,
         min_active: p.n_active,
         min_chunk: p.chunk_tokens,
