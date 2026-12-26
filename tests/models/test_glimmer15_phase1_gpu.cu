@@ -561,7 +561,7 @@ void DriverFixture::verify_tc_attention() {
         chain(0, batch, 1, start);
         dispatch(batch, reference, nullptr);
         CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
-        check_dispatch(heads / 16, 16, 128);
+        check_dispatch(heads / 16, 16, 256);
         compare(fp, batch);
 
         b.use_verify_tc = false;

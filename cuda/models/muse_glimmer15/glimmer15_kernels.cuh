@@ -506,8 +506,10 @@ __device__ __forceinline__ unsigned nth_set_bit_32(unsigned word, unsigned d) {
 // d = logical - root to the d-th ancestor's physical KV offset via word.
 // Bit-exact with contiguous gap shifting for linear/root-branched trees
 // and exact for arbitrary non-contiguous DDTree paths.
-__device__ __forceinline__ unsigned branch_kv(unsigned logical, unsigned root, unsigned word) {
-    return logical > root ? root + nth_set_bit_32(word, logical - root) : logical;
+__device__ __forceinline__ unsigned branch_kv(unsigned logical, unsigned root, unsigned word, unsigned gap) {
+    if (logical <= root || gap == 0u) return logical;
+    const unsigned d = logical - root;
+    return d < unsigned(__popc(word)) ? root + nth_set_bit_32(word, d) : root + 32u;
 }
 
 // Fused per-head weight-less QK-Norm (+ qk_scale_factor on Q) + optional half-split RoPE + KV cache store
@@ -778,6 +780,7 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, 
     const unsigned end = Draft ? a.pos0 + length : pos + 1;
     const unsigned root = Masked ? a.positions[a.verify[row].base] : end;
     const unsigned word = Masked ? a.verify[row].word : 0;
+    const unsigned gap = Masked ? a.verify[row].kv_pos - pos : 0;
     const unsigned splits = Split ? rht_splits(end - start, gridDim.z) : 1;
     if (blockIdx.z >= splits) return;
 
@@ -797,9 +800,9 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, 
     float m = -1e30f, mass = 0.f;
     const KvSpans spans(start, a.capacity, a.tables);
     for (unsigned i = start + blockIdx.z * groups + group; i < end; i += groups * splits) {
-        const unsigned t = Masked ? branch_kv(i, root, word) : i;
+        const unsigned t = Masked ? branch_kv(i, root, word, gap) : i;
         if constexpr (Masked) {
-            if (t >= root && !(word & (1u << (t - root)))) continue;
+            if (t >= root && ((t - root) >= 32u || !(word & (1u << (t - root))))) continue;
         }
         RhtVector k, v;
         // Issue both cache reads before the dot, keeping V in four
@@ -1003,6 +1006,7 @@ void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
     if (blockIdx.z >= splits) return;
     const unsigned root = Masked ? a.positions[a.verify[row].base] : end;
     const unsigned word = Masked ? a.verify[row].word : 0;
+    const unsigned gap = Masked ? a.verify[row].kv_pos - pos : 0;
     const unsigned tid = threadIdx.x, team = tid / 128, i = tid % 128;
     const unsigned stream = i / 8, lane = i % 8;
     const size_t first = size_t(row) * a.heads + h0;
@@ -1030,8 +1034,8 @@ void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
     for (unsigned base = start + blockIdx.z * 16; base < end; base += 16 * splits) {
         const unsigned logical = base + stream;
         const bool in_range = logical < end;
-        const unsigned t = (Masked && in_range) ? branch_kv(logical, root, word) : logical;
-        const bool valid = in_range && (!Masked || t < root || (word & (1u << (t - root))));
+        const unsigned t = (Masked && in_range) ? branch_kv(logical, root, word, gap) : logical;
+        const bool valid = in_range && (!Masked || t < root || ((t - root) < 32u && (word & (1u << (t - root)))));
         __syncthreads();
         if (!team && valid) sm.kv.load(a, slot, spans.physical(t), h0 / 16, stream);
         __syncthreads();
@@ -1214,6 +1218,7 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     // maps logical depths > root to exact physical KV offsets (including non-contiguous trees).
     const uint32_t root = Masked ? positions[verify[row].base] : end;
     const uint32_t word = Masked ? verify[row].word : 0u;
+    const uint32_t gap = Masked ? verify[row].kv_pos - pos : 0u;
     // The BF16 merge selects splits by logical length, even across physical gaps.
     const uint32_t splits = Split ? active_splits(pos + 1u - start, gridDim.z) : 1u;
     if (Split && blockIdx.z >= splits) return;
@@ -1242,9 +1247,9 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
         ? (start / window_or_pages) * window_or_pages : 0u;
     const uint32_t first = start + (Split ? blockIdx.z * WARPS : 0u) + warp;
     for (uint32_t logical = first; logical < end; logical += WARPS * splits) {
-        const uint32_t t = Masked ? branch_kv(logical, root, word) : logical;
+        const uint32_t t = Masked ? branch_kv(logical, root, word, gap) : logical;
         if constexpr (Masked) {
-            if (t >= root && !(word & (1u << (t - root)))) continue;
+            if (t >= root && ((t - root) >= 32u || !(word & (1u << (t - root))))) continue;
         }
         const __nv_bfloat16* base = nullptr;
         size_t off = 0;
@@ -2420,8 +2425,10 @@ void split_attention_kernel(const __nv_bfloat16* __restrict__ q,
     // Map verify depths > root through the exact ancestor bitmask.
     const uint32_t root = verify ? positions[verify[row].base] : end;
     const uint32_t word = verify ? verify[row].word : 0u;
+    const uint32_t gap = verify ? verify[row].kv_pos - pos : 0u;
     for (uint32_t logical = first; logical < end; logical += WARPS * splits) {
-        const uint32_t t = verify ? branch_kv(logical, root, word) : logical;
+        const uint32_t t = verify ? branch_kv(logical, root, word, gap) : logical;
+        if (verify && t >= root && ((t - root) >= 32u || !(word & (1u << (t - root))))) continue;
         const __nv_bfloat16* base = nullptr;
         size_t off = 0;
         if (is_sliding) {
@@ -2592,8 +2599,10 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     // Map verify depths > root through the exact ancestor bitmask.
     const uint32_t root = verify ? positions[verify[row].base] : end;
     const uint32_t word = verify ? verify[row].word : 0u;
+    const uint32_t gap = verify ? verify[row].kv_pos - pos : 0u;
     for (uint32_t logical = start + warp; logical < end; logical += 4u) {
-        const uint32_t t = verify ? branch_kv(logical, root, word) : logical;
+        const uint32_t t = verify ? branch_kv(logical, root, word, gap) : logical;
+        if (verify && t >= root && ((t - root) >= 32u || !(word & (1u << (t - root))))) continue;
         const __nv_bfloat16* base = nullptr;
         size_t off = 0;
         if (is_sliding) {
