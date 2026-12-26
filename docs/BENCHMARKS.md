@@ -1,4 +1,4 @@
-# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v5.3`)
+# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.90.0`)
 
 ## Verification summary
 
@@ -268,7 +268,7 @@ Long-context multi-row decode (`c=16` at `14.5K` tokens) improves from `255.8` t
 | `HDLAB_GLIMMER_DRAFT_GRAPH` | `1` | `Muse-Glimmer 1.5`: capture `DFlash-2` drafter proposal CUDA graph (`0` disables). |
 | `HDLAB_GLIMMER_KV_BF16` | `0` | `Muse-Glimmer 1.5`: force BF16 KV cache instead of default `RhtInt8Kv` (`1`). |
 | `HDLAB_GLIMMER_DRAFT_DIR` | unset | `Muse-Glimmer 1.5`: path to directory containing `drafter.fitq` (or raw DFlash-2 checkpoint). |
-| `HDLAB_GLIMMER_TREE` | auto | `Muse-Glimmer 1.5`: override `DFlash-2` verification tree layout (e.g. `"11,2,1,1"` for `k=15`, `"7,2,1,1"` for `k=11`, `"0"`/`"linear"` for linear chain). |
+| `HDLAB_GLIMMER_TREE` | auto | `Muse-Glimmer 1.5`: override `DFlash-2` verification tree layout (e.g. `"ddtree"` for 16-node GPU-native dynamic tree in `v0.90.0+`, `"11,2,1,1"` for fixed `k=15`, `"7,2,1,1"` for fixed `k=11`, `"0"`/`"linear"` for linear chain). |
 | `HDLAB_GLIMMER_VISION_DIR` | `../vision_t4` | `Muse-Glimmer 1.5`: explicit path to `vision_t4.fitq` (or parent folder); defaults to `../vision_t4` relative to `--checkpoint`. |
 | `HDLAB_GLIMMER_VISION_MODE` | `auto` | `Muse-Glimmer 1.5`: vision weight residency (`auto`, `streaming` = `0 MiB` permanent GPU weights, or `resident`). |
 | `HDLAB_AVAILABLE_BYTES` / `HDLAB_MAX_VRAM_MIB` | unset | Cap GPU VRAM budget in bytes or MiB (overridden by CLI `--max-vram`). |
@@ -350,7 +350,7 @@ Head-to-head live comparison on a single 80 GB Ampere card (`boundary = 1024`, `
 - Linux `sm_80;sm_86` build: `3,116` kernel reports, `0` register spills (`STACK:0 LOCAL:0`), `0` compiler warnings, `0` external GPU math library dependencies.
 - Windows `sm_120` native build (`-DHDLAB_ENABLE_MODEL_QWEN38=OFF -DHDLAB_ENABLE_MODEL_QWEN4_35B=OFF`): passed all tests with `0` external NVIDIA DLLs and `0 MiB` VRAM delta on RTX 5080.
 - GPU unit tests: `test_qwen4_bf16_moe` (`n=1,4,16` decode `cos = 1.000000000`, `max_abs_err <= 1.35e-8`; `n=64,128` TC prefill `cos >= 0.9999986`, `max_abs_err <= 4.45e-5`), `test_sampling_parallel_gpu` (`1,670/1,670`), `test_glimmer15_ingest_gpu` (`PASS`), host quant suite including `wide8192` positive parity and `too_wide` (`16384`) negative rejection (`PASS`), and Rust workspace (`198/198` under `RUSTFLAGS=-Dwarnings`).
-## Engine v5.2 — Tree Verification, Mixed-Precision `t3p5/t5`, RAM-Streaming Vision & `sm_120` Wide RHT
+## Glimmer Engine Patch `v5.2` *(post-`v0.89.0`)* — Tree Verification, Mixed-Precision `t3p5/t5`, RAM-Streaming Vision & `sm_120` Wide RHT
 
 *(Note: in the unified Hugging Face repository [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning), `t2-max`/`t3-max`/`t4-max` are published as `t2`/`t3`/`t4`, and the KO/EN re-distilled `3L`/`5L` drafters are published as `3l-kor`/`5l-kor` and `t2-only-3l-kor`/`t2-only-5l-kor`.)*
 
@@ -387,7 +387,7 @@ Measured serially on a physical RTX 3060 12 GB with Golden `3L` / `5L` drafters 
 
 *(\* With cumulative draft confidence threshold `0.05` enabled. Full unified checkpoint suite and raw logs: [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning).)*
 
-## Engine v5.3 — Universal NVIDIA GPU Compatibility & Hardware-Agnostic Auto-Tuning
+## Glimmer Engine Patch `v5.3` *(post-`v0.89.0`)* — Universal NVIDIA GPU Compatibility & Hardware-Agnostic Auto-Tuning
 
 Key upgrades over `v5.2` (strictly `0 MiB` additional VRAM):
 - **Universal SM 8.0+ architecture & fatbin support:** unlocks all INT8 Tensor Core-capable NVIDIA GPUs — Ampere (`sm_80`, `sm_86`, `sm_87`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_103`, `sm_120`, `sm_121`) + `compute_80` PTX forward compatibility via single-command `cmake --preset universal` (`STACK:0 LOCAL:0` across all 11,892 compiled kernels, verified with native SASS and forced `compute_80` PTX JIT), with runtime `cudaFuncGetAttributes` image validation and clean pre-Ampere (`sm_75`) rejection.
@@ -407,14 +407,14 @@ Key upgrades over `v5.2` (strictly `0 MiB` additional VRAM):
 
 ## v0.90.0 — 16-Row Verify KV Tiling, 2-Tier RAM Prefix Cache, GPU DDTree & Prefill Fusion
 
-Key upgrades since `v0.89.0`:
+Key upgrades in `v0.90.0` *(building on `v0.89.0` + Glimmer patches `v5.2`/`v5.3`)*:
 - **QC & memory control:** strict `--context` / `max_kv_tokens`, `--max-vram`, and `--slots` caps; multi-threaded FITQ10 boot (`-62%`); fail-fast CUDA device checks; unified prefix-cache boundary/headroom planning.
 - **Prefill & `C>1` tree batching:** unlocked fused `residual_norm` for FITQ10 prefill, single-prequant mixed `t4+t5` direct-BF16 subgroups (`STACK:0 LOCAL:0`), and `C>1` multi-request tree `batch_ingest`.
 - **16-row verify KV tiling:** expanded `rht_verify_tc_kernel` from 4 rows/CTA to `4 / 8 / 16` rows/CTA sharing 1 physical KV pass (`4×` less 32K global KV read traffic), verified on `sm_86` (`worst per-row rel_l2 = 0.00287`, `STACK:0 LOCAL:0`).
 - **2-tier lossless prefix cache:** retains zero-copy global KV pages in VRAM while offloading SWA + DFlash-2 state rings (`82.5 MiB` / 197 pages per snapshot) to bounded host RAM `memfd` with LRU eviction and `fallocate(FALLOC_FL_PUNCH_HOLE)` reclamation (`0 MiB` permanent VRAM state per snapshot).
 - **GPU-native `DDTree` (`draft_tree = "ddtree"`):** 16-node Best-First dynamic tree constructed inside `dflash2_selector_walk_kernel` (CUDA Graph safe, zero host sync) with `nth_set_bit_32` verify indexing and non-contiguous KV/tap compaction (`branch_kv` bounds-guarded).
 
-### Verified A/B on Physical GeForce RTX 3060 12 GB (`sm_86`, `t2-max v2` + 5L DFlash-2, `128K` KV pool, `8.7 GiB` sealed VRAM)
+### Verified A/B on Physical GeForce RTX 3060 12 GB (`sm_86`, `t2` + `t2-only-5l-kor`, `128K` KV pool, `8.7 GiB` sealed VRAM)
 
 All rows compared on identical deterministic `T=0.0` outputs (plus `T=0.7` for `C=4`) with 100% pass on 16K/32K/20K-cached needle retrieval and Korean smoke prompts:
 

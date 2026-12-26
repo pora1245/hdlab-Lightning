@@ -72,5 +72,5 @@ HDLAB_GLIMMER_VISION_MODE=streaming \
 - `--max-vram <SIZE>` (alias `--vram`): e.g. `16g`, `20g`, `18000m`, or `max` (full GPU)
 - `--context <SIZE>` (aliases `--ctx`, `--max-kv-tokens`): e.g. `64k`, `128k`, `256k`, `512k`, `1m`, or `max` (fill remaining VRAM)
 - `--slots <N>`: concurrent active request slots (`1..256`; when raising above a profile's original `n_active`, pick a larger-concurrency profile if you also want higher speculative verify concurrency)
-- For 3-layer `DFlash-2` drafters (`3l-kor` / `t2-only-3l-kor`), set `HDLAB_GLIMMER_TREE="7,2,1,1"` (`k=11`).
+- For 3-layer `DFlash-2` drafters (`3l-kor` / `t2-only-3l-kor`), set `HDLAB_GLIMMER_TREE="7,2,1,1"` (`k=11`); for GPU-native dynamic tree verification (`v0.90.0+`), set `HDLAB_GLIMMER_TREE="ddtree"` (or `draft_tree = "ddtree"` in TOML).
 - Equivalent TOML fields: `available_bytes`, `max_kv_tokens`, `n_active`, `draft_tree`, `drafter_path`.
