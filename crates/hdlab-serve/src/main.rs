@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use hdlab_core::{
     launch::Launch,
-    planner::{KvContextSpec, Profile, parse_kv_context_spec},
+    planner::{Profile, parse_kv_tokens, parse_vram_bytes},
     state::{ExecMode, Execution},
 };
 use hdlab_serve::{Gateway, vision::Bounds};
@@ -11,28 +11,13 @@ use std::{path::PathBuf, time::Duration};
 struct Options {
     loras: Vec<String>,
     launch: Launch,
-    context: Option<KvContextSpec>,
     model: Option<String>,
     key: Option<String>,
     listen: String,
 }
 impl Options {
     fn usage() -> &'static str {
-        "Usage: hdlab-serve --profile FILE --checkpoint DIR [OPTIONS]
-
-Options:
-  --profile FILE          Model profile TOML
-  --checkpoint DIR        Model checkpoint directory
-  --context SIZE          KV pool cap: e.g. 32k, 64k, 128k, 256k, 1m, recommended, ask, or max
-                          (aliases: --ctx, --max-kv-tokens; omit to choose interactively on TTY)
-  --listen ADDR           Bind address (default: 127.0.0.1:8080 or HDLAB_LISTEN)
-  --model NAME            Served OpenAI model alias
-  --api-key KEY           Bearer API key (or HDLAB_API_KEY)
-  --exec-mode MODE        strict | fast
-  --lora SPEC             LoRA adapter spec (repeatable)
-  --mock                  Run offline mock worker (requires --api-key)
-  --self-test             Run two-replica mock smoke test
-  -h, --help              Show this help message"
+        "Usage: hdlab-serve --profile FILE --checkpoint DIR [OPTIONS]\n\nOptions:\n  --profile FILE          Model profile TOML\n  --checkpoint DIR        Model checkpoint directory\n  --max-vram SIZE         GPU VRAM cap (e.g. 16g, 20g, 18000m, or max; alias: --vram)\n  --context SIZE          KV pool token cap (e.g. 64k, 128k, 256k, 1m, or max; aliases: --ctx, --max-kv-tokens)\n  --slots N               Concurrent active request slots (1..256)\n  --listen ADDR           Bind address (default: 127.0.0.1:8080 or HDLAB_LISTEN)\n  --model NAME            Served OpenAI model alias\n  --api-key KEY           Bearer API key (or HDLAB_API_KEY)\n  --exec-mode MODE        strict | fast\n  --lora SPEC             LoRA adapter spec (repeatable)\n  --mock                  Run offline mock worker (requires --api-key)\n  --self-test             Run two-replica mock smoke test\n  -h, --help              Show this help message"
     }
     fn parse(args: &[String]) -> Result<Self> {
         let mut loras = Vec::new();
@@ -40,6 +25,8 @@ Options:
         let mut profile = None;
         let mut checkpoint = None;
         let mut context = None;
+        let mut max_vram = None;
+        let mut slots = None;
         let mut model = None;
         let mut key = std::env::var("HDLAB_API_KEY").ok();
         let mut listen = std::env::var("HDLAB_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
@@ -61,7 +48,18 @@ Options:
                 "--profile" => profile = Some(Profile::load(&std::fs::read_to_string(value)?)?),
                 "--checkpoint" => checkpoint = Some(PathBuf::from(value)),
                 "--context" | "--ctx" | "--max-kv-tokens" => {
-                    context = Some(parse_kv_context_spec(value)?);
+                    context = Some(parse_kv_tokens(value)?);
+                }
+                "--max-vram" | "--vram" => {
+                    max_vram = Some(parse_vram_bytes(value)?);
+                }
+                "--slots" => {
+                    let n: u32 = value
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("invalid --slots {value:?}"))?;
+                    ensure!((1..=256).contains(&n), "--slots must be between 1 and 256");
+                    slots = Some(n);
                 }
                 "--listen" => listen = value.clone(),
                 "--model" => model = Some(value.clone()),
@@ -81,12 +79,12 @@ Options:
             "--mock conflicts with --checkpoint"
         );
         ensure!(
-            !mock || context.is_none(),
-            "--mock conflicts with --context"
+            !mock || (context.is_none() && max_vram.is_none() && slots.is_none()),
+            "--mock conflicts with --context/--max-vram/--slots"
         );
         ensure!(
             mock || (checkpoint.is_some() && profile.is_some()),
-            "supply --profile FILE --checkpoint DIR [--context SIZE] [--listen ADDR], --mock or --self-test"
+            "supply --profile FILE --checkpoint DIR [--max-vram SIZE] [--context SIZE] [--slots N] [--listen ADDR], --mock or --self-test"
         );
         ensure!(
             !mock || key.is_some(),
@@ -100,7 +98,11 @@ Options:
             if let Some(mode) = mode {
                 profile.execution.exec_mode = mode;
             }
-            profile.validate()?;
+            if let Some(n) = slots {
+                profile.n_active = n;
+                profile.n_verify_cap = profile.n_verify_cap.min(n);
+                profile.draft_auto_max_active = profile.draft_auto_max_active.min(n);
+            }
             ensure!(
                 !profile.dspark() || checkpoint.is_some(),
                 "DSpark requires --checkpoint"
@@ -115,10 +117,9 @@ Options:
                 ..Default::default()
             })
         };
-        let effective_context = launch.resolve_env_with_context(context)?;
+        launch.resolve_env_with_overrides(context, max_vram)?;
         Ok(Self {
             launch,
-            context: effective_context,
             model,
             key,
             listen,
@@ -150,8 +151,7 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let mut options = Options::parse(&args)?;
-    hdlab_serve::context::resolve_launch_context(&mut options.launch, options.context)?;
+    let options = Options::parse(&args)?;
     if !options.loras.is_empty() {
         let spec = options.loras.join(",");
         hdlab_serve::lora::registry(&spec)?;
@@ -323,68 +323,76 @@ mod tests {
     }
 
     #[test]
-    fn cli_context_flag_overrides_toml_and_supports_modes() -> Result<()> {
-        let coexist = concat!(
+    fn cli_context_vram_and_slots_flags() -> Result<()> {
+        let a100 = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
+            "/../../configs/glimmer15_fitq10_dflash2_tp1_a100.toml"
         );
-        // CLI --context 64k overrides TOML max_kv_tokens = 131072
+        // Shrink 64-slot A100 profile to 4 slots + 20 GiB cap + 128K KV on one command line
         let opts = Options::parse(
             &[
                 "--profile",
-                coexist,
+                a100,
                 "--checkpoint",
                 "/tmp/ckpt",
+                "--slots",
+                "4",
+                "--max-vram",
+                "20g",
                 "--context",
-                "64k",
+                "128k",
             ]
             .map(String::from),
         )?;
-        assert_eq!(opts.launch.profile().unwrap().max_kv_tokens, Some(65_536));
+        let p = opts.launch.profile().unwrap();
+        assert_eq!(p.n_active, 4);
+        assert_eq!(p.n_verify_cap, 4);
+        assert_eq!(p.draft_auto_max_active, 4);
+        assert_eq!(p.available_bytes, Some(20 * hdlab_core::planner::GIB));
+        assert_eq!(p.max_kv_tokens, Some(131_072));
 
-        // CLI --ctx max overrides TOML to explicit 0 (auto-fill)
+        // --ctx max and --vram max clear caps cleanly
         let opts_max = Options::parse(
             &[
                 "--profile",
-                coexist,
+                a100,
                 "--checkpoint",
                 "/tmp/ckpt",
                 "--ctx",
                 "max",
+                "--vram",
+                "max",
             ]
             .map(String::from),
         )?;
-        assert_eq!(opts_max.launch.profile().unwrap().max_kv_tokens, Some(0));
+        let pm = opts_max.launch.profile().unwrap();
+        assert_eq!(pm.max_kv_tokens, Some(0));
+        assert_eq!(pm.available_bytes, None);
 
-        // CLI --context ask clears TOML max_kv_tokens so prompt triggers
-        let opts_ask = Options::parse(
-            &[
-                "--profile",
-                coexist,
-                "--checkpoint",
-                "/tmp/ckpt",
-                "--context",
-                "ask",
-            ]
-            .map(String::from),
-        )?;
-        assert_eq!(opts_ask.launch.profile().unwrap().max_kv_tokens, None);
-        assert_eq!(opts_ask.context, Some(KvContextSpec::Ask));
-
-        // Below minimum pool (24K for coexist) is rejected early
+        // Below minimum pool is rejected
         assert!(
             Options::parse(
                 &[
                     "--profile",
-                    coexist,
+                    a100,
                     "--checkpoint",
                     "/tmp/ckpt",
+                    "--slots",
+                    "4",
                     "--context",
                     "8k",
                 ]
                 .map(String::from),
             )
             .is_err()
+        );
+        assert!(
+            Options::parse(&["--mock", "--api-key", "k", "--max-vram", "16g"].map(String::from))
+                .is_err()
+        );
+        assert!(
+            Options::parse(&["--mock", "--api-key", "k", "--slots", "4"].map(String::from))
+                .is_err()
         );
         Ok(())
     }

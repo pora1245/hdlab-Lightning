@@ -549,28 +549,13 @@ pub struct Profile {
     #[serde(default)]
     pub graph_rows: [u32; 2],
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KvContextSpec {
-    /// Explicitly fill all remaining GPU VRAM (`max`, `auto`, `unlimited`, `0`).
-    Max,
-    /// Explicit KV pool token cap (`32k`, `128k`, `1m`, `131072`, ...).
-    Tokens(u64),
-    /// Apply the GPU- and profile-aware recommendation without prompting (`recommended`, `rec`).
-    Recommended,
-    /// Force an interactive terminal prompt (`ask`).
-    Ask,
-}
-
-/// Parse a user-supplied KV pool context specification (`32k`, `128k`, `1m`,
-/// raw token count, `max`/`auto`/`0`, `recommended`/`rec`, or `ask`).
-pub fn parse_kv_context_spec(raw: &str) -> Result<KvContextSpec> {
+/// Parse a KV pool token size (`32k`, `64k`, `128k`, `1m`, raw integer, or
+/// `max`/`auto`/`unlimited`/`0` which returns `0` = uncapped).
+pub fn parse_kv_tokens(raw: &str) -> Result<u64> {
     let s = raw.trim().to_ascii_lowercase();
-    ensure!(!s.is_empty(), "empty context specification");
-    match s.as_str() {
-        "0" | "max" | "auto" | "unlimited" => return Ok(KvContextSpec::Max),
-        "recommended" | "rec" => return Ok(KvContextSpec::Recommended),
-        "ask" => return Ok(KvContextSpec::Ask),
-        _ => {}
+    ensure!(!s.is_empty(), "empty context size");
+    if matches!(s.as_str(), "0" | "max" | "auto" | "unlimited") {
+        return Ok(0);
     }
     let (digits, mult) = if let Some(prefix) = s.strip_suffix('k') {
         (prefix, 1024_u64)
@@ -581,19 +566,69 @@ pub fn parse_kv_context_spec(raw: &str) -> Result<KvContextSpec> {
     };
     ensure!(
         !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
-        "invalid context specification {raw:?} (expected e.g. 32k, 128k, 1m, 65536, recommended, or max)"
+        "invalid context size {raw:?} (expected e.g. 32k, 128k, 1m, 65536, or max)"
     );
     let base: u64 = digits
         .parse()
-        .map_err(|_| anyhow::anyhow!("context specification overflow: {raw:?}"))?;
+        .map_err(|_| anyhow::anyhow!("context size overflow: {raw:?}"))?;
     ensure!(
         base > 0,
-        "invalid context specification {raw:?} (use 0 or max to fill remaining VRAM)"
+        "invalid context size {raw:?} (use 0 or max to fill remaining VRAM)"
     );
-    let tokens = base
+    base.checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("context size overflow: {raw:?}"))
+}
+
+/// Parse a GPU VRAM cap (`16g`, `20gb`, `18000m`, `18000mib`, raw bytes, or
+/// `max`/`auto`/`unlimited`/`0` which returns `0` = full GPU).
+pub fn parse_vram_bytes(raw: &str) -> Result<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    ensure!(!s.is_empty(), "empty VRAM size");
+    if matches!(s.as_str(), "0" | "max" | "auto" | "unlimited") {
+        return Ok(0);
+    }
+    let (digits, mult) = if let Some(p) = s
+        .strip_suffix("gib")
+        .or_else(|| s.strip_suffix("gb"))
+        .or_else(|| s.strip_suffix('g'))
+    {
+        (p, GIB)
+    } else if let Some(p) = s
+        .strip_suffix("mib")
+        .or_else(|| s.strip_suffix("mb"))
+        .or_else(|| s.strip_suffix('m'))
+    {
+        (p, 1_u64 << 20)
+    } else if let Some(p) = s
+        .strip_suffix("kib")
+        .or_else(|| s.strip_suffix("kb"))
+        .or_else(|| s.strip_suffix('k'))
+    {
+        (p, 1024_u64)
+    } else if let Some(p) = s.strip_suffix('b') {
+        (p, 1_u64)
+    } else {
+        (s.as_str(), 1_u64)
+    };
+    ensure!(
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
+        "invalid VRAM size {raw:?} (expected e.g. 16g, 20g, 18000m, or max)"
+    );
+    let base: u64 = digits
+        .parse()
+        .map_err(|_| anyhow::anyhow!("VRAM size overflow: {raw:?}"))?;
+    ensure!(
+        base > 0,
+        "invalid VRAM size {raw:?} (use 0 or max for full GPU VRAM)"
+    );
+    let bytes = base
         .checked_mul(mult)
-        .ok_or_else(|| anyhow::anyhow!("context specification overflow: {raw:?}"))?;
-    Ok(KvContextSpec::Tokens(tokens))
+        .ok_or_else(|| anyhow::anyhow!("VRAM size overflow: {raw:?}"))?;
+    ensure!(
+        bytes >= (1_u64 << 20),
+        "VRAM size {raw:?} is smaller than 1 MiB (did you mean {base}g or {base}m?)"
+    );
+    Ok(bytes)
 }
 
 impl Profile {
@@ -636,15 +671,6 @@ impl Profile {
         }
         p.validate()?;
         Ok(p)
-    }
-    /// Minimum KV pool tokens required by all resident slots at `min_context`,
-    /// rounded up to whole 64-token pages per slot.
-    pub fn min_kv_pool_tokens(&self) -> u64 {
-        let resident =
-            u64::from(self.n_active) + u64::from(self.n_pm) + u64::from(self.n_transit);
-        resident
-            .saturating_mul(self.min_context.div_ceil(64))
-            .saturating_mul(64)
     }
     pub fn validate(&self) -> Result<()> {
         self.execution.validate_for_ranks(self.tp)?;
@@ -1076,52 +1102,28 @@ fn profile_accepts_draft_tree_and_max_kv_tokens() -> Result<()> {
 
 
 #[test]
-fn parse_kv_context_spec_variants() -> Result<()> {
-    assert_eq!(parse_kv_context_spec("max")?, KvContextSpec::Max);
-    assert_eq!(parse_kv_context_spec("AUTO")?, KvContextSpec::Max);
-    assert_eq!(parse_kv_context_spec("unlimited")?, KvContextSpec::Max);
-    assert_eq!(parse_kv_context_spec("0")?, KvContextSpec::Max);
-    assert_eq!(
-        parse_kv_context_spec("recommended")?,
-        KvContextSpec::Recommended
-    );
-    assert_eq!(parse_kv_context_spec("REC")?, KvContextSpec::Recommended);
-    assert_eq!(parse_kv_context_spec("ask")?, KvContextSpec::Ask);
-    assert_eq!(
-        parse_kv_context_spec("32k")?,
-        KvContextSpec::Tokens(32_768)
-    );
-    assert_eq!(
-        parse_kv_context_spec("128K")?,
-        KvContextSpec::Tokens(131_072)
-    );
-    assert_eq!(
-        parse_kv_context_spec("1m")?,
-        KvContextSpec::Tokens(1_048_576)
-    );
-    assert_eq!(
-        parse_kv_context_spec("65536")?,
-        KvContextSpec::Tokens(65_536)
-    );
-    for bad in [
-        "",
-        " ",
-        "0k",
-        "0m",
-        "-128k",
-        "12.5k",
-        "abc",
-        "999999999999999999m",
-    ] {
-        assert!(
-            parse_kv_context_spec(bad).is_err(),
-            "expected error for {bad:?}"
-        );
+fn parse_kv_tokens_and_vram_bytes_variants() -> Result<()> {
+    assert_eq!(parse_kv_tokens("max")?, 0);
+    assert_eq!(parse_kv_tokens("AUTO")?, 0);
+    assert_eq!(parse_kv_tokens("0")?, 0);
+    assert_eq!(parse_kv_tokens("32k")?, 32_768);
+    assert_eq!(parse_kv_tokens("128K")?, 131_072);
+    assert_eq!(parse_kv_tokens("1m")?, 1_048_576);
+    assert_eq!(parse_kv_tokens("65536")?, 65_536);
+    for bad in ["", " ", "0k", "0m", "-128k", "12.5k", "abc", "999999999999999999m"] {
+        assert!(parse_kv_tokens(bad).is_err(), "expected error for {bad:?}");
     }
-    let p = Profile::load(include_str!(
-        "../../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
-    ))?;
-    assert_eq!(p.min_kv_pool_tokens(), 6 * 4096);
+
+    assert_eq!(parse_vram_bytes("max")?, 0);
+    assert_eq!(parse_vram_bytes("0")?, 0);
+    assert_eq!(parse_vram_bytes("16g")?, 16 * GIB);
+    assert_eq!(parse_vram_bytes("20GB")?, 20 * GIB);
+    assert_eq!(parse_vram_bytes("18000m")?, 18_000 * (1 << 20));
+    assert_eq!(parse_vram_bytes("16384MiB")?, 16 * GIB);
+    assert_eq!(parse_vram_bytes("1073741824")?, GIB);
+    for bad in ["", "0g", "0m", "20", "-16g", "16.5g", "abc", "999999999999g"] {
+        assert!(parse_vram_bytes(bad).is_err(), "expected error for {bad:?}");
+    }
     Ok(())
 }
 

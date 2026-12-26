@@ -1,7 +1,6 @@
 #![deny(warnings)]
 //! OpenAI gateway. The offline deployment uses a byte-level mock model and
 //! supervises separate CPU workers. No CUDA ownership in the HTTP process.
-pub mod context;
 mod deepseek;
 pub mod lora;
 mod model;

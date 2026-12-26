@@ -229,7 +229,7 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
         && plan.config.pages > cap
     {
         eprintln!(
-            "hdlab-worker: raised KV pool from {} to {} pages ({} tokens) to fit driver transit tail",
+            "hdlab-worker: raised KV pool from {} to {} pages ({} tokens) to fit minimum pool or driver transit tail",
             cap,
             plan.config.pages,
             plan.config.pages * 64,
