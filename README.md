@@ -17,6 +17,8 @@ Measured on Release builds:
 
 ## Layout
 
+HDLab Lightning compiles into two runtime binaries (`hdlab-serve` HTTP gateway + `hdlab-worker` isolated GPU worker) linked against `libhdlab_backend.so` / `hdlab_backend.dll`:
+
 | Path | Role |
 |---|---|
 | `crates/hdlab-serve` | HTTP/SSE gateway (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/health/ready`, `/metrics`), reasoning/tool parsing, `LangGuard`, prefix-cache eviction, `SIGTERM` drain |
@@ -122,20 +124,16 @@ All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOC
 
 | Hardware / OS | Arch | Tested model | Format | `B=1` decode | Peak batch / concurrent | Prefill | Speculative (`C=1`) |
 |---|---|---|---|---:|---:|---:|---:|
-| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4-max` + Golden `5L` + RAM Vision | 55.6 tok/s (NoDraft) | — | — | **189.1 / 176.6 tok/s** (`-1.6% ms/r` vs v5.2, `82.0K` eff KV) |
-| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3-max` + Golden `5L` + RAM Vision | 72.4 tok/s (NoDraft) | — | — | **226.4 / 232.7 tok/s** (`-1.3% ms/r`, `min_p`: **240.2**, `585.2K` eff KV) |
-| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2-max` + Golden `5L` + RAM Vision | 103.1 tok/s (NoDraft) | — | — | **273.7 / 245.1 tok/s** (`-0.8% ms/r`, `1.19M` eff KV) |
-| RTX 3060 12 GB (Linux, **v5.3**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3-max` + Golden `5L/3L` + RAM Vision | 29.4 tok/s (NoDraft) | — | — | **91.5 / 91.8 tok/s** (`5L`, `119.9K` KV, `min_p` `+1.7%`) / **69.9** (`3L`, `186K` KV) |
-| RTX 3060 12 GB (`8 GB` cap, **v5.3**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2-max` + Golden `5L/3L` + RAM Vision | 44.9 tok/s (NoDraft) | — | — | **115.7 / 114.2 tok/s** (`5L`, `95K` KV, `min_p` `+2.3%`) / **97.7** (`3L`, `161K` KV) |
-| RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `DFlash-2 t2-ldlq` | 53.0 tok/s (NoDraft) | 1,215.4 tok/s (`DFlash-2 C=8`, `151.9/u`) | 5,285 tok/s (`P=512`) | 403.8 tok/s (`82.3K` KV, `0 B` paging) |
-| RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 69.0 tok/s (NoDraft) | 2,011.9 tok/s (`B=80`) / 700.6 (`DFlash-2 C=4`) | 5,209 tok/s (`P=512`) | 373.3 tok/s (`547.3K` KV) |
-| RTX 3060 12 GB (Linux) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 29.3 tok/s (NoDraft) | 534.4 tok/s (`B=30`) / 267.6 (`DFlash-2 C=4`) | 1,388 tok/s (`P=512`) | 166.7 tok/s (`107.8K` KV) |
-| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `DFlash-2` | 66.6 tok/s | 1,694.1 tok/s (`DFlash-2 C=64`) | 3,980 tok/s (`W4A8 P=1024`) | 405.4 tok/s (`8.58M` KV) |
-| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `W4A8` (`fractional_q4`) + `DFlash-2` | 91.3 tok/s | 2,243.3 tok/s (`B=128`) | 3,980 tok/s (`P=1024`) | 486.4 tok/s (`9.21M` KV) |
-| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `BF16` + `DFlash-2` | 34.7 tok/s | 1,482.3 tok/s (`B=64`) | 2,885 tok/s (`P=1024`, 0 `cuBLASLt`) | 217.2 tok/s (`2.87M` KV) |
+| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `5l-kor` + RAM Vision | 55.6 tok/s (NoDraft) | 226.8 (`C=2` 32K) / 424.6 (`C=6`) | 3,340 tok/s (`4K`) | **189.1 / 176.6 tok/s** (`-1.6% ms/r` vs v5.2, `82.0K` eff KV) |
+| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `5l-kor` + RAM Vision | 72.4 tok/s (NoDraft) | 712.0 (`C=13` 32K) / 1,046 (`C=24`) | 4,004 tok/s (`4K`) | **226.4 / 232.7 tok/s** (`min_p`: **240.2**, `585.2K` eff KV) |
+| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2` + `t2-only-5l-kor` + RAM Vision | 103.1 tok/s (NoDraft) | 1,459.1 (`C=27` 32K) / 1,635 (`C=32`) | 4,424 tok/s (`4K`) | **273.7 / 245.1 tok/s** (`1.19M` eff KV) |
+| RTX 3060 12 GB (Linux, **v5.3**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `5l-kor`/`3l-kor` + RAM Vision | 29.4 tok/s (NoDraft) | 126.0 (`C=3` 32K) / 205.8 (`C=8`) | 1,122 tok/s (`4K`) | **91.5 / 91.8 tok/s** (`5L`, `119.9K` KV) / **69.9** (`3L`, `186K` KV) |
+| RTX 3060 12 GB (`8 GB` cap, **v5.3**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2` + `t2-only-5l/3l-kor` + RAM Vision | 44.9 tok/s (NoDraft) | 155.1 (`C=4` 32K) / 399.0 (`C=12`, `3L`) | 1,302 tok/s (`4K`) | **115.7 / 114.2 tok/s** (`5L`, `95K` KV) / **97.7** (`3L`, `161K` KV) |
+| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` / `W4A8` / `BF16` + `DFlash-2` | 66.6 / 91.3 / 34.7 tok/s | 1,694 / 2,243 / 1,482 tok/s | 3,980 / 2,885 tok/s (`1K`) | **405.4 / 486.4 / 217.2 tok/s** (`8.58M / 9.21M / 2.87M` KV) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 142.0 tok/s (`FMAD`) / 110.7 | 1,736.7 tok/s (`C=32`) | 11,263 tok/s (`4K`, 0 `cuBLASLt`) | 129.0 tok/s (`DSpark`) |
+| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen4-35B-A3B` | `BF16` / `FITQ 1.0 4.50 bpw` | 96.7 / 63.5 tok/s | 340.8 (`C=16`) / 1,312.5 tok/s (`C=32`) | 3,400 / 3,678 tok/s (`3.3K`) | — (`1.05M / 5.16M` KV) |
 
-Unified `Muse-Glimmer 1.5 30B` checkpoints (`t4-max`, `t3-max`, `t2-max`, Golden `3L`/`5L` drafters, `vision_t4`): [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning). Full concurrency sweeps, Engine v5.2/v5.3 RTX 5080 and RTX 3060 tables, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Ready-to-run `Muse-Glimmer 1.5 30B` FITQ checkpoints (`t4`, `t3`, `t2`, `3l-kor`/`5l-kor`/`t2-only-*` drafters, `vision_t4`): [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning). Full engine version history (`v0.87`–`v5.3`), concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Host gates
 

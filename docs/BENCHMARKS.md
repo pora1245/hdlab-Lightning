@@ -1,4 +1,4 @@
-# Benchmarks and verification (`v0.87`)
+# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v5.3`)
 
 ## Verification summary
 
@@ -265,8 +265,14 @@ Long-context multi-row decode (`c=16` at `14.5K` tokens) improves from `255.8` t
 | `HDLAB_GLIMMER_HOST_EMBED` | auto | `Muse-Glimmer 1.5`: keep BF16 `embed_tokens` (`2.505 GiB`) in host RAM (`1` by default when GPU VRAM `<= 20 GiB`, `0` otherwise). |
 | `HDLAB_DFLASH2_HOST_CODEBOOK` | auto | `Muse-Glimmer 1.5`: map `DFlash-2` codebooks (`100.20 MiB`) in pinned zero-copy host RAM to free VRAM (`1` by default on `<= 20 GiB` GPUs). |
 | `HDLAB_GLIMMER_GRAPH` | `1` | `Muse-Glimmer 1.5`: capture decode and bucketed verify CUDA graphs, including with `DFlash-2` loaded (`0` disables). |
+| `HDLAB_GLIMMER_DRAFT_GRAPH` | `1` | `Muse-Glimmer 1.5`: capture `DFlash-2` drafter proposal CUDA graph (`0` disables). |
 | `HDLAB_GLIMMER_KV_BF16` | `0` | `Muse-Glimmer 1.5`: force BF16 KV cache instead of default `RhtInt8Kv` (`1`). |
 | `HDLAB_GLIMMER_DRAFT_DIR` | unset | `Muse-Glimmer 1.5`: path to directory containing `drafter.fitq` (or raw DFlash-2 checkpoint). |
+| `HDLAB_GLIMMER_TREE` | auto | `Muse-Glimmer 1.5`: override `DFlash-2` verification tree layout (e.g. `"11,2,1,1"` for `k=15`, `"7,2,1,1"` for `k=11`, `"0"`/`"linear"` for linear chain). |
+| `HDLAB_GLIMMER_VISION_DIR` | `../vision_t4` | `Muse-Glimmer 1.5`: explicit path to `vision_t4.fitq` (or parent folder); defaults to `../vision_t4` relative to `--checkpoint`. |
+| `HDLAB_GLIMMER_VISION_MODE` | `auto` | `Muse-Glimmer 1.5`: vision weight residency (`auto`, `streaming` = `0 MiB` permanent GPU weights, or `resident`). |
+| `HDLAB_AVAILABLE_BYTES` / `HDLAB_MAX_VRAM_MIB` | unset | Cap GPU VRAM budget in bytes or MiB (overridden by CLI `--max-vram`). |
+| `HDLAB_MAX_KV_TOKENS` | unset | Cap total paged KV pool tokens (e.g. `128k`, `0`/`max` = uncapped; overridden by CLI `--context`). |
 | `HDLAB_BOOT_TIMEOUT_SECS` | `900` | Worker startup and checkpoint load timeout in seconds. |
 
 ## v0.88.0 serving profile updates (`DFlash-2` CUDA graphs, flexible prefix cache, fast checksum)
@@ -346,8 +352,10 @@ Head-to-head live comparison on a single 80 GB Ampere card (`boundary = 1024`, `
 - GPU unit tests: `test_qwen4_bf16_moe` (`n=1,4,16` decode `cos = 1.000000000`, `max_abs_err <= 1.35e-8`; `n=64,128` TC prefill `cos >= 0.9999986`, `max_abs_err <= 4.45e-5`), `test_sampling_parallel_gpu` (`1,670/1,670`), `test_glimmer15_ingest_gpu` (`PASS`), host quant suite including `wide8192` positive parity and `too_wide` (`16384`) negative rejection (`PASS`), and Rust workspace (`198/198` under `RUSTFLAGS=-Dwarnings`).
 ## Engine v5.2 — Tree Verification, Mixed-Precision `t3p5/t5`, RAM-Streaming Vision & `sm_120` Wide RHT
 
+*(Note: in the unified Hugging Face repository [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning), `t2-max`/`t3-max`/`t4-max` are published as `t2`/`t3`/`t4`, and the KO/EN re-distilled `3L`/`5L` drafters are published as `3l-kor`/`5l-kor` and `t2-only-3l-kor`/`t2-only-5l-kor`.)*
+
 Key additions since `v0.89.0`:
-- **Mixed-precision FITQ 1.0 tiers (`t3p5`, `t5`)** and fused Split-K / 4-way QKVG kernels for `t2-max`, `t3-max`, and `t4-max`.
+- **Mixed-precision FITQ 1.0 tiers (`t3p5`, `t5`)** and fused Split-K / 4-way QKVG kernels for `t2`, `t3`, and `t4`.
 - **Tree Verification v5 / v5.1 / v5.2:** exact stochastic Top-4 tree acceptance for `T > 0`, single-pass Top-16 fast GPU sampler, zero-clone host tokenizer (`detokenize` `-92%`), and **`sm_120` wide RHT 2D grid + unsplit Glimmer `O` projection (`0 B` extra VRAM)**.
 - **Multimodal Vision (`vision_t4` + 14 pure-Rust image formats):** resident and virtual-slot RAM-streaming (`HDLAB_GLIMMER_VISION_MODE=streaming`, `0 MiB` permanent GPU weights, borrows `214` tail KV pages = `13,696` tokens during image encode).
 
@@ -382,7 +390,7 @@ Measured serially on a physical RTX 3060 12 GB with Golden `3L` / `5L` drafters 
 ## Engine v5.3 — Universal NVIDIA GPU Compatibility & Hardware-Agnostic Auto-Tuning
 
 Key upgrades over `v5.2` (strictly `0 MiB` additional VRAM):
-- **Universal SM 8.0+ architecture & fatbin support:** unlocks Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_100`, `sm_120`), and `-virtual` PTX forward compatibility (`80-real;86-real;89-real;90-real;120-real;120-virtual`), with runtime `cudaFuncGetAttributes` image validation and clean pre-Ampere (`sm_75`) rejection.
+- **Universal SM 8.0+ architecture & fatbin support:** unlocks all INT8 Tensor Core-capable NVIDIA GPUs — Ampere (`sm_80`, `sm_86`, `sm_87`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_103`, `sm_120`, `sm_121`) + `compute_80` PTX forward compatibility via single-command `cmake --preset universal` (`STACK:0 LOCAL:0` across all 11,892 compiled kernels, verified with native SASS and forced `compute_80` PTX JIT), with runtime `cudaFuncGetAttributes` image validation and clean pre-Ampere (`sm_75`) rejection.
 - **Hardware-agnostic auto-tuning (zero single-card overrides):** replaces `v5.2`'s `sm_120`/`84 SM` special cases with a physical Split-K wave + join-cost model, generalized 2D-grid wide RHT, **52-layer 2D-tiled SwiGLU+RHT** (zero register spills across all 5 SASS targets), dynamic L2 prefill band sizing (`1..16`), `< 75%` SM prefill retiling, `sm_86/87/89/120+` launch bounds, DFlash-2 fused QKV SM-fill guard, and `attention_splits` scaling up to `16` within existing verify scratch.
 - **OS & memory robustness:** wires Windows DXGI local VRAM budget clamping (`Budget - CurrentUsage`) directly into Glimmer initialization, removes the hardcoded `80 GiB` ceiling for `96 GB+` cards, switches host `embed_tokens` to 64B-aligned pageable memory with pinned DMA staging (Docker `RLIMIT_MEMLOCK`-safe), adds graceful VRAM fallback if host-mapped DFlash-2 codebooks are unavailable, and eliminates the GeForce FP64 `exp()` cliff when `min_p > 0`.
 

@@ -29,23 +29,18 @@ Ask two short, everyday questions before picking a checkpoint or starting `hdlab
      - Long documents / coding + prefix cache (`--context 128k` or `256k`)
      - Heavy multi-document / ultra-long (`--context 512k`, `1m`, or `max`)
 
-## Step 3 — Recommend the Best Quantization & Flags (With Plain Reasons)
+## Step 3 — Match the User's Budget to the Right Profile, Checkpoint, and Flags
 
-Match the user's **chosen AI VRAM budget** (not necessarily full GPU size) and usage style to the right quantization and KV budget, and explain *why* in 2-3 plain sentences before launching.
+Match the user's **chosen AI VRAM budget** (not necessarily full GPU size) and usage style to the right profile and KV budget, and explain *why* in 2-3 plain sentences before launching.
 
-### `Muse-Glimmer-1.5-30B` (`FITQ 1.0` + `DFlash-2`, `rht_int8_kv ≈ 6.7 KiB/token`)
+- **Choosing & downloading `Muse-Glimmer-1.5-30B` FITQ checkpoints:** use the unified Hugging Face checkpoint catalog ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning) · machine-readable [`presets.json`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning/raw/main/presets.json)) to select and download only the needed folders (`t2`/`t3`/`t4`, `3l-kor`/`5l-kor`/`t2-only-*`, `vision_t4`).
+  - Quick VRAM budget mapping: **8–11 GB** → `t2` + `t2-only-3l/5l-kor` (`--slots 2 --context 64k`) · **12–17 GB** → `t3` + `3l/5l-kor` (`--slots 2..4 --context 64k..128k`) · **18–24 GB** → `t4` + `5l-kor` (`--slots 2..4 --context 128k..256k`) · **25–80 GB+** → `t4` (or `BF16` on 80 GB) + `5l-kor` (`--slots 4..64 --context 256k..512k`).
 
-| AI VRAM Budget | Recommended Quantization | Suggested Flags | Expected Usage & Plain Reason |
-|---|---|---|---|
-| **8–11 GB** (e.g. 12 GB card with headroom, or 8 GB cap) | `t2-max` + `3L/5L` drafter | `--max-vram <budget> --slots 2 --context 64k` | Compact weights + ~0.42 GiB KV; fastest decode with safe margin on tight VRAM |
-| **12–17 GB** (e.g. 12–16 GB card, or 24 GB card leaving 8 GB free) | `t3-max` + `5L` drafter | `--max-vram <budget> --slots 2..4 --context 64k..128k` | Strong quality (~12 GB checkpoint, auto host-RAM offload when needed) + ~0.42-0.84 GiB KV |
-| **18–24 GB** (e.g. 24 GB card leaving 4–6 GB free, or 24 GB dedicated) | `t4-max` + `5L` drafter | `--max-vram <budget> --slots 2..4 --context 128k..256k` | Full `48/48` accuracy (`t4+t5`) + ~0.84-1.68 GiB KV (~17.3-18.5 GB total) with safe headroom |
-| **25–80 GB+** (RTX 5090 / A100 / H100) | `t4-max` (or `BF16` on 80 GB) + `5L` drafter | `--max-vram <budget> --slots 4..64 --context 256k..512k` (or `1m` / `max` if requested) | Scales concurrency and long-context prefix cache cleanly without over-allocating VRAM |
-
-### Starting Profiles & KV Pool Quick Reference
+### Base Profiles & Shared KV Pool Reference
 
 - **Base profiles in `configs/`:**
-  - `Muse-Glimmer-1.5 FITQ + DFlash-2`: `configs/glimmer15_fitq10_dflash2_24gb_coexist.toml` (up to 4 slots) or `configs/glimmer15_fitq10_dflash2_tp1_a100.toml` (higher concurrency — shrink cleanly with `--slots N`)
+  - `Muse-Glimmer-1.5 FITQ + DFlash-2`: `configs/glimmer15_fitq10_dflash2_24gb_coexist.toml` (up to 4 slots, vision enabled) or `configs/glimmer15_fitq10_dflash2_tp1_a100.toml` (higher concurrency — shrink cleanly with `--slots N`)
+  - `Muse-Glimmer-1.5 FITQ (NoDraft)`: `configs/glimmer15_fitq10_tp1_5080.toml`
   - `Qwen4-35B FITQ`: `configs/qwen4_35b_fitq10_tp1.toml`
   - `Gemma-4-31B BF16`: `configs/gemma4_31b_bf16_tp1.toml`
 - **Shared KV pool memory:**
@@ -59,10 +54,23 @@ Match the user's **chosen AI VRAM budget** (not necessarily full GPU size) and u
 `hdlab-serve` stays intentionally minimal and accepts explicit budgets directly on the CLI (precedence: `CLI > env > TOML`; size units `g`/`gb` = GiB, `m`/`mb` = MiB):
 
 ```bash
-LD_LIBRARY_PATH="$(pwd)/build/cuda:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" CUDA_MODULE_LOADING=EAGER ./target/release/hdlab-serve   --profile configs/glimmer15_fitq10_dflash2_24gb_coexist.toml   --checkpoint /path/to/checkpoint-dir   --max-vram 20g   --context 128k   --slots 4   --listen 127.0.0.1:8080   --model muse-glimmer-1.5   --api-key local
+LD_LIBRARY_PATH="$(pwd)/build/cuda:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" \
+CUDA_MODULE_LOADING=EAGER \
+HDLAB_GLIMMER_DRAFT_DIR=/path/to/drafters/5l-kor \
+HDLAB_GLIMMER_VISION_MODE=streaming \
+./target/release/hdlab-serve \
+  --profile configs/glimmer15_fitq10_dflash2_24gb_coexist.toml \
+  --checkpoint /path/to/checkpoint-dir \
+  --max-vram 20g \
+  --context 128k \
+  --slots 4 \
+  --listen 127.0.0.1:8080 \
+  --model muse-glimmer-1.5 \
+  --api-key local
 ```
 
 - `--max-vram <SIZE>` (alias `--vram`): e.g. `16g`, `20g`, `18000m`, or `max` (full GPU)
 - `--context <SIZE>` (aliases `--ctx`, `--max-kv-tokens`): e.g. `64k`, `128k`, `256k`, `512k`, `1m`, or `max` (fill remaining VRAM)
 - `--slots <N>`: concurrent active request slots (`1..256`; when raising above a profile's original `n_active`, pick a larger-concurrency profile if you also want higher speculative verify concurrency)
-- Equivalent TOML fields: `available_bytes`, `max_kv_tokens`, `n_active`, `draft_tree`.
+- For 3-layer `DFlash-2` drafters (`3l-kor` / `t2-only-3l-kor`), set `HDLAB_GLIMMER_TREE="7,2,1,1"` (`k=11`).
+- Equivalent TOML fields: `available_bytes`, `max_kv_tokens`, `n_active`, `draft_tree`, `drafter_path`.
