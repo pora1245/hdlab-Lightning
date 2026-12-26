@@ -122,7 +122,8 @@ EngramTables::EngramTables(const std::string& dir, uint32_t max_tokens, TableMod
     for (int i = 0; i < 2; ++i) {
         int layer = i ? 14 : 1;
         auto prefix = "layers." + std::to_string(layer) + ".engram.embed.";
-        const auto& name = checkpoint::file_for(files, prefix + "weight");
+        const std::string weight_key = prefix + "weight";
+        const auto& name = checkpoint::file_for(files, weight_key);
         require(name == checkpoint::file_for(files, prefix + "scale"), "embedding parts must share a file");
         auto path = dir + "/" + name;
         safetensors::MappedShard shard;

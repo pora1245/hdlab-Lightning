@@ -230,8 +230,8 @@ struct DFlash2Fitq20 {
 
     void plan(const DFlash2Config& cfg);
 
-    template<class Write, class WriteHost>
-    void upload(Write write, WriteHost write_host) {
+    template<class Write, class WriteHost, class RepackMatrix>
+    void upload(Write write, WriteHost write_host, RepackMatrix repack_matrix) {
         // Full cryptographic verification of every shard, padding, and tensor payload at init time.
         file.verify_full(8);
 
@@ -278,13 +278,21 @@ struct DFlash2Fitq20 {
             } else {
                 const auto& dp = (t.kind == fitq20::Kind::Packed) ? t.part("streams") : t.part("u8");
                 const auto& sr = t.part("s_row");
-                emit(slot.stage.data_off, dp.bytes());
+                if (!repack_matrix(name, t, slot, dp.bytes())) {
+                    emit(slot.stage.data_off, dp.bytes());
+                }
                 emit(slot.stage.s_row_off, sr.bytes());
                 if (t.rot_out > 1u) {
                     emit(slot.stage.out_signs_off, t.part("out_signs").bytes());
                 }
             }
         }
+    }
+
+    template<class Write, class WriteHost>
+    void upload(Write write, WriteHost write_host) {
+        upload(write, write_host,
+               [](const std::string&, const fitq20::Tensor&, const Slot&, fitq20::Bytes) { return false; });
     }
 };
 #else

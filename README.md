@@ -2,7 +2,7 @@
 
 Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 2.0`, `FITQ 1.0`, `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, speculative decoding (`DFlash-2`, `DSpark`), multimodal vision, prefix caching, CUDA Graph execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports all INT8 Tensor Core-capable NVIDIA GPUs (`sm_80`–`sm_121` + `compute_80` PTX forward compatibility); physically verified on Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
 
-**Latest release:** [`v0.91.0`](https://github.com/pora1245/hdlab-Lightning/tags) — `FITQ 2.0` CUDA core (`Sm80Chunk128x64` zero-shuffle IMMA, `fq1p25`–`fq4` + `plain8`), `Muse-Glimmer 1.5` `FITQ 2.0` + `DFlash-2` support, and `v0.90.0` `DDTree` / 16-row verify / 2-tier prefix cache ([release benchmarks](docs/BENCHMARKS.md)).
+**Latest release:** [`v0.92.0`](https://github.com/pora1245/hdlab-Lightning/tags) — adaptive tile-aligned `DFlash-2` depth tuning (`k=15/7/3` + `ddtree`, no hardcoded low ceilings), `FITQ 2.0` SM80 `M<=16` streaming & drafter SwiGLU fusion, `1M` context cap, full CLI runtime flags (`--drafter`, `--draft-k`, `--vision`), and streaming `vision_fq4` ([release benchmarks](docs/BENCHMARKS.md)).
 
 ## Footprint
 

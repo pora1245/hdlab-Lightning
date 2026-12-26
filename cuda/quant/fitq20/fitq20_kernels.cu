@@ -2008,6 +2008,164 @@ void linear_a16_kernel(const __grid_constant__ Fitq20Weight w, MatrixView input,
     }
 }
 
+// Fast BF16 Tensor Core A16 kernel for row-major plain8 (rot_in=1, rot_out<=1).
+// Every int8 weight in [-128, 127] converts bit-exactly to BF16 (0 ULP error) and accumulates
+// in FP32 via mma.sync.aligned.m16n8k16. Shares one coalesced uint4 weight load across all
+// 8*NT8 rows in the tile (up to 16x less DRAM traffic than per-row linear_a16_kernel!).
+__device__ __forceinline__ uint4 a16_ld_nc_v4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void unpack_u8x4_to_bf16x2(uint32_t packed_u8, uint32_t& b01, uint32_t& b23) {
+    const uint32_t su = packed_u8 ^ 0x80808080u;
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn(
+        __int2float_rn(static_cast<int>(static_cast<int8_t>(su & 0xFFu))),
+        __int2float_rn(static_cast<int>(static_cast<int8_t>((su >> 8) & 0xFFu))));
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn(
+        __int2float_rn(static_cast<int>(static_cast<int8_t>((su >> 16) & 0xFFu))),
+        __int2float_rn(static_cast<int>(static_cast<int8_t>((su >> 24) & 0xFFu))));
+    b01 = *reinterpret_cast<const uint32_t*>(&p0);
+    b23 = *reinterpret_cast<const uint32_t*>(&p1);
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16_f32(float (&d)[4],
+                                                      uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                      uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template<uint32_t NT8, uint32_t WK>
+__global__ __launch_bounds__(128 * WK, (WK == 1u) ? 4 : ((WK == 2u) ? 2 : 1))
+void linear_a16_plain8_tc_kernel(const __grid_constant__ Fitq20Weight w, MatrixView input, MatrixView out) {
+    static_assert(NT8 == 1u || NT8 == 2u);
+    static_assert(WK == 1u || WK == 2u || WK == 4u);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t ltid = (WK == 1u) ? tid : (tid & 127u);
+    const uint32_t wk = (WK == 1u) ? 0u : (tid >> 7);
+    const uint32_t wn = ltid >> 5;
+    const uint32_t lane = ltid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+
+    const uint32_t nc = blockIdx.x;
+    const uint32_t m_base = blockIdx.y * (8u * NT8);
+    const uint32_t M = input.rows;
+    const uint32_t r0 = nc * 64u + wn * 16u + g;
+    const uint32_t r1 = r0 + 8u;
+    const bool valid_r = (r0 < w.rows);
+    const uint32_t k_chunks = w.cols >> 6;
+
+    float acc[NT8][4];
+    #pragma unroll
+    for (uint32_t m8 = 0u; m8 < NT8; ++m8) {
+        acc[m8][0] = 0.0f; acc[m8][1] = 0.0f;
+        acc[m8][2] = 0.0f; acc[m8][3] = 0.0f;
+    }
+
+    const uint8_t* w_row0 = valid_r
+        ? (static_cast<const uint8_t*>(w.data) + size_t(r0) * w.cols + size_t(wk) * 64u + t * 16u)
+        : nullptr;
+    const uint8_t* w_row1 = valid_r
+        ? (static_cast<const uint8_t*>(w.data) + size_t(r1) * w.cols + size_t(wk) * 64u + t * 16u)
+        : nullptr;
+    const uint8_t* x_base = static_cast<const uint8_t*>(input.data);
+    const uint8_t* x_ptr0 = (m_base + g < M)
+        ? (x_base + size_t(m_base + g) * input.stride_bytes + size_t(wk) * 128u + t * 32u)
+        : nullptr;
+    const uint8_t* x_ptr1 = (NT8 == 2u && (m_base + 8u + g) < M)
+        ? (x_base + size_t(m_base + 8u + g) * input.stride_bytes + size_t(wk) * 128u + t * 32u)
+        : nullptr;
+
+    if (wk < k_chunks) {
+        #pragma unroll 1
+        for (uint32_t kc = wk; kc < k_chunks; kc += WK) {
+            const bool has_next = (kc + WK < k_chunks);
+            const uint4 w0 = w_row0 ? a16_ld_nc_v4(w_row0) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w1 = w_row1 ? a16_ld_nc_v4(w_row1) : make_uint4(0u, 0u, 0u, 0u);
+            if (has_next && w_row0) {
+                w_row0 += size_t(WK) * 64u;
+                w_row1 += size_t(WK) * 64u;
+            }
+            const uint4 x0a = x_ptr0 ? a16_ld_nc_v4(x_ptr0) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 x0b = x_ptr0 ? a16_ld_nc_v4(x_ptr0 + 16u) : make_uint4(0u, 0u, 0u, 0u);
+            if (has_next && x_ptr0) x_ptr0 += size_t(WK) * 128u;
+            uint4 x1a{0u, 0u, 0u, 0u}, x1b{0u, 0u, 0u, 0u};
+            if constexpr (NT8 == 2u) {
+                if (x_ptr1) {
+                    x1a = a16_ld_nc_v4(x_ptr1);
+                    x1b = a16_ld_nc_v4(x_ptr1 + 16u);
+                    if (has_next) x_ptr1 += size_t(WK) * 128u;
+                }
+            }
+            auto step_sub = [&](uint32_t pw0, uint32_t pw1,
+                                uint32_t bx0, uint32_t bx1,
+                                uint32_t bx0_1, uint32_t bx1_1) {
+                uint32_t a0, a1, a2, a3;
+                unpack_u8x4_to_bf16x2(pw0, a0, a2);
+                unpack_u8x4_to_bf16x2(pw1, a1, a3);
+                mma_m16n8k16_bf16_f32(acc[0], a0, a1, a2, a3, bx0, bx1);
+                if constexpr (NT8 == 2u) {
+                    mma_m16n8k16_bf16_f32(acc[1], a0, a1, a2, a3, bx0_1, bx1_1);
+                }
+            };
+            step_sub(w0.x, w1.x, x0a.x, x0a.y, x1a.x, x1a.y);
+            step_sub(w0.y, w1.y, x0a.z, x0a.w, x1a.z, x1a.w);
+            step_sub(w0.z, w1.z, x0b.x, x0b.y, x1b.x, x1b.y);
+            step_sub(w0.w, w1.w, x0b.z, x0b.w, x1b.z, x1b.w);
+        }
+    }
+
+    if constexpr (WK > 1u) {
+        __shared__ float red[WK - 1u][128][NT8 * 4u];
+        if (wk > 0u) {
+            #pragma unroll
+            for (uint32_t m8 = 0u; m8 < NT8; ++m8) {
+                red[wk - 1u][ltid][m8 * 4u + 0u] = acc[m8][0];
+                red[wk - 1u][ltid][m8 * 4u + 1u] = acc[m8][1];
+                red[wk - 1u][ltid][m8 * 4u + 2u] = acc[m8][2];
+                red[wk - 1u][ltid][m8 * 4u + 3u] = acc[m8][3];
+            }
+        }
+        __syncthreads();
+        if (wk != 0u) return;
+        #pragma unroll
+        for (uint32_t k = 0u; k < WK - 1u; ++k) {
+            #pragma unroll
+            for (uint32_t m8 = 0u; m8 < NT8; ++m8) {
+                acc[m8][0] = __fadd_rn(acc[m8][0], red[k][ltid][m8 * 4u + 0u]);
+                acc[m8][1] = __fadd_rn(acc[m8][1], red[k][ltid][m8 * 4u + 1u]);
+                acc[m8][2] = __fadd_rn(acc[m8][2], red[k][ltid][m8 * 4u + 2u]);
+                acc[m8][3] = __fadd_rn(acc[m8][3], red[k][ltid][m8 * 4u + 3u]);
+            }
+        }
+    }
+
+    if (!valid_r) return;
+    const float sr0 = __fmul_rn(w.unit, __ldg(w.s_row + r0));
+    const float sr1 = __fmul_rn(w.unit, __ldg(w.s_row + r1));
+    #pragma unroll
+    for (uint32_t m8 = 0u; m8 < NT8; ++m8) {
+        const uint32_t tok0 = m_base + m8 * 8u + 2u * t;
+        const uint32_t tok1 = tok0 + 1u;
+        if (tok0 < M) {
+            write_matrix_elem(out, tok0, r0, __fmul_rn(acc[m8][0], sr0));
+            write_matrix_elem(out, tok0, r1, __fmul_rn(acc[m8][2], sr1));
+        }
+        if (tok1 < M) {
+            write_matrix_elem(out, tok1, r0, __fmul_rn(acc[m8][1], sr0));
+            write_matrix_elem(out, tok1, r1, __fmul_rn(acc[m8][3], sr1));
+        }
+    }
+}
+
 template<class Fn>
 DispatchStatus dispatch_code(Code c, Fn&& fn) {
     switch (c) {
@@ -2053,14 +2211,39 @@ inline bool aligned_vec4_view(const MatrixView& v) {
 inline bool valid_rht_rows(const RhtA8Rows& x) {
     return x.rows > 0u && x.cols > 0u &&
            x.xq != nullptr && x.scales != nullptr && x.weighted_sum != nullptr &&
+           (reinterpret_cast<uintptr_t>(x.xq) & 3u) == 0u &&
+           (reinterpret_cast<uintptr_t>(x.scales) & 3u) == 0u &&
+           (reinterpret_cast<uintptr_t>(x.weighted_sum) & 3u) == 0u &&
            x.b_a8 >= 16u && (x.b_a8 % 16u) == 0u && x.b_a8 <= 131072u &&
            (x.cols % x.b_a8) == 0u && x.num_blocks == (x.cols / x.b_a8);
 }
 
-DispatchStatus maybe_rot_out_wide(const Fitq20Weight& w, MatrixView src_in, MatrixView dst_out, cudaStream_t st) {
+inline bool valid_matrix_view(const MatrixView& v, uint32_t exp_rows, uint32_t exp_cols) {
+    if (!v.data || v.rows == 0u || v.columns == 0u ||
+        v.rows != exp_rows || v.columns != exp_cols) return false;
+    if (v.dtype != Dtype::Bf16 && v.dtype != Dtype::F32) return false;
+    const uint64_t elem_b = (v.dtype == Dtype::Bf16) ? 2ull : 4ull;
+    if ((reinterpret_cast<uintptr_t>(v.data) & (elem_b - 1ull)) != 0u ||
+        (v.stride_bytes & (elem_b - 1ull)) != 0ull) return false;
+    const uint64_t row_bytes = uint64_t(v.columns) * elem_b;
+    if (v.stride_bytes < row_bytes || v.bytes < row_bytes) return false;
+    if (v.rows > 1u && uint64_t(v.rows - 1u) > (v.bytes - row_bytes) / v.stride_bytes) return false;
+    return true;
+}
+
+inline DispatchStatus preflight_rot_out_wide(const Fitq20Weight& w, const MatrixView& src_in,
+                                             const MatrixView& dst_out) {
     if (w.rot_out <= M_CTA) return DispatchStatus::Ok;
-    if (w.rot_out > 8192u) return DispatchStatus::Unsupported;
+    if (w.rot_out > 8192u || (w.rot_out & (w.rot_out - 1u)) != 0u || (w.rows % w.rot_out) != 0u)
+        return DispatchStatus::Unsupported;
+    if (dst_out.rows == 0u || dst_out.rows > 65535u) return DispatchStatus::Unsupported;
     if (!aligned_vec4_view(src_in) || !aligned_vec4_view(dst_out)) return DispatchStatus::Unsupported;
+    return DispatchStatus::Ok;
+}
+
+DispatchStatus maybe_rot_out_wide(const Fitq20Weight& w, MatrixView src_in, MatrixView dst_out, cudaStream_t st) {
+    const auto pre = preflight_rot_out_wide(w, src_in, dst_out);
+    if (pre != DispatchStatus::Ok || w.rot_out <= M_CTA) return pre;
     const uint32_t blks = w.rows / w.rot_out;
     const size_t smem = static_cast<size_t>(w.rot_out) * sizeof(float);
     apply_rot_out_wide_kernel<<<dim3(blks, dst_out.rows, 1u), 256u, smem, st>>>(src_in, dst_out, w.out_signs, w.rot_out);
@@ -2086,8 +2269,10 @@ DispatchStatus repack_packed_kstrip_sm80(const void* src_strip, void* dst_sm80,
                                          uint32_t kc_start, uint32_t kc_count, void* stream_ptr) {
     if (!src_strip || !dst_sm80 || code == Code::plain8 || !can_repack_sm80(code, rows, cols))
         return DispatchStatus::Invalid;
-    // Require 4B alignment on src (uint32_t reads) and 16B alignment on dst (uint4 / cp.async).
-    if ((reinterpret_cast<uintptr_t>(src_strip) & 3u) != 0u ||
+    // Require natural packet alignment on src (16B for v4 codes, 8B for v2 codes) and 16B on dst.
+    const bool is_v2_code = (code == Code::fq0p75 || code == Code::fq1p25 || code == Code::fq1p75);
+    const uintptr_t src_align_mask = is_v2_code ? 7u : 15u;
+    if ((reinterpret_cast<uintptr_t>(src_strip) & src_align_mask) != 0u ||
         (reinterpret_cast<uintptr_t>(dst_sm80) & 15u) != 0u)
         return DispatchStatus::Invalid;
     const uint32_t k_chunks = cols >> 6;
@@ -2155,6 +2340,9 @@ DispatchStatus init_gpu() {
     auto cfg = [](const void* fn, size_t smem = 0u) -> bool {
         return configure_sm80_kernel_attrs(fn, smem) == cudaSuccess;
     };
+    auto cfg_stream = [](const void* fn, int carveout = 25) -> bool {
+        return fn && cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout) == cudaSuccess;
+    };
     if (!cfg(reinterpret_cast<const void*>(gpu::rht_a8_fast128_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::rht_a8_512_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::rht_a8_512_multicta_kernel)) ||
@@ -2168,7 +2356,13 @@ DispatchStatus init_gpu() {
         !cfg(reinterpret_cast<const void*>(gpu::fused_swiglu_rht_a8_wide_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::fused_swiglu_rht_a8_wide_multicta_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::reduce_chunk_wsum_kernel)) ||
-        !cfg(reinterpret_cast<const void*>(gpu::apply_rot_out_wide_kernel))) {
+        !cfg(reinterpret_cast<const void*>(gpu::apply_rot_out_wide_kernel)) ||
+        !cfg_stream(reinterpret_cast<const void*>(gpu::linear_a16_plain8_tc_kernel<1u, 1u>)) ||
+        !cfg_stream(reinterpret_cast<const void*>(gpu::linear_a16_plain8_tc_kernel<1u, 2u>)) ||
+        !cfg_stream(reinterpret_cast<const void*>(gpu::linear_a16_plain8_tc_kernel<1u, 4u>)) ||
+        !cfg_stream(reinterpret_cast<const void*>(gpu::linear_a16_plain8_tc_kernel<2u, 1u>)) ||
+        !cfg_stream(reinterpret_cast<const void*>(gpu::linear_a16_plain8_tc_kernel<2u, 2u>)) ||
+        !cfg_stream(reinterpret_cast<const void*>(gpu::linear_a16_plain8_tc_kernel<2u, 4u>))) {
         return DispatchStatus::Invalid;
     }
     auto cfg_code = [&]<Code C>() -> DispatchStatus {
@@ -2184,10 +2378,16 @@ DispatchStatus init_gpu() {
             cfg(reinterpret_cast<const void*>(gpu::imma_a8_kernel<C, 16u>)) &&
             cfg(reinterpret_cast<const void*>(gpu::imma_a8_kernel<C, 32u>)) &&
             cfg(reinterpret_cast<const void*>(gpu::linear_a16_kernel<C>)) &&
-            cfg(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 1u>)) &&
-            cfg(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 2u>)) &&
-            cfg(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 4u>)) &&
+            cfg_stream(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 1u, 1u>)) &&
+            cfg_stream(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 2u, 1u>)) &&
+            cfg_stream(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 4u, 1u>)) &&
+            cfg_stream(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 1u, 2u>)) &&
+            cfg_stream(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 2u, 2u>)) &&
             cfg(reinterpret_cast<const void*>(gpu::sm80::prefill_imma_sm80_kernel<C, 32u>));
+        if constexpr (geometry(C).W <= 32u) {
+            if (!ok || !cfg_stream(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 4u, 2u>)))
+                return DispatchStatus::Invalid;
+        }
         if constexpr (geometry(C).W <= 28u) {
             if (!ok || !cfg(reinterpret_cast<const void*>(gpu::sm80::prefill_imma_sm80_block_kernel<C, 128u>)))
                 return DispatchStatus::Invalid;
@@ -2317,17 +2517,27 @@ DispatchStatus linear_prequant(const RhtA8Rows& x, const Fitq20Weight& w, Matrix
     if (output.dtype != Dtype::Bf16 && output.dtype != Dtype::F32)
         return DispatchStatus::Unsupported;
 
+    if (w.rot_out > 1u && ((w.rot_out & (w.rot_out - 1u)) != 0u || (w.rows % w.rot_out) != 0u))
+        return DispatchStatus::Invalid;
     auto st = static_cast<cudaStream_t>(stream_ptr);
-    const uint32_t n_chunks128 = (w.rows + gpu::M_CTA - 1u) / gpu::M_CTA;
-    const uint32_t n_chunks64 = (w.rows + 63u) / 64u;
+    const uint64_t n_chunks128_u64 = (uint64_t(w.rows) + gpu::M_CTA - 1ull) / gpu::M_CTA;
+    const uint64_t n_chunks64_u64 = (uint64_t(w.rows) + 63ull) / 64ull;
+    if (n_chunks128_u64 > 0xFFFFFFFFull || n_chunks64_u64 > 0xFFFFFFFFull)
+        return DispatchStatus::Unsupported;
+    const uint32_t n_chunks128 = static_cast<uint32_t>(n_chunks128_u64);
+    const uint32_t n_chunks64 = static_cast<uint32_t>(n_chunks64_u64);
     const uint32_t M = x.rows;
     const bool onesided = (w.rot_out <= 1u || w.rot_out > gpu::M_CTA);
     if (w.layout > 1u) return DispatchStatus::Unsupported;
+    if (!gpu::valid_matrix_view(output, x.rows, w.rows)) return DispatchStatus::Invalid;
     const MatrixView proj_out = gpu::stage_wide_out(w, output, f32_out_scratch, f32_out_scratch_bytes);
+    const auto rot_pre = gpu::preflight_rot_out_wide(w, proj_out, output);
+    if (rot_pre != DispatchStatus::Ok) return rot_pre;
 
     if (w.layout == 1u) {
         if (!can_repack_sm80(w.code, w.rows, w.cols) || x.b_a8 != 128u ||
-            (reinterpret_cast<uintptr_t>(w.data) & 15u) != 0u)
+            (reinterpret_cast<uintptr_t>(w.data) & 15u) != 0u ||
+            (reinterpret_cast<uintptr_t>(x.xq) & 15u) != 0u)
             return DispatchStatus::Invalid;
         gpu::GroupLaunch grp{};
         grp.tab.count = 1u;
@@ -2340,28 +2550,48 @@ DispatchStatus linear_prequant(const RhtA8Rows& x, const Fitq20Weight& w, Matrix
                 const bool use_wk2 = (x.num_blocks >= 2u) &&
                                      ((sms && n_chunks128 <= sms * 2u) || (!sms && n_chunks128 <= 64u));
                 if (use_wk4) {
-                    gpu::sm80::stream_imma_sm80_kernel<C, 4u><<<n_chunks128, 1024u, 0, st>>>(grp, x);
+                    gpu::sm80::stream_imma_sm80_kernel<C, 4u, 1u><<<n_chunks128, 1024u, 0, st>>>(grp, x);
                 } else if (use_wk2) {
-                    gpu::sm80::stream_imma_sm80_kernel<C, 2u><<<n_chunks128, 512u, 0, st>>>(grp, x);
+                    gpu::sm80::stream_imma_sm80_kernel<C, 2u, 1u><<<n_chunks128, 512u, 0, st>>>(grp, x);
                 } else {
-                    gpu::sm80::stream_imma_sm80_kernel<C, 1u><<<n_chunks128, 256u, 0, st>>>(grp, x);
+                    gpu::sm80::stream_imma_sm80_kernel<C, 1u, 1u><<<n_chunks128, 256u, 0, st>>>(grp, x);
+                }
+            } else if (M <= 16u) {
+                const bool use_wk4 = (geometry(C).W <= 32u) && (x.num_blocks >= 4u) &&
+                                     ((sms && n_chunks128 <= sms) || (!sms && n_chunks128 <= 32u));
+                const bool use_wk2 = (x.num_blocks >= 2u) &&
+                                     ((sms && n_chunks128 <= sms * 2u) || (!sms && n_chunks128 <= 64u));
+                if constexpr (geometry(C).W <= 32u) {
+                    if (use_wk4) {
+                        gpu::sm80::stream_imma_sm80_kernel<C, 4u, 2u><<<n_chunks128, 1024u, 0, st>>>(grp, x);
+                    } else if (use_wk2) {
+                        gpu::sm80::stream_imma_sm80_kernel<C, 2u, 2u><<<n_chunks128, 512u, 0, st>>>(grp, x);
+                    } else {
+                        gpu::sm80::stream_imma_sm80_kernel<C, 1u, 2u><<<n_chunks128, 256u, 0, st>>>(grp, x);
+                    }
+                } else {
+                    if (use_wk2) {
+                        gpu::sm80::stream_imma_sm80_kernel<C, 2u, 2u><<<n_chunks128, 512u, 0, st>>>(grp, x);
+                    } else {
+                        gpu::sm80::stream_imma_sm80_kernel<C, 1u, 2u><<<n_chunks128, 256u, 0, st>>>(grp, x);
+                    }
                 }
             } else {
                 bool ran = false;
                 if constexpr (geometry(C).W <= 28u) {
-                    const uint32_t m_tiles128 = (M + 127u) >> 7;
+                    const uint64_t m_tiles128_u64 = (uint64_t(M) + 127ull) >> 7;
                     const uint32_t min_ctas = sms ? (sms * 2u) : 32u;
                     if (M >= 96u && (w.rows & 127u) == 0u &&
-                        m_tiles128 <= 65535u &&
-                        uint64_t(n_chunks128) * m_tiles128 >= min_ctas) {
-                        gpu::sm80::prefill_imma_sm80_block_kernel<C, 128u><<<dim3(n_chunks128, m_tiles128, 1u), 256u, 0, st>>>(grp, x);
+                        m_tiles128_u64 <= 65535ull &&
+                        uint64_t(n_chunks128) * m_tiles128_u64 >= min_ctas) {
+                        gpu::sm80::prefill_imma_sm80_block_kernel<C, 128u><<<dim3(n_chunks128, static_cast<uint32_t>(m_tiles128_u64), 1u), 256u, 0, st>>>(grp, x);
                         ran = true;
                     }
                 }
                 if (!ran) {
-                    const uint32_t m_tiles = (M + 31u) >> 5;
-                    if (m_tiles > 65535u) return DispatchStatus::Unsupported;
-                    gpu::sm80::prefill_imma_sm80_kernel<C, 32u><<<dim3(n_chunks128, m_tiles, 1u), 256u, 0, st>>>(w, x, proj_out);
+                    const uint64_t m_tiles_u64 = (uint64_t(M) + 31ull) >> 5;
+                    if (m_tiles_u64 > 65535ull) return DispatchStatus::Unsupported;
+                    gpu::sm80::prefill_imma_sm80_kernel<C, 32u><<<dim3(n_chunks128, static_cast<uint32_t>(m_tiles_u64), 1u), 256u, 0, st>>>(w, x, proj_out);
                 }
             }
             if (cudaGetLastError() != cudaSuccess) return DispatchStatus::Invalid;
@@ -2421,11 +2651,12 @@ DispatchStatus linear_prequant(const RhtA8Rows& x, const Fitq20Weight& w, Matrix
                 gpu::imma_a8_group_kernel<C, 1u><<<dim3(n_chunks128, 1u, 1u), 256u, 0, st>>>(grp, x);
             }
         } else if (M <= 16u) {
-            const uint32_t m_tiles = (M + 15u) / 16u;
+            const uint32_t m_tiles = static_cast<uint32_t>((uint64_t(M) + 15ull) / 16ull);
             gpu::imma_a8_kernel<C, 16u><<<dim3(n_chunks128, m_tiles, 1u), 256u, 0, st>>>(w, x, proj_out);
         } else {
-            const uint32_t m_tiles = (M + 31u) / 32u;
-            gpu::imma_a8_kernel<C, 32u><<<dim3(n_chunks128, m_tiles, 1u), 256u, 0, st>>>(w, x, proj_out);
+            const uint64_t m_tiles_u64 = (uint64_t(M) + 31ull) / 32ull;
+            if (m_tiles_u64 > 65535ull) return DispatchStatus::Unsupported;
+            gpu::imma_a8_kernel<C, 32u><<<dim3(n_chunks128, static_cast<uint32_t>(m_tiles_u64), 1u), 256u, 0, st>>>(w, x, proj_out);
         }
         if (cudaGetLastError() != cudaSuccess) return DispatchStatus::Invalid;
         return gpu::maybe_rot_out_wide(w, proj_out, output, st);
@@ -2435,18 +2666,67 @@ DispatchStatus linear_prequant(const RhtA8Rows& x, const Fitq20Weight& w, Matrix
 }
 
 DispatchStatus linear_a16(MatrixView input, const Fitq20Weight& w, MatrixView output,
-                          void* stream_ptr, unsigned,
+                          void* stream_ptr, unsigned sms,
                           void* f32_out_scratch, uint64_t f32_out_scratch_bytes) {
-    if (!w.valid() || w.layout != 0u || !input.data || !output.data) return DispatchStatus::Invalid;
-    if (input.columns != w.cols || output.rows != input.rows || output.columns != w.rows)
+    if (!w.valid() || w.layout != 0u || !input.data || !output.data || input.rows == 0u)
+        return DispatchStatus::Invalid;
+    if (w.rot_in > 1u) return DispatchStatus::Unsupported;
+    if (w.rot_out > 1u && ((w.rot_out & (w.rot_out - 1u)) != 0u || (w.rows % w.rot_out) != 0u))
         return DispatchStatus::Invalid;
     if (input.dtype != Dtype::F32 && input.dtype != Dtype::Bf16) return DispatchStatus::Unsupported;
     if (output.dtype != Dtype::F32 && output.dtype != Dtype::Bf16) return DispatchStatus::Unsupported;
+    if (!gpu::valid_matrix_view(input, input.rows, w.cols) ||
+        !gpu::valid_matrix_view(output, input.rows, w.rows))
+        return DispatchStatus::Invalid;
 
     auto st = static_cast<cudaStream_t>(stream_ptr);
-    const uint32_t n_chunks = (w.rows + gpu::M_CTA - 1u) / gpu::M_CTA;
     const MatrixView proj_out = gpu::stage_wide_out(w, output, f32_out_scratch, f32_out_scratch_bytes);
+    const auto rot_pre = gpu::preflight_rot_out_wide(w, proj_out, output);
+    if (rot_pre != DispatchStatus::Ok) return rot_pre;
 
+    const uint64_t m_tiles_u64 = (uint64_t(input.rows) + 15ull) >> 4;
+    const uint64_t n_chunks64_u64 = (uint64_t(w.rows) + 63ull) >> 6;
+    if (w.code == Code::plain8 && input.dtype == Dtype::Bf16 &&
+        (w.rot_out <= 1u || w.rot_out > gpu::M_CTA) &&
+        (w.rows & 15u) == 0u && (w.cols & 63u) == 0u &&
+        m_tiles_u64 <= 65535ull && n_chunks64_u64 <= 0xFFFFFFFFull &&
+        (reinterpret_cast<uintptr_t>(w.data) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(input.data) & 15u) == 0u &&
+        (input.stride_bytes & 15u) == 0u) {
+        const uint32_t n_chunks64 = static_cast<uint32_t>(n_chunks64_u64);
+        const uint32_t k_chunks = w.cols >> 6;
+        if (input.rows <= 8u) {
+            const uint32_t total_ctas = n_chunks64;
+            const bool use_wk4 = (k_chunks >= 4u) && ((sms && total_ctas <= sms) || (!sms && total_ctas <= 32u));
+            const bool use_wk2 = (k_chunks >= 2u) && ((sms && total_ctas <= sms * 2u) || (!sms && total_ctas <= 64u));
+            if (use_wk4) {
+                gpu::linear_a16_plain8_tc_kernel<1u, 4u><<<dim3(n_chunks64, 1u, 1u), 512u, 0, st>>>(w, input, proj_out);
+            } else if (use_wk2) {
+                gpu::linear_a16_plain8_tc_kernel<1u, 2u><<<dim3(n_chunks64, 1u, 1u), 256u, 0, st>>>(w, input, proj_out);
+            } else {
+                gpu::linear_a16_plain8_tc_kernel<1u, 1u><<<dim3(n_chunks64, 1u, 1u), 128u, 0, st>>>(w, input, proj_out);
+            }
+        } else {
+            const uint32_t m_tiles = static_cast<uint32_t>(m_tiles_u64);
+            const uint64_t total_ctas = uint64_t(n_chunks64) * m_tiles;
+            const bool use_wk4 = (k_chunks >= 4u) && ((sms && total_ctas <= sms) || (!sms && total_ctas <= 32u));
+            const bool use_wk2 = (k_chunks >= 2u) && ((sms && total_ctas <= sms * 2u) || (!sms && total_ctas <= 64u));
+            if (use_wk4) {
+                gpu::linear_a16_plain8_tc_kernel<2u, 4u><<<dim3(n_chunks64, m_tiles, 1u), 512u, 0, st>>>(w, input, proj_out);
+            } else if (use_wk2) {
+                gpu::linear_a16_plain8_tc_kernel<2u, 2u><<<dim3(n_chunks64, m_tiles, 1u), 256u, 0, st>>>(w, input, proj_out);
+            } else {
+                gpu::linear_a16_plain8_tc_kernel<2u, 1u><<<dim3(n_chunks64, m_tiles, 1u), 128u, 0, st>>>(w, input, proj_out);
+            }
+        }
+        if (cudaGetLastError() != cudaSuccess) return DispatchStatus::Invalid;
+        return gpu::maybe_rot_out_wide(w, proj_out, output, st);
+    }
+
+    if (input.rows > 65535u || !gpu::aligned_vec4_view(input)) return DispatchStatus::Unsupported;
+    const uint64_t n_chunks_u64 = (uint64_t(w.rows) + gpu::M_CTA - 1ull) / gpu::M_CTA;
+    if (n_chunks_u64 > 0xFFFFFFFFull) return DispatchStatus::Unsupported;
+    const uint32_t n_chunks = static_cast<uint32_t>(n_chunks_u64);
     auto launch = [&]<Code C>() -> DispatchStatus {
         gpu::linear_a16_kernel<C><<<dim3(n_chunks, input.rows, 1u), 256u, 0, st>>>(w, input, proj_out);
         if (cudaGetLastError() != cudaSuccess) return DispatchStatus::Invalid;
@@ -2492,23 +2772,29 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
         const Dtype dt0 = s0.output.dtype;
         const bool sm80_prefill_cand = (layout0 == 1u && x.rows >= 96u && x.b_a8 == 128u &&
                                         geometry(code0).W <= 28u);
-        bool fusable = ((x.rows <= 8u) || sm80_prefill_cand) &&
+        bool fusable = (((layout0 == 1u) ? (x.rows <= 16u) : (x.rows <= 8u)) || sm80_prefill_cand) &&
                        (layout0 <= 1u) &&
                        (dt0 == Dtype::Bf16 || dt0 == Dtype::F32) &&
-                       (layout0 == 1u ? (x.b_a8 == 128u)
+                       (layout0 == 1u ? (x.b_a8 == 128u && (reinterpret_cast<uintptr_t>(x.xq) & 15u) == 0u)
                                       : (x.rows == 1u || (x.b_a8 >= 32u && (x.b_a8 & 31u) == 0u)));
         bool all_full128 = true;
-        for (uint32_t i = 0u; fusable && i < tab.count; ++i) {
+        for (uint32_t i = 0u; i < tab.count; ++i) {
             const auto& seg = tab.segments[i];
+            if (!seg.weight.valid() ||
+                !gpu::valid_matrix_view(seg.output, x.rows, seg.weight.rows) ||
+                (seg.weight.rot_out > 1u &&
+                 ((seg.weight.rot_out & (seg.weight.rot_out - 1u)) != 0u ||
+                  (seg.weight.rows % seg.weight.rot_out) != 0u))) {
+                return DispatchStatus::Invalid;
+            }
             if ((seg.weight.rows & 127u) != 0u) all_full128 = false;
-            if (!seg.weight.valid() || !seg.output.data ||
-                seg.weight.layout != layout0 ||
-                (layout0 == 1u && (!can_repack_sm80(seg.weight.code, seg.weight.rows, seg.weight.cols) ||
-                                   (reinterpret_cast<uintptr_t>(seg.weight.data) & 15u) != 0u)) ||
-                seg.weight.cols != x.cols || seg.output.rows != x.rows ||
-                seg.output.columns != seg.weight.rows ||
-                seg.weight.code != code0 || seg.weight.rot_out > gpu::M_CTA ||
-                (seg.weight.rot_out <= 1u) != onesided0 || seg.output.dtype != dt0) {
+            if (fusable &&
+                (seg.weight.layout != layout0 ||
+                 (layout0 == 1u && (!can_repack_sm80(seg.weight.code, seg.weight.rows, seg.weight.cols) ||
+                                    (reinterpret_cast<uintptr_t>(seg.weight.data) & 15u) != 0u)) ||
+                 seg.weight.cols != x.cols ||
+                 seg.weight.code != code0 || seg.weight.rot_out > gpu::M_CTA ||
+                 (seg.weight.rot_out <= 1u) != onesided0 || seg.output.dtype != dt0)) {
                 fusable = false;
             }
         }
@@ -2519,11 +2805,13 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
             if (layout0 == 1u) {
                 gpu::GroupLaunch grp{};
                 grp.tab = tab;
-                uint32_t total_chunks = 0u;
+                uint64_t total_chunks_u64 = 0ull;
                 for (uint32_t i = 0u; i < tab.count; ++i) {
-                    total_chunks += (tab.segments[i].weight.rows + 127u) >> 7;
-                    grp.chunk_end[i] = total_chunks;
+                    total_chunks_u64 += (uint64_t(tab.segments[i].weight.rows) + 127ull) >> 7;
+                    if (total_chunks_u64 > 0xFFFFFFFFull) return DispatchStatus::Unsupported;
+                    grp.chunk_end[i] = static_cast<uint32_t>(total_chunks_u64);
                 }
+                const uint32_t total_chunks = static_cast<uint32_t>(total_chunks_u64);
                 if (M <= 8u) {
                     auto launch_sm80_grp = [&]<Code C>() -> DispatchStatus {
                         const bool use_wk4 = (x.num_blocks >= 4u) &&
@@ -2531,15 +2819,39 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
                         const bool use_wk2 = (x.num_blocks >= 2u) &&
                                              ((sms && total_chunks <= sms * 2u) || (!sms && total_chunks <= 64u));
                         if (use_wk4) {
-                            gpu::sm80::stream_imma_sm80_kernel<C, 4u><<<total_chunks, 1024u, 0, st>>>(grp, x);
+                            gpu::sm80::stream_imma_sm80_kernel<C, 4u, 1u><<<total_chunks, 1024u, 0, st>>>(grp, x);
                         } else if (use_wk2) {
-                            gpu::sm80::stream_imma_sm80_kernel<C, 2u><<<total_chunks, 512u, 0, st>>>(grp, x);
+                            gpu::sm80::stream_imma_sm80_kernel<C, 2u, 1u><<<total_chunks, 512u, 0, st>>>(grp, x);
                         } else {
-                            gpu::sm80::stream_imma_sm80_kernel<C, 1u><<<total_chunks, 256u, 0, st>>>(grp, x);
+                            gpu::sm80::stream_imma_sm80_kernel<C, 1u, 1u><<<total_chunks, 256u, 0, st>>>(grp, x);
                         }
                         return (cudaGetLastError() == cudaSuccess) ? DispatchStatus::Ok : DispatchStatus::Invalid;
                     };
                     return gpu::dispatch_code(code0, launch_sm80_grp);
+                } else if (M <= 16u) {
+                    auto launch_sm80_grp16 = [&]<Code C>() -> DispatchStatus {
+                        const bool use_wk4 = (geometry(C).W <= 32u) && (x.num_blocks >= 4u) &&
+                                             ((sms && total_chunks <= sms) || (!sms && total_chunks <= 32u));
+                        const bool use_wk2 = (x.num_blocks >= 2u) &&
+                                             ((sms && total_chunks <= sms * 2u) || (!sms && total_chunks <= 64u));
+                        if constexpr (geometry(C).W <= 32u) {
+                            if (use_wk4) {
+                                gpu::sm80::stream_imma_sm80_kernel<C, 4u, 2u><<<total_chunks, 1024u, 0, st>>>(grp, x);
+                            } else if (use_wk2) {
+                                gpu::sm80::stream_imma_sm80_kernel<C, 2u, 2u><<<total_chunks, 512u, 0, st>>>(grp, x);
+                            } else {
+                                gpu::sm80::stream_imma_sm80_kernel<C, 1u, 2u><<<total_chunks, 256u, 0, st>>>(grp, x);
+                            }
+                        } else {
+                            if (use_wk2) {
+                                gpu::sm80::stream_imma_sm80_kernel<C, 2u, 2u><<<total_chunks, 512u, 0, st>>>(grp, x);
+                            } else {
+                                gpu::sm80::stream_imma_sm80_kernel<C, 1u, 2u><<<total_chunks, 256u, 0, st>>>(grp, x);
+                            }
+                        }
+                        return (cudaGetLastError() == cudaSuccess) ? DispatchStatus::Ok : DispatchStatus::Invalid;
+                    };
+                    return gpu::dispatch_code(code0, launch_sm80_grp16);
                 } else {
                     const uint32_t m_tiles128 = (M + 127u) >> 7;
                     const uint32_t min_ctas = sms ? (sms * 2u) : 32u;

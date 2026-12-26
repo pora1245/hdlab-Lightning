@@ -1,4 +1,30 @@
-# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.90.0`)
+# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.92.0`)
+
+## `v0.92.0` — Adaptive `DFlash-2` (`k=15/7/3` + `ddtree`), `FITQ 2.0` `M<=16` Speedup & Streaming `vision_fq4`
+
+Key upgrades since `v0.91.0`:
+- **Adaptive tile-aligned `DFlash-2` depth tuning (`k=15/7/3` + `ddtree`):** `AdaptiveDraftController` measures live per-depth `tok/s` (`(1 + accept) / cost`) and automatically promotes up to `k=15` or steps down to `k=7`/`3`/plain per GPU, drafter, concurrency, and request without hardcoded low ceilings.
+- **`FITQ 2.0` `DFlash-2` `k=15` acceleration:** SM80 `M<=16` 64-register streaming path, drafter weight repack, `plain8` Tensor Core GEMM, and fused drafter SwiGLU bring `FITQ 2.0` `k=15` verify latency within `~11%` of `FITQ 1.0`.
+- **Full CLI runtime flags & `1M` context cap:** lifts the `131K` per-request cap to `1M` (`--max-model-len` auto-scales to `min(native, KV pool)`) and exposes `--drafter`, `--draft-k`, `--draft-tree`, `--vision`, `--vision-mode`, prefix-cache, and sampling flags directly on `hdlab-serve`.
+
+### Verified Same-Engine RTX 3060 Comparison (`FITQ 1.0 t2` vs. `FITQ 2.0 t2`, `ddtree`, `k=15` Adaptive)
+
+Same 6 bilingual KO/EN prompts (`960` generated tokens, `HDLAB_GLIMMER_GRAPH=1`, `slots=2`, `64K` KV pool):
+
+| Target + Drafter (`ddtree`) | Temp | Live Accept (`tok/step`) | `k=15` Step Time | All (`tok/s`) | KO (`tok/s`) | EN (`tok/s`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `FITQ 1.0 t2` + `t2-only-3l-kor` | `0.0` | `2.30` (`3.30`) | `31.3 ms` | `116.7` | `110.1` | `124.0` |
+| **`FITQ 2.0 t2` + `drafters/3l`** | `0.0` | **`2.31` (`3.31`)** | `34.8 ms` | **`107.8`** | `104.2` | `111.7` |
+| `FITQ 1.0 t2` + `t2-only-3l-kor` | `0.6` | `2.04` (`3.04`) | `31.3 ms` | `104.6` | `102.5` | `106.7` |
+| **`FITQ 2.0 t2` + `drafters/3l`** | `0.6` | **`1.94` (`2.94`)** | `34.8 ms` | **`96.9`** | `97.9` | `96.0` |
+| `FITQ 1.0 t2` + `t2-only-5l-kor` | `0.0` | `3.32` (`4.32`) | `33.2 ms` | `146.2` | `139.9` | `153.2` |
+| **`FITQ 2.0 t2` + `drafters/5l`** | `0.0` | **`3.71` (`4.71`, `+11.7%`)** | `36.8 ms` | **`143.5`** | **`141.0`** | `146.0` |
+| `FITQ 1.0 t2` + `t2-only-5l-kor` | `0.6` | `2.62` (`3.62`) | `33.2 ms` | `123.4` | `123.6` | `123.2` |
+| **`FITQ 2.0 t2` + `drafters/5l`** | `0.6` | **`3.12` (`4.12`, `+19.0%`)** | `36.8 ms` | **`123.5`** | **`130.0`** | `117.7` |
+
+- **8 GB VRAM cap + Streaming `vision_fq4` (RTX 3060, `--max-vram 8g --context 64k --slots 2`, `3l`):** `vision_w = 0 MiB` (permanent GPU), `scratch = 89.5 MiB` (`214` transient KV tail pages), `serve_peak = 6,999.7 MiB`, total process VRAM `7,283 MiB` before and after multi-image Korean inference (`1.09–1.18 s`).
+
+---
 
 ## Verification summary
 

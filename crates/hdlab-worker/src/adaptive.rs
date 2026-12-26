@@ -5,6 +5,27 @@ use std::collections::BTreeMap;
 const LOW_LIMIT: u8 = 3;
 const PROBE_INTERVAL: u8 = 32;
 const WARMUP: u64 = 4;
+const REPROBE_INTERVAL: u8 = 32;
+
+/// For caps spanning multiple 8-row verification tiles (e.g. k=15 -> M=16 rows),
+/// compete the full cap against the 1-tile depth k=7 (M=8 rows) by empirical
+/// throughput `(1 + accept_ema) / cost_ema`, with a half-tile fallback k=3 (M=4)
+/// if both lose to plain decode. Smaller caps keep the legacy `cap -> cap.div_ceil(2)` ladder.
+fn tile_primary_pair(is_dflash2: bool, cap: u32) -> Option<(u32, u32)> {
+    (is_dflash2 && cap >= 12).then_some((cap, 7))
+}
+
+fn tile_fallback_depth(cap: u32) -> u32 {
+    if cap >= 12 { 3 } else { cap.div_ceil(2) }
+}
+
+fn throughput(d: &Depth) -> f64 {
+    if d.cost.samples > 0 && d.cost.value > 0. {
+        (1.0 + d.accept.value) / d.cost.value
+    } else {
+        0.0
+    }
+}
 
 fn near_full(width: usize, active: u32) -> bool {
     width != 0 && (width == active as usize || (active >= 4 && width * 4 >= active as usize * 3))
@@ -92,6 +113,9 @@ struct Load {
     skipped: u8,
     suppressed: bool,
     probe_cap: Option<u32>,
+    preferred_k: Option<u32>,
+    challenger_countdown: u8,
+    probe_challenger: Option<u32>,
     depths: BTreeMap<u32, Depth>,
 }
 
@@ -102,6 +126,7 @@ pub(crate) struct AdaptiveDraftController {
     empirical: bool,
     override_k: Option<u32>,
     max_k: u32,
+    is_dflash2: bool,
     row_budget: u32,
     caps: BTreeMap<u32, u32>,
     // Separate explicit concurrency caps, automatic buckets and adapter workloads.
@@ -126,6 +151,7 @@ impl AdaptiveDraftController {
             empirical: std::env::var("HDLAB_DRAFT_EMPIRICAL_COST").as_deref() != Ok("0"),
             override_k: setting::<u32>("HDLAB_DRAFT_K_OVERRIDE").map(|k| k.clamp(1, p.draft_max_k)),
             max_k: p.draft_max_k,
+            is_dflash2: p.draft == "dflash2",
             row_budget: setting::<u32>("HDLAB_DRAFT_VERIFY_ROW_BUDGET")
                 .unwrap_or(p.draft_verify_row_budget),
             // Optional deployment table indexed by concurrency, starting at c=1.
@@ -153,10 +179,12 @@ impl AdaptiveDraftController {
             self.last_single_seq = seq_id;
             let key = self.load_key(active);
             if changed && let Some(load) = self.loads.get_mut(&key) {
-                // Acceptance follows the request. Timing samples remain useful across requests.
+                // Acceptance follows the request. Timing samples and learned GPU preferred_k remain useful.
                 load.suppressed = false;
                 load.skipped = 0;
                 load.probe_cap = None;
+                load.challenger_countdown = 0;
+                load.probe_challenger = None;
                 for d in load.depths.values_mut() {
                     d.low = 0;
                     d.accept = Ema::default();
@@ -193,22 +221,26 @@ impl AdaptiveDraftController {
         self.fallback
     }
 
-    pub fn depth(&mut self, active: u32, cap: u32, full: bool) -> u32 {
-        if self.gate.bypass_draft(active) || cap == 0 {
-            return 0;
-        }
-        let requested = self.override_k.or_else(|| self.caps.get(&active).copied());
+    fn full_cap(&self, active: u32) -> u32 {
         let budget_k = if self.override_k.is_none() && self.row_budget > 0 && active > 0 {
             // Each request needs one verification row in addition to its K proposals.
             (self.row_budget / active).saturating_sub(1)
         } else {
             u32::MAX
         };
-        if budget_k == 0 {
+        self.max_k.min(budget_k)
+    }
+
+    pub fn depth(&mut self, active: u32, cap: u32, full: bool) -> u32 {
+        if self.gate.bypass_draft(active) || cap == 0 {
             return 0;
         }
-        let full_cap = self.max_k.min(budget_k);
-        let cap = cap.min(requested.unwrap_or(cap)).min(budget_k);
+        let requested = self.override_k.or_else(|| self.caps.get(&active).copied());
+        let full_cap = self.full_cap(active);
+        if full_cap == 0 {
+            return 0;
+        }
+        let cap = cap.min(requested.unwrap_or(cap)).min(full_cap);
         if !self.gate.enabled() {
             return cap;
         }
@@ -223,15 +255,144 @@ impl AdaptiveDraftController {
             return 0;
         }
         let mut k = cap;
+        let mut arm_challenger: Option<u32> = None;
         if auto {
-            // Before full bucket suppression, try one shorter depth after cap fails.
-            // Once bucket-suppressed, probe cap directly so parallel block drafters
-            // (whose shorter k can have worse accept/cost than cap) recover in one probe.
-            if !load.suppressed
-                && cap >= 4
-                && load.depths.get(&cap).is_some_and(|d| d.low == LOW_LIMIT)
-            {
-                k = cap.div_ceil(2);
+            if let Some((hi, lo)) = tile_primary_pair(self.is_dflash2, full_cap) {
+                if cap < hi {
+                    // Trailing remaining_tokens cap near max_tokens / reasoning budget:
+                    // never climb above the learned GPU tile depth into a 2-tile k=8..14 wall,
+                    // and never spend a recovery probe on a trailing cap.
+                    if load.suppressed {
+                        return 0;
+                    }
+                    let limit = load
+                        .preferred_k
+                        .filter(|&pk| pk == hi || pk == lo)
+                        .unwrap_or(lo);
+                    return cap.min(limit);
+                }
+                if load.suppressed {
+                    // Recover directly with the hardware-preferred tile depth when known.
+                    k = load
+                        .preferred_k
+                        .filter(|&pk| pk == hi || pk == lo)
+                        .unwrap_or(hi);
+                } else {
+                    let hi_cost_n = load.depths.get(&hi).map_or(0, |d| d.cost.samples);
+                    let lo_cost_n = load.depths.get(&lo).map_or(0, |d| d.cost.samples);
+                    if hi_cost_n < WARMUP {
+                        k = hi;
+                    } else if lo_cost_n < WARMUP {
+                        k = lo;
+                    } else {
+                        let hi_d = &load.depths[&hi];
+                        let lo_d = &load.depths[&lo];
+                        let hi_alive = hi_d.low < LOW_LIMIT;
+                        let lo_alive = lo_d.low < LOW_LIMIT;
+                        let hi_cost = hi_d.cost.value;
+                        let lo_cost = lo_d.cost.value;
+                        if !lo_alive {
+                            // If 1-tile depth (k=7) lost to plain, never climb UP to a slower
+                            // 2-tile depth (k=15): drop straight to M=4 half-tile (k=3) unless
+                            // hi is actively proven profitable on this request.
+                            if hi_alive && hi_d.accept.samples >= WARMUP && hi_cost <= lo_cost * 1.15 {
+                                k = hi;
+                            } else {
+                                k = tile_fallback_depth(hi);
+                            }
+                        } else if !hi_alive {
+                            if load.challenger_countdown == 0
+                                && lo_d.accept.samples >= WARMUP
+                                && (lo_d.accept.value >= f64::from(lo) * 0.65
+                                    || (lo_cost > 0. && hi_cost <= lo_cost * 1.5))
+                            {
+                                k = hi;
+                                arm_challenger = Some(hi);
+                            } else {
+                                k = lo;
+                            }
+                        } else {
+                            // Both primary tile depths are alive: compete directly on tok/s.
+                            let hi_has = hi_d.accept.samples > 0;
+                            let lo_has = lo_d.accept.samples > 0;
+                            let hi_plausible = |lo_acc: f64| {
+                                lo_acc >= 3.5 || (lo_cost > 0. && hi_cost <= lo_cost * 1.5)
+                            };
+                            let lo_plausible = |hi_tps: f64| {
+                                lo_cost <= 0. || (1.0 + f64::from(lo)) / lo_cost > hi_tps
+                            };
+                            match (hi_has, lo_has) {
+                                (false, false) => {
+                                    k = load
+                                        .preferred_k
+                                        .filter(|&pk| pk == hi || pk == lo)
+                                        .unwrap_or(hi);
+                                }
+                                (true, true) => {
+                                    let hi_tps = throughput(hi_d);
+                                    let lo_tps = throughput(lo_d);
+                                    let (winner, runner_up) = if hi_tps >= lo_tps {
+                                        (hi, lo)
+                                    } else {
+                                        (lo, hi)
+                                    };
+                                    load.preferred_k = Some(winner);
+                                    let should_probe = load.challenger_countdown == 0
+                                        && if runner_up == hi {
+                                            hi_plausible(lo_d.accept.value)
+                                        } else {
+                                            lo_plausible(hi_tps)
+                                        };
+                                    if should_probe {
+                                        k = runner_up;
+                                        arm_challenger = Some(runner_up);
+                                    } else {
+                                        k = winner;
+                                        if load.challenger_countdown == 0 {
+                                            load.challenger_countdown = REPROBE_INTERVAL;
+                                        }
+                                    }
+                                }
+                                (true, false) => {
+                                    let fast_shift = hi_d.accept.samples >= WARMUP
+                                        && hi_d.accept.value < f64::from(lo) * 0.5;
+                                    let periodic = load.challenger_countdown == 0
+                                        && hi_d.accept.samples >= WARMUP
+                                        && lo_plausible(throughput(hi_d));
+                                    if fast_shift || periodic {
+                                        k = lo;
+                                        arm_challenger = Some(lo);
+                                    } else {
+                                        k = hi;
+                                    }
+                                }
+                                (false, true) => {
+                                    let fast_shift = lo_d.accept.samples >= WARMUP
+                                        && lo_d.accept.value >= f64::from(lo) * 0.65;
+                                    let periodic = load.challenger_countdown == 0
+                                        && lo_d.accept.samples >= WARMUP
+                                        && hi_plausible(lo_d.accept.value);
+                                    if fast_shift || periodic {
+                                        k = hi;
+                                        arm_challenger = Some(hi);
+                                    } else {
+                                        k = lo;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Before full bucket suppression, try one shorter depth after cap fails.
+                // Once bucket-suppressed, probe cap directly so parallel block drafters
+                // (whose shorter k can have worse accept/cost than cap) recover in one probe.
+                if !load.suppressed
+                    && cap >= 4
+                    && load.depths.get(&cap).is_some_and(|d| d.low == LOW_LIMIT)
+                {
+                    k = cap.div_ceil(2);
+                }
             }
         } else if !self.empirical
             && requested.is_none()
@@ -250,7 +411,8 @@ impl AdaptiveDraftController {
         }
         let d = load.depths.entry(k).or_default();
         let warming = paired && (load.plain.samples < WARMUP || d.cost.samples < WARMUP);
-        let is_suppressed = (!warming && d.low == LOW_LIMIT) || (auto && load.suppressed);
+        let is_suppressed = (arm_challenger.is_none() && !warming && d.low == LOW_LIMIT)
+            || (auto && load.suppressed);
         if is_suppressed {
             if trailing {
                 // A suppressed trailing depth skips itself without suppressing the full bucket.
@@ -275,12 +437,14 @@ impl AdaptiveDraftController {
         {
             return 0;
         }
+        load.probe_challenger = arm_challenger;
         k
     }
 
     pub fn plain(&mut self, active: u32, width: usize, seconds: f64) {
         let key = self.load_key(active);
         let load = self.loads.entry(key).or_default();
+        load.probe_challenger = None;
         load.plain_slots += width as u64;
         if near_full(width, active) {
             load.rounds += 1;
@@ -298,9 +462,11 @@ impl AdaptiveDraftController {
             && self.explicit.is_none()
             && self.override_k.is_none()
             && !self.caps.contains_key(&active);
+        let full_cap = self.full_cap(active);
         let key = self.load_key(active);
         let load = self.loads.entry(key).or_default();
         let probe_cap = load.probe_cap.take();
+        let probing_challenger = load.probe_challenger.take() == Some(k);
         let probing_suppressed = auto && load.suppressed;
         let d = load.depths.entry(k).or_default();
         d.drafts += width as u64;
@@ -310,7 +476,7 @@ impl AdaptiveDraftController {
                 d.cost.add(seconds / width as f64);
             }
         }
-        if d.low == LOW_LIMIT || probing_suppressed {
+        if d.low == LOW_LIMIT || probing_suppressed || probing_challenger {
             d.accept = Ema::default();
         }
         d.accept.add(accepted as f64 / width as f64);
@@ -329,7 +495,14 @@ impl AdaptiveDraftController {
                 self.fallback
             }
         } else {
-            if auto && (load.plain.samples < WARMUP || d.cost.samples < WARMUP) {
+            let accept_warming = auto
+                && !probing_challenger
+                && tile_primary_pair(self.is_dflash2, full_cap).is_some()
+                && d.accept.samples < WARMUP;
+            if auto && (load.plain.samples < WARMUP || d.cost.samples < WARMUP || accept_warming) {
+                if accept_warming && d.accept.samples == 1 && load.challenger_countdown == 0 {
+                    load.challenger_countdown = REPROBE_INTERVAL;
+                }
                 return;
             }
             self.minimum(active, k)
@@ -337,7 +510,7 @@ impl AdaptiveDraftController {
         let load = self.loads.get_mut(&key).unwrap();
         let d = load.depths.get_mut(&k).unwrap();
         if d.accept.value <= minimum {
-            d.low = if probing_suppressed {
+            d.low = if probing_suppressed || probing_challenger {
                 LOW_LIMIT
             } else {
                 (d.low + 1).min(LOW_LIMIT)
@@ -347,7 +520,13 @@ impl AdaptiveDraftController {
             if probing_suppressed {
                 load.suppressed = false;
                 load.skipped = 0;
-                if k >= 4
+                if let Some((hi, lo)) = tile_primary_pair(self.is_dflash2, full_cap) {
+                    for reset_k in [hi, lo, tile_fallback_depth(full_cap)] {
+                        if let Some(rd) = load.depths.get_mut(&reset_k) {
+                            rd.low = 0;
+                        }
+                    }
+                } else if k >= 4
                     && let Some(short_d) = load.depths.get_mut(&k.div_ceil(2))
                 {
                     short_d.low = 0;
@@ -357,6 +536,40 @@ impl AdaptiveDraftController {
                 && let Some(cap_d) = load.depths.get_mut(&cap)
             {
                 cap_d.low = 0;
+            }
+        }
+        // Update preferred GPU depth & challenger countdown for multi-K tile ladder.
+        if auto && !load.suppressed && let Some((hi, lo)) = tile_primary_pair(self.is_dflash2, full_cap) && (k == hi || k == lo) {
+            let ready = load.depths.get(&hi).is_some_and(|d| d.cost.samples >= WARMUP)
+                && load.depths.get(&lo).is_some_and(|d| d.cost.samples >= WARMUP);
+            if ready {
+                let hi_d = &load.depths[&hi];
+                let lo_d = &load.depths[&lo];
+                if hi_d.accept.samples > 0 && lo_d.accept.samples > 0 {
+                    let hi_profitable = hi_d.low == 0;
+                    let lo_profitable = lo_d.low == 0;
+                    let best = match (hi_profitable, lo_profitable) {
+                        (true, false) => hi,
+                        (false, true) => lo,
+                        _ => {
+                            if throughput(hi_d) >= throughput(lo_d) {
+                                hi
+                            } else {
+                                lo
+                            }
+                        }
+                    };
+                    load.preferred_k = Some(best);
+                    if probing_challenger || load.challenger_countdown == 0 {
+                        load.challenger_countdown = REPROBE_INTERVAL;
+                    } else if k == best {
+                        load.challenger_countdown = load.challenger_countdown.saturating_sub(1);
+                    }
+                } else if load.depths[&k].accept.samples == 1 {
+                    load.challenger_countdown = REPROBE_INTERVAL;
+                } else {
+                    load.challenger_countdown = load.challenger_countdown.saturating_sub(1);
+                }
             }
         }
     }
@@ -377,6 +590,9 @@ impl Drop for AdaptiveDraftController {
                 l.plain.samples,
                 l.plain.value * 1e6
             );
+            if let Some(pk) = l.preferred_k {
+                let _ = write!(line, " preferred_k={pk}");
+            }
             for (&k, d) in &l.depths {
                 let _ = write!(
                     line,
@@ -659,6 +875,7 @@ mod tests {
     fn high_batch() -> AdaptiveDraftController {
         let mut c = AdaptiveDraftController::new(&profile());
         c.gate.limit = Some(16);
+        c.max_k = 7;
         c.empirical = true;
         c
     }
@@ -929,5 +1146,237 @@ mod tests {
         );
         assert_eq!(ci.loads[&(8, false, false)].skipped, auto_skipped_before);
         assert!(!ci.loads[&(8, false, false)].depths.contains_key(&4));
+    }
+
+    fn dflash2_universal_profile() -> Profile {
+        let mut p = profile();
+        p.draft = "dflash2".into();
+        p.draft_max_k = 15;
+        p.draft_verify_row_budget = 64;
+        p.draft_auto_max_active = 4;
+        p
+    }
+
+    #[test]
+    fn multi_k_mid_gpu_picks_k7_even_when_k15_beats_plain() {
+        // RTX 3060 FITQ 2.0 CODE profile:
+        // plain = 22ms (45.5 tok/s)
+        // k=15  = 60ms, accept=3.5 -> 75.0 tok/s (beats plain!)
+        // k=7   = 28ms, accept=2.4 -> 121.4 tok/s (much faster than k=15!)
+        let mut c = AdaptiveDraftController::new(&dflash2_universal_profile());
+        c.select(1, Some(1), false);
+        let mut picked = Vec::new();
+        for step in 0..80 {
+            let k = c.depth(1, 15, true);
+            picked.push(k);
+            match k {
+                0 => c.plain(1, 1, 0.022),
+                15 => c.observe(1, 15, 1, if step % 2 == 0 { 4 } else { 3 }, 0.060),
+                7 => c.observe(1, 7, 1, if step % 5 < 2 { 3 } else { 2 }, 0.028),
+                _ => panic!("unexpected k={k}"),
+            }
+        }
+        // After cold discovery (12 steps), steady state must overwhelmingly pick k=7.
+        let steady = &picked[15..];
+        let k7_count = steady.iter().filter(|&&k| k == 7).count();
+        let k15_count = steady.iter().filter(|&&k| k == 15).count();
+        assert!(k7_count >= 55, "expected k=7 dominance on mid GPU, got k7={k7_count} k15={k15_count} seq={picked:?}");
+        assert!(k15_count <= 3, "expected minimal k=15 probes, got k15={k15_count}");
+        assert_eq!(c.loads[&c.load_key(1)].preferred_k, Some(7));
+    }
+
+    #[test]
+    fn multi_k_fast_gpu_picks_k15_over_k7() {
+        // RTX 5080 / A100 profile:
+        // plain = 12ms (83.3 tok/s)
+        // k=15  = 22ms, accept=5.0 -> 272.7 tok/s (wins!)
+        // k=7   = 19ms, accept=3.0 -> 210.5 tok/s
+        let mut c = AdaptiveDraftController::new(&dflash2_universal_profile());
+        c.select(1, Some(1), false);
+        let mut picked = Vec::new();
+        for _ in 0..80 {
+            let k = c.depth(1, 15, true);
+            picked.push(k);
+            match k {
+                0 => c.plain(1, 1, 0.012),
+                15 => c.observe(1, 15, 1, 5, 0.022),
+                7 => c.observe(1, 7, 1, 3, 0.019),
+                _ => panic!("unexpected k={k}"),
+            }
+        }
+        let steady = &picked[15..];
+        let k15_count = steady.iter().filter(|&&k| k == 15).count();
+        let k7_count = steady.iter().filter(|&&k| k == 7).count();
+        assert!(k15_count >= 55, "expected k=15 dominance on fast GPU, got k15={k15_count} k7={k7_count} seq={picked:?}");
+        assert!(k7_count <= 3, "expected minimal k=7 probes, got k7={k7_count}");
+        assert_eq!(c.loads[&c.load_key(1)].preferred_k, Some(15));
+    }
+
+    #[test]
+    fn multi_k_new_request_reuses_gpu_costs_and_preferred_k() {
+        // Request 1 discovers k=7 wins on RTX 3060 KO prose (plain=22ms, k15=62ms acc=1.5, k7=28ms acc=1.5).
+        let mut c = AdaptiveDraftController::new(&dflash2_universal_profile());
+        c.select(1, Some(100), false);
+        for _ in 0..25 {
+            let k = c.depth(1, 15, true);
+            match k {
+                0 => c.plain(1, 1, 0.022),
+                15 => c.observe(1, 15, 1, 2, 0.062),
+                7 => c.observe(1, 7, 1, 2, 0.028),
+                _ => panic!("unexpected k={k}"),
+            }
+        }
+        assert_eq!(c.loads[&c.load_key(1)].preferred_k, Some(7));
+
+        // Request 2 must start immediately on k=7 with zero wasted slow k=15 steps.
+        c.select(1, Some(101), false);
+        let mut req2 = Vec::new();
+        for _ in 0..20 {
+            let k = c.depth(1, 15, true);
+            req2.push(k);
+            match k {
+                0 => c.plain(1, 1, 0.022),
+                7 => c.observe(1, 7, 1, 2, 0.028),
+                other => panic!("unexpected k={other} on warm 3060 request 2: {req2:?}"),
+            }
+        }
+        assert!(req2.iter().filter(|&&k| k == 7).count() >= 19);
+    }
+
+    #[test]
+    fn multi_k_workload_shift_switches_dynamically() {
+        // Fast GPU starts on high-accept code (k=15 wins), then shifts to low-accept prose
+        // where k=15 barely beats plain while k=7 is faster, then shifts back to boilerplate code.
+        let mut c = AdaptiveDraftController::new(&dflash2_universal_profile());
+        c.select(1, Some(1), false);
+        for _ in 0..25 {
+            let k = c.depth(1, 15, true);
+            match k {
+                0 => c.plain(1, 1, 0.012),
+                15 => c.observe(1, 15, 1, 6, 0.026),
+                7 => c.observe(1, 7, 1, 3, 0.018),
+                _ => panic!("unexpected k={k}"),
+            }
+        }
+        assert_eq!(c.loads[&c.load_key(1)].preferred_k, Some(15));
+
+        // New request with low acceptance (accept=2 on both k=15 and k=7): k=7 (3/18ms=167) > k=15 (3/26ms=115).
+        c.select(1, Some(2), false);
+        let mut prose_ks = Vec::new();
+        for _ in 0..25 {
+            let k = c.depth(1, 15, true);
+            prose_ks.push(k);
+            match k {
+                0 => c.plain(1, 1, 0.012),
+                15 => c.observe(1, 15, 1, 2, 0.026),
+                7 => c.observe(1, 7, 1, 2, 0.018),
+                _ => panic!("unexpected k={k}"),
+            }
+        }
+        assert_eq!(c.loads[&c.load_key(1)].preferred_k, Some(7), "prose_ks={prose_ks:?}");
+
+        // Next request is boilerplate code (accept=6 on k=7, accept=12 on k=15): fast-shift must promote k=15!
+        c.select(1, Some(3), false);
+        let mut code_ks = Vec::new();
+        for _ in 0..25 {
+            let k = c.depth(1, 15, true);
+            code_ks.push(k);
+            match k {
+                0 => c.plain(1, 1, 0.012),
+                15 => c.observe(1, 15, 1, 12, 0.026),
+                7 => c.observe(1, 7, 1, 6, 0.018),
+                _ => panic!("unexpected k={k}"),
+            }
+        }
+        assert_eq!(c.loads[&c.load_key(1)].preferred_k, Some(15), "code_ks={code_ks:?}");
+    }
+
+    #[test]
+    fn multi_k_falls_back_to_tile_aligned_k3_then_plain_and_recovers() {
+        // Very noisy text where k=15 and k=7 both lose to plain, k=3 also loses -> suppress -> recover at preferred k=7.
+        let mut c = AdaptiveDraftController::new(&dflash2_universal_profile());
+        c.select(1, Some(1), false);
+        let mut saw_k3 = false;
+        let mut saw_k8 = false;
+        let mut suppressed_count = 0;
+        for _ in 0..60 {
+            let k = c.depth(1, 15, true);
+            if k == 3 {
+                saw_k3 = true;
+            }
+            if k == 8 {
+                saw_k8 = true;
+            }
+            match k {
+                0 => {
+                    if c.loads[&c.load_key(1)].suppressed {
+                        suppressed_count += 1;
+                    }
+                    c.plain(1, 1, 0.022);
+                }
+                15 => c.observe(1, 15, 1, 0, 0.062),
+                7 => c.observe(1, 7, 1, 0, 0.032),
+                3 => c.observe(1, 3, 1, 0, 0.026),
+                other => panic!("unexpected k={other}"),
+            }
+        }
+        assert!(saw_k3, "expected tile-aligned k=3 fallback");
+        assert!(!saw_k8, "must never emit unaligned k=8 (M=9 rows)");
+        assert!(suppressed_count >= 10, "expected bucket suppression after k=3 fails");
+        assert_eq!(c.loads[&c.load_key(1)].preferred_k, Some(7));
+
+        // Drive until recovery probe (must probe preferred k=7 on this GPU) and succeed!
+        let mut recovered = false;
+        for _ in 0..=PROBE_INTERVAL {
+            let k = c.depth(1, 15, true);
+            if k == 0 {
+                c.plain(1, 1, 0.022);
+            } else {
+                assert_eq!(k, 7, "recovery probe must use hardware-preferred k=7");
+                c.observe(1, 7, 1, 3, 0.032);
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered);
+        assert!(!c.loads[&c.load_key(1)].suppressed);
+        assert_eq!(c.depth(1, 15, true), 7);
+    }
+
+    #[test]
+    fn multi_k_trailing_caps_clamp_to_preferred_tile_and_ignore_cold_start_dip() {
+        let mut c = AdaptiveDraftController::new(&dflash2_universal_profile());
+        c.select(1, Some(1), false);
+        for _ in 0..25 {
+            let k = c.depth(1, 15, true);
+            match k {
+                0 => c.plain(1, 1, 0.024),
+                15 => c.observe(1, 15, 1, 2, 0.055),
+                7 => c.observe(1, 7, 1, 2, 0.032),
+                _ => panic!("unexpected k={k}"),
+            }
+        }
+        assert_eq!(c.loads[&c.load_key(1)].preferred_k, Some(7));
+
+        // Trailing caps 14..8 near max_tokens must clamp to k=7 (never climb into slow 2-tile k=8..14).
+        for rem in [14, 13, 12, 11, 10, 9, 8, 7] {
+            assert_eq!(c.depth(1, rem, true), 7, "rem={rem}");
+        }
+        for rem in [6, 4, 2, 1] {
+            assert_eq!(c.depth(1, rem, true), rem, "rem={rem}");
+        }
+
+        // Request 2 starts with 2 hard boundary tokens (0, 0) then recovers (1, 2): must NOT suppress k=7 or jump to k=15!
+        c.select(1, Some(2), false);
+        for acc in [0, 0, 1, 2, 2, 2] {
+            let k = c.depth(1, 15, true);
+            if k == 0 {
+                c.plain(1, 1, 0.024);
+            } else {
+                assert_eq!(k, 7, "must stay on k=7 during cold-start dip");
+                c.observe(1, 7, 1, acc, 0.032);
+            }
+        }
+        assert!(!c.loads[&c.load_key(1)].suppressed);
     }
 }

@@ -526,6 +526,12 @@ pub struct Profile {
     /// Optional cap on total paged KV tokens allocated at startup (0 or unset = auto-fill VRAM).
     #[serde(default)]
     pub max_kv_tokens: Option<u64>,
+    /// Optional per-request max context length (0 or unset = auto up to min(model limit, KV pool)).
+    #[serde(default)]
+    pub max_model_len: Option<u64>,
+    /// Optional token threshold above which `min_free_kv_pct_long_ctx` applies (default 30,000).
+    #[serde(default)]
+    pub long_context_tokens: Option<u64>,
     pub draft: String,
     /// Optional DFlash-2 tree layout (e.g. "11,2,1,1", "7,2,1,1", or "linear"/"0" to disable).
     #[serde(default)]
@@ -843,6 +849,19 @@ impl Profile {
             ensure!(
                 cap == 0 || cap >= min_pool,
                 "max_kv_tokens ({cap}) must be 0 or >= minimum KV pool ({min_pool})"
+            );
+        }
+        if let Some(req_cap) = self.max_model_len {
+            ensure!(
+                req_cap == 0 || req_cap >= self.min_context,
+                "max_model_len ({req_cap}) must be 0 or >= min_context ({})",
+                self.min_context
+            );
+        }
+        if let Some(long_ctx) = self.long_context_tokens {
+            ensure!(
+                long_ctx >= 64,
+                "long_context_tokens ({long_ctx}) must be >= 64"
             );
         }
         if let Some(spec) = self.draft_tree.as_deref() {

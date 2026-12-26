@@ -90,6 +90,9 @@ pub(crate) fn resolve_draft_layout(
         if cap >= 11 {
             return tree_layout("7,2,1,1", cap).unwrap_or((cap, 0));
         }
+        if cap == 7 {
+            return tree_layout("4,2,1", cap).unwrap_or((cap, 0));
+        }
     }
     (cap, 0)
 }

@@ -41,7 +41,7 @@ static bool check_close(const float* got, const float* ref, uint32_t M, uint32_t
         for (uint32_t n = 0; n < N; ++n) {
             const double rv = ref[static_cast<size_t>(m) * N + n];
             const double gv = got[static_cast<size_t>(m) * N + n];
-            if (!std::isfinite(gv)) { max_err_out = 1e30; return false; }
+            if (!std::isfinite(gv) || !std::isfinite(rv)) { max_err_out = 1e30; return false; }
             rmax = std::max(rmax, std::fabs(rv));
             emax = std::max(emax, std::fabs(gv - rv));
         }
@@ -50,6 +50,13 @@ static bool check_close(const float* got, const float* ref, uint32_t M, uint32_t
         if (emax > abs_tol + rel_tol * rmax) return false;
     }
     return true;
+}
+
+static uint32_t test_hash32(uint32_t x) {
+    x += 0x9E3779B9u;
+    x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+    return x ^ (x >> 16);
 }
 
 static void host_forward_a8(const Container& cont, const Tensor& t, const float* X,
@@ -161,6 +168,7 @@ static int run_e2e_parity(const std::string& e2e_dir) {
     CU_CHECK(cudaMemcpy(d_sin, sin_t.part("bits").ptr, sin_t.part("bits").nbytes, cudaMemcpyHostToDevice));
 
     // Also test plain8 (both rotated and unrotated A16) and wide rot_in=512 / rot_out=256!
+    CHECK(init_gpu() == DispatchStatus::Ok, "fitq20::init_gpu failed");
     cudaDeviceProp prop{};
     CU_CHECK(cudaGetDeviceProperties(&prop, 0));
     const unsigned sms = static_cast<unsigned>(prop.multiProcessorCount);
@@ -641,14 +649,14 @@ static int run_e2e_parity(const std::string& e2e_dir) {
         for (uint32_t ci = 0u; ci <= static_cast<uint32_t>(Code::plain8); ++ci) {
             const Code sc = static_cast<Code>(ci);
             const uint32_t W = tile_words(sc);
-            for (uint32_t SN : {256u, 192u}) { // 256=2 full chunks, 192=1 full + 64-row compact tail
+            for (uint32_t SN : {384u, 256u, 192u}) { // 384=3 chunks (WK=1 at sms=1), 256=2 full chunks, 192=1 full + 64-row compact tail
                 const uint32_t rot_out = (SN == 256u) ? 128u : 64u;
                 const size_t w_bytes = (sc == Code::plain8)
                     ? (size_t(SN) * SM_K)
                     : (size_t(SM_K / 16u) * (SN / 16u) * W * 4ull);
                 std::vector<uint8_t> hw(w_bytes);
                 for (size_t i = 0; i < w_bytes; ++i)
-                    hw[i] = static_cast<uint8_t>((i * 131u + ci * 17u + SN) & 0xFFu);
+                    hw[i] = static_cast<uint8_t>(test_hash32(uint32_t(i) ^ (ci * 0x9E3779B1u) ^ (SN << 16)) & 0xFFu);
                 std::vector<float> hsr(SN);
                 for (uint32_t r = 0; r < SN; ++r) hsr[r] = 0.04f + 0.005f * float((r + ci) % 19u);
                 std::vector<uint32_t> hso((SN + 31u) / 32u, 0x3C3CC3C3u ^ (ci * 0x11111111u));
@@ -674,23 +682,36 @@ static int run_e2e_parity(const std::string& e2e_dir) {
                 w_can.rot_in = 128u; w_can.rot_out = rot_out; w_can.a8_block_size = 128u; w_can.layout = 0u;
                 w_sm = w_can; w_sm.data = d_sm80; w_sm.layout = 1u;
 
-                for (uint32_t GM : {1u, 4u, 16u, 48u, 80u, 160u}) {
+                for (uint32_t GM : {1u, 4u, 9u, 11u, 13u, 15u, 16u, 17u, 48u, 80u, 160u}) {
                     RhtA8Rows rx{};
                     MatrixView iv{d_smx, uint64_t(GM)*SM_K*4ull, uint64_t(SM_K)*4ull, GM, SM_K, 16u, Dtype::F32};
                     CHECK(prequant_rht_a8(iv, d_smsin, 128u, 128u, {d_smws, sm_ws_b, nullptr}, rx) == DispatchStatus::Ok, "sm80 pq");
                     MatrixView oref{d_yref, uint64_t(GM)*SN*4ull, uint64_t(SN)*4ull, GM, SN, 16u, Dtype::F32};
                     MatrixView osm{d_ysm, uint64_t(GM)*SN*4ull, uint64_t(SN)*4ull, GM, SN, 16u, Dtype::F32};
-                    // Use sms=1 on M=160 so N=256 (2 chunks * 2 m_tiles = 4 >= 2) exercises T=128 prefill for all W<=28!
-                    const unsigned sms_arg = (GM == 160u) ? 1u : sms;
-                    CHECK(linear_prequant(rx, w_can, oref, nullptr, sms) == DispatchStatus::Ok, "sm80 ref");
-                    CHECK(linear_prequant(rx, w_sm, osm, nullptr, sms_arg) == DispatchStatus::Ok, "sm80 run");
-                    CU_CHECK(cudaDeviceSynchronize());
-                    std::vector<float> href(size_t(GM) * SN), hsm(size_t(GM) * SN);
-                    CU_CHECK(cudaMemcpy(href.data(), d_yref, href.size() * 4ull, cudaMemcpyDeviceToHost));
-                    CU_CHECK(cudaMemcpy(hsm.data(), d_ysm, hsm.size() * 4ull, cudaMemcpyDeviceToHost));
-                    double me = 0, mr = 0;
-                    CHECK(check_close(hsm.data(), href.data(), GM, SN, 1e-4, 1e-4, me, mr), "Sm80Chunk128x64 parity mismatch");
-                    if (me > sm80_worst_abs) sm80_worst_abs = me;
+                    const std::vector<unsigned> sms_list = (GM >= 9u && GM <= 16u)
+                        ? std::vector<unsigned>{1u, 2u, 64u}
+                        : ((GM == 160u) ? std::vector<unsigned>{1u} : std::vector<unsigned>{sms});
+                    const std::vector<uint32_t> rot_list = (GM == 15u && SN == 256u)
+                        ? std::vector<uint32_t>{1u, rot_out, 256u}
+                        : std::vector<uint32_t>{rot_out};
+                    for (uint32_t ro : rot_list) {
+                        Fitq20Weight wc_r = w_can, ws_r = w_sm;
+                        wc_r.rot_out = ro; ws_r.rot_out = ro;
+                        if (ro <= 1u) { wc_r.out_signs = nullptr; ws_r.out_signs = nullptr; }
+                        CHECK(linear_prequant(rx, wc_r, oref, nullptr, sms) == DispatchStatus::Ok, "sm80 ref");
+                        CU_CHECK(cudaDeviceSynchronize());
+                        std::vector<float> href(size_t(GM) * SN), hsm(size_t(GM) * SN);
+                        CU_CHECK(cudaMemcpy(href.data(), d_yref, href.size() * 4ull, cudaMemcpyDeviceToHost));
+                        for (unsigned sms_arg : sms_list) {
+                            CU_CHECK(cudaMemset(d_ysm, 0xFF, size_t(GM) * SN * 4ull));
+                            CHECK(linear_prequant(rx, ws_r, osm, nullptr, sms_arg) == DispatchStatus::Ok, "sm80 run");
+                            CU_CHECK(cudaDeviceSynchronize());
+                            CU_CHECK(cudaMemcpy(hsm.data(), d_ysm, hsm.size() * 4ull, cudaMemcpyDeviceToHost));
+                            double me = 0, mr = 0;
+                            CHECK(check_close(hsm.data(), href.data(), GM, SN, 1e-4, 1e-4, me, mr), "Sm80Chunk128x64 parity mismatch");
+                            if (me > sm80_worst_abs) sm80_worst_abs = me;
+                        }
+                    }
                 }
                 CU_CHECK(cudaFree(d_can)); CU_CHECK(cudaFree(d_sm80)); CU_CHECK(cudaFree(d_sr));
                 CU_CHECK(cudaFree(d_so)); CU_CHECK(cudaFree(d_yref)); CU_CHECK(cudaFree(d_ysm));
@@ -702,8 +723,8 @@ static int run_e2e_parity(const std::string& e2e_dir) {
             const uint32_t W = tile_words(gc);
             for (int mode = 0; mode < 2; ++mode) { // 0=decode(128,192,256), 1=prefill_T128(256,128,256)
                 const uint32_t ns[3] = { mode == 0 ? 128u : 256u, mode == 0 ? 192u : 128u, 256u };
-                const uint32_t ms_list[2] = { mode == 0 ? 1u : 160u, mode == 0 ? 4u : 160u };
-                const uint32_t n_m = mode == 0 ? 2u : 1u;
+                const uint32_t ms_list[5] = { mode == 0 ? 1u : 160u, mode == 0 ? 4u : 160u, 9u, 15u, 16u };
+                const uint32_t n_m = mode == 0 ? 5u : 1u;
                 uint8_t *d_c[3]{}, *d_s[3]{};
                 float *d_sr[3]{}, *d_yr[3]{}, *d_yg[3]{};
                 uint32_t *d_so[3]{};
@@ -750,32 +771,32 @@ static int run_e2e_parity(const std::string& e2e_dir) {
                             CHECK(linear_prequant(rx, wc[k], oref, nullptr, sms) == DispatchStatus::Ok, "grp ref");
                             tab.segments[k] = {ws[k], ogrp};
                         }
-                        CHECK(linear_group_prequant(rx, tab, nullptr, 1u) == DispatchStatus::Ok, "grp sm80 run");
-                        if (mode == 1 && dt == 0) {
-                            // Astra P0 regression: high-SM (sms=108) grouped T=128 with total_chunks*m_tiles < min_ctas
-                            // must fall back cleanly to per-segment Sm80 linear_prequant (never canonical!).
-                            CHECK(linear_group_prequant(rx, tab, nullptr, 108u) == DispatchStatus::Ok, "grp sm80 fallback sms=108");
-                        }
-                        CU_CHECK(cudaDeviceSynchronize());
-                        for (int k = 0; k < 3; ++k) {
-                            const uint32_t SN = ns[k];
-                            std::vector<float> hr(size_t(GM) * SN), hg(size_t(GM) * SN);
-                            if (dt == 0) {
-                                CU_CHECK(cudaMemcpy(hr.data(), d_yr[k], hr.size() * 4ull, cudaMemcpyDeviceToHost));
-                                CU_CHECK(cudaMemcpy(hg.data(), d_yg[k], hg.size() * 4ull, cudaMemcpyDeviceToHost));
-                            } else {
-                                std::vector<__nv_bfloat16> br(hr.size()), bg(hg.size());
-                                CU_CHECK(cudaMemcpy(br.data(), d_yr_bf[k], br.size() * 2ull, cudaMemcpyDeviceToHost));
-                                CU_CHECK(cudaMemcpy(bg.data(), d_yg_bf[k], bg.size() * 2ull, cudaMemcpyDeviceToHost));
-                                for (size_t i = 0; i < hr.size(); ++i) {
-                                    hr[i] = __bfloat162float(br[i]);
-                                    hg[i] = __bfloat162float(bg[i]);
+                        const std::vector<unsigned> sms_cases = (mode == 0)
+                            ? std::vector<unsigned>{1u, 3u, 5u}
+                            : ((dt == 0) ? std::vector<unsigned>{1u, 108u} : std::vector<unsigned>{1u});
+                        for (unsigned gsms : sms_cases) {
+                            CHECK(linear_group_prequant(rx, tab, nullptr, gsms) == DispatchStatus::Ok, "grp sm80 run");
+                            CU_CHECK(cudaDeviceSynchronize());
+                            for (int k = 0; k < 3; ++k) {
+                                const uint32_t SN = ns[k];
+                                std::vector<float> hr(size_t(GM) * SN), hg(size_t(GM) * SN);
+                                if (dt == 0) {
+                                    CU_CHECK(cudaMemcpy(hr.data(), d_yr[k], hr.size() * 4ull, cudaMemcpyDeviceToHost));
+                                    CU_CHECK(cudaMemcpy(hg.data(), d_yg[k], hg.size() * 4ull, cudaMemcpyDeviceToHost));
+                                } else {
+                                    std::vector<__nv_bfloat16> br(hr.size()), bg(hg.size());
+                                    CU_CHECK(cudaMemcpy(br.data(), d_yr_bf[k], br.size() * 2ull, cudaMemcpyDeviceToHost));
+                                    CU_CHECK(cudaMemcpy(bg.data(), d_yg_bf[k], bg.size() * 2ull, cudaMemcpyDeviceToHost));
+                                    for (size_t i = 0; i < hr.size(); ++i) {
+                                        hr[i] = __bfloat162float(br[i]);
+                                        hg[i] = __bfloat162float(bg[i]);
+                                    }
                                 }
+                                double me = 0, mr = 0;
+                                const double tol = (dt == 0) ? 1e-4 : 2e-2;
+                                CHECK(check_close(hg.data(), hr.data(), GM, SN, tol, tol, me, mr), "Sm80 GroupLaunch parity mismatch");
+                                if (dt == 0 && me > sm80_worst_abs) sm80_worst_abs = me;
                             }
-                            double me = 0, mr = 0;
-                            const double tol = (dt == 0) ? 1e-4 : 2e-2;
-                            CHECK(check_close(hg.data(), hr.data(), GM, SN, tol, tol, me, mr), "Sm80 GroupLaunch parity mismatch");
-                            if (dt == 0 && me > sm80_worst_abs) sm80_worst_abs = me;
                         }
                     }
                 }
@@ -905,6 +926,101 @@ static int run_e2e_parity(const std::string& e2e_dir) {
             CU_CHECK(cudaFree(d_rsn)); CU_CHECK(cudaFree(d_rws));
         }
 
+        // Hardened BF16 Tensor Core A16 plain8 parity vs exact FP32 CPU reference:
+        // row+col varying weights (no 256-period repetition), partial N tails (16/48/80/208),
+        // varied K (64/192/512), odd M (1..24), padded stride, misaligned fallback, rot_in>1 rejection
+        {
+            double a16_worst = 0.0;
+            const uint32_t AMAX_M = 24u;
+            for (uint32_t AK : {64u, 192u, 512u}) {
+                for (uint32_t AN : {16u, 48u, 80u, 208u, 256u}) {
+                    if (AK != 512u && AN != 208u) continue;
+                    std::vector<uint8_t> hu8(size_t(AN) * AK);
+                    for (uint32_t r = 0; r < AN; ++r) {
+                        for (uint32_t c = 0; c < AK; ++c) {
+                            hu8[size_t(r) * AK + c] = static_cast<uint8_t>(test_hash32(r * 4099u + c * 131u + AN) & 0xFFu);
+                        }
+                    }
+                    std::vector<float> hsr(AN);
+                    for (uint32_t r = 0; r < AN; ++r) hsr[r] = 0.03f + 0.002f * float(r % 17u);
+
+                    uint8_t* d_u8 = nullptr;
+                    float *d_asr = nullptr, *d_yf = nullptr;
+                    __nv_bfloat16 *d_xb = nullptr, *d_yb = nullptr;
+                    const uint32_t max_pad = AK + 8u;
+                    CU_CHECK(cudaMalloc(&d_u8, hu8.size()));
+                    CU_CHECK(cudaMalloc(&d_asr, size_t(AN) * 4ull));
+                    CU_CHECK(cudaMalloc(&d_xb, (size_t(AMAX_M) * max_pad + 8ull) * 2ull));
+                    CU_CHECK(cudaMalloc(&d_yf, size_t(AMAX_M) * AN * 4ull));
+                    CU_CHECK(cudaMalloc(&d_yb, size_t(AMAX_M) * AN * 2ull));
+                    CU_CHECK(cudaMemcpy(d_u8, hu8.data(), hu8.size(), cudaMemcpyHostToDevice));
+                    CU_CHECK(cudaMemcpy(d_asr, hsr.data(), size_t(AN) * 4ull, cudaMemcpyHostToDevice));
+
+                    Fitq20Weight aw{};
+                    aw.data = d_u8; aw.s_row = d_asr;
+                    aw.rows = AN; aw.cols = AK; aw.code = Code::plain8; aw.unit = 1.0f;
+                    aw.rot_in = 1u; aw.rot_out = 1u; aw.a8_block_size = 0u; aw.layout = 0u;
+
+                    for (uint32_t AM : {1u, 7u, 8u, 9u, 11u, 13u, 15u, 16u, 24u}) {
+                        const uint32_t pad_cols = (AN == 208u && AM == 15u) ? (AK + 8u) : AK;
+                        std::vector<__nv_bfloat16> hxb(size_t(AM) * pad_cols, __float2bfloat16_rn(0.0f));
+                        for (uint32_t m = 0; m < AM; ++m) {
+                            for (uint32_t k = 0; k < AK; ++k) {
+                                hxb[size_t(m) * pad_cols + k] = __float2bfloat16_rn(float(int(((m * 131u + k) * 29u + 5u) % 31u) - 15) * 0.09f);
+                            }
+                        }
+                        CU_CHECK(cudaMemcpy(d_xb, hxb.data(), hxb.size() * 2ull, cudaMemcpyHostToDevice));
+                        std::vector<float> href(size_t(AM) * AN, 0.0f);
+                        for (uint32_t m = 0; m < AM; ++m) {
+                            for (uint32_t n = 0; n < AN; ++n) {
+                                double acc = 0.0;
+                                for (uint32_t k = 0; k < AK; ++k) {
+                                    const int8_t q = static_cast<int8_t>(hu8[size_t(n) * AK + k] ^ 0x80u);
+                                    acc += double(q) * double(__bfloat162float(hxb[size_t(m) * pad_cols + k]));
+                                }
+                                href[size_t(m) * AN + n] = float(acc * double(hsr[n]));
+                            }
+                        }
+                        MatrixView iv{d_xb, uint64_t(AM) * pad_cols * 2ull, uint64_t(pad_cols) * 2ull, AM, AK, 16u, Dtype::Bf16};
+                        MatrixView ovf{d_yf, uint64_t(AM) * AN * 4ull, uint64_t(AN) * 4ull, AM, AN, 16u, Dtype::F32};
+                        MatrixView ovb{d_yb, uint64_t(AM) * AN * 2ull, uint64_t(AN) * 2ull, AM, AN, 16u, Dtype::Bf16};
+                        for (unsigned test_sms : {1u, 2u, 64u}) {
+                            CU_CHECK(cudaMemset(d_yf, 0xFF, href.size() * 4ull));
+                            CU_CHECK(cudaMemset(d_yb, 0xFF, href.size() * 2ull));
+                            CHECK(linear_a16(iv, aw, ovf, nullptr, test_sms) == DispatchStatus::Ok, "plain8 A16 TC f32");
+                            CHECK(linear_a16(iv, aw, ovb, nullptr, test_sms) == DispatchStatus::Ok, "plain8 A16 TC bf16");
+                            CU_CHECK(cudaDeviceSynchronize());
+                            std::vector<float> hgf(href.size());
+                            std::vector<__nv_bfloat16> hgb(href.size());
+                            CU_CHECK(cudaMemcpy(hgf.data(), d_yf, hgf.size() * 4ull, cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(hgb.data(), d_yb, hgb.size() * 2ull, cudaMemcpyDeviceToHost));
+                            double me = 0, mr = 0;
+                            CHECK(check_close(hgf.data(), href.data(), AM, AN, 1e-3, 1e-4, me, mr), "plain8 A16 TC f32 mismatch");
+                            if (me > a16_worst) a16_worst = me;
+                            std::vector<float> hgb_f(href.size());
+                            for (size_t i = 0; i < href.size(); ++i) hgb_f[i] = __bfloat162float(hgb[i]);
+                            CHECK(check_close(hgb_f.data(), href.data(), AM, AN, 2e-2, 2e-2, me, mr), "plain8 A16 TC bf16 mismatch");
+                        }
+                        if (AN == 208u && AK == 512u && AM == 9u) {
+                            CU_CHECK(cudaMemcpy(d_xb + 4, hxb.data(), size_t(AM) * AK * 2ull, cudaMemcpyHostToDevice));
+                            MatrixView iv_mis{d_xb + 4, uint64_t(AM) * AK * 2ull, uint64_t(AK) * 2ull, AM, AK, 8u, Dtype::Bf16};
+                            CHECK(linear_a16(iv_mis, aw, ovf, nullptr, 64u) == DispatchStatus::Ok, "plain8 A16 misaligned fallback");
+                            CU_CHECK(cudaDeviceSynchronize());
+                            std::vector<float> hgf(href.size());
+                            CU_CHECK(cudaMemcpy(hgf.data(), d_yf, hgf.size() * 4ull, cudaMemcpyDeviceToHost));
+                            double me = 0, mr = 0;
+                            CHECK(check_close(hgf.data(), href.data(), AM, AN, 1e-3, 1e-4, me, mr), "plain8 A16 fallback mismatch");
+                            Fitq20Weight aw_rot = aw; aw_rot.rot_in = 128u;
+                            CHECK(linear_a16(iv, aw_rot, ovf, nullptr, 64u) == DispatchStatus::Unsupported, "linear_a16 must reject rot_in>1");
+                        }
+                    }
+                    CU_CHECK(cudaFree(d_u8)); CU_CHECK(cudaFree(d_asr));
+                    CU_CHECK(cudaFree(d_xb)); CU_CHECK(cudaFree(d_yf)); CU_CHECK(cudaFree(d_yb));
+                }
+            }
+            std::printf("PASS plain8 A16 BF16 TensorCore (AN=16..256, AK=64..512, M=1..24, WK=1/2/4, pad+fallback) max_abs=%.2e\n", a16_worst);
+        }
+
         // Astra P1/P2 negative API guards: misaligned dst, in-place/overlapping repack, misaligned src
         {
             uint8_t* d_buf = nullptr;
@@ -917,6 +1033,24 @@ static int run_e2e_parity(const std::string& e2e_dir) {
                   "reject misaligned dst packed repack");
             CHECK(repack_to_sm80(d_buf + 4, d_buf + 16384, Code::plain8, 128u, 128u, nullptr) == DispatchStatus::Invalid,
                   "reject misaligned src plain8 repack");
+            CHECK(repack_to_sm80(d_buf + 4, d_buf + 16384, Code::fq2, 128u, 128u, nullptr) == DispatchStatus::Invalid,
+                  "reject 4B-only aligned src v4 packed repack");
+            CHECK(repack_to_sm80(d_buf + 8, d_buf + 16384, Code::fq2, 128u, 128u, nullptr) == DispatchStatus::Invalid,
+                  "reject 8B-only aligned src v4 packed repack");
+            CHECK(repack_to_sm80(d_buf + 4, d_buf + 16384, Code::fq1p75, 128u, 128u, nullptr) == DispatchStatus::Invalid,
+                  "reject 4B-only aligned src v2 packed repack");
+            // Invalid input/output view capacity & stride must be rejected upfront (never fall back to generic!)
+            Fitq20Weight bad_w{};
+            bad_w.data = d_buf; bad_w.s_row = reinterpret_cast<const float*>(d_buf + 16384);
+            bad_w.rows = 64u; bad_w.cols = 64u; bad_w.code = Code::plain8; bad_w.unit = 1.0f; bad_w.rot_in = 1u; bad_w.rot_out = 1u;
+            MatrixView bad_in{d_buf, 128ull, 128ull, 2u, 64u, 16u, Dtype::Bf16};
+            MatrixView ok_out{d_buf + 16384, 512ull, 256ull, 2u, 64u, 16u, Dtype::F32};
+            CHECK(linear_a16(bad_in, bad_w, ok_out, nullptr, 64u) == DispatchStatus::Invalid,
+                  "reject short input.bytes in linear_a16");
+            MatrixView ok_in{d_buf, 256ull, 128ull, 2u, 64u, 16u, Dtype::Bf16};
+            MatrixView bad_out{d_buf + 16384, 256ull, 256ull, 2u, 64u, 16u, Dtype::F32};
+            CHECK(linear_a16(ok_in, bad_w, bad_out, nullptr, 64u) == DispatchStatus::Invalid,
+                  "reject short output.bytes in linear_a16");
             CU_CHECK(cudaFree(d_buf));
         }
 

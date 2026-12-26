@@ -6,6 +6,16 @@ use std::collections::{HashMap, VecDeque};
 
 pub const LONG_CONTEXT_TOKENS: u64 = 30_000;
 
+/// Threshold above which `min_free_kv_pct_long_ctx` applies (default `30_000`,
+/// override via `HDLAB_LONG_CONTEXT_TOKENS` or profile `long_context_tokens`).
+pub fn long_context_tokens() -> u64 {
+    std::env::var("HDLAB_LONG_CONTEXT_TOKENS")
+        .ok()
+        .and_then(|raw| crate::planner::parse_kv_tokens(&raw).ok())
+        .filter(|&v| v >= 64)
+        .unwrap_or(LONG_CONTEXT_TOKENS)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct KvWatermarks {

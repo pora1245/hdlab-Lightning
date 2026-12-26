@@ -36,8 +36,9 @@ Sm80Weight pack(const Tensors& tensors, const std::string& prefix, bool gate, st
     for (unsigned part = 0; part < (gate ? 2u : 1u); ++part) {
         const auto key = prefix + (gate ? (part ? "w3." : "w1.") : "w2.");
         auto get = [&](const char* suffix, Type dtype, std::vector<int64_t> dims) {
-            const auto& t = require(tensors, key + suffix);
-            if (t.dtype != dtype || t.shape != dims) throw std::runtime_error("bad tensor " + key + suffix);
+            const std::string name = key + suffix;
+            const auto& t = require(tensors, name);
+            if (t.dtype != dtype || t.shape != dims) throw std::runtime_error("bad tensor " + name);
             return t.data;
         };
         if (quant::load32(get("a4nx", Type::I32, {})) != 0x46495451)

@@ -149,9 +149,15 @@ struct ComputeScratch {
     }
 };
 
-uint32_t table_width(const ModelConfig& cfg, uint32_t pages) {
+uint32_t max_context_pages(const ModelConfig& cfg) {
     const auto context = cfg.max_position_embeddings ? cfg.max_position_embeddings : 131072u;
-    return std::min({pages, uint32_t(context / 64u), 2048u});
+    // Allow full native RoPE range up to 1,048,576 tokens (16,384 × 64-token pages),
+    // always bounded at runtime by actual allocated KV pages and optional --max-model-len.
+    return std::min(uint32_t(context / 64u), 16384u);
+}
+
+uint32_t table_width(const ModelConfig& cfg, uint32_t pages) {
+    return std::min(pages, max_context_pages(cfg));
 }
 
 bool cuda_ok(cudaError_t e) {
@@ -491,7 +497,7 @@ struct Driver::Impl {
             size_t free_b = 0, tot_b = 0;
             cudaMemGetInfo(&free_b, &tot_b);
             const uint64_t guard = ac.guard_bytes ? ac.guard_bytes : (512ull << 20);
-            const uint64_t reserve = guard + align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+            const uint64_t reserve = guard + align_up(uint64_t(max_slots) * max_context_pages(cfg) * sizeof(int32_t), 4096);
             const uint64_t fixed = w_bytes + f_bytes + c_bytes + s_bytes;
             const uint64_t budget = std::min<uint64_t>(free_b, avail_vram > fixed ? avail_vram - fixed : 0);
             req_pages = budget > reserve ? (budget - reserve) / page_bytes : 0;
@@ -799,7 +805,8 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
     out.feature_bits = features;
     out.generation = impl_->generation;
     out.layout_id = impl_->kv_layout_id(max_r);
-    out.context_tokens = table_width(cfg, 2048u) * 64u;
+    const uint32_t max_slot_pages = max_context_pages(cfg);
+    out.context_tokens = (c.pages ? table_width(cfg, c.pages) : max_slot_pages) * 64u;
     out.vocab = cfg.vocab_size;
     out.rank_count = 1;
     const auto bundle = impl_->bundle_layout(max_r);
@@ -812,7 +819,7 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
         r.rank = 0;
         r.W = est_w;
         // Auto-sized page pools need an upper bound until free memory is known.
-        const auto width = table_width(cfg, c.pages ? c.pages : 2048u);
+        const auto width = table_width(cfg, c.pages ? c.pages : max_slot_pages);
         const auto tables = align_up(uint64_t(resident) * width * sizeof(int32_t), 4096);
         const uint64_t pool = uint64_t(c.pages) * page_b;
         // TP1 reserves C for communication. Include the compute arena in fixed scratch.

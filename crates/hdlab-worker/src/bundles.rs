@@ -221,6 +221,17 @@ impl Bundles {
         if driver.context_tokens != 0 {
             tokens = tokens.min(u64::from(driver.context_tokens));
         }
+        // In legacy RAM-bundle offload mode, clamp per-bundle token capacity so very large
+        // single-request context ceilings (e.g. 512K-1M) never exceed the mapped host budget.
+        let slot_count = 2u64.saturating_mul(u64::from(slots));
+        if slot_count > 0 && budget > 0 {
+            let max_per_slot = budget / slot_count;
+            while tokens > 4096
+                && bundle_extent(&catalog, tokens, 0).map_or(true, |b| b > max_per_slot)
+            {
+                tokens = ((tokens / 2) / 64).max(64) * 64;
+            }
+        }
         let raw_stride = bundle_extent(&catalog, tokens, 0)?;
         let scratch = if catalog.bundle_state_bytes == driver.bundle_state_bytes {
             0

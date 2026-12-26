@@ -16,6 +16,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hdlab::glimmer15::dflash2 {
@@ -729,9 +730,9 @@ void dflash2_selector_walk_kernel(const int32_t* __restrict__ cand_ids,
                         for (int i = 0; i < d; ++i) parts[i] += parts[i + d];
                     if (!lane) scores[c] = unary_vals[size_t(s) * K + c] + parts[0];
                 }
-                __syncthreads();
                 const uint32_t parent_idx = dd_expand_parent;
                 const uint8_t child_depth = uint8_t(dd_expand_step + 1u);
+                __syncthreads();
                 if (block.draft_temp > 0) {
                     DraftPick tmp_pick{};
                     auto& q = proposals[size_t(block.slot_id) * max_k + parent_idx];
@@ -1076,6 +1077,41 @@ struct DraftLinear {
 #endif
         return false;
     }
+
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+    enum class FusedSwigluStatus { Ineligible, Ok, Error };
+
+    // Fuses drafter SwiGLU + input RHT + A8 quantization directly in FP32 before mlp_down,
+    // matching the FITQ 2.0 target driver (glimmer15_driver.cu) and avoiding a d_mlp_act BF16
+    // round-trip. Intentional numerical contract: FP32 SwiGLU before RHT (same as target;
+    // draft outputs are losslessly verified by the target model).
+    // Returns Ineligible only on pre-launch eligibility checks; any post-eligibility failure
+    // returns Error so GPU dispatch failures are propagated rather than masked by fallback.
+    FusedSwigluStatus fitq20_swiglu_linear(cudaStream_t st, const qlinear::Weight& w,
+                                           const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                                           uint32_t rows, __nv_bfloat16* out) const {
+        if (legacy || w.kind != qlinear::QuantKind::Fitq20) return FusedSwigluStatus::Ineligible;
+        const auto& fw = w.fitq20.w;
+        const uint32_t K = fw.cols, N = fw.rows;
+        if (rows == 0u || !gate || !up || !out || !workspace || !fw.valid() || !fw.sign_in ||
+            fw.rot_in <= 1u || fw.rot_in > 8192u || fw.a8_block_size != 128u ||
+            (K % 128u) != 0u || (K % fw.rot_in) != 0u ||
+            workspace_bytes < fitq20::rht_workspace_bytes(rows, K, 128u)) {
+            return FusedSwigluStatus::Ineligible;
+        }
+        fitq20::RhtA8Rows preq{};
+        Workspace ws{workspace, workspace_bytes, st};
+        if (fitq20::prequant_swiglu_rht_a8(gate, up, rows, K, fw.sign_in, fw.rot_in, 128u, ws, preq) != DispatchStatus::Ok) {
+            return FusedSwigluStatus::Error;
+        }
+        MatrixView out_v{out, uint64_t(rows) * N * 2ull, uint64_t(N) * 2ull, rows, N, 16u, Dtype::Bf16};
+        if (fitq20::linear_prequant(preq, fw, out_v, st, sms,
+                                    output, output_elems * sizeof(float)) != DispatchStatus::Ok) {
+            return FusedSwigluStatus::Error;
+        }
+        return FusedSwigluStatus::Ok;
+    }
+#endif
 };
 
 // Host and device share this packed header. The owner table maps both
@@ -1295,6 +1331,11 @@ struct DFlash2Engine : DraftScratch {
     bool init(const std::string& dir, uint32_t slots, uint32_t max_rows, uint32_t win_cap, uint32_t verify_slots,
               cudaStream_t st, std::string* err, Allocate allocate) {
         cleanup(true);
+        struct InitRollbackGuard {
+            DFlash2Engine* self;
+            bool armed{true};
+            ~InitRollbackGuard() { if (armed) self->cleanup(true); }
+        } rollback_guard{this};
         if (!cfg.hidden_size && !DFlash2Config::load(dir, cfg, err)) return false;
         place_codebooks();
         max_slots = std::max(1u, slots);
@@ -1334,7 +1375,45 @@ struct DFlash2Engine : DraftScratch {
         }
 #endif
 #ifdef HDLAB_ENABLE_QUANT_FITQ20
+        // Engine-local set of SM80-repacked tensors (never mutates shared cfg.fitq20 slots).
+        std::unordered_set<std::string> sm80_repacked_names;
         if (cfg.fitq20) {
+            if (fitq20::init_gpu() != DispatchStatus::Ok) {
+                if (err) *err = "fitq20::init_gpu failed for DFlash-2 drafter";
+                cleanup(true);
+                return false;
+            }
+            const char* no_repack_env = std::getenv("HDLAB_FITQ20_NO_REPACK");
+            const bool enable_sm80_repack = !(no_repack_env && no_repack_env[0] == '1');
+            struct DraftRepackStage {
+                uint8_t* ptr{};
+                uint64_t bytes{};
+                cudaStream_t s{};
+                ~DraftRepackStage() {
+                    if (ptr) {
+                        cudaStreamSynchronize(s);
+                        cudaFree(ptr);
+                    }
+                }
+            } repack_stage{nullptr, 0ull, st};
+            if (enable_sm80_repack) {
+                for (uint64_t cap : {8ull << 20, 2ull << 20}) {
+                    const cudaError_t cerr = cudaMalloc(reinterpret_cast<void**>(&repack_stage.ptr), cap);
+                    if (cerr == cudaSuccess) {
+                        repack_stage.bytes = cap;
+                        break;
+                    }
+                    cudaGetLastError();
+                    if (cerr != cudaErrorMemoryAllocation) {
+                        if (err) *err = std::string("FITQ20 drafter repack staging alloc failed: ") + cudaGetErrorString(cerr);
+                        cleanup(true);
+                        return false;
+                    }
+                }
+                if (!repack_stage.ptr) {
+                    std::fprintf(stderr, "[DFlash2] warning: transient SM80 repack staging unavailable; falling back to canonical layout\n");
+                }
+            }
             try {
                 cfg.fitq20->upload(
                     [&](uint64_t dst, fitq20::Bytes b) {
@@ -1344,9 +1423,74 @@ struct DFlash2Engine : DraftScratch {
                         if (!h_cb_buf || dst + b.size() > h_cb_bytes) return false;
                         std::memcpy(h_cb_buf + dst, b.data(), b.size());
                         return true;
+                    },
+                    [&](const std::string& tname, const fitq20::Tensor& t, const DFlash2Fitq20::Slot& slot, fitq20::Bytes raw) -> bool {
+                        if (!enable_sm80_repack || !repack_stage.ptr || t.rot_in <= 1u) return false;
+                        if (t.shape.size() != 2u || t.shape[0] > UINT32_MAX || t.shape[1] > UINT32_MAX) return false;
+                        const uint32_t rows = static_cast<uint32_t>(t.shape[0]);
+                        const uint32_t cols = static_cast<uint32_t>(t.shape[1]);
+                        const uint32_t b_a8 = fitq20::resolve_a8_block_size(cols, cfg.fitq20->file.a8_block_size);
+                        const fitq20::Code code = (t.kind == fitq20::Kind::Plain8) ? fitq20::Code::plain8 : t.code;
+                        if (b_a8 != 128u || !fitq20::can_repack_sm80(code, rows, cols)) return false;
+
+                        uint64_t expected = 0ull;
+                        if (t.kind == fitq20::Kind::Packed) {
+                            const uint64_t k_chunks = cols >> 6;
+                            const uint64_t bytes_per_kc = 4ull * (rows >> 4) * fitq20::tile_words(code) * 4ull;
+                            expected = k_chunks * bytes_per_kc;
+                        } else if (t.kind == fitq20::Kind::Plain8) {
+                            expected = uint64_t(rows) * uint64_t(cols);
+                        } else {
+                            return false;
+                        }
+                        if (raw.size() != expected || expected > slot.stage.data_bytes ||
+                            slot.stage.data_off > slot.bytes || expected > slot.bytes - slot.stage.data_off ||
+                            slot.offset > w_bytes || slot.stage.data_off + expected > w_bytes - slot.offset) {
+                            throw std::runtime_error("FITQ20 drafter SM80 repack payload bounds mismatch: " + tname);
+                        }
+                        uint8_t* dst_ptr = w_buf + slot.offset + slot.stage.data_off;
+                        if (t.kind == fitq20::Kind::Packed) {
+                            const uint32_t k_chunks = cols >> 6;
+                            const uint64_t bytes_per_kc = 4ull * (rows >> 4) * fitq20::tile_words(code) * 4ull;
+                            const uint32_t max_kc = static_cast<uint32_t>(repack_stage.bytes / bytes_per_kc);
+                            if (max_kc == 0u) { std::fprintf(stderr, "[DFlash2] staging (%llu B) < 1 K-strip (%llu B) for %s; using canonical layout\n", (unsigned long long)repack_stage.bytes, (unsigned long long)bytes_per_kc, tname.c_str()); return false; }
+                            for (uint32_t kc = 0u; kc < k_chunks; kc += max_kc) {
+                                const uint32_t cnt = std::min(max_kc, k_chunks - kc);
+                                const uint64_t sb = uint64_t(cnt) * bytes_per_kc;
+                                if (cudaMemcpyAsync(repack_stage.ptr, raw.data() + uint64_t(kc) * bytes_per_kc,
+                                                    sb, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                                    fitq20::repack_packed_kstrip_sm80(repack_stage.ptr, dst_ptr,
+                                                                      code, rows, cols, kc, cnt, st) != DispatchStatus::Ok) {
+                                    throw std::runtime_error("FITQ20 drafter SM80 K-strip repack failed: " + tname);
+                                }
+                            }
+                        } else {
+                            const uint32_t n_chunks = (rows + 127u) >> 7;
+                            const uint64_t bytes_per_nc = 128ull * cols;
+                            const uint32_t max_nc = static_cast<uint32_t>(repack_stage.bytes / bytes_per_nc);
+                            if (max_nc == 0u) { std::fprintf(stderr, "[DFlash2] staging (%llu B) < 1 N-strip (%llu B) for %s; using canonical layout\n", (unsigned long long)repack_stage.bytes, (unsigned long long)bytes_per_nc, tname.c_str()); return false; }
+                            for (uint32_t nc = 0u; nc < n_chunks; nc += max_nc) {
+                                const uint32_t cnt = std::min(max_nc, n_chunks - nc);
+                                const uint32_t rows_strip = std::min(rows - nc * 128u, cnt * 128u);
+                                const uint64_t sb = uint64_t(rows_strip) * cols;
+                                if (cudaMemcpyAsync(repack_stage.ptr, raw.data() + uint64_t(nc) * bytes_per_nc,
+                                                    sb, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                                    fitq20::repack_plain8_nstrip_sm80(repack_stage.ptr, dst_ptr,
+                                                                      rows, cols, nc, cnt, st) != DispatchStatus::Ok) {
+                                    throw std::runtime_error("FITQ20 drafter SM80 plain8 repack failed: " + tname);
+                                }
+                            }
+                        }
+                        const cudaError_t sync_err = cudaStreamSynchronize(st);
+                        if (sync_err != cudaSuccess) {
+                            throw std::runtime_error("FITQ20 drafter SM80 repack sync failed: " + tname + ": " + cudaGetErrorString(sync_err));
+                        }
+                        sm80_repacked_names.insert(tname);
+                        return true;
                     });
             } catch (const std::exception& e) {
                 if (err) *err = e.what();
+                cleanup(true);
                 return false;
             }
         }
@@ -1423,6 +1567,7 @@ struct DFlash2Engine : DraftScratch {
                 fw.rot_out = t.rot_out;
                 fw.a8_block_size = (t.rot_in == 1u)
                     ? 0u : fitq20::resolve_a8_block_size(K, cfg.fitq20->file.a8_block_size);
+                fw.layout = sm80_repacked_names.count(pfx + ".weight") ? 1u : 0u;
                 w.kind = qlinear::QuantKind::Fitq20;
                 w.fitq20.w = fw;
                 return w.valid() && w.N() == N && w.K() == K;
@@ -1540,6 +1685,7 @@ struct DFlash2Engine : DraftScratch {
         if (!h_input.allocate(header_bytes) || !h_picks.allocate(input_rows)) return false;
         if (cudaStreamSynchronize(st) != cudaSuccess) return false;
         loaded = true;
+        rollback_guard.armed = false;
         return true;
     }
 
@@ -1817,7 +1963,6 @@ struct DFlash2Engine : DraftScratch {
         const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
 
         auto* d_proj_out = d_conv_in;
-        // DFlash-2 consumes raw target token embeddings without embed_norm.
         if (cudaMemcpyAsync(d_h, embeddings, size_t(M) * H * sizeof(__nv_bfloat16),
                             cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
             if (err) *err = "dflash2 raw_embed copy failed";
@@ -1888,8 +2033,7 @@ struct DFlash2Engine : DraftScratch {
             }
             dflash2_grouped_conv_kernel<Batched><<<conv_grid, 256, 0, st>>>(
                 d_norm, d_conv_proj, lw.mlp_conv_base, d_conv_in, M, H, ng, gs, 0u, batch);
-            // Match isolated proposals' four-way FP32 reduction at the
-            // 128-row overlap. Serial IMMA folding can change confidence bits.
+            bool down_done = false;
             if (!lctx.legacy ||
                 !lctx.legacy->try_fused_gate_up_swiglu(st, lw.mlp_gate, lw.mlp_up, d_conv_in, M, d_mlp_act,
                                                        nullptr, /*prefer_stream32=*/true)) {
@@ -1898,12 +2042,26 @@ struct DFlash2Engine : DraftScratch {
                     if (err) *err = "dflash2 mlp gate/up failed";
                     return false;
                 }
-                const uint64_t ti = uint64_t(M) * I;
-                swiglu_kernel<<<uint32_t((ti + 255ull) / 256ull), 256, 0, st>>>(d_mlp_gate, d_mlp_up, d_mlp_act, ti);
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+                if (lw.mlp_down.kind == qlinear::QuantKind::Fitq20) {
+                    const auto fst = lctx.fitq20_swiglu_linear(st, lw.mlp_down, d_mlp_gate, d_mlp_up, M, d_norm);
+                    if (fst == DraftLinear::FusedSwigluStatus::Error) {
+                        if (err) *err = "dflash2 fused swiglu+mlp_down failed";
+                        return false;
+                    }
+                    down_done = (fst == DraftLinear::FusedSwigluStatus::Ok);
+                }
+#endif
+                if (!down_done) {
+                    const uint64_t ti = uint64_t(M) * I;
+                    swiglu_kernel<<<uint32_t((ti + 255ull) / 256ull), 256, 0, st>>>(d_mlp_gate, d_mlp_up, d_mlp_act, ti);
+                }
             }
-            if (!lctx.linear(st, lw.mlp_down, d_mlp_act, M, d_norm)) {
-                if (err) *err = "dflash2 mlp_down failed";
-                return false;
+            if (!down_done) {
+                if (!lctx.linear(st, lw.mlp_down, d_mlp_act, M, d_norm)) {
+                    if (err) *err = "dflash2 mlp_down failed";
+                    return false;
+                }
             }
             dflash2_grouped_conv_kernel<Batched><<<conv_grid, 256, 0, st>>>(
                 d_norm, d_conv_proj, lw.mlp_conv_base, d_proj_out, M, H, ng, gs, 1u, batch);
@@ -1915,7 +2073,6 @@ struct DFlash2Engine : DraftScratch {
                 trace->on_tensor("d_l0_out", d_h + size_t(M - 1) * H, H, false);
             }
         }
-        // Compact the non-anchor rows, in slot order.
         rmsnorm_standard_indexed_kernel<<<total_k, 256, 0, st>>>(
             d_norm, Batched ? d_h : d_h + H, final_norm, draft_rows, total_k, H, cfg.rms_norm_eps);
 
@@ -1923,7 +2080,6 @@ struct DFlash2Engine : DraftScratch {
             if (cudaStreamSynchronize(st) != cudaSuccess) return false;
             trace->on_tensor("d_final_norm", d_norm + size_t(total_k - 1) * H, H, false);
         }
-        // The target is idle. Consume each logits chunk before overwriting it.
         for (uint32_t first = 0; first < total_k; ) {
             const uint32_t n = std::min(max_logit_rows, total_k - first);
             if (!n || !lctx.linear(st, target_lm_head, d_norm + size_t(first) * H, n, target_logits)) {
@@ -1931,7 +2087,6 @@ struct DFlash2Engine : DraftScratch {
                 return false;
             }
             const size_t offset = size_t(first) * cfg.selector_top_k;
-            // d_norm is live through sel_proj. d_h died at final norm.
             if (V == 202048 && cfg.selector_top_k == 16 &&
                 H * sizeof(*d_h) >= tile_count * 16 * sizeof(DraftWinner)) {
                 auto* tiles = reinterpret_cast<DraftWinner*>(d_h);

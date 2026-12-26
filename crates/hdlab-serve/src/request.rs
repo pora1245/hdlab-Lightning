@@ -215,7 +215,7 @@ fn messages(
                                 last.push_str("<|image_pad|>");
                                 continue;
                             }
-                            ensure!(urls.len() < 16);
+                            ensure!(urls.len() < max_images_per_request());
                             urls.push(text(&part["image_url"]["url"])?.to_string());
                             last.push_str("<image>")
                         }
@@ -451,13 +451,39 @@ const DEFAULT_THINKING_BUDGET: u32 = 16_384;
 const AUTO_THINKING_BUDGET_MIN_MAX_TOKENS: u32 = 2_048;
 
 fn default_thinking_budget() -> u32 {
-    static VALUE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *VALUE.get_or_init(|| {
-        std::env::var("HDLAB_THINKING_BUDGET")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(DEFAULT_THINKING_BUDGET)
-    })
+    std::env::var("HDLAB_THINKING_BUDGET")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_THINKING_BUDGET)
+}
+
+fn max_images_per_request() -> usize {
+    std::env::var("HDLAB_MAX_IMAGES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 256))
+        .unwrap_or(16)
+}
+
+fn max_stop_sequences() -> usize {
+    std::env::var("HDLAB_MAX_STOP_SEQUENCES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(4)
+}
+
+fn env_f32(name: &str) -> Option<f32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
 }
 
 pub(crate) fn resolve_thinking_budget(
@@ -585,19 +611,32 @@ pub fn prepare_with_loras(
         ensure!(r.prompt.is_none());
         let tool_defs: &[Value] = if auto_tools { &r.tools } else { &[] };
         let disabled = json!({"enable_thinking":false});
+        let default_effort_env = std::env::var("HDLAB_DEFAULT_REASONING_EFFORT")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let req_effort = r
+            .reasoning_effort
+            .as_ref()
+            .map(|v| v.as_str().context("expected reasoning effort string"))
+            .transpose()?;
+        let eff_effort = req_effort.or(default_effort_env.as_deref());
+        let default_off_thinking = req_effort.is_none()
+            && r.chat_template_kwargs
+                .as_ref()
+                .and_then(|v| v.get("enable_thinking"))
+                .is_none()
+            && default_effort_env.as_deref() == Some("off");
         let (text, last, thinking) = messages(
             r.messages.as_deref().context("messages required")?,
             bounds,
             model,
-            if schema.is_some() || tool.is_some() {
+            if schema.is_some() || tool.is_some() || default_off_thinking {
                 Some(&disabled)
             } else {
                 r.chat_template_kwargs.as_ref()
             },
-            r.reasoning_effort
-                .as_ref()
-                .map(|v| v.as_str().context("expected reasoning effort string"))
-                .transpose()?,
+            eff_effort.filter(|&e| e != "off"),
             tool_defs,
         )?;
         (vocab.encode(&text)?, last, thinking)
@@ -615,7 +654,7 @@ pub fn prepare_with_loras(
                 for p in parts {
                     if p["type"] == "image_url" {
                         ensure!(
-                            m["role"] == "user" && bounds.max_tiles > 0 && urls.len() < 16,
+                            m["role"] == "user" && bounds.max_tiles > 0 && urls.len() < max_images_per_request(),
                             "vision unavailable"
                         );
                         urls.push(text(&p["image_url"]["url"])?.to_owned());
@@ -638,8 +677,16 @@ pub fn prepare_with_loras(
     ensure!(!model.live || !prompt.is_empty(), "empty live prompt");
     let max = match r.max_completion_tokens.or(r.max_tokens) {
         Some(m) => m,
-        None if model.live => context.saturating_sub(prompt.len()).min(4096).max(1) as u32,
-        None => 256,
+        None => {
+            let fallback = if model.live { 4096 } else { 256 };
+            let cap = std::env::var("HDLAB_DEFAULT_MAX_TOKENS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(fallback);
+            let rem = context.saturating_sub(prompt.len());
+            let chosen = if cap == 0 { rem } else { rem.min(cap) };
+            chosen.clamp(1, u32::MAX as usize) as u32
+        }
     };
     ensure!(max > 0);
     ensure!(
@@ -681,7 +728,7 @@ pub fn prepare_with_loras(
         _ => bail!("invalid stop"),
     };
     ensure!(
-        stops.len() <= 4
+        stops.len() <= max_stop_sequences()
             && stops.iter().all(|s| s.len() <= 512)
             && r.stop_token_ids.len() <= 64
             && r.stop_token_ids
@@ -715,14 +762,22 @@ pub fn prepare_with_loras(
             Some(g)
         }
     };
+    let top_k = if r.top_k != 0 {
+        r.top_k
+    } else {
+        env_u32("HDLAB_DEFAULT_TOP_K").unwrap_or(0)
+    };
     let sampler = SamplerC {
-        temperature: r.temperature.unwrap_or(0.),
-        top_p: r.top_p.unwrap_or(1.),
-        min_p: r.min_p.unwrap_or(0.),
-        repetition_penalty: r.repetition_penalty.unwrap_or(1.),
+        temperature: r.temperature.or_else(|| env_f32("HDLAB_DEFAULT_TEMPERATURE")).unwrap_or(0.),
+        top_p: r.top_p.or_else(|| env_f32("HDLAB_DEFAULT_TOP_P")).unwrap_or(1.),
+        min_p: r.min_p.or_else(|| env_f32("HDLAB_DEFAULT_MIN_P")).unwrap_or(0.),
+        repetition_penalty: r
+            .repetition_penalty
+            .or_else(|| env_f32("HDLAB_DEFAULT_REPETITION_PENALTY"))
+            .unwrap_or(1.),
         presence_penalty: r.presence_penalty,
         frequency_penalty: r.frequency_penalty,
-        top_k: r.top_k,
+        top_k,
         rng_seed: r.seed.unwrap_or(0) as u64,
         remaining_tokens: max,
         logprobs_requested: logs.into(),
@@ -735,9 +790,9 @@ pub fn prepare_with_loras(
         ..Default::default()
     };
     ensure!(
-        r.top_k as usize <= model.width,
+        top_k as usize <= model.width,
         "top_k ({}) exceeds vocabulary size ({})",
-        r.top_k,
+        top_k,
         model.width
     );
     validate(&sampler, model.width, 20)?;

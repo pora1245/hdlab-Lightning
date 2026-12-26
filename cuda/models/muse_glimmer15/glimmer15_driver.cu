@@ -199,9 +199,15 @@ struct ComputeScratch {
     }
 };
 
-uint32_t table_width(const ModelConfig& cfg, uint32_t pages) {
+uint32_t max_context_pages(const ModelConfig& cfg) {
     const auto context = cfg.max_position_embeddings ? cfg.max_position_embeddings : 131072u;
-    return std::min({pages, uint32_t(context / 64u), 2048u});
+    // Allow full native RoPE range up to 1,048,576 tokens (16,384 × 64-token pages),
+    // always bounded at runtime by actual allocated KV pages and optional --max-model-len.
+    return std::min(uint32_t(context / 64u), 16384u);
+}
+
+uint32_t table_width(const ModelConfig& cfg, uint32_t pages) {
+    return std::min(pages, max_context_pages(cfg));
 }
 
 // One layout for both the capacity query and the actual F allocation.
@@ -2433,7 +2439,7 @@ struct Driver::Impl {
                 // W, fixed scratch and both rings are already resident. Keep the
                 // requested guard, pending resident vision scratch, and page tables free.
                 const uint64_t reserve = guard + reused + pending_vision_f +
-                    align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                    align_up(uint64_t(max_slots) * max_context_pages(cfg) * sizeof(int32_t), 4096);
                 const uint64_t fixed = w_bytes + draft.w_bytes + f_bytes + c_bytes + s_bytes + draft.s_bytes;
                 const uint64_t budget = std::min<uint64_t>(free_b, avail_vram > fixed ? avail_vram - fixed : 0);
                 // Explicit page counts are planned by the worker with its
@@ -2450,7 +2456,7 @@ struct Driver::Impl {
             } else if (cfg.quant_kind == qlinear::QuantKind::Fitq10 ||
                        cfg.quant_kind == qlinear::QuantKind::Fitq20) {
                 const uint64_t reserve = guard + pending_vision_f +
-                    align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                    align_up(uint64_t(max_slots) * max_context_pages(cfg) * sizeof(int32_t), 4096);
                 const uint64_t fixed = w_bytes + f_bytes + c_bytes + s_bytes;
                 const uint64_t budget = std::min<uint64_t>(free_b, avail_vram > fixed ? avail_vram - fixed : 0);
                 req_pages = budget > reserve ? (budget - reserve) / page_bytes : 0;
@@ -2464,7 +2470,7 @@ struct Driver::Impl {
                 const uint64_t eff_free = std::min<uint64_t>(free_b, cap_rem);
                 const uint64_t budget = eff_free > guard ? eff_free - guard : 0;
                 const uint64_t reserve = (1ull << 30) + pending_vision_f +
-                    align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                    align_up(uint64_t(max_slots) * max_context_pages(cfg) * sizeof(int32_t), 4096);
                 req_pages = budget > reserve ? (budget - reserve) / page_bytes : 0;
                 if (req_pages < max_slots) {
                     if (err) *err = "insufficient memory for KV pages and guard";
@@ -3924,7 +3930,8 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
     out.feature_bits = features;
     out.generation = impl_->generation;
     out.layout_id = impl_->kv_layout_id(max_r);
-    out.context_tokens = table_width(cfg, 2048u) * 64u;
+    const uint32_t max_slot_pages = max_context_pages(cfg);
+    out.context_tokens = (c.pages ? table_width(cfg, c.pages) : max_slot_pages) * 64u;
     out.vocab = cfg.vocab_size;
     out.rank_count = 1;
     const auto bundle = impl_->bundle_layout(max_r);
@@ -3939,7 +3946,7 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
         const uint64_t assistant = impl_->draft_limit
             ? impl_->draft.scratch_bytes(resident, max_r, 0, impl_->verify_slots(c)) : 0;
         // Auto-sized page pools need an upper bound until free memory is known.
-        const auto width = table_width(cfg, c.pages ? c.pages : 2048u);
+        const auto width = table_width(cfg, c.pages ? c.pages : max_slot_pages);
         const auto tables = align_up(uint64_t(resident) * width * sizeof(int32_t), 4096);
         const uint64_t pool = uint64_t(c.pages) * page_b;
         r.F = est_f + est_c + assistant + tables + (align_up(pool, 4096) - pool);

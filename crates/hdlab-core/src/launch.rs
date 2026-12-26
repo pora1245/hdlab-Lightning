@@ -77,9 +77,28 @@ impl Launch {
         cli_context: Option<u64>,
         cli_max_vram: Option<u64>,
     ) -> Result<()> {
+        self.resolve_env_with_full_overrides(cli_context, None, cli_max_vram)
+    }
+
+    pub fn resolve_env_with_full_overrides(
+        &mut self,
+        cli_context: Option<u64>,
+        cli_max_model_len: Option<u64>,
+        cli_max_vram: Option<u64>,
+    ) -> Result<()> {
         let env_avail = std::env::var("HDLAB_AVAILABLE_BYTES").ok();
         let env_vram_mib = std::env::var("HDLAB_MAX_VRAM_MIB").ok();
         let env_kv = std::env::var("HDLAB_MAX_KV_TOKENS").ok();
+        let env_req_ctx = std::env::var("HDLAB_MAX_MODEL_LEN").ok();
+        if let Self::Profile { profile, .. } = self {
+            if let Some(tokens) = cli_max_model_len {
+                profile.max_model_len = Some(tokens);
+            } else if let Some(raw) = env_req_ctx.as_deref().filter(|v| !v.trim().is_empty()) {
+                let tokens = parse_kv_tokens(raw)
+                    .map_err(|e| anyhow::anyhow!("invalid HDLAB_MAX_MODEL_LEN {raw:?}: {e}"))?;
+                profile.max_model_len = Some(tokens);
+            }
+        }
         self.resolve_env_with_sources(
             cli_context,
             cli_max_vram,

@@ -399,7 +399,7 @@ impl Puncher {
         Ok(())
     }
 }
-const CONTEXT: u64 = 262144;
+const CONTEXT: u64 = 1_048_576;
 /// The catalog owns the strong references. A slot in the SHM store cannot
 /// be overwritten while a reader or a pinned entry still references it.
 pub struct Checkpoint {
@@ -470,16 +470,29 @@ pub const CHILD_FLAG: &str = "--backend-worker";
 
 const MAX_PREFILL_CHUNK: u32 = 4096;
 
+fn live_timeout() -> Duration {
+    let secs = std::env::var("HDLAB_WORKER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(5, 86_400))
+        .unwrap_or(LIVE_TIMEOUT.as_secs());
+    Duration::from_secs(secs)
+}
+
 fn resolved_prefill_chunk(launch: &Launch) -> u32 {
     let raw = launch
         .profile()
         .map_or(ChaosMockBackend::MAX_ROWS.min(512), |p| p.chunk_tokens);
+    let ipc_cap = (MAX_BYTES / 4) as u32;
+    let max_chunk = std::env::var("HDLAB_MAX_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v >= 64)
+        .unwrap_or_else(|| if launch.live() && raw > MAX_PREFILL_CHUNK { raw } else { MAX_PREFILL_CHUNK });
     let cap = if launch.live() {
-        MAX_PREFILL_CHUNK.min((MAX_BYTES / 4) as u32)
+        max_chunk.min(ipc_cap)
     } else {
-        MAX_PREFILL_CHUNK
-            .min(ChaosMockBackend::MAX_ROWS)
-            .min((MAX_BYTES / 4) as u32)
+        max_chunk.min(ChaosMockBackend::MAX_ROWS).min(ipc_cap)
     };
     (raw.min(cap) / 64 * 64).max(64)
 }
@@ -711,7 +724,7 @@ impl Worker {
         let connection = Connection::new(
             endpoint,
             process,
-            if launch.live() { LIVE_TIMEOUT } else { TIMEOUT },
+            if launch.live() { live_timeout() } else { TIMEOUT },
         )?;
         let (state_count, state_ram_slots, state_ram_slot_bytes) =
             if launch.vram_prefix_cache_enabled() {
@@ -897,7 +910,12 @@ impl Worker {
         let mut kv = self.admission.lock().unwrap();
         let shared = hit.map_or(&[][..], VramEntry::shared);
         let tokens = prompt as u64 + u64::from(output);
-        let floor = if tokens >= hdlab_core::scheduler::LONG_CONTEXT_TOKENS {
+        let long_ctx = self
+            .launch
+            .profile()
+            .and_then(|p| p.long_context_tokens)
+            .unwrap_or_else(hdlab_core::scheduler::long_context_tokens);
+        let floor = if tokens >= long_ctx {
             kv.low()
         } else {
             kv.high()
@@ -3339,10 +3357,18 @@ pub fn child(args: &[String]) -> Result<()> {
     ready[8..16].copy_from_slice(&caps.layout_id.to_le_bytes());
     ready[16..24].copy_from_slice(&pages.to_le_bytes());
     ready[24..28].copy_from_slice(&caps.vocab.to_le_bytes());
-    // A single request cannot exceed the smallest rank's entire KV pool.
-    let context = CONTEXT
+    // A single request cannot exceed the model limit, the smallest rank's KV pool,
+    // or an optional user-selected --max-model-len cap.
+    let mut context = CONTEXT
         .min(u64::from(caps.context_tokens))
         .min(pages.saturating_mul(64));
+    if let Some(limit) = launch
+        .profile()
+        .and_then(|p| p.max_model_len)
+        .filter(|&v| v > 0)
+    {
+        context = context.min(limit);
+    }
     ready[28..32].copy_from_slice(&(context as u32).to_le_bytes());
     ready[32..40].copy_from_slice(&ckpt_base.to_le_bytes());
     ready[40..48].copy_from_slice(&ckpt_page.to_le_bytes());

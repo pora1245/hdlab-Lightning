@@ -332,6 +332,10 @@ struct Inner {
     pressure_active: AtomicBool,
     reclaim_policy: CheckpointReclaimPolicy,
     preprocessing: tokio::sync::Semaphore,
+    #[allow(dead_code)]
+    queue_timeout: Duration,
+    cors_origin: Option<HeaderValue>,
+    max_pin_ttl_secs: u64,
 }
 #[derive(Clone)]
 pub struct Gateway(Arc<Inner>);
@@ -673,6 +677,32 @@ impl Gateway {
             preprocessing: tokio::sync::Semaphore::new(
                 replicas * (slots + profile.map_or(1, |p| p.n_pm)) as usize,
             ),
+            queue_timeout: Duration::from_secs(
+                std::env::var("HDLAB_QUEUE_TIMEOUT_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|s| s.min(3600))
+                    .unwrap_or(2),
+            ),
+            cors_origin: match std::env::var("HDLAB_CORS_ORIGIN") {
+                Ok(raw) => {
+                    let s = raw.trim();
+                    if s.is_empty()
+                        || s.eq_ignore_ascii_case("off")
+                        || s.eq_ignore_ascii_case("none")
+                    {
+                        None
+                    } else {
+                        Some(HeaderValue::from_str(s).context("invalid HDLAB_CORS_ORIGIN")?)
+                    }
+                }
+                Err(_) => Some(HeaderValue::from_static("*")),
+            },
+            max_pin_ttl_secs: std::env::var("HDLAB_MAX_PIN_TTL_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v >= 1)
+                .unwrap_or(3600),
         })))
     }
     pub fn router(self) -> Router {
@@ -680,7 +710,7 @@ impl Gateway {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(64)
-            .clamp(1, 512);
+            .clamp(1, 2048);
         let state = self.clone();
         Router::new()
             .route("/v1/chat/completions", post(chat))
@@ -1235,22 +1265,24 @@ async fn cors_and_request_id(State(g): State<Gateway>, req: AxumRequest, next: N
         next.run(req).await
     };
     let headers = resp.headers_mut();
-    headers.insert(
-        HeaderName::from_static("access-control-allow-origin"),
-        HeaderValue::from_static("*"),
-    );
-    headers.insert(
-        HeaderName::from_static("access-control-allow-methods"),
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
-    headers.insert(
-        HeaderName::from_static("access-control-allow-headers"),
-        HeaderValue::from_static("authorization, content-type, x-request-id"),
-    );
-    headers.insert(
-        HeaderName::from_static("access-control-expose-headers"),
-        HeaderValue::from_static("x-request-id, retry-after"),
-    );
+    if let Some(origin) = &g.0.cors_origin {
+        headers.insert(
+            HeaderName::from_static("access-control-allow-origin"),
+            origin.clone(),
+        );
+        headers.insert(
+            HeaderName::from_static("access-control-allow-methods"),
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        headers.insert(
+            HeaderName::from_static("access-control-allow-headers"),
+            HeaderValue::from_static("authorization, content-type, x-request-id"),
+        );
+        headers.insert(
+            HeaderName::from_static("access-control-expose-headers"),
+            HeaderValue::from_static("x-request-id, retry-after"),
+        );
+    }
     if let Ok(val) = HeaderValue::from_str(&req_id) {
         headers.insert(HeaderName::from_static("x-request-id"), val);
     }
@@ -1607,7 +1639,7 @@ async fn pin(State(g): State<Gateway>, h: HeaderMap, b: Bytes) -> ApiResult<Json
     let o = g.auth(&h)?;
     let a: Admin = serde_json::from_slice(&b).map_err(bad)?;
     let ttl = a.ttl_seconds.unwrap_or(60);
-    if !(1..=3600).contains(&ttl) || (a.id.is_none() && a.cache_salt.is_none()) {
+    if !(1..=g.0.max_pin_ttl_secs).contains(&ttl) || (a.id.is_none() && a.cache_salt.is_none()) {
         return Err(bad("expected id or cache_salt and valid TTL"));
     }
     let mut tenants = g.0.tenants.lock().unwrap();
@@ -1870,6 +1902,9 @@ mod lora_admin_tests {
             pressure_active: AtomicBool::new(false),
             reclaim_policy: CheckpointReclaimPolicy::from_env(None, false),
             preprocessing: tokio::sync::Semaphore::new(1),
+            queue_timeout: Duration::from_secs(2),
+            cors_origin: Some(HeaderValue::from_static("*")),
+            max_pin_ttl_secs: 3600,
         }));
         let image = |offset, digest| {
             hdlab_worker::ImageSpan {
