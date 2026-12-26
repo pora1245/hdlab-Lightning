@@ -41,10 +41,45 @@ fn tree_layout(value: &str, cap: u32) -> Option<(u32, u32)> {
     Some((depth, if starts == 1 { 0 } else { starts }))
 }
 
-pub(crate) fn draft_layout(cap: u32) -> (u32, u32) {
-    static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let value = VALUE.get_or_init(|| std::env::var("HDLAB_GLIMMER_TREE").unwrap_or_default());
-    tree_layout(value.trim(), cap).unwrap_or((cap, 0))
+pub(crate) fn draft_layout(cap: u32, configured: Option<&str>, default_dflash2_tree: bool) -> (u32, u32) {
+    static ENV_VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = ENV_VALUE.get_or_init(|| std::env::var("HDLAB_GLIMMER_TREE").ok());
+    let resolve = |raw: &str| -> (u32, u32) {
+        let trimmed = raw.trim();
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("linear") {
+            return (cap, 0);
+        }
+        tree_layout(trimmed, cap).unwrap_or((cap, 0))
+    };
+    if let Some(value) = env.as_deref().filter(|s| !s.trim().is_empty()) {
+        return resolve(value);
+    }
+    if let Some(value) = configured.filter(|s| !s.trim().is_empty()) {
+        return resolve(value);
+    }
+    if default_dflash2_tree {
+        if cap >= 15 {
+            return tree_layout("11,2,1,1", cap).unwrap_or((cap, 0));
+        }
+        if cap >= 11 {
+            return tree_layout("7,2,1,1", cap).unwrap_or((cap, 0));
+        }
+    }
+    (cap, 0)
+}
+
+
+pub(crate) fn trim_tree_roots(roots: u32, draft_k: u32) -> u32 {
+    if roots == 0 || draft_k == 0 {
+        return 0;
+    }
+    let mask = if draft_k >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << draft_k) - 1
+    };
+    let trimmed = roots & mask;
+    if trimmed <= 1 { 0 } else { trimmed }
 }
 
 pub const DSPARK_BLOCK_ROWS: u32 = DSPARK_MAX_K + 1;
@@ -719,5 +754,34 @@ mod tests {
         p.slot.sampler.rng_offset = u64::MAX;
         assert!(apply_chain_outcome(&p, &tail, 0, &[draw(11, 0)]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn draft_layout_defaults_and_linear_opt_out() {
+        // Default DFlash-2 auto-enables optimal branching trees when unset.
+        assert_eq!(draft_layout(15, None, true), tree_layout("11,2,1,1", 15).unwrap());
+        assert_eq!(draft_layout(11, None, true), tree_layout("7,2,1,1", 11).unwrap());
+        assert_eq!(draft_layout(8, None, true), (8, 0));
+        // Non-DFlash-2 stays linear unless explicitly configured.
+        assert_eq!(draft_layout(15, None, false), (15, 0));
+        // Explicit TOML draft_tree overrides default, and "linear"/"0" opts out.
+        assert_eq!(draft_layout(15, Some("9,3,2,1"), true), tree_layout("9,3,2,1", 15).unwrap());
+        assert_eq!(draft_layout(15, Some("linear"), true), (15, 0));
+        assert_eq!(draft_layout(15, Some("0"), true), (15, 0));
+        assert_eq!(draft_layout(15, Some("Linear"), true), (15, 0));
+        assert_eq!(draft_layout(15, Some("Off"), true), (15, 0));
+
+        // P0-1 regression test: mixed-depth batch (e.g. k=15 alongside k=5 or k=12)
+        // must trim per-slot roots so driver rule (roots >> k == 0) always holds.
+        let (d, roots) = draft_layout(15, None, true);
+        assert_eq!(d, 15);
+        for k in 0u32..=15 {
+            let trimmed = trim_tree_roots(roots, k);
+            assert_eq!(trimmed.checked_shr(k).unwrap_or(0), 0, "k={k} roots={trimmed:#x}");
+            assert!(trimmed == 0 || trimmed & 1 != 0);
+        }
+        assert_eq!(trim_tree_roots(roots, 5), 0);
+        assert_eq!(trim_tree_roots(roots, 12), 1 | (1 << 11));
+        assert_eq!(trim_tree_roots(roots, 15), roots);
     }
 }

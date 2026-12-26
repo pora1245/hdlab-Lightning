@@ -13,7 +13,9 @@
 #ifdef HDLAB_ENABLE_VISION
 #include "models/muse_glimmer15/glimmer15_vision.cuh"
 #endif
+#include <atomic>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #include <algorithm>
@@ -1256,38 +1258,100 @@ struct Driver::Impl {
             return sp;
         }, 8);
 
-        std::mutex copy_mu;
+        std::mutex copy_mu, err_mu;
         std::atomic<bool> failed{false};
-        try {
-            fitq10::Container::StreamScratch scratch;
-            cont.run_stream_worker(
-                *session, scratch,
-                [&](void* user, uint64_t rel_off, fitq10::Bytes b) -> bool {
-                    auto* sl = static_cast<Slot*>(user);
-                    if (rel_off + b.size() > sl->bytes) return false;
-                    if (sl->dst_host) {
-                        std::memcpy(sl->dst_host + rel_off, b.data(), b.size());
+        std::exception_ptr worker_err;
+        // Best-effort temporary pinned staging slab (RLIMIT_MEMLOCK-safe fallback to pageable H2D).
+        constexpr size_t kStageBytes = 16u << 20;
+        uint8_t* h_stage = nullptr;
+        if (cudaHostAlloc(&h_stage, kStageBytes, cudaHostAllocDefault) != cudaSuccess) {
+            h_stage = nullptr;
+            (void)cudaGetLastError();
+        }
+        struct StageGuard {
+            uint8_t*& p;
+            ~StageGuard() { if (p) { cudaFreeHost(p); p = nullptr; } }
+        } stage_guard{h_stage};
+
+        unsigned num_workers = std::clamp(std::thread::hardware_concurrency(), 2u, 8u);
+        if (const char* env_t = std::getenv("HDLAB_LOAD_THREADS")) {
+            const long parsed = std::strtol(env_t, nullptr, 10);
+            if (parsed >= 1 && parsed <= 16) num_workers = static_cast<unsigned>(parsed);
+        }
+
+        auto run_one = [&]() {
+            if (!cuda_ok(cudaSetDevice(device))) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+            try {
+                fitq10::Container::StreamScratch scratch;
+                cont.run_stream_worker(
+                    *session, scratch,
+                    [&](void* user, uint64_t rel_off, fitq10::Bytes b) -> bool {
+                        auto* sl = static_cast<Slot*>(user);
+                        if (rel_off + b.size() > sl->bytes) return false;
+                        if (sl->dst_host) {
+                            std::memcpy(sl->dst_host + rel_off, b.data(), b.size());
+                            sl->ok = true;
+                            return true;
+                        }
+                        std::lock_guard<std::mutex> lk(copy_mu);
+                        if (h_stage) {
+                            size_t off = 0;
+                            while (off < b.size()) {
+                                const size_t n = std::min(kStageBytes, b.size() - off);
+                                std::memcpy(h_stage, b.data() + off, n);
+                                if (!cuda_ok(cudaMemcpyAsync(sl->dst_dev + rel_off + off, h_stage, n,
+                                                             cudaMemcpyHostToDevice, stream)) ||
+                                    !cuda_ok(cudaStreamSynchronize(stream))) {
+                                    return false;
+                                }
+                                off += n;
+                            }
+                        } else {
+                            if (!cuda_ok(cudaMemcpyAsync(sl->dst_dev + rel_off, b.data(), b.size(),
+                                                         cudaMemcpyHostToDevice, stream)) ||
+                                !cuda_ok(cudaStreamSynchronize(stream))) {
+                                return false;
+                            }
+                        }
                         sl->ok = true;
                         return true;
-                    }
-                    std::lock_guard<std::mutex> lk(copy_mu);
-                    if (!cuda_ok(cudaMemcpyAsync(sl->dst_dev + rel_off, b.data(), b.size(),
-                                                 cudaMemcpyHostToDevice, stream)) ||
-                        !cuda_ok(cudaStreamSynchronize(stream))) {
-                        return false;
-                    }
-                    sl->ok = true;
-                    return true;
-                },
-                [&](void* user, const fitq10::Sm80Weight& plan) {
-                    auto* sl = static_cast<Slot*>(user);
-                    sl->w_dst->kind = qlinear::QuantKind::Fitq10;
-                    sl->w_dst->fitq.w = plan;
-                    sl->w_dst->fitq.w.data = sl->dst_dev;
-                    sl->ok = true;
-                },
-                &failed);
-            cont.finalize_stream(8);
+                    },
+                    [&](void* user, const fitq10::Sm80Weight& plan) {
+                        auto* sl = static_cast<Slot*>(user);
+                        sl->w_dst->kind = qlinear::QuantKind::Fitq10;
+                        sl->w_dst->fitq.w = plan;
+                        sl->w_dst->fitq.w.data = sl->dst_dev;
+                        sl->ok = true;
+                    },
+                    &failed);
+            } catch (...) {
+                failed.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!worker_err) worker_err = std::current_exception();
+            }
+        };
+
+        try {
+            if (num_workers <= 1u) {
+                run_one();
+            } else {
+                std::vector<std::jthread> threads;
+                threads.reserve(num_workers);
+                try {
+                    for (unsigned i = 0; i < num_workers; ++i) threads.emplace_back(run_one);
+                } catch (...) {
+                    failed.store(true, std::memory_order_release);
+                    throw;
+                }
+                threads.clear();
+            }
+            if (worker_err) std::rethrow_exception(worker_err);
+            if (failed.load(std::memory_order_acquire))
+                throw std::runtime_error("FITQ10 worker copy failed");
+            cont.finalize_stream(num_workers);
         } catch (const std::exception& e) {
             if (err) *err = std::string("FITQ10 stream load failed: ") + e.what();
             return false;

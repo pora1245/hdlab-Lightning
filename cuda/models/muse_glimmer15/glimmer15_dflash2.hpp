@@ -14,6 +14,9 @@
 #include <stdexcept>
 #include <cstdlib>
 #include <string>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace hdlab::glimmer15 {
@@ -77,21 +80,61 @@ struct DFlash2Fitq {
                 ? Container::StreamAction::StreamRaw : Container::StreamAction::RepackSm80;
             return sp;
         });
-        Container::StreamScratch scratch;
-        file.run_stream_worker(*session, scratch, [&](void* user, uint64_t offset, fitq10::Bytes src) {
-            auto& slot = *static_cast<Slot*>(user);
-            auto copy = [&](uint64_t rel, fitq10::Bytes b) {
-                const bool to_host = slot.codebook && host_codebooks;
-                if (rel > slot.bytes || b.size() > slot.bytes - rel ||
-                    !(to_host ? write_host(slot.offset + rel, b) : write(slot.offset + rel, b)))
-                    throw std::runtime_error("FITQ drafter upload failed");
-                slot.written += b.size();
-            };
-            if (slot.codebook) fitq10::stage_rows8(*slot.tensor, offset, src, copy);
-            else copy(offset, src);
-            return true;
-        }, {});
-        file.finalize_stream();
+        int dev = 0;
+        const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);
+        std::mutex copy_mu, err_mu;
+        std::atomic<bool> failed{false};
+        std::exception_ptr worker_err;
+        unsigned num_workers = std::clamp(std::thread::hardware_concurrency(), 2u, 4u);
+        if (const char* env_t = std::getenv("HDLAB_LOAD_THREADS")) {
+            const long parsed = std::strtol(env_t, nullptr, 10);
+            if (parsed >= 1 && parsed <= 16) num_workers = std::min<unsigned>(4u, static_cast<unsigned>(parsed));
+        }
+        auto run_one = [&]() {
+            if (has_dev && cudaSetDevice(dev) != cudaSuccess) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+            try {
+                Container::StreamScratch scratch;
+                file.run_stream_worker(*session, scratch, [&](void* user, uint64_t offset, fitq10::Bytes src) {
+                    auto& slot = *static_cast<Slot*>(user);
+                    auto copy = [&](uint64_t rel, fitq10::Bytes b) {
+                        const bool to_host = slot.codebook && host_codebooks;
+                        if (rel > slot.bytes || b.size() > slot.bytes - rel)
+                            throw std::runtime_error("FITQ drafter upload failed");
+                        std::lock_guard<std::mutex> lk(copy_mu);
+                        if (!(to_host ? write_host(slot.offset + rel, b) : write(slot.offset + rel, b)))
+                            throw std::runtime_error("FITQ drafter upload failed");
+                        slot.written += b.size();
+                    };
+                    if (slot.codebook) fitq10::stage_rows8(*slot.tensor, offset, src, copy);
+                    else copy(offset, src);
+                    return true;
+                }, {}, &failed);
+            } catch (...) {
+                failed.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!worker_err) worker_err = std::current_exception();
+            }
+        };
+        if (num_workers <= 1u) {
+            run_one();
+        } else {
+            std::vector<std::jthread> threads;
+            threads.reserve(num_workers);
+            try {
+                for (unsigned i = 0; i < num_workers; ++i) threads.emplace_back(run_one);
+            } catch (...) {
+                failed.store(true, std::memory_order_release);
+                throw;
+            }
+            threads.clear();
+        }
+        if (worker_err) std::rethrow_exception(worker_err);
+        if (failed.load(std::memory_order_acquire))
+            throw std::runtime_error("FITQ drafter worker failed");
+        file.finalize_stream(num_workers);
         for (const auto& [name, slot] : slots)
             if (slot.written != slot.bytes) throw std::runtime_error("incomplete FITQ upload " + name);
     }

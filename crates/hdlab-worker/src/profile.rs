@@ -165,15 +165,17 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     ensure!(stride >= kv.kv_tok()?, "undersized KV stride");
     kv.target = stride - kv.draft;
     let devices = group.devices().to_vec();
+    let max_kv_tokens = p.max_kv_tokens.filter(|&v| v > 0);
+    let max_pages = max_kv_tokens.map(|t| t.div_ceil(64));
+    let max_device_total = devices
+        .iter()
+        .map(|d| d.total_bytes)
+        .max()
+        .unwrap_or(80 * GIB);
+    let explicit_ceiling = p.available_bytes.filter(|&v| v > 0);
     let search = Search {
         devices: &devices,
-        ceiling: p.available_bytes.unwrap_or_else(|| {
-            devices
-                .iter()
-                .map(|d| d.total_bytes)
-                .max()
-                .unwrap_or(80 * GIB)
-        }),
+        ceiling: explicit_ceiling.unwrap_or(max_device_total),
         kv,
         min_active: p.n_active,
         min_chunk: p.chunk_tokens,
@@ -182,8 +184,9 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     };
     // Explicit P bypasses native auto-sizing. Try the graph budget first,
     // keeping the original minimum context and retrying before any allocation.
-    let mut choose =
-        |config| search.choose_with_execution(config, p.execution, |a| Ok(group.query(a)?));
+    let mut choose = |config| {
+        search.choose_with_execution_capped(config, p.execution, max_pages, |a| Ok(group.query(a)?))
+    };
     let graph_guard = 320 << 20;
     // Auto retries the same min_context and graph budget with host weights.
     let mut fit = |cfg: ArenaConfigC| {
@@ -198,15 +201,24 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
             }
         })
     };
-    let plan = if p.draft == "dflash2"
-        && config.guard_bytes > 0
-        && config.guard_bytes < graph_guard
-        && !matches!(
-            std::env::var("HDLAB_GLIMMER_GRAPH").as_deref(),
-            Ok("0" | "off" | "OFF")
-        ) {
+    let graphs_enabled = !matches!(
+        std::env::var("HDLAB_GLIMMER_GRAPH").as_deref(),
+        Ok("0" | "off" | "OFF")
+    );
+    // On >=20 GiB GPUs without an explicit VRAM cap, add graph_guard on top of
+    // guard_bytes so CUDA graph instantiation never leaves <300 MiB free.
+    let desired_guard = if p.draft == "dflash2" && config.guard_bytes > 0 && graphs_enabled {
+        if explicit_ceiling.is_none() && max_device_total >= 20 * GIB && config.guard_bytes < GIB {
+            config.guard_bytes.saturating_add(graph_guard).min(GIB)
+        } else {
+            config.guard_bytes.max(graph_guard)
+        }
+    } else {
+        config.guard_bytes
+    };
+    let plan = if desired_guard > config.guard_bytes {
         fit(ArenaConfigC {
-            guard_bytes: graph_guard,
+            guard_bytes: desired_guard,
             ..config
         })
         .or_else(|_| fit(config))?

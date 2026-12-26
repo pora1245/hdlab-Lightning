@@ -722,3 +722,48 @@ fn vram_save_evicts_idle_entry_but_keeps_pin() {
     w.vram_reset_ns(NS);
     assert_eq!(w.free_ratio(), 1.);
 }
+
+#[test]
+fn vram_intermediate_checkpoints_hit_partial_32k_prefix() {
+    let mut profile = hdlab_core::planner::Profile::load(include_str!(
+        "../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
+    ))
+    .unwrap();
+    profile.prefix_cache_mode = Some(PrefixCacheMode::Vram);
+    profile.prefix_cache_step = Some(2048);
+    let cap = profile.n_active;
+    let mut w = Worker::spawn_launch(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-worker")),
+        909,
+        1,
+        cap,
+        Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    // Request 1: 32K prompt (30,200 shared doc + 2,568 question A).
+    let mut p1: Vec<u32> = (0..32_768).map(|i| 1 + (i as u32 % 7)).collect();
+    let r1 = w.begin_cached(1, NS, &p1, None).unwrap().unwrap();
+    assert_eq!(r1.restored, 0);
+    w.finish(1).unwrap();
+
+    // Request 2: exact same first 30,200 tokens (92.2%), different question B suffix.
+    let mut p2 = p1.clone();
+    for t in &mut p2[30_200..] {
+        *t = 9;
+    }
+    let r2 = w.begin_cached(2, NS, &p2, None).unwrap().unwrap();
+    // Matches the 28,672 intermediate checkpoint (28672 / 32768 = 87.5% hit instead of 0%!).
+    assert_eq!(r2.restored, 28_672);
+    assert_eq!(w.vram_stats().hits, 1);
+    w.finish(2).unwrap();
+    // Request 3: identical prefix through 30,720 tokens -> hits 30,720 (93.75%!).
+    p1[31_000] = 10;
+    let r3 = w.begin_cached(3, NS, &p1, None).unwrap().unwrap();
+    assert_eq!(r3.restored, 30_720);
+    w.finish(3).unwrap();
+    w.vram_reset_ns(NS);
+}

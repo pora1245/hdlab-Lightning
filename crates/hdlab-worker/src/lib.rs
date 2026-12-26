@@ -1357,7 +1357,22 @@ impl Worker {
             ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
             Ok(())
         };
-        prefill(restored, cut)?;
+        if cut > restored {
+            let step = self.intermediate_vram_step();
+            let mut pos = restored;
+            if step >= 64 && cut.saturating_sub(restored) > step {
+                let mut next = (pos / step + 1) * step;
+                while next < cut {
+                    prefill(pos, next)?;
+                    let _ = self.best_effort_save_vram_intermediate(id, &prompt[..next]);
+                    pos = next;
+                    next = next.saturating_add(step);
+                }
+            }
+            if pos < cut {
+                prefill(pos, cut)?;
+            }
+        }
         let vram_id = if cut > restored {
             self.best_effort_save_vram(id, &prompt[..cut])
         } else {
@@ -1817,6 +1832,8 @@ struct Coordinator<'a> {
     draft: Option<AdaptiveDraftController>,
     legacy_draft: bool,
     batched_draft: bool,
+    is_dflash2: bool,
+    draft_tree: Option<String>,
     dspark_skip_multi_ingest: bool,
     dspark_ring_stale: Vec<bool>,
     verify_slot_cap: usize,
@@ -2384,18 +2401,18 @@ impl Coordinator<'_> {
             }
         }
         if cap > 0 && inputs.iter().any(|i| i.depth > 0) {
-            let depth = self
+            let ctrl_depth = self
                 .draft
                 .as_mut()
                 .context("missing draft controller")?
                 .depth(active, cap, width == active as usize);
-            let (depth, roots) = if self.batched_draft {
-                dspark::draft_layout(depth)
+            let (depth, roots) = if self.is_dflash2 {
+                dspark::draft_layout(ctrl_depth, self.draft_tree.as_deref(), true)
             } else {
-                (depth, 0)
+                (ctrl_depth, 0)
             };
             for input in &mut inputs {
-                input.tree_roots = roots;
+                input.tree_roots = dspark::trim_tree_roots(roots, input.depth.min(depth));
             }
             if depth > 0 {
                 let mut proposed_total = 0u32;
@@ -2450,7 +2467,7 @@ impl Coordinator<'_> {
                 let elapsed = started.unwrap().elapsed().as_secs_f64();
                 let draft = self.draft.as_mut().unwrap();
                 if proposed_total > 0 {
-                    draft.observe(active, depth, width, accepted, elapsed);
+                    draft.observe(active, ctrl_depth, width, accepted, elapsed);
                 } else {
                     draft.plain(active, width, elapsed);
                 }
@@ -2943,6 +2960,8 @@ pub fn child(args: &[String]) -> Result<()> {
         dspark_skip_multi_ingest: skip_multi_ingest,
         dspark_ring_stale: vec![false; slots],
         batched_draft: launch.profile().is_some_and(|p| p.draft == "dflash2"),
+        is_dflash2: launch.profile().is_some_and(|p| p.draft == "dflash2"),
+        draft_tree: launch.profile().and_then(|p| p.draft_tree.clone()),
         verify_slot_cap: launch.profile().map_or(1, |p| {
             if p.draft == "dflash2" && p.n_verify_cap > 0 {
                 p.n_verify_cap as usize

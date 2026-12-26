@@ -72,6 +72,40 @@ impl Launch {
             std::env::var("HDLAB_PREFIX_CACHE_MODE").ok().as_deref(),
             std::env::var("HDLAB_CHECKPOINT_OFFLOAD").ok().as_deref(),
         )?);
+        if let Self::Profile { profile, .. } = self {
+            if let Some(raw) = std::env::var("HDLAB_AVAILABLE_BYTES")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+            {
+                let bytes: u64 = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid HDLAB_AVAILABLE_BYTES {raw:?}"))?;
+                profile.available_bytes = (bytes > 0).then_some(bytes);
+            } else if let Some(raw) = std::env::var("HDLAB_MAX_VRAM_MIB")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+            {
+                let mib: u64 = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid HDLAB_MAX_VRAM_MIB {raw:?}"))?;
+                let bytes = mib
+                    .checked_mul(1 << 20)
+                    .ok_or_else(|| anyhow::anyhow!("HDLAB_MAX_VRAM_MIB overflow"))?;
+                profile.available_bytes = (bytes > 0).then_some(bytes);
+            }
+            if let Ok(raw) = std::env::var("HDLAB_MAX_KV_TOKENS") {
+                let t = raw.trim();
+                if !t.is_empty() {
+                    let tokens: u64 = t
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid HDLAB_MAX_KV_TOKENS {raw:?}"))?;
+                    profile.max_kv_tokens = Some(tokens);
+                }
+            }
+            profile.validate()?;
+        }
         Ok(())
     }
     pub fn vram_prefix_cache_enabled(&self) -> bool {

@@ -362,7 +362,7 @@ impl Worker {
         Ok(())
     }
     pub(super) fn best_effort_save_vram(&self, id: u64, t: &[u32]) -> Option<u64> {
-        match self.save_vram(id, t) {
+        match self.save_vram_inner(id, t, true) {
             Ok(saved) => saved,
             Err(err) => {
                 eprintln!("VRAM save failed for {id}: {err}");
@@ -370,7 +370,61 @@ impl Worker {
             }
         }
     }
-    fn save_vram(&self, id: u64, t: &[u32]) -> Result<Option<u64>> {
+    /// Non-evicting intermediate prefix snapshot used during long prefills so
+    /// partial-prefix requests hit cached checkpoints without causing thrash on
+    /// small VRAM pools.
+    pub(super) fn best_effort_save_vram_intermediate(&self, id: u64, t: &[u32]) -> Option<u64> {
+        match self.save_vram_inner(id, t, false) {
+            Ok(saved) => saved,
+            Err(err) => {
+                eprintln!("VRAM intermediate save failed for {id}: {err}");
+                None
+            }
+        }
+    }
+    /// Choose intermediate VRAM checkpoint cadence during long prefills.
+    /// Returns 0 when intermediate checkpoints are disabled or free VRAM is tight.
+    pub(super) fn intermediate_vram_step(&self) -> usize {
+        if !self.launch.vram_prefix_cache_enabled() {
+            return 0;
+        }
+        let boundary = self.launch.profile().map_or(4096, |p| p.boundary as usize);
+        if let Ok(raw) = std::env::var("HDLAB_PREFIX_CACHE_STEP") {
+            let trimmed = raw.trim();
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+                return 0;
+            }
+            if let Ok(step) = trimmed.parse::<usize>()
+                && step >= 64
+            {
+                return (step / 64) * 64;
+            }
+        }
+        if let Some(step) = self.launch.profile().and_then(|p| p.prefix_cache_step) {
+            return if step == 0 {
+                0
+            } else {
+                (step as usize / 64) * 64
+            };
+        }
+        if !self.launch.live() && self.launch.profile().is_none() {
+            return 0;
+        }
+        let kv = self.admission.lock().unwrap();
+        let state = self.state_count.max(1) as u64;
+        let headroom = kv.free_pages().saturating_sub(kv.high());
+        if headroom < state.saturating_mul(4) {
+            return 0;
+        }
+        let min_step = self.prefill_chunk_tokens().max(64);
+        let auto = if boundary >= 4096 && headroom >= state.saturating_mul(16) {
+            (boundary / 2).max(min_step)
+        } else {
+            boundary.max(min_step)
+        };
+        (auto / 64) * 64
+    }
+    fn save_vram_inner(&self, id: u64, t: &[u32], allow_evict: bool) -> Result<Option<u64>> {
         if !self.launch.vram_prefix_cache_enabled() || t.len() < 64 {
             return Ok(None);
         }
@@ -391,8 +445,13 @@ impl Worker {
         let mut pages = prefix.to_vec();
         let floor = kv.high();
         let needed = self.state_count + usize::from(t.len() % 64 != 0);
-        let mut extra = kv.alloc_exclusive_pages_above_floor(needed, 0, floor)?;
-        if extra.is_none() && c.make_room(&mut kv, floor + needed as u64) {
+        let effective_floor = if allow_evict {
+            floor
+        } else {
+            floor.saturating_add((needed as u64).saturating_mul(3))
+        };
+        let mut extra = kv.alloc_exclusive_pages_above_floor(needed, 0, effective_floor)?;
+        if extra.is_none() && allow_evict && c.make_room(&mut kv, floor + needed as u64) {
             extra = kv.alloc_exclusive_pages_above_floor(needed, 0, floor)?;
         }
         let Some(extra) = extra else {

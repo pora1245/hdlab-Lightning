@@ -212,8 +212,17 @@ impl Search<'_> {
     }
     pub fn choose_with_execution(
         &self,
+        a: ArenaConfigC,
+        execution: Execution,
+        query: impl FnMut(&ArenaConfigC) -> Result<(ModelCapsC, Vec<RankCapsC>)>,
+    ) -> Result<Plan> {
+        self.choose_with_execution_capped(a, execution, None, query)
+    }
+    pub fn choose_with_execution_capped(
+        &self,
         mut a: ArenaConfigC,
         execution: Execution,
+        max_pages: Option<u64>,
         mut query: impl FnMut(&ArenaConfigC) -> Result<(ModelCapsC, Vec<RankCapsC>)>,
     ) -> Result<Plan> {
         let ranks = self.devices.len().try_into()?;
@@ -293,6 +302,9 @@ impl Search<'_> {
                 };
                 if let Ok(zero) = attempt(0) {
                     let mut high = zero.ranks.iter().map(|r| r.page_limit).min().unwrap();
+                    if let Some(cap) = max_pages {
+                        high = high.min(cap);
+                    }
                     let mut low = min;
                     let mut best = None;
                     while low <= high {
@@ -426,6 +438,29 @@ fn default_verify_cost() -> f32 {
     1.5
 }
 
+pub fn valid_draft_tree_spec(raw: &str) -> bool {
+    let value = raw.trim();
+    if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("linear") {
+        return true;
+    }
+    if matches!(value, "1" | "9" | "11") {
+        return true;
+    }
+    let mut branches = 0u32;
+    let mut total = 0u32;
+    for part in value.split(',') {
+        let Ok(len) = part.trim().parse::<u32>() else {
+            return false;
+        };
+        if branches == 4 || len == 0 || len > DFLASH2_MAX_K.saturating_sub(total) {
+            return false;
+        }
+        branches += 1;
+        total += len;
+    }
+    branches > 0
+}
+
 fn default_draft_max_k() -> u32 {
     DSPARK_MAX_K
 }
@@ -454,6 +489,9 @@ pub struct Profile {
     pub min_context: u64,
     pub guard_bytes: u64,
     pub boundary: u64,
+    /// Optional intermediate VRAM prefix-cache checkpoint cadence in tokens (0 disables; default auto).
+    #[serde(default)]
+    pub prefix_cache_step: Option<u64>,
     /// Maximum host-RAM bytes retained by prefix-cache checkpoints (0 disables saves).
     #[serde(default)]
     pub checkpoint_budget_bytes: Option<u64>,
@@ -466,7 +504,13 @@ pub struct Profile {
     pub table_mode: String,
     pub ple_table: Option<String>,
     pub available_bytes: Option<u64>,
+    /// Optional cap on total paged KV tokens allocated at startup (0 or unset = auto-fill VRAM).
+    #[serde(default)]
+    pub max_kv_tokens: Option<u64>,
     pub draft: String,
+    /// Optional DFlash-2 tree layout (e.g. "11,2,1,1", "7,2,1,1", or "linear"/"0" to disable).
+    #[serde(default)]
+    pub draft_tree: Option<String>,
     #[serde(default)]
     pub draft_confidence_threshold: f32,
     #[serde(default)]
@@ -676,6 +720,26 @@ impl Profile {
             );
             ensure!(self.drafter_path.is_some(), "DSpark requires drafter_path");
             ensure!(self.execution.draft_kv_format == crate::state::KvFormat::RhtInt8Kv);
+        }
+        if let Some(step) = self.prefix_cache_step {
+            ensure!(
+                step == 0 || (step >= 64 && step.is_multiple_of(64)),
+                "prefix_cache_step ({step}) must be 0 or a non-zero multiple of 64"
+            );
+        }
+        if let Some(cap) = self.max_kv_tokens {
+            let resident = u64::from(self.n_active) + u64::from(self.n_pm) + u64::from(self.n_transit);
+            let min_pool = resident.saturating_mul(self.min_context);
+            ensure!(
+                cap == 0 || cap >= min_pool,
+                "max_kv_tokens ({cap}) must be 0 or >= resident_slots * min_context ({min_pool})"
+            );
+        }
+        if let Some(spec) = self.draft_tree.as_deref() {
+            ensure!(
+                valid_draft_tree_spec(spec),
+                "invalid draft_tree specification {spec:?}"
+            );
         }
         // Glimmer can enable its sidecar at launch and default either limit independently.
         if !self.glimmer() {
@@ -930,4 +994,20 @@ fn gemma4_profile() {
         p.execution.kv_format = crate::state::KvFormat::RhtInt8Kv;
         assert!(p.validate().is_err());
     }
+}
+
+#[test]
+fn profile_accepts_draft_tree_and_max_kv_tokens() -> Result<()> {
+    let base = include_str!("../../../configs/glimmer15_fitq10_dflash2_tp1_a100.toml");
+    let with_opts = format!("{base}\ndraft_tree = \"11,2,1,1\"\nmax_kv_tokens = 270336\n");
+    let p = Profile::load(&with_opts)?;
+    assert_eq!(p.draft_tree.as_deref(), Some("11,2,1,1"));
+    assert_eq!(p.max_kv_tokens, Some(270336));
+    assert!(Profile::load(&format!("{base}\ndraft_tree = \"Linear\"\n")).is_ok());
+    assert!(Profile::load(&format!("{base}\ndraft_tree = \"10,6\"\n")).is_err());
+    assert!(Profile::load(&format!("{base}\nmax_kv_tokens = 4096\n")).is_err());
+    let coexist = Profile::load(include_str!("../../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"))?;
+    assert_eq!(coexist.max_kv_tokens, Some(131072));
+    assert_eq!(coexist.draft_tree.as_deref(), Some("11,2,1,1"));
+    Ok(())
 }
