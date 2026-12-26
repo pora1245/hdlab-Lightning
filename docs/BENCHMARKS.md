@@ -404,3 +404,27 @@ Key upgrades over `v5.2` (strictly `0 MiB` additional VRAM):
   - `8G sim t2-max + 5L`: `T=0/0.6` `+0.51%`, `T=0.6 + min_p=0.05` `103.1 → 105.5 tok/s` (**`+2.32%`**).
   - `12G t3-max + 5L`: `T=0/0.6` `+0.23% / +0.14%`, `T=0.6 + min_p=0.05` `86.9 → 88.3 tok/s` (**`+1.66%`**).
 - **10-GPU host scheduler sweep (`24–170 SMs`, `3–96 MiB L2`, `sm_80/86/89/90/120`):** verified unsplit `O` on RTX 4060/3060/4070/4080/5080, unsplit `Gate+Up` across all 10 cards, multi-split `Down`/`Draft FC` on A100/4090/H100/5090, and L2-bounded prefill bands (`1` on 3–6 MiB L2 → `4` on 24–36 MiB → `8` on 40–72 MiB → `16` on 96 MiB).
+
+## v0.90.0 — 16-Row Verify KV Tiling, 2-Tier RAM Prefix Cache, GPU DDTree & Prefill Fusion
+
+Key upgrades since `v0.89.0`:
+- **QC & memory control:** strict `--context` / `max_kv_tokens`, `--max-vram`, and `--slots` caps; multi-threaded FITQ10 boot (`-62%`); fail-fast CUDA device checks; unified prefix-cache boundary/headroom planning.
+- **Prefill & `C>1` tree batching:** unlocked fused `residual_norm` for FITQ10 prefill, single-prequant mixed `t4+t5` direct-BF16 subgroups (`STACK:0 LOCAL:0`), and `C>1` multi-request tree `batch_ingest`.
+- **16-row verify KV tiling:** expanded `rht_verify_tc_kernel` from 4 rows/CTA to `4 / 8 / 16` rows/CTA sharing 1 physical KV pass (`4×` less 32K global KV read traffic), verified on `sm_86` (`worst per-row rel_l2 = 0.00287`, `STACK:0 LOCAL:0`).
+- **2-tier lossless prefix cache:** retains zero-copy global KV pages in VRAM while offloading SWA + DFlash-2 state rings (`82.5 MiB` / 197 pages per snapshot) to bounded host RAM `memfd` with LRU eviction and `fallocate(FALLOC_FL_PUNCH_HOLE)` reclamation (`0 MiB` permanent VRAM state per snapshot).
+- **GPU-native `DDTree` (`draft_tree = "ddtree"`):** 16-node Best-First dynamic tree constructed inside `dflash2_selector_walk_kernel` (CUDA Graph safe, zero host sync) with `nth_set_bit_32` verify indexing and non-contiguous KV/tap compaction (`branch_kv` bounds-guarded).
+
+### Verified A/B on Physical GeForce RTX 3060 12 GB (`sm_86`, `t2-max v2` + 5L DFlash-2, `128K` KV pool, `8.7 GiB` sealed VRAM)
+
+All rows compared on identical deterministic `T=0.0` outputs (plus `T=0.7` for `C=4`) with 100% pass on 16K/32K/20K-cached needle retrieval and Korean smoke prompts:
+
+| Workload | Baseline (`11,2,1,1`) | `v0.90.0` Fixed (`11,2,1,1`) | `v0.90.0` `DDTree` (`ddtree`) | Best Delta vs Baseline |
+|---|---:|---:|---:|---|
+| 2K Decode (`2,007` tok, `T=0`) | `189.8 tok/s` | `199.3 tok/s` | **`228.6 tok/s`** | **`+20.4%`** |
+| 16K Cold Decode (`16,023` tok, `T=0`) | `69.9 tok/s` | `82.1 tok/s` | **`84.3 tok/s`** | **`+20.6%`** |
+| 32K Cold Decode (`31,983` tok, `T=0`) | `68.5 tok/s` | `66.7 tok/s` (`-7.5%` ms/step) | **`81.6 tok/s`** | **`+19.1%`** |
+| 32K Warm Decode (`30,720` cached, `T=0`) | `68.6 tok/s` | `68.7 tok/s` | **`79.1 tok/s`** | **`+15.3%`** (`TTFT 30.3s → 1.60s`) |
+| 20K Partial-Prefix TTFT (`19,705` tok) | `16,881 ms` *(miss)* | `1,408 ms` *(`18K` hit)* | **`1,368 ms`** *(`18K` hit)* | **`12.3× faster TTFT`** |
+| 20K Partial-Prefix Decode (`19,705` tok) | `91.3 tok/s` | `86.4 tok/s` | **`98.1 tok/s`** | **`+7.4%`** |
+| Concurrent `C=4` Decode (`T=0.7` / `T=0.0`) | `45.0 / 54.7 tok/s` | `36.5 / 55.8 tok/s` | **`75.1 / 59.9 tok/s`** | **`+67% / +9.5%`** |
+| 128K Pool Cached Entries / KV Pages / Evictions | `8` / `1,628` / `11` | **`36`** / **`934`** / **`0`** | **`37`** / **`937`** / **`0`** | **`4.6×` entries, `0` evictions, `-43%` pages** |
