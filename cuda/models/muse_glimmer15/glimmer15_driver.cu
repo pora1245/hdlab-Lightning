@@ -35,7 +35,7 @@ namespace hdlab::glimmer15 {
 namespace {
 constexpr uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); }
 
-constexpr uint64_t features = (8ull << 1) | abi::HDLAB_FEATURE_VRAM_PREFIX_CACHE;
+constexpr uint64_t features = (8ull << 1) | abi::HDLAB_FEATURE_VRAM_PREFIX_CACHE | abi::HDLAB_FEATURE_VRAM_STATE_RAM;
 
 struct alignas(256) GlimmerVramStateHeader {
     uint64_t magic, version, layout_id, anchor_pos, bundle_id, bundle_generation, cache_salt, namespace_epoch;
@@ -317,6 +317,23 @@ bool qkvg_fused_ok(const LayerWeights& lw, uint32_t rows, bool fast_decode) {
     return fitq10::sm80::dense_tile(rows, chunks) <= 16;
 }
 
+bool qkvg_shared_ok(const LayerWeights& lw, __nv_bfloat16* const qkvg_out[4],
+                    uint32_t rows, bool fast_decode, bool fast_mode) {
+    if (qkvg_fused_ok(lw, rows, fast_decode)) return true;
+    if (!fast_mode) return false;
+#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+    const fitq10_lin::WeightView views[4]{lw.q_proj.fitq, lw.k_proj.fitq, lw.v_proj.fitq, lw.gate_attn.fitq};
+    const auto group = views[0].w.group(0u, 0u, 0u);
+    for (unsigned i = 1u; i < 4u; ++i)
+        if (views[i].w.group(0u, 0u, 0u) != group) return false;
+    return fitq10_lin::can_direct_bf16(fitq10::Mode::Fast, views, qkvg_out, 4u, rows) ||
+           fitq10_lin::can_direct_bf16_subgroups(fitq10::Mode::Fast, views, qkvg_out, 4u, rows, 0u);
+#else
+    (void)qkvg_out;
+    return false;
+#endif
+}
+
 } // namespace
 
 bool model_name(std::string_view name) {
@@ -357,6 +374,7 @@ struct Driver::Impl {
     unsigned sms{1};
     bool rht_gqa{};
     bool use_verify_tc{true};
+    bool verify_tc_16_ready{false};
     uint64_t total_vram{};
     uint64_t avail_vram{};
     uint64_t group_id{1};
@@ -375,6 +393,9 @@ struct Driver::Impl {
         int32_t proposed_ids[16]{};
         int32_t anchor{};
         uint32_t roots{};
+        uint8_t proposed_parent[16]{};
+        uint8_t proposed_q_slot[16]{};
+        int32_t proposed_chosen[16]{};
     };
     struct Lease {
         DraftDistMeta proposal{};
@@ -560,7 +581,7 @@ struct Driver::Impl {
                       uint64_t swa, uint64_t target_bytes, uint64_t target_stride,
                       uint64_t target_planes, uint64_t planes, uint64_t draft_bytes) {
         auto& b=*this;
-        const bool restore=o.direction==1;
+        const bool restore=(o.direction==1 || o.direction==3);
         const uint64_t page_bytes=cfg.global_page_bytes(64);
         const size_t base=size_t(o.slot_id)*max_pages_per_slot;
         // Alternate two pinned slabs so CPU first-touch/copy can overlap DMA.
@@ -607,11 +628,13 @@ struct Driver::Impl {
                 copy(assistant + i * draft_bytes, b.draft.kv_ring_base + i * b.draft.kv_layer_stride_elems +
                      o.slot_id * b.draft.kv_slot_stride_elems, draft_bytes);
         }
-        for (uint32_t j = 0; j < o.page_count; ++j) {
-            copy(pages + j * page_bytes, b.p_buf + o.pages[j].id * page_bytes, page_bytes);
-            if (restore && table) table[j] = int32_t(o.pages[j].id);
+        if (pages) {
+            for (uint32_t j = 0; j < o.page_count; ++j) {
+                copy(pages + j * page_bytes, b.p_buf + o.pages[j].id * page_bytes, page_bytes);
+                if (restore && table) table[j] = int32_t(o.pages[j].id);
+            }
+            if (restore && table) copy(table, b.d_page_tables + base, o.page_count * sizeof(int32_t));
         }
-        if (restore && table) copy(table, b.d_page_tables + base, o.page_count * sizeof(int32_t));
         retire(0);
         retire(1);
         return cuda_ok(cudaStreamSynchronize(stream)) && ok;
@@ -1409,7 +1432,7 @@ struct Driver::Impl {
                 rht_attention_kernel<true, true, __nv_bfloat16>, rht_attention_kernel<false, true, __nv_bfloat16>,
                 rht_grouped_kernel<true, true, __nv_bfloat16>, rht_grouped_kernel<false, true, __nv_bfloat16>,
                 rht_grouped_kernel<true, false, __nv_bfloat16>, rht_grouped_kernel<false, false, __nv_bfloat16>,
-                rht_verify4_kernel, rht_verify_tc_kernel,
+                rht_verify4_kernel, rht_verify_tc_kernel<4u>, rht_verify_tc_kernel<8u>,
                 rht_attention_kernel<true, true, float, false, false, true>,
                 rht_attention_kernel<true, true, __nv_bfloat16, false, false, true>,
                 rht_single_kernel, merge_rht_single_kernel<__nv_bfloat16>,
@@ -1417,7 +1440,8 @@ struct Driver::Impl {
                 gqa_attn_prefill_tc_kernel<false>, swiglu_kernel, logit_softcap_kernel, argmax_f32_batched_kernel,
                 dflash2::dflash2_res_add_kernel, dflash2::dflash2_grouped_conv_kernel<false>,
                 dflash2::dflash2_grouped_conv_kernel<true>,
-                scatter_counts, dflash2::gather_context,
+                scatter_counts, dflash2::gather_context, dflash2::compact_taps_inplace,
+                compact_tree_kv_kernel<true>, compact_tree_kv_kernel<false>,
                 dflash2::dflash2_ctx_store_kv_batched_kernel<true, false>,
                 dflash2::dflash2_ctx_store_kv_batched_kernel<false, false>,
                 dflash2::dflash2_ctx_store_kv_batched_kernel<true, true>,
@@ -1433,6 +1457,18 @@ struct Driver::Impl {
                 dflash2::dflash2_selector_walk_kernel<dflash2::SelectorRowsBF16, true>)) {
             if (err) *err = "failed to configure shared memory carveout";
             return false;
+        }
+        {
+            const void* verify16 = reinterpret_cast<const void*>(rht_verify_tc_kernel<16u>);
+            const auto smem16 = verify_tc_dynamic_smem_bytes<16u>();
+            if (cudaFuncSetAttribute(verify16, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared) != cudaSuccess ||
+                cudaFuncSetAttribute(verify16, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(smem16)) != cudaSuccess) {
+                if (err) *err = "failed to configure 16-row verify TC shared memory";
+                return false;
+            }
+            verify_tc_16_ready = true;
         }
         const uint32_t H = cfg.hidden_size;
         const uint32_t V = cfg.vocab_size;
@@ -1807,21 +1843,24 @@ struct Driver::Impl {
         else dispatch(std::false_type{});
     }
 
-    void compact_tree_kv(uint32_t slot, uint32_t src_pos0, uint32_t dst_pos0, uint32_t count) {
-        if (!count) return;
+    void compact_tree_kv(uint32_t slot, uint32_t base_pos, uint64_t src_nibbles,
+                         uint64_t dst_nibbles, uint32_t move_count) {
+        if (!move_count) return;
         auto run_pool = [&](__nv_bfloat16* base, uint32_t nlayers, bool sliding,
                             uint32_t cap, uint64_t l_stride, uint64_t s_stride) {
             if (!nlayers) return;
-            const uint32_t total_threads = count * nlayers * cfg.num_key_value_heads * 8u;
+            const uint32_t total_threads = nlayers * cfg.num_key_value_heads * 8u;
             const uint32_t blocks = (total_threads + 255u) / 256u;
             if (cfg.kv_format == KvFormat::RhtInt8Kv) {
                 compact_tree_kv_kernel<true><<<blocks, 256, 0, stream>>>(
-                    base, sliding ? nullptr : d_page_tables, slot, src_pos0, dst_pos0, count,
+                    base, sliding ? nullptr : d_page_tables, slot, base_pos,
+                    src_nibbles, dst_nibbles, move_count,
                     nlayers, cfg.num_key_value_heads, cfg.head_dim, sliding ? 1u : 0u,
                     cap, l_stride, s_stride);
             } else {
                 compact_tree_kv_kernel<false><<<blocks, 256, 0, stream>>>(
-                    base, sliding ? nullptr : d_page_tables, slot, src_pos0, dst_pos0, count,
+                    base, sliding ? nullptr : d_page_tables, slot, base_pos,
+                    src_nibbles, dst_nibbles, move_count,
                     nlayers, cfg.num_key_value_heads, cfg.head_dim, sliding ? 1u : 0u,
                     cap, l_stride, s_stride);
             }
@@ -1875,7 +1914,15 @@ struct Driver::Impl {
         };
         if (splits) {
             if (verify_tc_splits) {
-                rht_verify_tc_kernel<<<dim3(heads / 16u, rows, verify_tc_splits), 128, 0, stream>>>(a, partials);
+                auto launch_verify_tc = [&]<unsigned TileRows>() {
+                    rht_verify_tc_kernel<TileRows>
+                        <<<dim3(heads / 16u, rows, verify_tc_splits), TileRows * 32u,
+                           verify_tc_dynamic_smem_bytes<TileRows>(), stream>>>(a, partials);
+                };
+                const uint32_t tile_rows = verify_tc_tile_rows(rows, verify_tc_16_ready);
+                if (tile_rows == 16u) launch_verify_tc.template operator()<16u>();
+                else if (tile_rows == 8u) launch_verify_tc.template operator()<8u>();
+                else launch_verify_tc.template operator()<4u>();
             } else if (verify && rows >= 2 && !grouped) {
                 const dim3 verify_grid(heads, rows, splits);
                 rht_verify4_kernel<<<verify_grid, 512, 0, stream>>>(a, partials);
@@ -1906,13 +1953,43 @@ struct Driver::Impl {
         const uint32_t I = cfg.intermediate_size;
         const uint32_t V = cfg.vocab_size;
         const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
-        const bool fast_decode = (rows <= decode_rows || verify) && opts.exec_mode != ExecMode::Strict;
+        const bool fast_mode = opts.exec_mode != ExecMode::Strict;
+        const bool fast_decode = (rows <= decode_rows || verify) && fast_mode;
         const bool fuse_input = fitq10_lin::fuse_opt() && !(opts.trace && opts.trace->on_tensor) && lctx.fitq_mode == fitq10::Mode::Fast;
+        auto plan_fused_input = [&](const qlinear::Weight* ws, __nv_bfloat16* const* outs,
+                                    unsigned count, uint32_t k_dim, uint64_t src_id) -> fitq10::sm80::PrequantPlan {
+            if (!ws || !count || count > 8u) return {};
+            fitq10_lin::WeightView views[8]{};
+            for (unsigned i = 0u; i < count; ++i) {
+                if (ws[i].kind != qlinear::QuantKind::Fitq10 || ws[i].K() != k_dim) return {};
+                views[i] = ws[i].fitq;
+            }
+            const auto first = views[0].w.layout.code;
+            bool mixed = false;
+            for (unsigned i = 1u; i < count; ++i) mixed |= views[i].w.layout.code != first;
+            const bool direct_ok = fitq10_lin::can_direct_bf16(lctx.fitq_mode, views, outs, count, rows);
+#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+            const bool subgroup_ok = mixed && !direct_ok &&
+                fitq10_lin::can_direct_bf16_subgroups(lctx.fitq_mode, views, outs, count, rows, src_id);
+#else
+            constexpr bool subgroup_ok = false;
+#endif
+            if (mixed ? !(direct_ok || subgroup_ok)
+                      : !(direct_ok || first == fitq10::Code::t4))
+                return {};
+            fitq10::sm80::PrequantPlan plan{};
+            if (!fitq10_lin::launch_group<__nv_bfloat16>(
+                    stream, lctx.fitq_mode, lctx.sms, views, outs, count, nullptr, rows, src_id,
+                    lctx.fitq_in, lctx.fitq_in_elems, lctx.fitq_out, lctx.fitq_out_elems,
+                    lctx.fitq_ws, lctx.fitq_ws_bytes, nullptr, 0u, &plan))
+                return {};
+            return plan;
+        };
         auto residual_norm = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre,
                                  const qlinear::Weight* ws, __nv_bfloat16* const* outs,
                                  unsigned count, uint64_t src_id, bool allow_fuse = true) -> unsigned {
-            if (allow_fuse && fuse_input && fast_decode && H <= norm_threads * 8u && H % 128u == 0) {
-                const auto plan = lctx.plan_fitq_input(stream, ws, outs, count, rows, H, src_id);
+            if (allow_fuse && fuse_input && fast_mode && H <= norm_threads * 8u && H % 128u == 0) {
+                const auto plan = plan_fused_input(ws, outs, count, H, src_id);
                 if (plan.ok && plan.x.stride == H) {
                     const auto& w = ws[0].fitq.w;
                     fitq_kernels::decode_res_prenorm_kernel<true><<<rows, norm_threads, H * sizeof(float), stream>>>(
@@ -1921,7 +1998,7 @@ struct Driver::Impl {
                     return plan.splits;
                 }
             }
-            if (fast_decode && H <= norm_threads * 8u && H % 8u == 0) {
+            if (fast_mode && H <= norm_threads * 8u && H % 8u == 0) {
                 fitq_kernels::decode_res_prenorm_kernel<false><<<rows, norm_threads, 0, stream>>>(
                     lctx.fitq_in, d_hidden, d_proj_out, post, pre, H, cfg.post_norm_eps, cfg.rms_norm_eps);
             } else {
@@ -1985,7 +2062,7 @@ struct Driver::Impl {
             // Q, K, V, Gate projections
             t_begin();
             const bool kv_only = headless(l, num_logit_rows);
-            const bool fuse_qkvg = qkvg_fused_ok(lw, rows, fast_decode);
+            const bool fuse_qkvg = qkvg_shared_ok(lw, qkvg_out, rows, fast_decode, fast_mode);
             if (!kv_only && fuse_qkvg) {
                 const qlinear::Weight qkvg_w[4]{lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_attn};
                 if (!lctx.linear_fitq_group<__nv_bfloat16>(stream, qkvg_w, qkvg_out, 4u, nullptr, rows,
@@ -2099,7 +2176,7 @@ struct Driver::Impl {
             const uint64_t down_id = uint64_t(l) * 16ull + 4ull;
             unsigned down_splits = 0;
             if (fuse_input) {
-                const auto plan = lctx.plan_fitq_input(stream, &lw.mlp_down, &d_proj_out, 1, rows, I_l, down_id);
+                const auto plan = plan_fused_input(&lw.mlp_down, &d_proj_out, 1u, I_l, down_id);
                 if (fitq10::sm80::rht_hq_swiglu(stream, d_mlp_gate, d_mlp_up, lw.mlp_down.fitq.w, plan))
                     down_splits = plan.splits;
             }
@@ -2126,8 +2203,8 @@ struct Driver::Impl {
                 const qlinear::Weight next[4]{nw.q_proj, nw.k_proj, nw.v_proj, nw.gate_attn};
                 // Plan the actual consumer so the prequant buffer and split counters agree.
                 const bool kv_next = headless(l + 1, num_logit_rows);
-                const bool allow_fuse = kv_next ? nw.k_proj.fitq.w.layout.code == nw.v_proj.fitq.w.layout.code
-                                                : qkvg_fused_ok(nw, rows, fast_decode);
+                const bool allow_fuse = kv_next ? true
+                                                : qkvg_shared_ok(nw, qkvg_out, rows, fast_decode, fast_mode);
                 qkvg_splits = residual_norm(lw.post_ffn_norm, nw.input_norm, next + kv_next,
                                            qkvg_out + kv_next, kv_next ? 2 : 4,
                                            uint64_t(l + 1) * 16ull + 1ull, allow_fuse);
@@ -2930,9 +3007,13 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         if (propose || verify) {
             if ((propose && !d.draft_k) || d.draft_k > b.draft_limit ||
                 d.row_count != (propose ? 1u : d.draft_k + 1u) ||
-                (verify && d.verify_kind != 1 && d.verify_kind != 2))
+                (verify && d.verify_kind != 1 && d.verify_kind != 2) ||
+                (verify && d.verify_kind == 2 && d.draft_k > 15))
                 return abi::status(1, "invalid block-tap chain");
-            if (propose && d.verify_kind &&
+            if (propose && d.verify_kind == dflash2::kDdtreeMode) {
+                if (d.draft_k < 2 || d.draft_k > 15)
+                    return abi::status(1, "invalid ddtree draft depth");
+            } else if (propose && d.verify_kind &&
                 (!(d.verify_kind & 1u) || d.draft_k > 15 || (d.verify_kind >> d.draft_k) ||
                  std::popcount(d.verify_kind) > 4))
                 return abi::status(1, "invalid draft branch starts");
@@ -2950,7 +3031,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             if (verify) {
                 if (!r.sample || !r.write_mask || r.verify_word_start != rows || r.verify_word_count != 1)
                     bad_verify = true;
-                else if (is_tree && (bad_pos || (j && r.parent_row != d.row_start && r.parent_row != rows - 1)))
+                else if (is_tree && bad_pos)
                     bad_verify = true;
                 else if (is_tree) {
                     const uint32_t expected_word = j == 0 ? 1u : (p.verify_words[r.parent_row] | (1u << j));
@@ -2980,27 +3061,68 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         }
         if (verify) {
             use_q &= meta.anchor == b.toks[d.row_start];
-            // Attach q to the parent predicting its sampled child. Sibling
-            // roots are deterministic caches, never proposals. EOS/pruning
-            // can remove rows, so recover the original flat proposal index.
-            uint32_t qidx = 0;
-            for (uint32_t j = 0; j < d.row_count; ++j) {
-                const auto row = d.row_start + j;
-                b.row_proposals[row] = nullptr;
-                if (!use_q || j == d.draft_k) continue;
-                if (j && p.rows[row + 1].parent_row == d.row_start) {
-                    while (qidx < meta.proposed_k && (!(meta.roots & (1u << qidx)) ||
-                           meta.proposed_ids[qidx] != b.toks[row + 1])) ++qidx;
-                    ++qidx;
-                    continue;
+            if (meta.roots == dflash2::kDdtreeMode) {
+                for (uint32_t j = 0; j < d.row_count; ++j) b.row_proposals[d.row_start + j] = nullptr;
+                if (use_q && d.row_count <= 16u) {
+                    uint8_t orig_local[16]{};
+                    bool mapped[16]{};
+                    orig_local[0] = 0u;
+                    mapped[0] = true;
+                    for (uint32_t j = 1u; j < d.row_count; ++j) {
+                        const uint32_t vp = p.rows[d.row_start + j].parent_row - d.row_start;
+                        if (vp >= j || !mapped[vp]) continue;
+                        const uint8_t orig_p = orig_local[vp];
+                        for (uint32_t m = 0; m < meta.proposed_k; ++m) {
+                            if (meta.proposed_parent[m] == orig_p &&
+                                meta.proposed_ids[m] == b.toks[d.row_start + j]) {
+                                orig_local[j] = uint8_t(m + 1u);
+                                mapped[j] = true;
+                                break;
+                            }
+                        }
+                    }
+                    for (uint32_t u = 0; u < d.row_count; ++u) {
+                        if (!mapped[u]) continue;
+                        const uint8_t ou = orig_local[u];
+                        const uint8_t q_slot = meta.proposed_q_slot[ou];
+                        if (q_slot == 0xffu) continue;
+                        bool has_primary = false;
+                        for (uint32_t c = u + 1u; c < d.row_count; ++c) {
+                            if (p.rows[d.row_start + c].parent_row == d.row_start + u &&
+                                b.toks[d.row_start + c] == meta.proposed_chosen[ou]) {
+                                has_primary = true;
+                                break;
+                            }
+                        }
+                        if (has_primary) {
+                            b.row_proposals[d.row_start + u] = b.draft.d_proposals +
+                                size_t(d.slot_id) * b.draft.cfg.max_draft_k() + q_slot;
+                        }
+                    }
                 }
-                if (qidx >= meta.proposed_k || (qidx && (meta.roots & (1u << qidx))) ||
-                    meta.proposed_ids[qidx] != b.toks[row + 1]) {
-                    use_q = false;
-                    continue;
+            } else {
+                // Attach q to the parent predicting its sampled child. Sibling
+                // roots are deterministic caches, never proposals. EOS/pruning
+                // can remove rows, so recover the original flat proposal index.
+                uint32_t qidx = 0;
+                for (uint32_t j = 0; j < d.row_count; ++j) {
+                    const auto row = d.row_start + j;
+                    b.row_proposals[row] = nullptr;
+                    if (!use_q || j == d.draft_k) continue;
+                    if (j && p.rows[row + 1].parent_row == d.row_start) {
+                        while (qidx < meta.proposed_k && (!(meta.roots & (1u << qidx)) ||
+                               meta.proposed_ids[qidx] != b.toks[row + 1])) ++qidx;
+                        ++qidx;
+                        continue;
+                    }
+                    if (qidx >= meta.proposed_k || (qidx && (meta.roots & (1u << qidx))) ||
+                        meta.proposed_ids[qidx] != b.toks[row + 1]) {
+                        use_q = false;
+                        continue;
+                    }
+                    b.row_proposals[row] = b.draft.d_proposals +
+                        size_t(d.slot_id) * b.draft.cfg.max_draft_k() + qidx++;
                 }
-                b.row_proposals[row] = b.draft.d_proposals +
-                    size_t(d.slot_id) * b.draft.cfg.max_draft_k() + qidx++;
             }
         }
         auto& sr = out.results[s];
@@ -3084,6 +3206,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                                                    block, &b.step_error, b.opts.draft_trace))
                 return abi::status(2, b.step_error.empty() ? "DFlash-2 proposal failed" : b.step_error.c_str());
             const auto* picks = b.draft.h_picks.data() + (batched ? sr.token_start : 0);
+            const bool is_ddtree = d.verify_kind == dflash2::kDdtreeMode;
             for (uint32_t j = 0; j < d.draft_k; ++j) {
                 auto& t = out.tokens[out.num_tokens++];
                 t = abi::record<TokenResultC>();
@@ -3091,13 +3214,32 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                 t.flags = 4;
                 t.logprob = d.sampler.logprobs_requested ? picks[j].log_confidence : 0.f;
                 t.source_row = d.row_start;
-                t.rng_offset = d.sampler.rng_offset;
+                // DDTree packs local parent index (0..j) into proposal-only TokenResultC.rng_offset
+                // without modifying the frozen ABI (SlotResultC.next_rng_offset stays intact).
+                t.rng_offset = is_ddtree ? uint64_t(picks[j].parent & dflash2::kDdtreeParentMask)
+                                         : d.sampler.rng_offset;
             }
             sr.token_count = d.draft_k;
             auto& meta = b.leases[d.slot_id].proposal;
             if (block.draft_temp > 0 && d.draft_k <= 16) {
-                meta = {d.committed_pos, d.slot_generation, d.draft_k, false, {}, block.anchor, block.roots};
-                for (unsigned j = 0; j < d.draft_k; ++j) meta.proposed_ids[j] = picks[j].id;
+                meta = {};
+                meta.committed_pos = d.committed_pos;
+                meta.slot_generation = d.slot_generation;
+                meta.proposed_k = d.draft_k;
+                meta.anchor = block.anchor;
+                meta.roots = block.roots;
+                std::fill_n(meta.proposed_q_slot, 16, uint8_t(0xffu));
+                for (unsigned j = 0; j < d.draft_k; ++j) {
+                    meta.proposed_ids[j] = picks[j].id;
+                    if (is_ddtree) {
+                        const uint8_t p_local = uint8_t(picks[j].parent & dflash2::kDdtreeParentMask);
+                        meta.proposed_parent[j] = p_local;
+                        if ((picks[j].parent & dflash2::kDdtreePrimaryBit) && p_local < 16u) {
+                            meta.proposed_q_slot[p_local] = p_local;
+                            meta.proposed_chosen[p_local] = picks[j].id;
+                        }
+                    }
+                }
             } else meta = {};
         }
         // Publish only after every block succeeded.
@@ -3339,9 +3481,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         return abi::status(2, "target synchronization failed");
 
     uploads.stream = nullptr;
-    bool any_tree = false;
-    if (verify) for (uint32_t s = 0; s < p.num_slots; ++s) any_tree |= (p.slots[s].verify_kind == 2);
-    const bool batch_ingest = b.draft.loaded && !any_tree && p.num_slots > 1 && b.compact_taps && !b.opts.draft_trace &&
+    const bool batch_ingest = b.draft.loaded && p.num_slots > 1 && b.compact_taps && !b.opts.draft_trace &&
         (b.draft.cfg.quant_kind != qlinear::QuantKind::FractionalQ4 || p.num_rows <= 128);
     using ProjectionRows = dflash2::DFlash2Engine::ProjectionRows;
     uint32_t group_rows[3]{};
@@ -3355,7 +3495,8 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         const bool penalties = has_penalties(a);
         const bool is_tree = verify && d.verify_kind == 2;
         uint32_t cpu_counted = 0;
-        uint32_t branch_start_local = 1u;
+        uint8_t accepted_locals[16]{};
+        accepted_locals[0] = 0u;
         uint32_t cur_local = 0u;
         for (uint32_t step_i = 0; step_i < d.row_count; ++step_i) {
             const uint32_t j = is_tree ? cur_local : step_i;
@@ -3436,9 +3577,9 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             }
             t.flags = match ? 1u : 2u;
             if (match) {
-                if (is_tree && sr.accepted_count == 0u) branch_start_local = next_local;
                 ++sr.accepted_count;
                 cur_local = next_local;
+                if (is_tree) accepted_locals[sr.accepted_count] = uint8_t(next_local);
             } else {
                 sr.pending_index = out.num_tokens - 1;
                 if (verify) break;
@@ -3446,16 +3587,37 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         }
         const uint32_t advance = verify ? sr.accepted_count + 1u : d.row_count;
         sr.new_committed_pos = sr.rollback_token_cursor = sr.state_restore_cursor = d.committed_pos + advance;
-        if (is_tree && sr.accepted_count > 0u && branch_start_local > 1u) {
-            const uint32_t gap = branch_start_local - 1;
-            for (uint32_t i = 0; i < sr.accepted_count; i += gap) {
-                const uint32_t dst = uint32_t(d.committed_pos) + 1 + i;
-                b.compact_tree_kv(d.slot_id, dst + gap, dst, std::min(gap, sr.accepted_count - i));
+        bool needs_compact = false;
+        if (is_tree && advance > 1u) {
+            for (uint32_t i = 1u; i < advance; ++i) {
+                if (accepted_locals[i] != i) {
+                    needs_compact = true;
+                    break;
+                }
             }
-            if (!b.ingest(d.slot_id, d.row_start, 1u, &b.step_error) ||
-                !b.ingest(d.slot_id, d.row_start + branch_start_local, sr.accepted_count, &b.step_error))
-                return abi::status(2, b.step_error.empty() ? "draft tree context failed" : b.step_error.c_str());
-        } else if (batch_ingest) {
+        }
+        if (needs_compact) {
+            uint64_t src_nibbles = 0, dst_nibbles = 0, local_nibbles = 0;
+            uint32_t move_count = 0;
+            for (uint32_t i = 0; i < advance; ++i) {
+                local_nibbles |= uint64_t(accepted_locals[i]) << (i * 4u);
+                if (accepted_locals[i] != i) {
+                    src_nibbles |= uint64_t(accepted_locals[i]) << (move_count * 4u);
+                    dst_nibbles |= uint64_t(i) << (move_count * 4u);
+                    ++move_count;
+                }
+            }
+            b.compact_tree_kv(d.slot_id, uint32_t(d.committed_pos), src_nibbles, dst_nibbles, move_count);
+            if (b.draft.loaded) {
+                const uint32_t width = b.draft.cfg.hidden_size * b.draft.cfg.num_taps();
+                const uint32_t cols = (width & 7u) == 0u ? (width >> 3) : width;
+                dflash2::compact_taps_inplace<<<(cols + 255u) / 256u, 256, 0, b.stream>>>(
+                    b.draft.d_tap_buf + size_t(d.row_start) * width,
+                    b.d_positions + d.row_start, width, uint32_t(d.committed_pos),
+                    advance, local_nibbles);
+            }
+        }
+        if (batch_ingest) {
             const auto count = std::min(advance, b.draft.ring_cap);
             group_rows[ProjectionRows::group(count)] += count;
         } else if (!b.ingest(d.slot_id, d.row_start, advance, &b.step_error))
@@ -3474,7 +3636,8 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             // Target positions and slot IDs are dead after sampling.
             dflash2::gather_context<<<count, 256, 0, b.stream>>>(
                 b.draft.d_tap_buf + size_t(first) * width, b.compact_taps + size_t(dst) * width,
-                b.d_positions + dst, b.d_slot_ids + dst, width, b.pos[first], d.slot_id);
+                b.d_positions + dst, b.d_slot_ids + dst, width,
+                uint32_t(d.committed_pos + advance - count), d.slot_id);
             dst += count;
         }
         const auto total = group_rows[0] + group_rows[1] + group_rows[2];
@@ -3502,11 +3665,15 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
     const bool is_vram = (o.direction == 2 || o.direction == 3);
     const bool restore = (o.direction == 1 || o.direction == 3);
     const abi::VramLayout v(o, layout.bundle_page_bytes[0]);
+    const bool is_vram_ram = is_vram && o.page_count == v.state_start;
     if (o.direction > 3 || !o.bundle_id || !o.bundle_generation || !o.slot_generation ||
         o.slot_id >= b.max_slots || !o.anchor_pos || o.anchor_pos > uint64_t(b.max_pages_per_slot) * 64 ||
-        !o.pages || (is_vram ? !v.valid(o, layout.bundle_state_bytes[0]) :
-                       !b.shm || !validate_bundle_extent(layout, 1, o.anchor_pos, o.page_count, o.shm_offset,
-                                             o.shm_bytes, b.shm_extent)))
+        (o.page_count ? !o.pages : bool(o.pages)) ||
+        (is_vram ? (is_vram_ram ? (!b.shm || !v.valid_ram_state(o, layout.bundle_state_bytes[0],
+                                                               layout.bundle_align[0], b.shm_extent))
+                                : !v.valid(o, layout.bundle_state_bytes[0]))
+                 : (!b.shm || !validate_bundle_extent(layout, 1, o.anchor_pos, o.page_count, o.shm_offset,
+                                                      o.shm_bytes, b.shm_extent))))
         return abi::status(1, "invalid Glimmer checkpoint extent");
 
     auto& lease = b.leases[o.slot_id];
@@ -3580,6 +3747,56 @@ StatusC Driver::enqueue(const GroupC& g, const OffloadC& o, TransferIdC& id) {
         c.result = abi::status();
         return abi::status();
     };
+    if (is_vram && is_vram_ram) {
+        if (packed_bytes > state_bytes) return abi::status(1, "invalid packed ring size");
+        auto* image = b.shm + o.shm_offset;
+        auto* state = image + sizeof(GlimmerVramStateHeader);
+        GlimmerVramStateHeader h{0x48444c4731565231ULL, 2, o.layout_id, o.anchor_pos,
+            o.bundle_id, o.bundle_generation, o.cache_salt, o.namespace_epoch, active_swa,
+            active_draft, swa, planes * plane, o.shm_bytes, 0,
+            v.kv_digest(o, [&](size_t i) { return table[i]; }), {}, 0};
+        auto sign_vram_ram = [&] {
+            h.reserved[0] = checksum(state, packed_bytes);
+            h.header_checksum = 0xcbf29ce484222325ULL;
+            for (size_t i = 0; i < offsetof(GlimmerVramStateHeader, header_checksum); ++i)
+                h.header_checksum = (h.header_checksum ^ reinterpret_cast<const uint8_t*>(&h)[i]) * 0x100000001b3ULL;
+        };
+        if (restore) {
+            // Verify header + payload checksum before touching any device state.
+            sign_vram_ram();
+            if (std::memcmp(image, &h, sizeof(h)))
+                return abi::status(1, "invalid Glimmer VRAM RAM-state header");
+        } else {
+            std::memset(image, 0, sizeof(h));
+        }
+        auto page = [&](PageRefC ref) { return b.p_buf + ref.id * page_bytes; };
+        bool ok = true;
+        if (v.tail) {
+            const auto* pair = o.pages + v.state_start - 2;
+            ok = cuda_ok(cudaMemcpyAsync(page(pair[!restore]), page(pair[restore]), page_bytes,
+                                         cudaMemcpyDeviceToDevice, b.stream));
+        }
+        if (ok && restore) {
+            for (size_t i = 0; i < v.k; ++i) table[i] = int32_t(o.pages[i].id);
+            ok = cuda_ok(cudaMemcpyAsync(b.d_page_tables + base, table, v.k * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, b.stream));
+        }
+        if (ok) {
+            ok = b.transfer_ram(o, nullptr, state, nullptr, swa, target_bytes, target_stride,
+                                target_planes, planes, draft_bytes);
+        } else {
+            cudaStreamSynchronize(b.stream);
+        }
+        if (!ok) {
+            if (restore) std::fill_n(table, v.k, -1);
+            return abi::status(2, "Glimmer VRAM RAM-state copy failed");
+        }
+        if (!restore) {
+            sign_vram_ram();
+            std::memcpy(image, &h, sizeof(h));
+        }
+        return complete();
+    }
     if (is_vram) {
         const auto* states = o.pages + v.state_start;
         GlimmerVramStateHeader h{0x48444c4731565231ULL, 1, o.layout_id, o.anchor_pos,

@@ -10,9 +10,14 @@ use hdlab_sys::{HDLAB_NONE, RowC, SlotStepDescC};
 
 pub use hdlab_core::planner::{DFLASH2_MAX_K, DSPARK_MAX_K};
 pub const CHAIN_ROWS: u32 = DFLASH2_MAX_K + 1;
+/// Proposal-only sentinel in `SlotStepDescC.verify_kind` requesting GPU-native
+/// Best-First DDTree expansion. Disjoint from linear (`0`) and static
+/// root-branch bitsets (`<= 0x7fff`).
+pub const DDTREE_VERIFY_KIND: u32 = 1u32 << 31;
 
-// During DFlash-2 proposal, verify_kind carries a bit per flattened
-// branch start. Verification replaces it with the ABI chain/tree kind.
+// During DFlash-2 proposal, verify_kind carries either `DDTREE_VERIFY_KIND`
+// or a bit per flattened branch start. Verification replaces it with the ABI
+// chain (`1`) or tree (`2`) kind.
 fn tree_layout(value: &str, cap: u32) -> Option<(u32, u32)> {
     if value == "1" || value == "9" || value == "11" {
         if cap < 4 {
@@ -41,21 +46,42 @@ fn tree_layout(value: &str, cap: u32) -> Option<(u32, u32)> {
     Some((depth, if starts == 1 { 0 } else { starts }))
 }
 
-pub(crate) fn draft_layout(cap: u32, configured: Option<&str>, default_dflash2_tree: bool) -> (u32, u32) {
-    static ENV_VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let env = ENV_VALUE.get_or_init(|| std::env::var("HDLAB_GLIMMER_TREE").ok());
-    let resolve = |raw: &str| -> (u32, u32) {
+pub(crate) fn resolve_draft_layout(
+    cap: u32,
+    env_override: Option<&str>,
+    configured: Option<&str>,
+    default_dflash2_tree: bool,
+) -> (u32, u32) {
+    let parse = |raw: &str| -> Option<(u32, u32)> {
         let trimmed = raw.trim();
-        if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("linear") {
-            return (cap, 0);
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("linear")
+        {
+            return Some((cap, 0));
         }
-        tree_layout(trimmed, cap).unwrap_or((cap, 0))
+        if trimmed.eq_ignore_ascii_case("ddtree") {
+            let depth = cap.min(DFLASH2_MAX_K);
+            return Some(if depth >= 2 {
+                (depth, DDTREE_VERIFY_KIND)
+            } else {
+                (depth, 0)
+            });
+        }
+        tree_layout(trimmed, cap)
     };
-    if let Some(value) = env.as_deref().filter(|s| !s.trim().is_empty()) {
-        return resolve(value);
+    if let Some(value) = env_override.filter(|s| !s.trim().is_empty()) {
+        if let Some(layout) = parse(value) {
+            return layout;
+        }
+        eprintln!(
+            "hdlab-worker: ignoring invalid HDLAB_GLIMMER_TREE={value:?}; falling back to profile/default"
+        );
     }
     if let Some(value) = configured.filter(|s| !s.trim().is_empty()) {
-        return resolve(value);
+        if let Some(layout) = parse(value) {
+            return layout;
+        }
     }
     if default_dflash2_tree {
         if cap >= 15 {
@@ -68,10 +94,19 @@ pub(crate) fn draft_layout(cap: u32, configured: Option<&str>, default_dflash2_t
     (cap, 0)
 }
 
+pub(crate) fn draft_layout(cap: u32, configured: Option<&str>, default_dflash2_tree: bool) -> (u32, u32) {
+    static ENV_VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = ENV_VALUE.get_or_init(|| std::env::var("HDLAB_GLIMMER_TREE").ok());
+    resolve_draft_layout(cap, env.as_deref(), configured, default_dflash2_tree)
+}
+
 
 pub(crate) fn trim_tree_roots(roots: u32, draft_k: u32) -> u32 {
     if roots == 0 || draft_k == 0 {
         return 0;
+    }
+    if roots == DDTREE_VERIFY_KIND {
+        return if draft_k >= 2 { DDTREE_VERIFY_KIND } else { 0 };
     }
     let mask = if draft_k >= 32 {
         u32::MAX
@@ -235,18 +270,40 @@ pub(crate) fn build_block_chain(
     min_confidence: f32,
     min_cumulative_confidence: f32,
 ) -> Result<Option<VerifyChainPlan>> {
+    build_block_tree_chain(
+        slot,
+        slot_index,
+        root,
+        candidates,
+        None,
+        min_confidence,
+        min_cumulative_confidence,
+    )
+}
+
+pub(crate) fn build_block_tree_chain(
+    slot: SlotStepDescC,
+    slot_index: u32,
+    root: u32,
+    candidates: &[(u32, f32)],
+    parents: Option<&[u32]>,
+    min_confidence: f32,
+    min_cumulative_confidence: f32,
+) -> Result<Option<VerifyChainPlan>> {
     ensure!(!candidates.is_empty(), "invalid draft length");
     build_chain(
         slot,
         slot_index,
         root,
         candidates,
+        parents,
         min_confidence,
         min_cumulative_confidence,
         false,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn build_block_chain_with_anchor(
     slot: SlotStepDescC,
     slot_index: u32,
@@ -255,11 +312,32 @@ pub(crate) fn build_block_chain_with_anchor(
     min_confidence: f32,
     min_cumulative_confidence: f32,
 ) -> Result<VerifyChainPlan> {
+    build_block_tree_chain_with_anchor(
+        slot,
+        slot_index,
+        root,
+        candidates,
+        None,
+        min_confidence,
+        min_cumulative_confidence,
+    )
+}
+
+pub(crate) fn build_block_tree_chain_with_anchor(
+    slot: SlotStepDescC,
+    slot_index: u32,
+    root: u32,
+    candidates: &[(u32, f32)],
+    parents: Option<&[u32]>,
+    min_confidence: f32,
+    min_cumulative_confidence: f32,
+) -> Result<VerifyChainPlan> {
     build_chain(
         slot,
         slot_index,
         root,
         candidates,
+        parents,
         min_confidence,
         min_cumulative_confidence,
         true,
@@ -272,6 +350,7 @@ fn build_chain(
     slot_index: u32,
     root: u32,
     candidates: &[(u32, f32)],
+    parents: Option<&[u32]>,
     min_confidence: f32,
     min_cumulative_confidence: f32,
     keep_anchor: bool,
@@ -280,45 +359,109 @@ fn build_chain(
         candidates.len() <= DFLASH2_MAX_K as usize,
         "invalid draft length"
     );
-    let mut cum = 1.0_f32;
     ensure!(
         (0.0..=1.0).contains(&min_confidence) && (0.0..=1.0).contains(&min_cumulative_confidence),
         "invalid confidence threshold"
     );
     let roots = slot.verify_kind;
-    let mut starts = 0u32;
     let mut ids = ChainRows::default();
     ids.push(i32::try_from(root)?);
-    let mut skip = false;
-    for (i, &(token, confidence)) in candidates.iter().enumerate() {
-        let start = i == 0 || roots & (1 << i) != 0;
-        if start {
-            cum = 1.0;
-            skip = (1..ids.len()).any(|j| starts & (1 << j) != 0 && ids[j] as u32 == token);
+    let mut kept_parents = [HDLAB_NONE; CHAIN_ROWS as usize];
+    let mut kept_depths = [0u32; CHAIN_ROWS as usize];
+    let mut kept_words = [0u32; CHAIN_ROWS as usize];
+    kept_words[0] = 1;
+
+    let use_tree = if roots == DDTREE_VERIFY_KIND || parents.is_some() {
+        let parents = match parents {
+            Some(p) => {
+                ensure!(p.len() == candidates.len(), "mismatched ddtree parent count");
+                p
+            }
+            None => {
+                ensure!(candidates.is_empty(), "missing ddtree parent links");
+                &[]
+            }
+        };
+        let mut remap = [u32::MAX; CHAIN_ROWS as usize];
+        let mut cum_conf = [1.0_f32; CHAIN_ROWS as usize];
+        remap[0] = 0;
+        for (i, (&(token, confidence), &orig_parent)) in
+            candidates.iter().zip(parents.iter()).enumerate()
+        {
+            ensure!(orig_parent <= i as u32, "invalid ddtree parent index");
+            let mapped_parent = remap[orig_parent as usize];
+            if mapped_parent == u32::MAX || token == u32::MAX {
+                continue;
+            }
+            // Deduplicate identical sibling tokens under the same parent.
+            if (1..ids.len()).any(|j| kept_parents[j] == mapped_parent && ids[j] as u32 == token) {
+                continue;
+            }
+            ensure!(
+                (0.0..=1.0).contains(&confidence),
+                "invalid draft confidence"
+            );
+            let mut cum = cum_conf[mapped_parent as usize];
+            if !accept_confidence(
+                confidence,
+                min_confidence,
+                min_cumulative_confidence,
+                &mut cum,
+            ) {
+                continue;
+            }
+            let new_local = ids.len() as u32;
+            remap[i + 1] = new_local;
+            cum_conf[new_local as usize] = cum;
+            kept_parents[new_local as usize] = mapped_parent;
+            kept_depths[new_local as usize] = kept_depths[mapped_parent as usize] + 1;
+            kept_words[new_local as usize] = kept_words[mapped_parent as usize] | (1u32 << new_local);
+            ids.push(i32::try_from(token)?);
         }
-        if skip || (roots != 0 && token == u32::MAX) {
-            skip = true;
-            continue;
+        (1..ids.len()).any(|j| kept_parents[j] != (j - 1) as u32)
+    } else {
+        let mut cum = 1.0_f32;
+        let mut starts = 0u32;
+        let mut skip = false;
+        for (i, &(token, confidence)) in candidates.iter().enumerate() {
+            let start = i == 0 || roots & (1 << i) != 0;
+            if start {
+                cum = 1.0;
+                skip = (1..ids.len()).any(|j| starts & (1 << j) != 0 && ids[j] as u32 == token);
+            }
+            if skip || (roots != 0 && token == u32::MAX) {
+                skip = true;
+                continue;
+            }
+            ensure!(
+                (0.0..=1.0).contains(&confidence),
+                "invalid draft confidence"
+            );
+            if !accept_confidence(
+                confidence,
+                min_confidence,
+                min_cumulative_confidence,
+                &mut cum,
+            ) {
+                skip = true;
+                continue;
+            }
+            if start {
+                starts |= 1 << ids.len();
+            }
+            ids.push(i32::try_from(token)?);
         }
-        ensure!(
-            (0.0..=1.0).contains(&confidence),
-            "invalid draft confidence"
-        );
-        if !accept_confidence(
-            confidence,
-            min_confidence,
-            min_cumulative_confidence,
-            &mut cum,
-        ) {
-            skip = true;
-            continue;
+        for j in 1..ids.len() as u32 {
+            let first = 31 - (starts & ((1 << (j + 1)) - 1)).leading_zeros();
+            let depth = j - first + 1;
+            let parent = if depth == 1 { 0 } else { j - 1 };
+            kept_parents[j as usize] = parent;
+            kept_depths[j as usize] = depth;
+            kept_words[j as usize] = 1 | (((1u32 << depth) - 1) << first);
         }
-        if start {
-            starts |= 1 << ids.len();
-        }
-        ids.push(i32::try_from(token)?);
-    }
-    let use_tree = starts.count_ones() > 1;
+        starts.count_ones() > 1
+    };
+
     if !keep_anchor && ids.len() == 1 {
         return Ok(None);
     }
@@ -349,17 +492,10 @@ fn build_chain(
         let (pos_off, parent, word) = if j == 0 {
             (0, HDLAB_NONE, 1)
         } else {
-            let first = 31 - (starts & ((1 << (j + 1)) - 1)).leading_zeros();
-            let depth = j - first + 1;
-            let parent = if depth == 1 {
-                slot.row_start
-            } else {
-                index - 1
-            };
             (
-                u64::from(depth),
-                parent,
-                1 | (((1u32 << depth) - 1) << first),
+                u64::from(kept_depths[j as usize]),
+                slot.row_start + kept_parents[j as usize],
+                kept_words[j as usize],
             )
         };
         rows.push(RowC {
@@ -759,21 +895,26 @@ mod tests {
     #[test]
     fn draft_layout_defaults_and_linear_opt_out() {
         // Default DFlash-2 auto-enables optimal branching trees when unset.
-        assert_eq!(draft_layout(15, None, true), tree_layout("11,2,1,1", 15).unwrap());
-        assert_eq!(draft_layout(11, None, true), tree_layout("7,2,1,1", 11).unwrap());
-        assert_eq!(draft_layout(8, None, true), (8, 0));
+        assert_eq!(resolve_draft_layout(15, None, None, true), tree_layout("11,2,1,1", 15).unwrap());
+        assert_eq!(resolve_draft_layout(11, None, None, true), tree_layout("7,2,1,1", 11).unwrap());
+        assert_eq!(resolve_draft_layout(8, None, None, true), (8, 0));
         // Non-DFlash-2 stays linear unless explicitly configured.
-        assert_eq!(draft_layout(15, None, false), (15, 0));
+        assert_eq!(resolve_draft_layout(15, None, None, false), (15, 0));
         // Explicit TOML draft_tree overrides default, and "linear"/"0" opts out.
-        assert_eq!(draft_layout(15, Some("9,3,2,1"), true), tree_layout("9,3,2,1", 15).unwrap());
-        assert_eq!(draft_layout(15, Some("linear"), true), (15, 0));
-        assert_eq!(draft_layout(15, Some("0"), true), (15, 0));
-        assert_eq!(draft_layout(15, Some("Linear"), true), (15, 0));
-        assert_eq!(draft_layout(15, Some("Off"), true), (15, 0));
+        assert_eq!(resolve_draft_layout(15, None, Some("9,3,2,1"), true), tree_layout("9,3,2,1", 15).unwrap());
+        assert_eq!(resolve_draft_layout(15, None, Some("linear"), true), (15, 0));
+        assert_eq!(resolve_draft_layout(15, None, Some("0"), true), (15, 0));
+        assert_eq!(resolve_draft_layout(15, None, Some("Linear"), true), (15, 0));
+        assert_eq!(resolve_draft_layout(15, None, Some("Off"), true), (15, 0));
+        // Invalid env override falls back to valid TOML instead of clobbering it.
+        assert_eq!(
+            resolve_draft_layout(15, Some("bad-tree"), Some("7,2,1,1"), true),
+            tree_layout("7,2,1,1", 15).unwrap()
+        );
 
         // P0-1 regression test: mixed-depth batch (e.g. k=15 alongside k=5 or k=12)
         // must trim per-slot roots so driver rule (roots >> k == 0) always holds.
-        let (d, roots) = draft_layout(15, None, true);
+        let (d, roots) = resolve_draft_layout(15, None, None, true);
         assert_eq!(d, 15);
         for k in 0u32..=15 {
             let trimmed = trim_tree_roots(roots, k);
@@ -783,5 +924,155 @@ mod tests {
         assert_eq!(trim_tree_roots(roots, 5), 0);
         assert_eq!(trim_tree_roots(roots, 12), 1 | (1 << 11));
         assert_eq!(trim_tree_roots(roots, 15), roots);
+    }
+
+    #[test]
+    fn ddtree_spec_parsing_and_mixed_depth_trimming() {
+        assert_eq!(resolve_draft_layout(15, None, Some("ddtree"), true), (15, DDTREE_VERIFY_KIND));
+        assert_eq!(resolve_draft_layout(15, None, Some("DDTree"), false), (15, DDTREE_VERIFY_KIND));
+        assert_eq!(resolve_draft_layout(11, None, Some(" ddtree "), true), (11, DDTREE_VERIFY_KIND));
+        assert_eq!(resolve_draft_layout(5, None, Some("ddtree"), true), (5, DDTREE_VERIFY_KIND));
+        assert_eq!(resolve_draft_layout(2, None, Some("ddtree"), true), (2, DDTREE_VERIFY_KIND));
+        assert_eq!(resolve_draft_layout(1, None, Some("ddtree"), true), (1, 0));
+        assert_eq!(resolve_draft_layout(0, None, Some("ddtree"), true), (0, 0));
+        // Env override takes precedence over TOML.
+        assert_eq!(
+            resolve_draft_layout(15, Some("ddtree"), Some("11,2,1,1"), true),
+            (15, DDTREE_VERIFY_KIND)
+        );
+        assert_eq!(
+            resolve_draft_layout(15, Some("linear"), Some("ddtree"), true),
+            (15, 0)
+        );
+        // Mixed-depth C>1 trimming: k>=2 keeps DDTREE_VERIFY_KIND, k<=1 falls back to linear.
+        for k in 0u32..=15 {
+            let trimmed = trim_tree_roots(DDTREE_VERIFY_KIND, k);
+            assert_eq!(trimmed, if k >= 2 { DDTREE_VERIFY_KIND } else { 0 });
+        }
+    }
+
+    #[test]
+    fn ddtree_arbitrary_non_contiguous_parents_and_bitmasks() -> Result<()> {
+        // 16-node tree (local 0 = anchor root, local 1..=15 = candidates) with mid-chain branches:
+        //   0->1->2->3->5->8->12
+        //   0->1->4->9->13->15     (includes non-contiguous path [0, 1, 4, 9, 13])
+        //   0->1->2->3->7->11->14  (node 7 -> parent 3, node 8 -> parent 5)
+        //   0->6->10
+        let parents: [u32; 15] = [0, 1, 2, 1, 3, 0, 3, 5, 4, 6, 7, 8, 9, 11, 13];
+        let cands: Vec<(u32, f32)> = (1..=15).map(|j| (100 + j, 0.9)).collect();
+
+        for temp in [0.0_f32, 0.7] {
+            let mut d = slot(62);
+            d.verify_kind = DDTREE_VERIFY_KIND;
+            d.sampler.temperature = temp;
+            let p = build_block_tree_chain(d, 0, 9, &cands, Some(&parents), 0.0, 0.0)?.unwrap();
+            assert_eq!(p.slot.verify_kind, 2);
+            assert_eq!(p.slot.draft_k, 15);
+            assert_eq!(p.slot.row_count, 16);
+            assert_eq!(p.slot.page_count, 1);
+
+            // Check exact parent_row, depth, and ancestor bitmask for every node.
+            assert_eq!(p.rows[0].parent_row, HDLAB_NONE);
+            assert_eq!(p.rows[0].position, 62);
+            assert_eq!(p.verify_words[0], 1);
+            for j in 1..=15usize {
+                let par = parents[j - 1] as usize;
+                assert_eq!(p.rows[j].parent_row, d.row_start + par as u32);
+                assert_eq!(p.rows[j].position, p.rows[par].position + 1);
+                assert_eq!(p.verify_words[j], p.verify_words[par] | (1u32 << j));
+            }
+            // Spot-check key non-contiguous bitmasks explicitly:
+            // node 7: path [0, 1, 2, 3, 7]
+            assert_eq!(p.verify_words[7], (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 7));
+            // node 8: path [0, 1, 2, 3, 5, 8]
+            assert_eq!(
+                p.verify_words[8],
+                (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8)
+            );
+            // node 13: path [0, 1, 4, 9, 13]
+            assert_eq!(
+                p.verify_words[13],
+                (1 << 0) | (1 << 1) | (1 << 4) | (1 << 9) | (1 << 13)
+            );
+
+            // Reconcile multiple non-contiguous accepted paths through apply_chain_outcome.
+            let offset = |depth: usize| 100 + if temp > 0.0 { depth as u64 } else { 0 };
+            let mut base_tail = Tail::default();
+            base_tail.extend(&[8; 62]);
+            for accepted_locals in [
+                vec![],
+                vec![1, 4, 9, 13],
+                vec![1, 4, 9, 13, 15],
+                vec![1, 2, 3, 7, 11, 14],
+                vec![1, 2, 3, 5, 8, 12],
+                vec![6, 10],
+            ] {
+                let mut draws: Vec<Draw> = accepted_locals
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &loc)| draw(100 + loc as u32, offset(k + 1)))
+                    .collect();
+                draws.push(draw(999, offset(accepted_locals.len() + 1)));
+                let out = apply_chain_outcome(&p, &base_tail, accepted_locals.len() as u32, &draws)?;
+                assert_eq!(out.advance, 1 + accepted_locals.len() as u32);
+                assert_eq!(out.committed_pos, 62 + 1 + accepted_locals.len() as u64);
+                assert_eq!(out.next_rng_offset, offset(accepted_locals.len() + 1));
+                let mut expected_hist = vec![8; 62];
+                expected_hist.push(9);
+                for &loc in &accepted_locals {
+                    expected_hist.push(100 + loc as i32);
+                }
+                let mut check_desc = SlotStepDescC::default();
+                assert_eq!(
+                    out.tail.apply(&mut check_desc),
+                    &expected_hist[expected_hist.len().saturating_sub(2)..]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ddtree_subtree_pruning_dedup_and_linear_collapse() -> Result<()> {
+        // Original nodes (1..=7):
+        //   1(par 0, tok 10), 2(par 1, EOS), 3(par 1, tok 20), 4(par 2, tok 30 -> pruned w/ 2),
+        //   5(par 3, tok 40), 6(par 1, tok 20 -> dup sibling of 3), 7(par 6, tok 50 -> pruned w/ 6)
+        let mut d = slot(10);
+        d.verify_kind = DDTREE_VERIFY_KIND;
+        let cands = [
+            (10, 0.9),
+            (u32::MAX, 0.9),
+            (20, 0.8),
+            (30, 0.9),
+            (40, 0.85),
+            (20, 0.7),
+            (50, 0.9),
+        ];
+        let parents = [0, 1, 1, 2, 3, 1, 6];
+        let p = build_block_tree_chain(d, 0, 9, &cands, Some(&parents), 0.5, 0.0)?.unwrap();
+        // Surviving nodes: 0(9) -> 1(10) -> 2(20) -> 3(40), which collapses to a linear chain!
+        assert_eq!(p.ids, [9, 10, 20, 40]);
+        assert_eq!(p.slot.verify_kind, 1);
+        assert_eq!(p.verify_words, [1, 3, 7, 15]);
+
+        // Cumulative confidence prunes one branch while preserving another branch off the same parent.
+        let cands2 = [(10, 0.8), (11, 0.5), (12, 0.9), (13, 0.9), (14, 0.9)];
+        // 0 -> 1(0.8) -> 2(0.5, cum 0.40 < 0.50 pruned!) -> 3(pruned w/ 2)
+        //             -> 4(0.9, cum 0.72 kept)
+        //   -> 5(0.9, cum 0.90 kept)
+        let parents2 = [0, 1, 2, 1, 0];
+        let p2 = build_block_tree_chain(d, 0, 9, &cands2, Some(&parents2), 0.0, 0.50)?.unwrap();
+        assert_eq!(p2.ids, [9, 10, 13, 14]);
+        assert_eq!(p2.slot.verify_kind, 2);
+        assert_eq!(p2.rows[1].parent_row, d.row_start);
+        assert_eq!(p2.rows[2].parent_row, d.row_start + 1);
+        assert_eq!(p2.rows[3].parent_row, d.row_start);
+        assert_eq!(p2.verify_words, [1, 3, 7, 9]);
+
+        // Invalid parent topology fails cleanly.
+        assert!(build_block_tree_chain(d, 0, 9, &[(10, 0.9), (11, 0.9)], Some(&[0, 2]), 0.0, 0.0).is_err());
+        assert!(build_block_tree_chain(d, 0, 9, &[(10, 0.9)], Some(&[0, 0]), 0.0, 0.0).is_err());
+        assert!(build_block_tree_chain(d, 0, 9, &[(10, 0.9)], None, 0.0, 0.0).is_err());
+        Ok(())
     }
 }

@@ -137,7 +137,7 @@ extern "C" {
 uint32_t hdlab_abi_version() { return HDLAB_ABI_VERSION; }
 StatusC hdlab_backend_probe(const OpenC* o, GroupC* g, ProbeC* p) {
     auto s = protect([&] {
-        if (o->reserved0 || o->required_features & ~(uint64_t{255} | HDLAB_FEATURE_VRAM_PREFIX_CACHE)) return status(1);
+        if (o->reserved0 || o->required_features & ~(uint64_t{255} | HDLAB_FEATURE_VRAM_PREFIX_CACHE | HDLAB_FEATURE_VRAM_STATE_RAM)) return status(1);
         if (installed) return installed->probe(*o, *g, *p);
 #ifdef HDLAB_MOCK_DRIVER
         return mock_driver().probe(*o, *g, *p);

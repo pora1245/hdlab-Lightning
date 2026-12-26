@@ -15,6 +15,134 @@ fn gemma4_ring_bytes(chunk_tokens: u32) -> u64 {
     50 * 2 * (1023 + u64::from(chunk_tokens.max(32))) * 16 * 256 * 2
 }
 
+/// Exact packed SWA + DFlash-2 state-ring extent (including 256B header)
+/// for Glimmer 1.5 profiles. Matches `glimmer15_driver.cu::bundle_layout`.
+pub fn glimmer_state_bytes(profile: &hdlab_core::planner::Profile) -> Result<u64> {
+    use hdlab_core::{planner::align, state::KvFormat};
+    let kv = crate::profile::profile_kv(profile)?;
+    // Mirror table_width and ModelConfig. Target SWA has three times
+    // as many layers as global KV, and retains a whole prefill chunk.
+    let rows = 2048 + u64::from(profile.chunk_tokens) - 1;
+    let rows = if profile.execution.kv_format == KvFormat::Bf16 {
+        rows
+    } else {
+        align(rows, 64)?
+    };
+    let swa = align(rows * 3 * kv.target, 256)?;
+    // DFlash2Config uses the assistant window plus one 16-token block.
+    let draft = if profile.draft == "dflash2" {
+        let row = match profile.execution.draft_kv_format {
+            KvFormat::Bf16 => 256,
+            KvFormat::RhtInt8Kv => 132,
+            _ => anyhow::bail!("unsupported DFlash-2 KV format"),
+        };
+        align(5 * 2 * 8 * (2048 + 16) * row, 256)?
+    } else {
+        0
+    };
+    256u64
+        .checked_add(swa)
+        .and_then(|n| n.checked_add(draft))
+        .context("Glimmer state-ring size overflow")
+}
+
+/// Page-aligned sparse memfd stride for a single Glimmer 2-tier state slot.
+pub fn glimmer_state_slot_stride(profile: &hdlab_core::planner::Profile) -> Result<u64> {
+    hdlab_core::planner::align(glimmer_state_bytes(profile)?, 4096)
+}
+
+/// Sparse memfd slot pool for 2-tier VRAM prefix cache state rings (SWA + draft).
+/// Global KV pages remain zero-copy in VRAM; only the state ring occupies host RAM.
+pub struct StatePool {
+    base: u64,
+    stride: u64,
+    allocated: Vec<u64>,
+    reclaiming: Vec<bool>,
+}
+
+impl StatePool {
+    pub fn new(file: &File, base: u64, extent: u64, packed: u64, align: u64) -> Result<Self> {
+        ensure!(
+            base.is_multiple_of(4096) && base <= extent && extent <= file.metadata()?.len(),
+            "VRAM state pool extent [{base}..{extent}) exceeds backing file"
+        );
+        ensure!(
+            packed > 0 && align >= 64 && align.is_power_of_two(),
+            "invalid VRAM state pool geometry"
+        );
+        let page_align = align.max(4096);
+        let stride = packed
+            .checked_next_multiple_of(page_align)
+            .context("VRAM state slot stride overflow")?;
+        let count = ((extent - base) / stride).min(u32::MAX as u64) as usize;
+        ensure!(
+            count > 0,
+            "VRAM state pool requires at least {stride} bytes, got {}",
+            extent - base
+        );
+        Ok(Self {
+            base,
+            stride,
+            allocated: vec![0; count],
+            reclaiming: vec![false; count],
+        })
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.allocated.len()
+    }
+
+    pub fn slot_stride(&self) -> u64 {
+        self.stride
+    }
+
+    pub fn slot_offset(&self, index: u32) -> Result<u64> {
+        let slot = index as usize;
+        ensure!(slot < self.allocated.len(), "VRAM state slot out of range");
+        ensure!(!self.reclaiming[slot], "VRAM state slot is reclaiming");
+        u64::from(index)
+            .checked_mul(self.stride)
+            .and_then(|n| n.checked_add(self.base))
+            .context("VRAM state slot offset overflow")
+    }
+
+    /// Record dirty extent before SAVE so failed/partial transfers still get punched.
+    pub fn mark_dirty(&mut self, index: u32) -> Result<()> {
+        let slot = index as usize;
+        ensure!(
+            slot < self.allocated.len() && !self.reclaiming[slot],
+            "VRAM state slot unavailable"
+        );
+        self.allocated[slot] = self.stride;
+        Ok(())
+    }
+
+    /// Reserve a dirty slot for async hole-punching without allowing concurrent reuse.
+    pub fn begin_reclaim(&mut self, index: u32) -> Result<Option<(u64, u64, u64)>> {
+        let slot = index as usize;
+        ensure!(slot < self.allocated.len(), "VRAM state slot out of range");
+        ensure!(!self.reclaiming[slot], "VRAM state slot already reclaiming");
+        let prev = self.allocated[slot];
+        if prev == 0 {
+            return Ok(None);
+        }
+        let offset = self.slot_offset(index)?;
+        self.reclaiming[slot] = true;
+        Ok(Some((offset, self.stride, prev)))
+    }
+
+    pub fn finish_reclaim(&mut self, index: u64, ok: bool) {
+        if let Ok(slot) = usize::try_from(index)
+            && slot < self.allocated.len()
+        {
+            self.reclaiming[slot] = false;
+            if ok {
+                self.allocated[slot] = 0;
+            }
+        }
+    }
+}
+
 /// OpenC maps and seals the sparse backing before the backend can report
 /// page counts or padded strides. Use a conservative catalog for that
 /// mapping only. The actual catalog determines every checkpoint offset.
@@ -31,32 +159,9 @@ pub fn mapping_budget(profile: &hdlab_core::planner::Profile, slots: u32) -> Res
             .checked_mul(2 * u64::from(slots))
             .context("Gemma checkpoint mapping overflow");
     }
-    if matches!(
-        profile.model.as_str(),
-        "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
-    ) {
-        use hdlab_core::state::KvFormat;
-        // Mirror table_width and ModelConfig. Target SWA has three times
-        // as many layers as global KV, and retains a whole prefill chunk.
-        let rows = 2048 + u64::from(profile.chunk_tokens) - 1;
-        let rows = if profile.execution.kv_format == KvFormat::Bf16 {
-            rows
-        } else {
-            align(rows, 64)?
-        };
-        let swa = align(rows * 3 * kv.target, 256)?;
-        // DFlash2Config uses the assistant window plus one 16-token block.
-        let draft = if profile.draft == "dflash2" {
-            let row = match profile.execution.draft_kv_format {
-                KvFormat::Bf16 => 256,
-                KvFormat::RhtInt8Kv => 132,
-                _ => anyhow::bail!("unsupported DFlash-2 KV format"),
-            };
-            5 * 2 * 8 * (2048 + 16) * row
-        } else {
-            0
-        };
-        return (256 + swa + draft + 2048 * 64 * kv.target)
+    if profile.glimmer() {
+        let state = glimmer_state_bytes(profile)?;
+        return (state + 2048 * 64 * kv.target)
             .checked_mul(2 * u64::from(slots))
             .context("Glimmer checkpoint mapping overflow");
     }
@@ -470,4 +575,34 @@ fn gemma4_profile() {
         2 * (4096 + 819200 * 1535 + 2048 * 5242880u64)
     );
     assert_eq!(gemma4_ring_bytes(1), 819200 * 1055);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn state_pool_reclaim_punches_memfd_pages() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let stride = 64u64 << 10;
+    let base = 4096u64;
+    let total = base + stride * 3;
+    let file = hdlab_sys::files::temporary(c"hdlab-vram-states-test")?;
+    file.set_len(total)?;
+    let mut pool = StatePool::new(&file, base, total, stride - 512, 256)?;
+    assert_eq!(pool.slot_count(), 3);
+    assert_eq!(pool.slot_stride(), stride);
+    let off1 = pool.slot_offset(1)?;
+    assert_eq!(off1, base + stride);
+    pool.mark_dirty(1)?;
+    let data = vec![0x5Au8; stride as usize];
+    file.write_all_at(&data, off1)?;
+    assert!(file.metadata()?.blocks() * 512 >= stride);
+    let (ro, rl, prev) = pool.begin_reclaim(1)?.expect("dirty slot");
+    assert_eq!((ro, rl, prev), (off1, stride, stride));
+    // Reclaiming slot must reject concurrent offset/dirty reuse until finished.
+    assert!(pool.slot_offset(1).is_err());
+    hdlab_sys::files::punch_hole(&file, ro, rl)?;
+    pool.finish_reclaim(1, true);
+    assert_eq!(file.metadata()?.blocks() * 512, 0);
+    assert!(pool.begin_reclaim(1)?.is_none());
+    assert_eq!(pool.slot_offset(1)?, off1);
+    Ok(())
 }

@@ -79,21 +79,25 @@ class MockDriver : public IBackendDriver {
         const auto& o = transfer;
         const bool save = o.direction == 2;
         const auto full = o.anchor_pos/64, tail = uint64_t(o.anchor_pos%64 != 0);
+        const auto state_start = (save ? 0 : full) + 2*tail;
+        const bool vram_ram = o.page_count == state_start;
         auto& map = maps[o.slot_id];
         auto& slot = slots[o.slot_id];
-        const auto* state = o.pages + o.page_count - 2;
+        const auto* state = vram_ram ? nullptr : (o.pages + o.page_count - 2);
         uint64_t digest = 0xcbf29ce484222325ULL;
         auto mix = [&](uint64_t id) {
             for (unsigned j=0; j<8; ++j) digest = (digest ^ ((id >> (8*j)) & 255))*0x100000001b3ULL;
         };
         for (unsigned i=0; i<full; ++i) mix(save ? map[i] : o.pages[i].id);
         if (tail) mix(save ? o.pages[1].id : o.pages[full+1].id);
-        std::array<uint64_t,32> header{0x5652414d,1,last_generation,layout,o.bundle_id,
-            o.bundle_generation,o.cache_salt,o.namespace_epoch,o.anchor_pos,o.shm_bytes,digest,state[1].id};
+        std::array<uint64_t,32> header{0x5652414d,vram_ram ? 2ULL : 1ULL,last_generation,layout,o.bundle_id,
+            o.bundle_generation,o.cache_salt,o.namespace_epoch,o.anchor_pos,o.shm_bytes,digest,
+            vram_ram ? 0ULL : state[1].id};
         static_assert(sizeof(header)==256);
         for (unsigned i=0; i<header.size()-1; ++i) mix(header[i]);
         header.back() = digest;
-        auto& image = mock_p_buf[state[0].id];
+        auto* hdr_dst = vram_ram ? (mapping.data + o.shm_offset) : mock_p_buf[state[0].id].data();
+        auto* body_dst = vram_ram ? (mapping.data + o.shm_offset + 256) : mock_p_buf[state[1].id].data();
         if (save) {
             for (unsigned i=0; i<full; ++i) pool[map[i]].writable = false;
             for (unsigned i=tail; i<o.page_count; ++i) {
@@ -106,12 +110,12 @@ class MockDriver : public IBackendDriver {
                 dst.fill(0);
                 std::copy_n(pool[o.pages[0].id].tokens.begin(),o.anchor_pos%64,dst.begin());
             }
-            std::memcpy(image.data(),header.data(),256);
+            std::memcpy(hdr_dst,header.data(),256);
             // The fixture reconstructs sampler counts from KV token IDs.
-            std::memcpy(mock_p_buf[state[1].id].data(),header.data(),128);
+            std::memcpy(body_dst,header.data(),128);
         } else {
-            if (std::memcmp(image.data(),header.data(),256) ||
-                std::memcmp(mock_p_buf[state[1].id].data(),header.data(),128)) return false;
+            if (std::memcmp(hdr_dst,header.data(),256) ||
+                std::memcmp(body_dst,header.data(),128)) return false;
             for (unsigned i=0; i<full; ++i) {
                 auto& page = pool[map[i] = o.pages[i].id];
                 ++page.refs; page.writable = false;
@@ -219,7 +223,7 @@ public:
         for (unsigned i = 0; i < o.device_count; ++i)
             if (o.device_ids[i] < 0 || std::find(o.device_ids, o.device_ids+i, o.device_ids[i]) != o.device_ids+i)
                 return status(1);
-        if (o.required_features & ~(64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE)) return status(2);
+        if (o.required_features & ~(64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE | HDLAB_FEATURE_VRAM_STATE_RAM)) return status(2);
         if (!manifest.take(o.manifest_fd, o.manifest_bytes) || !bundle.take(o.bundle_fd, o.bundle_bytes)) {
             manifest.clear(); bundle.clear(); return status(7);
         }
@@ -229,7 +233,7 @@ public:
         extent = o.bundle_bytes;
         g.generation = last_generation = o.generation;
         g.id = ++group_id;
-        p.feature_bits = 64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE;
+        p.feature_bits = 64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE | HDLAB_FEATURE_VRAM_STATE_RAM;
         ranks = p.device_count = o.device_count;
         for (unsigned i = 0; i < ranks; ++i) {
             auto& d = p.devices[i];
@@ -251,7 +255,7 @@ public:
             a.max_image_tiles || a.graph_count || a.graph_rows[0] || a.graph_rows[1]) return status(2);
         config = a;
         c.layout_id = ++layout; c.generation = g.generation; c.vocab = vocab;
-        c.context_tokens = 1 << 20; c.rank_count = ranks; c.feature_bits = 64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE;
+        c.context_tokens = 1 << 20; c.rank_count = ranks; c.feature_bits = 64 | HDLAB_FEATURE_VRAM_PREFIX_CACHE | HDLAB_FEATURE_VRAM_STATE_RAM;
         for (unsigned i = 0; i < ranks; ++i) {
             c.ranks[i] = caps(i);
             c.bundle_align[i] = 64; c.bundle_state_bytes[i] = 128; c.bundle_page_bytes[i] = 256;
@@ -293,10 +297,18 @@ public:
             !o.bundle_generation || !o.bundle_id || o.anchor_pos > (1 << 20) ||
             !records(o.pages, o.page_count, transfer_pages.size())) return status(1);
         const auto full = o.anchor_pos/64, tail = uint64_t(o.anchor_pos%64 != 0), k = full+tail;
+        const auto state_start = (restore ? full : 0) + 2*tail;
+        const bool vram_ram = vram && o.page_count == state_start;
         if (vram) {
-            if (ranks != 1 || !full || o.shm_offset != (restore ? k : tail) ||
-                o.shm_bytes != 384 || o.page_count != (restore ? k+tail : 2*tail)+2)
+            if (ranks != 1 || !full || o.shm_bytes != 384)
                 return status(1);
+            if (vram_ram) {
+                if (!mapping.data || o.shm_offset % 64 ||
+                    o.shm_offset > extent || o.shm_bytes > extent - o.shm_offset)
+                    return status(1);
+            } else if (o.shm_offset != (restore ? k : tail) || o.page_count != state_start + 2) {
+                return status(1);
+            }
         } else if (!mapping.data || o.page_count != k || o.shm_offset % 64 ||
             o.shm_bytes != ranks * (128ULL + 256ULL * k) ||
             o.shm_offset > extent || o.shm_bytes > extent - o.shm_offset) return status(1);

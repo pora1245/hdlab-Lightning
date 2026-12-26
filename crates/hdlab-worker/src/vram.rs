@@ -9,6 +9,9 @@ pub struct VramStats {
     pub evictions: u64,
     pub pinned_vram_pages: u64,
     pub reclaimable_pages: u64,
+    pub state_vram_pages: u64,
+    pub state_ram_bytes: u64,
+    pub state_ram_slots: u64,
 }
 #[derive(Clone)]
 pub(super) struct VramEntry {
@@ -17,6 +20,7 @@ pub(super) struct VramEntry {
     pub prefix: Arc<[u32]>,
     pub media: Arc<[MediaTag]>,
     pub pages: Arc<[u64]>,
+    pub state_slot: Option<u32>,
     pub packed: u64,
     in_flight: usize,
     pin_until: Option<Instant>,
@@ -50,6 +54,10 @@ impl VramEntry {
         for &id in states {
             b.extend((id as u32).to_le_bytes())
         }
+        if let Some(slot) = self.state_slot {
+            debug_assert!(states.is_empty());
+            b.extend(slot.to_le_bytes());
+        }
         b
     }
 }
@@ -72,17 +80,56 @@ pub(super) struct VramPrefixCache {
     dirty: HashSet<u64>,
     restored: HashMap<u64, u64>,
     pub owners: HashMap<u64, (Namespace, Arc<[MediaTag]>)>,
+    state_ram_slot_bytes: u64,
+    state_ram_total_slots: usize,
+    free_state_slots: Vec<u32>,
+    pub(super) dead_state_slots: Vec<u32>,
+    occupied_state_slots: usize,
+    saving_state_slots: usize,
+    reclaiming_state_slots: usize,
 }
 impl VramPrefixCache {
     fn lookup(&self, ns: Namespace, t: &[u32], media: &[MediaTag]) -> Option<u64> {
         // Each cache belongs to one sealed worker layout.
         self.index.longest_with_media(ns, self.layout_id, t, media)
     }
+    #[cfg(test)]
     pub fn new(layout_id: u64) -> Self {
-        Self {
+        Self::with_state_config(layout_id, 0, 0, 0)
+    }
+    pub fn with_state_config(
+        layout_id: u64,
+        state_vram_pages: u64,
+        state_ram_slots: usize,
+        state_ram_slot_bytes: u64,
+    ) -> Self {
+        let mut cache = Self {
             layout_id,
+            state_ram_slot_bytes,
+            state_ram_total_slots: state_ram_slots,
+            free_state_slots: (0..state_ram_slots as u32).rev().collect(),
             ..Self::default()
-        }
+        };
+        cache.stats.state_vram_pages = state_vram_pages;
+        cache
+    }
+    fn state_ram_active_slots(&self) -> usize {
+        self.occupied_state_slots
+            + self.saving_state_slots
+            + self.dead_state_slots.len()
+            + self.reclaiming_state_slots
+    }
+    pub(super) fn state_ram_occupied_bytes(&self) -> u64 {
+        (self.state_ram_active_slots() as u64).saturating_mul(self.state_ram_slot_bytes)
+    }
+    fn refresh_state_stats(&mut self) {
+        let active = self.state_ram_active_slots();
+        debug_assert_eq!(
+            self.free_state_slots.len() + active,
+            self.state_ram_total_slots
+        );
+        self.stats.state_ram_slots = active as u64;
+        self.stats.state_ram_bytes = (active as u64).saturating_mul(self.state_ram_slot_bytes);
     }
     // Change only the affected pages. Reclaimability also depends on live
     // leases, so reconcile their holder counts after reservation or release.
@@ -120,6 +167,11 @@ impl VramPrefixCache {
             let entry = self.entries.remove(&id).unwrap();
             kv.set_reclaimable_pages(0);
             kv.release_retained_pages(&entry.pages);
+            if let Some(slot) = entry.state_slot {
+                self.occupied_state_slots -= 1;
+                self.dead_state_slots.push(slot);
+                self.refresh_state_stats();
+            }
         }
     }
     fn unhold(&mut self, id: u64, kv: &mut KvAdmission) {
@@ -197,19 +249,15 @@ impl VramPrefixCache {
         self.refresh(kv);
         occupied(kv)
     }
-    pub fn make_room(&mut self, kv: &mut KvAdmission, required: u64) -> bool {
-        self.refresh(kv);
-        let deficit = required.saturating_sub(kv.free_pages());
-        if deficit == 0 {
-            return true;
-        }
-        if self.stats.reclaimable_pages < deficit {
-            return false;
-        }
+    fn eviction_candidates(&self, state_ram_only: bool) -> Vec<(bool, Instant, u64)> {
         let mut candidates: Vec<_> = self
             .entries
             .values()
-            .filter(|e| e.pin_until.is_none() && e.in_flight == 0)
+            .filter(|e| {
+                e.pin_until.is_none()
+                    && e.in_flight == 0
+                    && (!state_ram_only || e.state_slot.is_some())
+            })
             .map(|e| {
                 // All descendants must lie on one chain, even for a
                 // multi-turn conversation with several intermediate cuts.
@@ -237,7 +285,18 @@ impl VramPrefixCache {
             })
             .collect();
         candidates.sort_unstable();
-        for (_, _, id) in candidates {
+        candidates
+    }
+    pub fn make_room(&mut self, kv: &mut KvAdmission, required: u64) -> bool {
+        self.refresh(kv);
+        let deficit = required.saturating_sub(kv.free_pages());
+        if deficit == 0 {
+            return true;
+        }
+        if self.stats.reclaimable_pages < deficit {
+            return false;
+        }
+        for (_, _, id) in self.eviction_candidates(false) {
             self.remove(id, kv);
             self.stats.evictions += 1;
             if kv.free_pages() >= required {
@@ -246,6 +305,36 @@ impl VramPrefixCache {
         }
         self.refresh(kv);
         kv.free_pages() >= required
+    }
+    /// Anti-wipe LRU eviction for 2-tier host RAM state slots. Only evicts if
+    /// enough idle unpinned RAM-state entries exist to satisfy both byte deficit
+    /// and slot count; otherwise leaves the cache untouched.
+    pub(super) fn evict_for_state_ram(
+        &mut self,
+        kv: &mut KvAdmission,
+        deficit_bytes: u64,
+        need_slots: usize,
+    ) -> bool {
+        self.refresh(kv);
+        let by_bytes = if deficit_bytes == 0 {
+            0
+        } else {
+            deficit_bytes.div_ceil(self.state_ram_slot_bytes.max(1)) as usize
+        };
+        let target = by_bytes.max(need_slots);
+        if target == 0 {
+            return false;
+        }
+        let candidates = self.eviction_candidates(true);
+        if candidates.len() < target {
+            return false;
+        }
+        for (_, _, id) in candidates.into_iter().take(target) {
+            self.remove(id, kv);
+            self.stats.evictions += 1;
+        }
+        self.refresh(kv);
+        true
     }
 }
 impl Worker {
@@ -302,22 +391,166 @@ impl Worker {
             true
         })
     }
+    pub(super) fn state_ram_enabled(&self) -> bool {
+        self.state_ram_slots > 0 && self.state_ram_slot_bytes > 0
+    }
+    fn reclaim_dead_vram_states_inner(&self) -> Result<(u64, usize)> {
+        if !self.state_ram_enabled() {
+            return Ok((0, 0));
+        }
+        let _reclaim_guard = self.reclaim_lock.lock().unwrap();
+        let dead: Vec<u32> = {
+            let mut c = self.vram_cache.lock().unwrap();
+            if c.dead_state_slots.is_empty() {
+                return Ok((0, 0));
+            }
+            let drained = std::mem::take(&mut c.dead_state_slots);
+            c.reclaiming_state_slots += drained.len();
+            c.refresh_state_stats();
+            drained
+        };
+        let mut payload = Vec::with_capacity(dead.len() * 8);
+        for &slot in &dead {
+            payload.extend_from_slice(&u64::from(slot).to_le_bytes());
+        }
+        let restore = Rollback(Some(|| {
+            let mut c = self.vram_cache.lock().unwrap();
+            c.reclaiming_state_slots -= dead.len();
+            c.dead_state_slots.extend_from_slice(&dead);
+            c.refresh_state_stats();
+        }));
+        let req_id = (1u64 << 63) | self.reclaim_seq.fetch_add(1, Ordering::Relaxed);
+        let reply = self.connection.call(req_id, VRAM_RECLAIM, &payload)?;
+        ensure!(
+            reply.data.len() >= 8 && reply.data.len().is_multiple_of(8),
+            "invalid VRAM_RECLAIM reply length"
+        );
+        let freed = u64::from_le_bytes(reply.data[..8].try_into()?);
+        let failed: Vec<u32> = reply.data[8..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .filter_map(|raw| u32::try_from(u64::from_le_bytes(*raw)).ok())
+            .collect();
+        let mut reclaimed_slots = 0usize;
+        {
+            let mut c = self.vram_cache.lock().unwrap();
+            c.reclaiming_state_slots -= dead.len();
+            for &slot in &dead {
+                if failed.contains(&slot) {
+                    c.dead_state_slots.push(slot);
+                } else {
+                    c.free_state_slots.push(slot);
+                    reclaimed_slots += 1;
+                }
+            }
+            c.refresh_state_stats();
+        }
+        restore.commit();
+        Ok((freed, reclaimed_slots))
+    }
+    pub(super) fn reclaim_dead_vram_states(&self) -> Result<u64> {
+        Ok(self.reclaim_dead_vram_states_inner()?.0)
+    }
+    pub(super) fn evict_vram_states_for_budget(&self, deficit_bytes: u64) -> bool {
+        if !self.state_ram_enabled() || deficit_bytes == 0 {
+            return false;
+        }
+        let evicted = self.with_cache(|c, kv| c.evict_for_state_ram(kv, deficit_bytes, 0));
+        if evicted {
+            self.checkpoint_evictions.fetch_add(1, Ordering::Relaxed);
+            let _ = self.reclaim_dead_vram_states();
+        }
+        evicted
+    }
+    fn reserve_vram_state_slot(&self) -> Option<u32> {
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            if attempts > self.state_ram_slots.saturating_add(4) {
+                self.checkpoint_skipped_budget
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let ram_ckpt_used = self.ram_checkpoint_live_bytes();
+            let budget = self.checkpoint_budget_bytes.load(Ordering::Relaxed);
+            if self.checkpoint_pressure_paused.load(Ordering::Relaxed)
+                || budget < self.state_ram_slot_bytes
+            {
+                self.checkpoint_skipped_budget
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let state_budget = budget.saturating_sub(ram_ckpt_used);
+            let (reserved, has_dead, evicted_any) = self.with_cache(|c, kv| {
+                c.refresh(kv);
+                let used = c.state_ram_occupied_bytes();
+                if used.saturating_add(c.state_ram_slot_bytes) <= state_budget
+                    && let Some(slot) = c.free_state_slots.pop()
+                {
+                    c.saving_state_slots += 1;
+                    c.refresh_state_stats();
+                    return (Some(slot), false, false);
+                }
+                if !c.dead_state_slots.is_empty() {
+                    return (None, true, false);
+                }
+                let deficit_bytes = used
+                    .saturating_add(c.state_ram_slot_bytes)
+                    .saturating_sub(state_budget);
+                let need_slots = usize::from(c.free_state_slots.is_empty());
+                let evicted = c.evict_for_state_ram(kv, deficit_bytes, need_slots);
+                (None, false, evicted)
+            });
+            if let Some(slot) = reserved {
+                return Some(slot);
+            }
+            if has_dead {
+                match self.reclaim_dead_vram_states_inner() {
+                    Ok((_, reclaimed)) if reclaimed > 0 => continue,
+                    _ => {
+                        self.checkpoint_skipped_budget
+                            .fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+            }
+            if evicted_any {
+                self.checkpoint_evictions.fetch_add(1, Ordering::Relaxed);
+                match self.reclaim_dead_vram_states_inner() {
+                    Ok((_, reclaimed)) if reclaimed > 0 => continue,
+                    _ => {
+                        self.checkpoint_skipped_budget
+                            .fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+            }
+            self.checkpoint_skipped_budget
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    }
     pub fn vram_drop(&self, generation: u64, id: u64, ns: Namespace) -> bool {
-        self.with_cache(|c, kv| {
+        let (dropped, has_dead) = self.with_cache(|c, kv| {
             if generation != self.generation
                 || !c
                     .entries
                     .get(&id)
                     .is_some_and(|e| e.owner == ns && !e.revoked)
             {
-                return false;
+                return (false, false);
             }
             c.remove(id, kv);
-            true
-        })
+            (true, !c.dead_state_slots.is_empty())
+        });
+        if has_dead {
+            let _ = self.reclaim_dead_vram_states();
+        }
+        dropped
     }
     pub fn vram_reset_ns(&self, ns: Namespace) {
-        self.with_cache(|c, kv| {
+        let has_dead = self.with_cache(|c, kv| {
             c.owners.retain(|_, (owner, _)| *owner != ns);
             let ids: Vec<_> = c
                 .entries
@@ -328,7 +561,11 @@ impl Worker {
             for id in ids {
                 c.remove(id, kv)
             }
-        })
+            !c.dead_state_slots.is_empty()
+        });
+        if has_dead {
+            let _ = self.reclaim_dead_vram_states();
+        }
     }
     pub(super) fn matching(
         &self,
@@ -389,26 +626,57 @@ impl Worker {
             return 0;
         }
         let boundary = self.launch.profile().map_or(4096, |p| p.boundary as usize);
+        let min_step = self.prefill_chunk_tokens().max(64);
+        let mut explicit: Option<usize> = None;
         if let Ok(raw) = std::env::var("HDLAB_PREFIX_CACHE_STEP") {
             let trimmed = raw.trim();
-            if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            if !trimmed.is_empty() {
+                if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+                    return 0;
+                }
+                match trimmed.parse::<usize>() {
+                    Ok(step) if step >= 64 => explicit = Some(step),
+                    _ => eprintln!(
+                        "hdlab-worker: ignoring invalid HDLAB_PREFIX_CACHE_STEP={raw:?} (expected 0/off or >= 64)"
+                    ),
+                }
+            }
+        }
+        if explicit.is_none()
+            && let Some(step) = self.launch.profile().and_then(|p| p.prefix_cache_step)
+        {
+            if step == 0 {
                 return 0;
             }
-            if let Ok(step) = trimmed.parse::<usize>()
-                && step >= 64
-            {
-                return (step / 64) * 64;
-            }
+            explicit = Some(step as usize);
         }
-        if let Some(step) = self.launch.profile().and_then(|p| p.prefix_cache_step) {
-            return if step == 0 {
-                0
-            } else {
-                (step as usize / 64) * 64
-            };
-        }
-        if !self.launch.live() && self.launch.profile().is_none() {
+        if explicit.is_none() && !self.launch.live() && self.launch.profile().is_none() {
             return 0;
+        }
+        if self.state_ram_enabled() {
+            if self.checkpoint_pressure_paused.load(Ordering::Relaxed) {
+                return 0;
+            }
+            let budget = self
+                .checkpoint_budget_bytes
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.ram_checkpoint_live_bytes());
+            let max_slots =
+                (budget / self.state_ram_slot_bytes.max(1)).min(self.state_ram_slots as u64);
+            if max_slots < 2 {
+                return 0;
+            }
+            let chosen = match explicit {
+                Some(step) => step.max(min_step),
+                None => {
+                    if boundary >= 4096 && max_slots >= 8 {
+                        (boundary / 2).max(min_step)
+                    } else {
+                        boundary.max(min_step)
+                    }
+                }
+            };
+            return (chosen / 64) * 64;
         }
         let kv = self.admission.lock().unwrap();
         let state = self.state_count.max(1) as u64;
@@ -416,46 +684,105 @@ impl Worker {
         if headroom < state.saturating_mul(4) {
             return 0;
         }
-        let min_step = self.prefill_chunk_tokens().max(64);
-        let auto = if boundary >= 4096 && headroom >= state.saturating_mul(16) {
-            (boundary / 2).max(min_step)
-        } else {
-            boundary.max(min_step)
+        let chosen = match explicit {
+            Some(step) => step.max(min_step),
+            None => {
+                if boundary >= 4096 && headroom >= state.saturating_mul(16) {
+                    (boundary / 2).max(min_step)
+                } else {
+                    boundary.max(min_step)
+                }
+            }
         };
-        (auto / 64) * 64
+        (chosen / 64) * 64
     }
     fn save_vram_inner(&self, id: u64, t: &[u32], allow_evict: bool) -> Result<Option<u64>> {
         if !self.launch.vram_prefix_cache_enabled() || t.len() < 64 {
             return Ok(None);
         }
-        let mut c = self.vram_cache.lock().unwrap();
-        let Some((owner, media)) = c.owners.get(&id).cloned() else {
-            return Ok(None);
+        let (owner, media, entry_media) = {
+            let c = self.vram_cache.lock().unwrap();
+            let Some((owner, media)) = c.owners.get(&id).cloned() else {
+                return Ok(None);
+            };
+            let entry_media: Arc<[MediaTag]> = media_for_prefix(&media, t.len()).into();
+            if let Some(key) = c.lookup(owner, t, &entry_media)
+                && c.entries[&key].prefix.len() == t.len()
+            {
+                return Ok(Some(key));
+            }
+            (owner, media, entry_media)
         };
-        let entry_media: Arc<[MediaTag]> = media_for_prefix(&media, t.len()).into();
+        let state_slot = if self.state_ram_enabled() {
+            let Some(slot) = self.reserve_vram_state_slot() else {
+                return Ok(None);
+            };
+            Some(slot)
+        } else {
+            None
+        };
+        let release_untouched = |c: &mut VramPrefixCache| {
+            if let Some(slot) = state_slot {
+                c.saving_state_slots -= 1;
+                c.free_state_slots.push(slot);
+                c.refresh_state_stats();
+            }
+        };
+        let mut c = self.vram_cache.lock().unwrap();
+        if c.owners.get(&id) != Some(&(owner, media.clone())) {
+            release_untouched(&mut c);
+            return Ok(None);
+        }
         if let Some(key) = c.lookup(owner, t, &entry_media)
             && c.entries[&key].prefix.len() == t.len()
         {
+            release_untouched(&mut c);
             return Ok(Some(key));
         }
         let mut kv = self.admission.lock().unwrap();
-        let Some(prefix) = kv.page_ids(id)?.get(..t.len() / 64) else {
+        let prefix_ids = match kv.page_ids(id) {
+            Ok(ids) => ids,
+            Err(err) => {
+                release_untouched(&mut c);
+                return Err(err);
+            }
+        };
+        let Some(prefix) = prefix_ids.get(..t.len() / 64) else {
+            release_untouched(&mut c);
             return Ok(None);
         };
         let mut pages = prefix.to_vec();
         let floor = kv.high();
         let needed = self.state_count + usize::from(t.len() % 64 != 0);
-        let effective_floor = if allow_evict {
-            floor
+        let extra = if needed == 0 {
+            Vec::new()
         } else {
-            floor.saturating_add((needed as u64).saturating_mul(3))
-        };
-        let mut extra = kv.alloc_exclusive_pages_above_floor(needed, 0, effective_floor)?;
-        if extra.is_none() && allow_evict && c.make_room(&mut kv, floor + needed as u64) {
-            extra = kv.alloc_exclusive_pages_above_floor(needed, 0, floor)?;
-        }
-        let Some(extra) = extra else {
-            return Ok(None);
+            let effective_floor = if allow_evict {
+                floor
+            } else {
+                floor.saturating_add((needed as u64).saturating_mul(3))
+            };
+            let mut allocated = match kv.alloc_exclusive_pages_above_floor(needed, 0, effective_floor) {
+                Ok(a) => a,
+                Err(err) => {
+                    release_untouched(&mut c);
+                    return Err(err);
+                }
+            };
+            if allocated.is_none() && allow_evict && c.make_room(&mut kv, floor + needed as u64) {
+                allocated = match kv.alloc_exclusive_pages_above_floor(needed, 0, floor) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        release_untouched(&mut c);
+                        return Err(err);
+                    }
+                };
+            }
+            let Some(allocated) = allocated else {
+                release_untouched(&mut c);
+                return Ok(None);
+            };
+            allocated
         };
         self.free_pages
             .store(kv.free_pages() as u32, Ordering::Release);
@@ -467,6 +794,7 @@ impl Worker {
             prefix: t.into(),
             media: entry_media,
             pages: pages.into(),
+            state_slot,
             packed: 0,
             in_flight: 0,
             pin_until: None,
@@ -476,36 +804,59 @@ impl Worker {
         drop(kv);
         drop(c);
         let guard = Rollback(Some(|| {
-            self.with_cache(|_, kv| kv.release_retained_pages(&extra))
+            self.with_cache(|c, kv| {
+                kv.release_retained_pages(&extra);
+                if let Some(slot) = state_slot {
+                    c.saving_state_slots -= 1;
+                    c.dead_state_slots.push(slot);
+                    c.refresh_state_stats();
+                }
+            })
         }));
-        // The rollback guard owns both the state pages and any private tail.
+        // The rollback guard owns state pages/RAM slot and any private tail.
         let reply = match self.connection.call(id, VRAM_SAVE, &e.wire(None)) {
             Ok(reply) => reply,
             Err(err) => {
                 eprintln!("VRAM save failed for {id}: {err}");
+                drop(guard);
+                let _ = self.reclaim_dead_vram_states();
                 return Ok(None);
             }
         };
         e.packed = u64::from_le_bytes(reply.data.as_slice().try_into()?);
         if e.packed == 0 {
+            drop(guard);
+            let _ = self.reclaim_dead_vram_states();
             return Ok(None);
         }
         if e.packed == u64::MAX {
             eprintln!("VRAM save rejected for {id}");
+            drop(guard);
+            let _ = self.reclaim_dead_vram_states();
             return Ok(None);
         }
-        self.with_cache(|c, kv| {
+        let (result, need_reclaim) = self.with_cache(|c, kv| {
             if c.owners.get(&id) != Some(&(owner, media)) {
                 kv.release_retained_pages(&extra);
+                if let Some(slot) = state_slot {
+                    c.saving_state_slots -= 1;
+                    c.dead_state_slots.push(slot);
+                    c.refresh_state_stats();
+                }
                 guard.commit();
-                return Ok(None);
+                return (Ok(None), state_slot.is_some());
             }
             if let Some(key) = c.lookup(owner, t, &e.media)
                 && c.entries[&key].prefix.len() == t.len()
             {
                 kv.release_retained_pages(&extra);
+                if let Some(slot) = state_slot {
+                    c.saving_state_slots -= 1;
+                    c.dead_state_slots.push(slot);
+                    c.refresh_state_stats();
+                }
                 guard.commit();
-                return Ok(Some(key));
+                return (Ok(Some(key)), state_slot.is_some());
             }
             kv.retain_pages(e.shared());
             let key = e.id;
@@ -513,9 +864,18 @@ impl Worker {
                 .insert_with_media(owner, c.layout_id, t, &e.media, key);
             c.entries.insert(key, Arc::new(e));
             c.account(key, true);
+            if state_slot.is_some() {
+                c.saving_state_slots -= 1;
+                c.occupied_state_slots += 1;
+                c.refresh_state_stats();
+            }
             guard.commit();
-            Ok(Some(key))
-        })
+            (Ok(Some(key)), !c.dead_state_slots.is_empty())
+        });
+        if need_reclaim {
+            let _ = self.reclaim_dead_vram_states();
+        }
+        result
     }
     pub(super) fn advance_with_page(&self, id: u64) -> Result<Option<u64>> {
         loop {
@@ -557,6 +917,7 @@ fn vision_tail_free_idle_and_active() -> Result<()> {
             prefix: prefix.into(),
             media: Arc::from([]),
             pages: pages.into(),
+            state_slot: None,
             packed: 0,
             in_flight: 1,
             pin_until: None,
@@ -614,6 +975,7 @@ fn eviction_preserves_shared_text_root_across_image_branches() -> Result<()> {
                 prefix: prefix.into(),
                 media,
                 pages: kv.alloc_exclusive_pages(len / 64, 0)?.unwrap().into(),
+                state_slot: None,
                 packed: 1,
                 in_flight: 0,
                 pin_until: None,
@@ -632,6 +994,72 @@ fn eviction_preserves_shared_text_root_across_image_branches() -> Result<()> {
     assert!(cache.make_room(&mut kv, required));
     assert_eq!(cache.lookup(ns, &tokens, &a), Some(2));
     assert_eq!(cache.lookup(ns, &tokens, &b), Some(1));
+    assert_eq!(cache.stats.evictions, 1);
+    Ok(())
+}
+
+#[test]
+fn state_ram_eviction_prefers_linear_ancestors_and_respects_anti_wipe() -> Result<()> {
+    let ns = Namespace {
+        cache_salt: 1,
+        namespace_epoch: 1,
+        nonce: 1,
+    };
+    let mut kv = KvAdmission::new(32, Default::default())?;
+    let slot_bytes = 4096u64;
+    let mut cache = VramPrefixCache::with_state_config(1, 0, 4, slot_bytes);
+    let tokens = [7u32; 192];
+    let now = Instant::now();
+    // Chain: 64 -> 128 -> 192 sharing pages; 192 is the tip, 64 and 128 are linear ancestors.
+    let shared_pages = kv.alloc_exclusive_pages(3, 0)?.unwrap();
+    for (idx, (id, len, age)) in [(1u64, 64usize, 3u64), (2, 128, 2), (3, 192, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let slot = cache.free_state_slots.pop().unwrap();
+        let entry_pages: Arc<[u64]> = shared_pages[..len / 64].into();
+        if idx > 0 {
+            kv.retain_pages(&entry_pages);
+        }
+        cache.index.insert(ns, 1, &tokens[..len], id);
+        cache.entries.insert(
+            id,
+            Arc::new(VramEntry {
+                id,
+                owner: ns,
+                prefix: tokens[..len].into(),
+                media: Arc::from([]),
+                pages: entry_pages,
+                state_slot: Some(slot),
+                packed: 384,
+                in_flight: 0,
+                pin_until: if id == 3 {
+                    Some(now + Duration::from_secs(60))
+                } else {
+                    None
+                },
+                last_used: now - Duration::from_secs(age),
+                revoked: false,
+            }),
+        );
+        cache.account(id, true);
+        cache.occupied_state_slots += 1;
+    }
+    cache.refresh_state_stats();
+    assert_eq!(cache.stats.state_vram_pages, 0);
+    assert_eq!(cache.stats.state_ram_slots, 3);
+    assert_eq!(cache.stats.state_ram_bytes, 3 * slot_bytes);
+    // Unsatisfiable deficit (need 3 slots evicted, only 2 unpinned): anti-wipe keeps all 3!
+    assert!(!cache.evict_for_state_ram(&mut kv, 3 * slot_bytes, 0));
+    assert_eq!(cache.entries.len(), 3);
+    assert!(cache.dead_state_slots.is_empty());
+    // Satisfiable deficit (1 slot): evicts oldest linear ancestor (id=1), keeps tip (id=3).
+    assert!(cache.evict_for_state_ram(&mut kv, slot_bytes, 1));
+    assert_eq!(cache.entries.len(), 2);
+    assert!(!cache.entries.contains_key(&1));
+    assert!(cache.entries.contains_key(&2));
+    assert!(cache.entries.contains_key(&3));
+    assert_eq!(cache.dead_state_slots.len(), 1);
     assert_eq!(cache.stats.evictions, 1);
     Ok(())
 }

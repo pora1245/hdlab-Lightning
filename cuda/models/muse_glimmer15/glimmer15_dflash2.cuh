@@ -126,6 +126,37 @@ __global__ void gather_context(const __nv_bfloat16* src, __nv_bfloat16* dst,
     }
 }
 
+// Compact arbitrary non-contiguous accepted tap rows in-place within one slot's
+// slice [0..count-1] in strictly ascending destination order (src >= i).
+// Each thread owns one column slice across all rows -> zero data races.
+__global__ __launch_bounds__(256, 4)
+void compact_taps_inplace(__nv_bfloat16* __restrict__ tap_base,
+                          uint32_t* __restrict__ positions,
+                          uint32_t width,
+                          uint32_t position0,
+                          uint32_t count,
+                          uint64_t local_nibbles) {
+    if (blockIdx.x == 0u && threadIdx.x < count) {
+        positions[threadIdx.x] = position0 + threadIdx.x;
+    }
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((width & 7u) == 0u) {
+        const uint32_t w8 = width >> 3;
+        if (col >= w8) return;
+        auto* base = reinterpret_cast<uint4*>(tap_base);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t src = uint32_t((local_nibbles >> (i * 4u)) & 0xfu);
+            if (src != i) base[size_t(i) * w8 + col] = base[size_t(src) * w8 + col];
+        }
+    } else {
+        if (col >= width) return;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t src = uint32_t((local_nibbles >> (i * 4u)) & 0xfu);
+            if (src != i) tap_base[size_t(i) * width + col] = tap_base[size_t(src) * width + col];
+        }
+    }
+}
+
 template<bool Rht, bool Batched>
 __global__ __launch_bounds__(256, Rht ? 2 : 4)
 void dflash2_ctx_store_kv_batched_kernel(const __nv_bfloat16* __restrict__ k_in,
@@ -496,10 +527,52 @@ struct SelectorRowsBF16 {
     }
 };
 
+inline constexpr uint32_t kDdtreeMode = 1u << 31;
+inline constexpr uint32_t kDdtreePrimaryBit = 0x80u;
+inline constexpr uint32_t kDdtreeParentMask = 0x7fu;
+
 struct DraftPick {
     int32_t id;
     float log_confidence;
+    uint32_t parent; // DDTree: bits 0..6 = parent local row (0..14), bit 7 = primary q child.
 };
+
+struct DdtreeNode {
+    float path_lp;
+    float cond_lp;
+    int32_t token_id;
+    uint8_t parent_local;
+    uint8_t depth;
+    uint8_t is_primary;
+    uint8_t valid;
+};
+
+__device__ __forceinline__ bool ddtree_worse(const DdtreeNode& a, const DdtreeNode& b) {
+    if (a.path_lp != b.path_lp) return a.path_lp < b.path_lp;
+    if (a.parent_local != b.parent_local) return a.parent_local > b.parent_local;
+    return a.token_id > b.token_id;
+}
+
+__device__ __forceinline__ void ddtree_frontier_push(DdtreeNode* frontier, const DdtreeNode& entry) {
+    int slot = -1;
+    for (int f = 0; f < 16; ++f) {
+        if (!frontier[f].valid) {
+            slot = f;
+            break;
+        }
+    }
+    if (slot >= 0) {
+        frontier[slot] = entry;
+        return;
+    }
+    int worst = 0;
+    for (int f = 1; f < 16; ++f) {
+        if (ddtree_worse(frontier[f], frontier[worst])) worst = f;
+    }
+    if (ddtree_worse(frontier[worst], entry)) {
+        frontier[worst] = entry;
+    }
+}
 
 // Exclude terminal children before drawing. Dropping them after sampling
 // would condition the proposal on survival without renormalizing q.
@@ -561,7 +634,7 @@ __device__ inline void sample_selector(const DraftBlock& block, unsigned step, u
         q.count = n;
         q.chosen_id = tokens[chosen];
         q.chosen_prob = upper[chosen] - (chosen ? upper[chosen-1] : 0.);
-        pick = {q.chosen_id, block.confidence ? logf(fmaxf(q.chosen_prob,1e-30f)) : 0.f};
+        pick = {q.chosen_id, block.confidence ? logf(fmaxf(q.chosen_prob,1e-30f)) : 0.f, 0u};
     }
 }
 
@@ -603,8 +676,165 @@ void dflash2_selector_walk_kernel(const int32_t* __restrict__ cand_ids,
     }
     const uint32_t tid = threadIdx.x;
     __shared__ int32_t sm_prev_tok;
+    __shared__ DdtreeNode dd_frontier[16];
+    __shared__ int32_t dd_tok[16];
+    __shared__ uint8_t dd_depth[16];
+    __shared__ float dd_cum_lp[16];
+    __shared__ uint32_t dd_expand_parent;
+    __shared__ uint32_t dd_expand_step;
+    __shared__ uint32_t dd_stop_expand;
     if (!block.output_count) return; // graph padding
     const uint32_t out = block.output_start;
+    const unsigned lane = tid & 31, warp = tid >> 5;
+    if (block.roots == kDdtreeMode) {
+        // GPU-native 16-node Best-First DDTree over top-K bilinear selector scores.
+        // Zero dynamic allocation, zero host sync, 100% CUDA Graph safe.
+        const uint32_t max_depth = block.length > 0 ? (block.length - 1u) : 0u;
+        if (!tid) {
+            dd_tok[0] = anchor_id;
+            dd_depth[0] = 0u;
+            dd_cum_lp[0] = 0.f;
+            for (int f = 0; f < 16; ++f) dd_frontier[f].valid = 0u;
+            dd_expand_parent = 0u;
+            dd_expand_step = 0u;
+            dd_stop_expand = (max_depth == 0u) ? 1u : 0u;
+            sm_prev_tok = anchor_id;
+        }
+        __syncthreads();
+        for (uint32_t iter = 0; iter < block.output_count; ++iter) {
+            const uint32_t stop_expand = dd_stop_expand;
+            __syncthreads();
+            if (!stop_expand) {
+                const uint32_t s = first + dd_expand_step;
+                const int32_t ptok = sm_prev_tok;
+                const size_t h_off = size_t(s) * R;
+                const auto* ids = cand_ids + size_t(s) * K;
+                for (unsigned c = warp; c < K; c += 8) {
+                    float parts[8];
+                    #pragma unroll
+                    for (unsigned g = 0; g < 8; ++g) {
+                        float x = 0;
+                        for (unsigned r = lane + 32 * g; r < R; r += 256)
+                            x += (pred_cb.at(ptok, R, r) * __bfloat162float(sel_h[h_off + r]))
+                                 * succ_cb.at(ids[c], R, r);
+                        parts[g] = x;
+                    }
+                    #pragma unroll
+                    for (unsigned g = 0; g < 8; ++g) {
+                        #pragma unroll
+                        for (int d = 16; d; d /= 2) parts[g] += __shfl_xor_sync(~0u, parts[g], d);
+                    }
+                    #pragma unroll
+                    for (int d = 4; d; d /= 2)
+                        for (int i = 0; i < d; ++i) parts[i] += parts[i + d];
+                    if (!lane) scores[c] = unary_vals[size_t(s) * K + c] + parts[0];
+                }
+                __syncthreads();
+                const uint32_t parent_idx = dd_expand_parent;
+                const uint8_t child_depth = uint8_t(dd_expand_step + 1u);
+                if (block.draft_temp > 0) {
+                    DraftPick tmp_pick{};
+                    auto& q = proposals[size_t(block.slot_id) * max_k + parent_idx];
+                    sample_selector(block, dd_expand_step, parent_idx, ids, scores, K, q, tmp_pick);
+                    __syncthreads();
+                    if (!tid) {
+                        const float base_lp = dd_cum_lp[parent_idx];
+                        float peak_p = 1e-13f;
+                        for (unsigned m = 0; m < q.count; ++m) {
+                            const double pm = q.probs[m];
+                            if (pm > 0.0 && pm <= 1.0 && float(pm) > peak_p) peak_p = float(pm);
+                        }
+                        for (unsigned m = 0; m < q.count; ++m) {
+                            const int32_t cid = q.ids[m];
+                            const double pm = q.probs[m];
+                            const float prob = (pm > 0.0 && pm <= 1.0) ? float(pm) : 1e-13f;
+                            const bool is_chosen = (cid == q.chosen_id);
+                            const float cond_lp = logf(fmaxf(prob, 1e-30f));
+                            // Prioritize q.chosen_id ahead of non-chosen residual siblings of the
+                            // same parent so speculative rejection sampling q remains attachable;
+                            // discount residual siblings by 0.5x (-ln 2) to reflect mismatch mass.
+                            const float rank_step = is_chosen
+                                ? logf(fmaxf(fmaxf(prob, peak_p), 1e-30f))
+                                : (logf(fmaxf(prob, 1e-13f)) - 0.69314718f);
+                            DdtreeNode entry{base_lp + rank_step, cond_lp, cid,
+                                             uint8_t(parent_idx), child_depth,
+                                             uint8_t(is_chosen ? 1u : 0u), 1u};
+                            ddtree_frontier_push(dd_frontier, entry);
+                        }
+                    }
+                } else if (!tid) {
+                    const float base_lp = dd_cum_lp[parent_idx];
+                    // Deduplicate identical token IDs under the same parent in-place.
+                    for (uint32_t c = 0; c < K; ++c) {
+                        float sc = float(scores[c]);
+                        if (isnan(sc) || isinf(sc)) sc = -1e30f;
+                        bool dup = false;
+                        for (uint32_t p = 0; p < c; ++p) {
+                            if (ids[p] == ids[c]) {
+                                if (sc > float(scores[p])) scores[p] = double(sc);
+                                dup = true;
+                                break;
+                            }
+                        }
+                        scores[c] = dup ? -INFINITY : double(sc);
+                    }
+                    float peak = -1e30f;
+                    for (uint32_t c = 0; c < K; ++c) {
+                        if (scores[c] > -INFINITY && float(scores[c]) > peak) peak = float(scores[c]);
+                    }
+                    float mass = 0.f;
+                    for (uint32_t c = 0; c < K; ++c) {
+                        if (scores[c] > -INFINITY) mass += __expf(float(scores[c]) - peak);
+                    }
+                    const float log_mass = __logf(fmaxf(mass, 1e-30f));
+                    for (uint32_t c = 0; c < K; ++c) {
+                        if (scores[c] == -INFINITY) continue;
+                        const float cond_lp = (float(scores[c]) - peak) - log_mass;
+                        DdtreeNode entry{base_lp + cond_lp, cond_lp, ids[c],
+                                         uint8_t(parent_idx), child_depth, 0u, 1u};
+                        ddtree_frontier_push(dd_frontier, entry);
+                    }
+                }
+            }
+            if (!tid) {
+                int best = -1;
+                for (int f = 0; f < 16; ++f) {
+                    if (!dd_frontier[f].valid) continue;
+                    if (best < 0 || ddtree_worse(dd_frontier[best], dd_frontier[f])) best = f;
+                }
+                const uint32_t node_local = iter + 1u;
+                if (best >= 0) {
+                    const DdtreeNode chosen = dd_frontier[best];
+                    dd_frontier[best].valid = 0u;
+                    picks[out + iter] = {
+                        chosen.token_id,
+                        log_confidence ? chosen.cond_lp : 0.f,
+                        uint32_t(chosen.parent_local) | (chosen.is_primary ? kDdtreePrimaryBit : 0u)
+                    };
+                    dd_tok[node_local] = chosen.token_id;
+                    dd_depth[node_local] = chosen.depth;
+                    dd_cum_lp[node_local] = chosen.path_lp;
+                    if (iter + 1u < block.output_count && chosen.depth < max_depth) {
+                        dd_expand_parent = node_local;
+                        dd_expand_step = chosen.depth;
+                        sm_prev_tok = chosen.token_id;
+                        dd_stop_expand = 0u;
+                    } else {
+                        dd_stop_expand = 1u;
+                    }
+                } else {
+                    const int32_t fallback_tok = iter > 0u ? dd_tok[1] : cand_ids[size_t(first) * K];
+                    picks[out + iter] = {fallback_tok, log_confidence ? -30.f : 0.f, 0u};
+                    dd_tok[node_local] = fallback_tok;
+                    dd_depth[node_local] = 1u;
+                    dd_cum_lp[node_local] = -30.f;
+                    dd_stop_expand = 1u;
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
     uint32_t step = 0, branch = 0;
     if (!tid) sm_prev_tok = anchor_id;
     __syncthreads();
@@ -621,7 +851,6 @@ void dflash2_selector_walk_kernel(const int32_t* __restrict__ cand_ids,
         const int32_t ptok = sm_prev_tok;
         const size_t h_off = size_t(s) * R;
         const auto* ids = cand_ids + size_t(s) * K;
-        const unsigned lane = tid & 31, warp = tid >> 5;
         // One warp reproduces the eight old warp partials per candidate.
         // The second xor tree is evaluated in the same order as before.
         for (unsigned c=warp;c<K;c+=8) {
@@ -663,7 +892,7 @@ void dflash2_selector_walk_kernel(const int32_t* __restrict__ cand_ids,
                     }
                     if (sc>best_score) { best_score = sc; best_c = c; }
                 }
-                pick = {ids[best_c], log_confidence ? -__logf(mass) : 0.f};
+                pick = {ids[best_c], log_confidence ? -__logf(mass) : 0.f, 0u};
             }
             sm_prev_tok = pick.id;
             if (!j && block.roots) {
@@ -691,7 +920,7 @@ void dflash2_selector_walk_kernel(const int32_t* __restrict__ cand_ids,
                     // No distinct nonterminal left: duplicate roots are
                     // discarded by the planner, never used as proposals.
                     used = best < 0 ? pick.id : ids[best];
-                    picks[out + dst] = {used, 0.f};
+                    picks[out + dst] = {used, 0.f, 0u};
                 }
             }
         }
@@ -1288,9 +1517,9 @@ struct DFlash2Engine : DraftScratch {
         DraftBlock block{d.slot_id, uint32_t(d.committed_pos), row, 1 + d.draft_k,
                          anchor, uint32_t(a.logprobs_requested)};
         block.output_count = d.draft_k;
-        // On proposal only, verify_kind is a bitset of branch starts.
+        // On proposal only, verify_kind is either kDdtreeMode or a bitset of branch starts.
         block.roots = d.verify_kind;
-        if (block.roots) {
+        if (block.roots && block.roots != kDdtreeMode) {
             uint32_t longest = 0, start = 0;
             for (uint32_t i = 1; i <= d.draft_k; ++i) {
                 if (i == d.draft_k || (block.roots & (1u << i))) {

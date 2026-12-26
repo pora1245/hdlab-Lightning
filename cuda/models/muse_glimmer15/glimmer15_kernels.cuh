@@ -485,10 +485,29 @@ struct VerifyRow {
     uint32_t kv_pos;  // Contiguous physical KV storage position during verify (= committed_pos + j).
 };
 
+// Return the d-th (0-indexed) set bit position in a 32-bit ancestor mask.
+// Branchless POPC binary search: zero loops, zero local memory / register spills.
+__device__ __forceinline__ unsigned nth_set_bit_32(unsigned word, unsigned d) {
+    unsigned pos = 0;
+    unsigned c = __popc(word & 0xffffu);
+    if (d >= c) { d -= c; pos += 16; word >>= 16; }
+    c = __popc(word & 0xffu);
+    if (d >= c) { d -= c; pos += 8; word >>= 8; }
+    c = __popc(word & 0xfu);
+    if (d >= c) { d -= c; pos += 4; word >>= 4; }
+    c = __popc(word & 0x3u);
+    if (d >= c) { d -= c; pos += 2; word >>= 2; }
+    if (d >= (word & 1u)) { pos += 1; }
+    return pos;
+}
+
 // Keep all split boundaries, tiles and reduction lanes in logical
-// sequence order. Only the KV lookup and mask use the flattened row.
-__device__ __forceinline__ unsigned branch_kv(unsigned logical, unsigned root, unsigned gap) {
-    return logical > root ? logical + gap : logical;
+// sequence order. For verify tokens (logical > root), map logical depth
+// d = logical - root to the d-th ancestor's physical KV offset via word.
+// Bit-exact with contiguous gap shifting for linear/root-branched trees
+// and exact for arbitrary non-contiguous DDTree paths.
+__device__ __forceinline__ unsigned branch_kv(unsigned logical, unsigned root, unsigned word) {
+    return logical > root ? root + nth_set_bit_32(word, logical - root) : logical;
 }
 
 // Fused per-head weight-less QK-Norm (+ qk_scale_factor on Q) + optional half-split RoPE + KV cache store
@@ -759,7 +778,6 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, 
     const unsigned end = Draft ? a.pos0 + length : pos + 1;
     const unsigned root = Masked ? a.positions[a.verify[row].base] : end;
     const unsigned word = Masked ? a.verify[row].word : 0;
-    const unsigned gap = Masked ? a.verify[row].kv_pos - pos : 0;
     const unsigned splits = Split ? rht_splits(end - start, gridDim.z) : 1;
     if (blockIdx.z >= splits) return;
 
@@ -779,7 +797,7 @@ void rht_attention_kernel(RhtAttention a, Out* out, AttentionPartial* partials, 
     float m = -1e30f, mass = 0.f;
     const KvSpans spans(start, a.capacity, a.tables);
     for (unsigned i = start + blockIdx.z * groups + group; i < end; i += groups * splits) {
-        const unsigned t = branch_kv(i, root, gap);
+        const unsigned t = Masked ? branch_kv(i, root, word) : i;
         if constexpr (Masked) {
             if (t >= root && !(word & (1u << (t - root)))) continue;
         }
@@ -985,7 +1003,6 @@ void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
     if (blockIdx.z >= splits) return;
     const unsigned root = Masked ? a.positions[a.verify[row].base] : end;
     const unsigned word = Masked ? a.verify[row].word : 0;
-    const unsigned gap = Masked ? a.verify[row].kv_pos - pos : 0;
     const unsigned tid = threadIdx.x, team = tid / 128, i = tid % 128;
     const unsigned stream = i / 8, lane = i % 8;
     const size_t first = size_t(row) * a.heads + h0;
@@ -1011,8 +1028,10 @@ void rht_grouped_kernel(RhtAttention a, Out* out, AttentionPartial* partials) {
 
     const KvSpans spans(start, a.capacity, a.tables);
     for (unsigned base = start + blockIdx.z * 16; base < end; base += 16 * splits) {
-        const unsigned t = branch_kv(base + stream, root, gap);
-        const bool valid = base + stream < end && (!Masked || t < root || (word & (1u << (t - root))));
+        const unsigned logical = base + stream;
+        const bool in_range = logical < end;
+        const unsigned t = (Masked && in_range) ? branch_kv(logical, root, word) : logical;
+        const bool valid = in_range && (!Masked || t < root || (word & (1u << (t - root))));
         __syncthreads();
         if (!team && valid) sm.kv.load(a, slot, spans.physical(t), h0 / 16, stream);
         __syncthreads();
@@ -1191,9 +1210,8 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     const uint32_t slot = slot_ids[row];
     const uint32_t start = (is_sliding && pos + 1u > sliding_window) ? (pos + 1u - sliding_window) : 0u;
     const uint32_t end = pos + 1u;
-    const uint32_t gap = Masked ? verify[row].kv_pos - pos : 0;
-    // Earlier positions are committed prefix. The host validates contiguous
-    // chains of at most 16 rows, so the causal bound also bounds the bit index.
+    // Earlier positions are committed prefix. Each verify row's ancestor bitmask
+    // maps logical depths > root to exact physical KV offsets (including non-contiguous trees).
     const uint32_t root = Masked ? positions[verify[row].base] : end;
     const uint32_t word = Masked ? verify[row].word : 0u;
     // The BF16 merge selects splits by logical length, even across physical gaps.
@@ -1224,7 +1242,7 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
         ? (start / window_or_pages) * window_or_pages : 0u;
     const uint32_t first = start + (Split ? blockIdx.z * WARPS : 0u) + warp;
     for (uint32_t logical = first; logical < end; logical += WARPS * splits) {
-        const uint32_t t = branch_kv(logical, root, gap);
+        const uint32_t t = Masked ? branch_kv(logical, root, word) : logical;
         if constexpr (Masked) {
             if (t >= root && !(word & (1u << (t - root)))) continue;
         }
@@ -1540,7 +1558,7 @@ __device__ __forceinline__ void attention_tc_tile(
 __device__ __forceinline__ unsigned tc_verify_splits(const RhtAttention& a, unsigned row, unsigned limit) {
     const unsigned pos = a.positions[row];
     const unsigned end = pos + 1u;
-    const unsigned start = a.window && pos + 1u > a.window ? pos + 1u - a.window : 0u;
+    const unsigned start = a.window && end > a.window ? end - a.window : 0u;
     return rht_splits(end - start, limit);
 }
 
@@ -1548,89 +1566,158 @@ __device__ __forceinline__ bool tc_verify_compatible(const RhtAttention& a, unsi
                                                      unsigned limit) {
     return a.positions[r0] != UINT32_MAX && a.positions[r1] != UINT32_MAX &&
            a.slots[r0] == a.slots[r1] && a.verify[r0].base == a.verify[r1].base &&
-           a.verify[r0].kv_pos - a.positions[r0] == a.verify[r1].kv_pos - a.positions[r1] &&
            tc_verify_splits(a, r0, limit) == tc_verify_splits(a, r1, limit);
 }
 
-// Restart the four-row grouping at every split boundary, slot change or padding gap.
+// Restart the multi-row grouping at every split boundary, slot change or padding gap.
 // Only leaders return a nonzero count, including runs ending in a singleton.
+// All rows in a compatible run share slot, verify root (base) and split count,
+// so linear chains and multi-branch/general trees share a single physical KV pass.
+template<unsigned TileRows = 4u>
 __device__ __forceinline__ unsigned tc_verify_group(const RhtAttention& a, unsigned first,
                                                     unsigned rows, unsigned limit) {
     unsigned run_start = first;
-    while (run_start && tc_verify_compatible(a, run_start - 1, run_start, limit)) --run_start;
-    if ((first - run_start) % 4) return 0;
-    unsigned count = 1;
+    while (run_start && tc_verify_compatible(a, run_start - 1u, run_start, limit)) --run_start;
+    if ((first - run_start) % TileRows) return 0u;
+    unsigned count = 1u;
     #pragma unroll 1
-    while (count < 4 && first + count < rows && tc_verify_compatible(a, first, first + count, limit))
+    while (count < TileRows && first + count < rows && tc_verify_compatible(a, first, first + count, limit))
         ++count;
     return count;
 }
 
-__global__ __launch_bounds__(128, 4)
+__device__ __forceinline__ bool tc_verify_token_valid(unsigned t, unsigned root, unsigned my_start,
+                                                      unsigned my_end, unsigned my_kv_end, unsigned my_word) {
+    if (t < root) return t >= my_start && t < my_end;
+    const unsigned rel = t - root;
+    if (t >= my_kv_end || rel >= 32u || !(my_word & (1u << rel))) return false;
+    return my_start <= root ||
+           root + unsigned(__popc(my_word & ((1u << rel) - 1u))) >= my_start;
+}
+
+HDLAB_HD constexpr uint32_t verify_tc_tile_rows(uint32_t rows, bool tile16_ready) {
+    if (rows > 8u && tile16_ready) return 16u;
+    if (rows > 4u) return 8u;
+    return 4u;
+}
+
+template<unsigned TileRows>
+struct alignas(16) VerifyTcShared {
+    PrefillTile<true, 8> sm_k;
+    PrefillTile<true, 8> sm_v;
+    PrefillTile<true, 0> sm_q[TileRows];
+    unsigned sm_min_s;
+    unsigned sm_max_kv_end;
+};
+
+template<unsigned TileRows>
+constexpr size_t verify_tc_dynamic_smem_bytes() {
+    return TileRows > 8u ? sizeof(VerifyTcShared<TileRows>) : 0u;
+}
+
+template<unsigned TileRows, bool Dynamic = (TileRows > 8u)>
+struct VerifyTcSmemAccess;
+
+template<unsigned TileRows>
+struct VerifyTcSmemAccess<TileRows, false> {
+    __device__ __forceinline__ static VerifyTcShared<TileRows>& get() {
+        __shared__ __align__(16) VerifyTcShared<TileRows> sm;
+        return sm;
+    }
+};
+
+template<unsigned TileRows>
+struct VerifyTcSmemAccess<TileRows, true> {
+    __device__ __forceinline__ static VerifyTcShared<TileRows>& get() {
+        extern __shared__ __align__(16) unsigned char sm_raw[];
+        return *reinterpret_cast<VerifyTcShared<TileRows>*>(sm_raw);
+    }
+};
+
+template<unsigned TileRows = 4u>
+__global__ __launch_bounds__(TileRows * 32u, hdlab::sm90_relax_blocks(16u / TileRows))
 void rht_verify_tc_kernel(RhtAttention a, AttentionPartial* partials) {
-    constexpr unsigned TK = 16;
+    static_assert(TileRows == 4u || TileRows == 8u || TileRows == 16u);
+    constexpr unsigned TK = 16u;
     const unsigned first = blockIdx.y;
     if (a.positions[first] == UINT32_MAX) return;
     const uint32_t live_splits = tc_verify_splits(a, first, gridDim.z);
     if (blockIdx.z >= live_splits) return;
-    const unsigned count = tc_verify_group(a, first, gridDim.y, gridDim.z);
+    const unsigned count = tc_verify_group<TileRows>(a, first, gridDim.y, gridDim.z);
     if (!count) return;
 
-    const unsigned tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-    const unsigned qh_base = blockIdx.x * 16, kvh = qh_base / (a.heads / a.kv_heads);
+    const unsigned tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
+    const unsigned qh_base = blockIdx.x * 16u, kvh = qh_base / (a.heads / a.kv_heads);
     const unsigned ref_slot = a.slots[first], my_row = first + warp;
-    __shared__ __align__(16) PrefillTile<true, 8> sm_k, sm_v;
-    __shared__ __align__(16) PrefillTile<true, 0> sm_q[4];
-    __shared__ unsigned sm_min_s, sm_max_e;
+    const unsigned root = a.positions[a.verify[first].base];
+    auto& sm = VerifyTcSmemAccess<TileRows>::get();
+    auto& sm_k = sm.sm_k;
+    auto& sm_v = sm.sm_v;
+    auto* sm_q = sm.sm_q;
     if (!tid) {
-        unsigned mins = UINT32_MAX, maxe = 0;
+        unsigned mins = UINT32_MAX, max_kv_e = 0u;
         for (unsigned i = 0; i < count; ++i) {
             const unsigned p_i = a.positions[first + i];
             const unsigned end = p_i + 1u;
-            mins = min(mins, a.window && p_i + 1u > a.window ? p_i + 1u - a.window : 0u);
-            maxe = max(maxe, end);
+            const unsigned kv_end = a.verify[first + i].kv_pos + 1u;
+            mins = min(mins, a.window && end > a.window ? end - a.window : 0u);
+            max_kv_e = max(max_kv_e, max(end, kv_end));
         }
-        sm_min_s = mins;
-        sm_max_e = maxe;
+        sm.sm_min_s = mins;
+        sm.sm_max_kv_end = max_kv_e;
     }
 
-    unsigned my_start = 0, my_end = 0, my_root = 0, my_word = 0;
+    unsigned my_start = 0u, my_end = 0u, my_kv_end = 0u, my_word = 0u;
     if (warp < count) {
         const unsigned my_pos = a.positions[my_row];
         my_end = my_pos + 1u;
-        my_start = a.window && my_pos + 1u > a.window ? my_pos + 1u - a.window : 0u;
-        my_root = a.positions[a.verify[my_row].base];
+        my_start = a.window && my_end > a.window ? my_end - a.window : 0u;
+        my_kv_end = max(my_end, a.verify[my_row].kv_pos + 1u);
         my_word = a.verify[my_row].word;
         #pragma unroll 1
-        for (unsigned h = lane / 8; h < 16; h += 4)
-            sm_q[warp].store(h, rotate_bf16(a.q + (size_t(my_row) * a.heads + qh_base + h) * 128));
+        for (unsigned h = lane / 8u; h < 16u; h += 4u)
+            sm_q[warp].store(h, rotate_bf16(a.q + (size_t(my_row) * a.heads + qh_base + h) * 128u));
     }
     __syncthreads();
 
-    const unsigned root = a.positions[a.verify[first].base];
-    const unsigned gap = a.verify[first].kv_pos - a.positions[first];
-    const unsigned kv_start_all = (sm_min_s / TK) * TK;
+    const unsigned kv_start_all = (sm.sm_min_s / TK) * TK;
+    const unsigned kv_end_all = sm.sm_max_kv_end;
     const KvSpans spans(kv_start_all, a.capacity, a.tables);
     float o_acc[16][4]{};
     float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
-    for (unsigned kv_base = kv_start_all + blockIdx.z * TK; kv_base < sm_max_e; kv_base += TK * live_splits) {
-        // Even warps without a query own four KV rows and participate in both barriers.
-        const unsigned t = kv_base + tid / 8;
-        RhtVector k{}, v{};
-        if (t < sm_max_e) {
-            const auto addr = target_linear_address(ref_slot, spans.physical(branch_kv(t, root, gap)), kvh, a.kv_heads,
-                                                    a.capacity, a.stride, a.tables);
-            k = load_rht<TargetPage>(a.pool, addr);
-            v = load_rht<TargetPage>(a.pool + a.v_stride, addr);
+    for (unsigned kv_base = kv_start_all + blockIdx.z * TK; kv_base < kv_end_all; kv_base += TK * live_splits) {
+        // Warps without a query still participate in KV loading and both barriers.
+        if constexpr (TileRows >= 8u) {
+            if (tid < 256u) {
+                const bool is_v = tid >= 128u;
+                const unsigned r = (tid & 127u) >> 3;
+                const unsigned t = kv_base + r;
+                RhtVector kv{};
+                if (t < kv_end_all) {
+                    const auto addr = target_linear_address(ref_slot, spans.physical(t), kvh, a.kv_heads,
+                                                            a.capacity, a.stride, a.tables);
+                    kv = load_rht<TargetPage>(a.pool + (is_v ? a.v_stride : 0ull), addr);
+                }
+                if (is_v) sm_v.store(r, kv);
+                else sm_k.store(r, kv);
+            }
+        } else {
+            const unsigned r = tid >> 3;
+            const unsigned t = kv_base + r;
+            RhtVector k{}, v{};
+            if (t < kv_end_all) {
+                const auto addr = target_linear_address(ref_slot, spans.physical(t), kvh, a.kv_heads,
+                                                        a.capacity, a.stride, a.tables);
+                k = load_rht<TargetPage>(a.pool, addr);
+                v = load_rht<TargetPage>(a.pool + a.v_stride, addr);
+            }
+            sm_k.store(r, k);
+            sm_v.store(r, v);
         }
-        sm_k.store(tid / 8, k);
-        sm_v.store(tid / 8, v);
         __syncthreads();
-        if (warp < count && kv_base < my_end && kv_base + TK > my_start) {
-            auto valid = [=](unsigned c) {
-                const unsigned t = branch_kv(c, my_root, gap);
-                return c >= my_start && c < my_end &&
-                       (t < my_root || (t - my_root < 32u && (my_word & (1u << (t - my_root)))));
+        if (warp < count && kv_base < my_kv_end && kv_base + TK > my_start) {
+            auto valid = [=](unsigned t) {
+                return tc_verify_token_valid(t, root, my_start, my_end, my_kv_end, my_word);
             };
             attention_tc_tile<true>(sm_q[warp], sm_k, sm_v, kv_base, a.scale, valid, o_acc, m0, m1, l0, l1);
         }
@@ -1641,23 +1728,23 @@ void rht_verify_tc_kernel(RhtAttention a, AttentionPartial* partials) {
     // Keep the rotated numerator unnormalized. The merge consumes eight lanes per head.
     auto* tmp = reinterpret_cast<float*>(sm_q[warp].data);
     #pragma unroll
-    for (unsigned half = 0; half < 2; ++half) {
+    for (unsigned half = 0; half < 2u; ++half) {
         #pragma unroll
-        for (unsigned dt = 0; dt < 16; ++dt) {
-            tmp[dt * 64 + (lane ^ tile_swizzle(dt / 2))] = o_acc[dt][half * 2];
-            tmp[dt * 64 + 32 + (lane ^ tile_swizzle(dt / 2))] = o_acc[dt][half * 2 + 1];
+        for (unsigned dt = 0; dt < 16u; ++dt) {
+            tmp[dt * 64u + (lane ^ tile_swizzle(dt / 2u))] = o_acc[dt][half * 2u];
+            tmp[dt * 64u + 32u + (lane ^ tile_swizzle(dt / 2u))] = o_acc[dt][half * 2u + 1u];
         }
         __syncwarp();
         #pragma unroll 1
-        for (unsigned h = lane / 8; h < 8; h += 4) {
-            const float mh = __shfl_sync(0xffffffffu, half ? m1 : m0, int(h * 4));
-            const float lh = __shfl_sync(0xffffffffu, half ? l1 : l0, int(h * 4));
-            auto& part = partials[(size_t(my_row) * gridDim.z + blockIdx.z) * a.heads + qh_base + half * 8 + h];
+        for (unsigned h = lane / 8u; h < 8u; h += 4u) {
+            const float mh = __shfl_sync(0xffffffffu, half ? m1 : m0, int(h * 4u));
+            const float lh = __shfl_sync(0xffffffffu, half ? l1 : l0, int(h * 4u));
+            auto& part = partials[(size_t(my_row) * gridDim.z + blockIdx.z) * a.heads + qh_base + half * 8u + h];
             #pragma unroll
-            for (unsigned j = 0; j < 16; ++j) {
-                const unsigned d = RhtVector::lane() * 16 + j;
-                reinterpret_cast<float*>(part.out)[j * 8 + RhtVector::lane()] =
-                    tmp[(d / 8) * 64 + (d % 2) * 32 + ((h * 4 + (d % 8) / 2) ^ tile_swizzle(d / 16))];
+            for (unsigned j = 0; j < 16u; ++j) {
+                const unsigned d = RhtVector::lane() * 16u + j;
+                reinterpret_cast<float*>(part.out)[j * 8u + RhtVector::lane()] =
+                    tmp[(d / 8u) * 64u + (d % 2u) * 32u + ((h * 4u + (d % 8u) / 2u) ^ tile_swizzle(d / 16u))];
             }
             if (!RhtVector::lane()) { part.max_logit = mh; part.mass = lh; }
         }
@@ -2330,12 +2417,11 @@ void split_attention_kernel(const __nv_bfloat16* __restrict__ q,
     const uint32_t ring_base = is_sliding && start >= window_or_pages
         ? (start / window_or_pages) * window_or_pages : 0u;
     const uint32_t first = start + blockIdx.z * WARPS + warp;
-    // The host validates contiguous branches. The anchor stays in
-    // place and every later ancestor is shifted by the same physical gap.
+    // Map verify depths > root through the exact ancestor bitmask.
     const uint32_t root = verify ? positions[verify[row].base] : end;
-    const uint32_t gap = verify ? verify[row].kv_pos - pos : 0;
+    const uint32_t word = verify ? verify[row].word : 0u;
     for (uint32_t logical = first; logical < end; logical += WARPS * splits) {
-        const uint32_t t = branch_kv(logical, root, gap);
+        const uint32_t t = verify ? branch_kv(logical, root, word) : logical;
         const __nv_bfloat16* base = nullptr;
         size_t off = 0;
         if (is_sliding) {
@@ -2503,12 +2589,11 @@ void gqa_attn_gated_kernel(const __nv_bfloat16* __restrict__ q,
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
     const uint32_t kv_head_off = kvh * 128u;
-    // The host validates contiguous branches. The anchor stays in
-    // place and every later ancestor is shifted by the same physical gap.
+    // Map verify depths > root through the exact ancestor bitmask.
     const uint32_t root = verify ? positions[verify[row].base] : end;
-    const uint32_t gap = verify ? verify[row].kv_pos - pos : 0;
+    const uint32_t word = verify ? verify[row].word : 0u;
     for (uint32_t logical = start + warp; logical < end; logical += 4u) {
-        const uint32_t t = branch_kv(logical, root, gap);
+        const uint32_t t = verify ? branch_kv(logical, root, word) : logical;
         const __nv_bfloat16* base = nullptr;
         size_t off = 0;
         if (is_sliding) {
@@ -2934,15 +3019,20 @@ void swiglu_kernel(const __nv_bfloat16* __restrict__ gate,
 
 #endif // __CUDACC__
 
-// Host schedules disjoint spans in forward order for overlapping moves.
+// Compact arbitrary non-contiguous accepted tree KV rows for one slot in
+// strictly ascending destination order. Each 8-thread group owns one
+// (layer, kv_head) across all moves in program order so overlapping paths
+// like [0, 1, 4, 9, 13] -> [0, 1, 2, 3, 4] have zero read-after-write hazards.
 template<bool Rht>
-__global__ void compact_tree_kv_kernel(
+__global__ __launch_bounds__(256, 4)
+void compact_tree_kv_kernel(
     __nv_bfloat16* __restrict__ kv_base,
     const int32_t* __restrict__ page_tables,
     uint32_t slot,
-    uint32_t src_pos0,
-    uint32_t dst_pos0,
-    uint32_t count,
+    uint32_t base_pos,
+    uint64_t src_nibbles,
+    uint64_t dst_nibbles,
+    uint32_t move_count,
     uint32_t num_layers,
     uint32_t kv_heads,
     uint32_t head_dim,
@@ -2953,50 +3043,50 @@ __global__ void compact_tree_kv_kernel(
     const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t lane = tid & 7u;
     const uint32_t item = tid >> 3;
-    const uint32_t total = count * num_layers * kv_heads;
+    const uint32_t total = num_layers * kv_heads;
     if (item >= total) return;
     const uint32_t head = item % kv_heads;
-    const uint32_t rem = item / kv_heads;
-    const uint32_t layer = rem % num_layers;
-    const uint32_t idx = rem / num_layers;
-    const uint32_t s_pos = src_pos0 + idx;
-    const uint32_t d_pos = dst_pos0 + idx;
+    const uint32_t layer = item / kv_heads;
     __nv_bfloat16* layer_kv = kv_base + size_t(layer) * 2ull * layer_stride_elems;
-    if constexpr (Rht) {
-        const auto sa = target_address(slot, s_pos, head, kv_heads, window_or_pages,
-                                       slot_or_page_stride_elems, is_sliding ? nullptr : page_tables);
-        const auto da = target_address(slot, d_pos, head, kv_heads, window_or_pages,
-                                       slot_or_page_stride_elems, is_sliding ? nullptr : page_tables);
-        const auto* sk = reinterpret_cast<const TargetPage*>(layer_kv + sa.offset);
-        auto* dk = reinterpret_cast<TargetPage*>(layer_kv + da.offset);
-        const auto* sv = reinterpret_cast<const TargetPage*>(layer_kv + layer_stride_elems + sa.offset);
-        auto* dv = reinterpret_cast<TargetPage*>(layer_kv + layer_stride_elems + da.offset);
-        reinterpret_cast<int4*>(dk->data[da.row])[lane] = reinterpret_cast<const int4*>(sk->data[sa.row])[lane];
-        reinterpret_cast<int4*>(dv->data[da.row])[lane] = reinterpret_cast<const int4*>(sv->data[sa.row])[lane];
-        if (lane == 0u) {
-            dk->scale[da.row] = sk->scale[sa.row];
-            dv->scale[da.row] = sv->scale[sa.row];
-        }
-    } else {
-        auto ptrs = [&](uint32_t p, __nv_bfloat16*& kp, __nv_bfloat16*& vp) {
-            if (is_sliding) {
-                __nv_bfloat16* base = layer_kv + size_t(slot) * slot_or_page_stride_elems;
-                const size_t off = (size_t(p % window_or_pages) * kv_heads + head) * head_dim;
-                kp = base + off; vp = base + layer_stride_elems + off;
-            } else {
-                const int32_t phys = page_tables[size_t(slot) * window_or_pages + (p >> 6)];
-                __nv_bfloat16* base = layer_kv + size_t(phys) * slot_or_page_stride_elems;
-                const size_t off = (size_t(p & 63u) * kv_heads + head) * head_dim;
-                kp = base + off; vp = base + layer_stride_elems + off;
+    for (uint32_t i = 0; i < move_count; ++i) {
+        const uint32_t s_pos = base_pos + uint32_t((src_nibbles >> (i * 4u)) & 0xfu);
+        const uint32_t d_pos = base_pos + uint32_t((dst_nibbles >> (i * 4u)) & 0xfu);
+        if constexpr (Rht) {
+            const auto sa = target_address(slot, s_pos, head, kv_heads, window_or_pages,
+                                           slot_or_page_stride_elems, is_sliding ? nullptr : page_tables);
+            const auto da = target_address(slot, d_pos, head, kv_heads, window_or_pages,
+                                           slot_or_page_stride_elems, is_sliding ? nullptr : page_tables);
+            const auto* sk = reinterpret_cast<const TargetPage*>(layer_kv + sa.offset);
+            auto* dk = reinterpret_cast<TargetPage*>(layer_kv + da.offset);
+            const auto* sv = reinterpret_cast<const TargetPage*>(layer_kv + layer_stride_elems + sa.offset);
+            auto* dv = reinterpret_cast<TargetPage*>(layer_kv + layer_stride_elems + da.offset);
+            reinterpret_cast<int4*>(dk->data[da.row])[lane] = reinterpret_cast<const int4*>(sk->data[sa.row])[lane];
+            reinterpret_cast<int4*>(dv->data[da.row])[lane] = reinterpret_cast<const int4*>(sv->data[sa.row])[lane];
+            if (lane == 0u) {
+                dk->scale[da.row] = sk->scale[sa.row];
+                dv->scale[da.row] = sv->scale[sa.row];
             }
-        };
-        __nv_bfloat16 *sk, *sv, *dk, *dv;
-        ptrs(s_pos, sk, sv);
-        ptrs(d_pos, dk, dv);
-        reinterpret_cast<int4*>(dk)[lane]     = reinterpret_cast<const int4*>(sk)[lane];
-        reinterpret_cast<int4*>(dk)[lane + 8] = reinterpret_cast<const int4*>(sk)[lane + 8];
-        reinterpret_cast<int4*>(dv)[lane]     = reinterpret_cast<const int4*>(sv)[lane];
-        reinterpret_cast<int4*>(dv)[lane + 8] = reinterpret_cast<const int4*>(sv)[lane + 8];
+        } else {
+            auto ptrs = [&](uint32_t p, __nv_bfloat16*& kp, __nv_bfloat16*& vp) {
+                if (is_sliding) {
+                    __nv_bfloat16* base = layer_kv + size_t(slot) * slot_or_page_stride_elems;
+                    const size_t off = (size_t(p % window_or_pages) * kv_heads + head) * head_dim;
+                    kp = base + off; vp = base + layer_stride_elems + off;
+                } else {
+                    const int32_t phys = page_tables[size_t(slot) * window_or_pages + (p >> 6)];
+                    __nv_bfloat16* base = layer_kv + size_t(phys) * slot_or_page_stride_elems;
+                    const size_t off = (size_t(p & 63u) * kv_heads + head) * head_dim;
+                    kp = base + off; vp = base + layer_stride_elems + off;
+                }
+            };
+            __nv_bfloat16 *sk, *sv, *dk, *dv;
+            ptrs(s_pos, sk, sv);
+            ptrs(d_pos, dk, dv);
+            reinterpret_cast<int4*>(dk)[lane]     = reinterpret_cast<const int4*>(sk)[lane];
+            reinterpret_cast<int4*>(dk)[lane + 8] = reinterpret_cast<const int4*>(sk)[lane + 8];
+            reinterpret_cast<int4*>(dv)[lane]     = reinterpret_cast<const int4*>(sv)[lane];
+            reinterpret_cast<int4*>(dv)[lane + 8] = reinterpret_cast<const int4*>(sv)[lane + 8];
+        }
     }
 }
 

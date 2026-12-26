@@ -339,7 +339,9 @@ fn run_chain(
     history: &mut crate::profile::Tail,
     mut run: impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
 ) -> Result<Option<(crate::wire::ChainReply, SlotStepDescC, usize)>> {
-    use crate::dspark::{CHAIN_ROWS, DFLASH2_MAX_K, apply_chain_outcome, build_block_chain};
+    use crate::dspark::{
+        CHAIN_ROWS, DDTREE_VERIFY_KIND, DFLASH2_MAX_K, apply_chain_outcome, build_block_tree_chain,
+    };
     crate::timetable::plan();
     let root = input.ids[0];
     let mut d = input.desc;
@@ -413,7 +415,10 @@ fn run_chain(
     );
     crate::timetable::plan();
     let proposed = n as u32;
+    let is_ddtree = d.verify_kind == DDTREE_VERIFY_KIND;
     let mut candidates = [(0, 1.0); DFLASH2_MAX_K as usize];
+    let mut parents = [0u32; DFLASH2_MAX_K as usize];
+    let mut node_conf = [1.0_f32; CHAIN_ROWS as usize];
     let mut count = 0;
     let mut previous = 1.0;
     for t in &tokens[..n] {
@@ -424,23 +429,41 @@ fn run_chain(
         if is_eos && input.tree_roots == 0 {
             break;
         }
-        // Fast DSpark proposals report log confidence. A zero threshold
-        // preserves the legacy path without a per-token exponential.
-        if input.tree_roots & (1 << count) != 0 {
-            previous = 1.0;
-        }
-        let confidence = input.confidence(t.logprob, &mut previous);
+        let confidence = if is_ddtree {
+            let parent = u32::try_from(t.rng_offset).context("invalid ddtree parent")?;
+            ensure!(parent <= count as u32, "invalid ddtree parent topology");
+            parents[count] = parent;
+            if !input.needs_confidence() {
+                1.0
+            } else {
+                let current = t.logprob.exp();
+                node_conf[count + 1] = current;
+                if input.probabilistic {
+                    node_conf[parent as usize]
+                } else {
+                    current
+                }
+            }
+        } else {
+            // Fast DSpark proposals report log confidence. A zero threshold
+            // preserves the legacy path without a per-token exponential.
+            if input.tree_roots & (1 << count) != 0 {
+                previous = 1.0;
+            }
+            input.confidence(t.logprob, &mut previous)
+        };
         candidates[count] = (if is_eos { u32::MAX } else { id }, confidence);
         count += 1;
     }
     if count == 0 {
         return Ok(None);
     }
-    let Some(mut plan) = build_block_chain(
+    let Some(mut plan) = build_block_tree_chain(
         d,
         0,
         root,
         &candidates[..count],
+        is_ddtree.then_some(&parents[..count]),
         input.min_confidence,
         input.min_cumulative_confidence,
     )?
@@ -629,6 +652,7 @@ struct Proposal {
     index: usize,
     desc: SlotStepDescC,
     candidates: Vec<(u32, f32)>,
+    parents: Option<Vec<u32>>,
 }
 
 impl DraftBatch<'_> {
@@ -684,7 +708,7 @@ impl DraftBatch<'_> {
                 d.token_count = 1;
                 d.page_start = 0;
                 d.page_count = 0;
-                d.draft_k = depth;
+                d.draft_k = if input.depth > 0 { depth.min(input.depth) } else { depth };
                 d.verify_kind = input.tree_roots;
                 d.valid_tail_tokens = d
                     .committed_pos
@@ -736,16 +760,19 @@ impl DraftBatch<'_> {
                 let end = used + r.token_count as usize;
                 ensure!(
                     r.slot_error == 0
-                        && r.token_count <= depth
+                        && r.token_count <= d.draft_k
                         && r.token_start as usize == used
                         && end <= n
                         && r.new_committed_pos == d.committed_pos
                         && r.next_rng_offset == d.sampler.rng_offset
                 );
                 output.replies[index].1.proposed(r.token_count);
+                let is_ddtree = d.verify_kind == crate::dspark::DDTREE_VERIFY_KIND;
                 let mut cum = 1.0_f32;
                 let mut previous = 1.0;
+                let mut node_conf = [1.0_f32; crate::dspark::CHAIN_ROWS as usize];
                 let mut candidates = Vec::with_capacity(r.token_count as usize);
+                let mut parents = is_ddtree.then(|| Vec::with_capacity(r.token_count as usize));
                 for t in &tokens[used..end] {
                     let id = t.token_id as u32;
                     ensure!(t.flags == 4 && t.source_row == d.row_start && id < self.vocab);
@@ -753,10 +780,28 @@ impl DraftBatch<'_> {
                     if is_eos && input.tree_roots == 0 {
                         break;
                     }
-                    if input.tree_roots & (1 << candidates.len()) != 0 {
-                        previous = 1.0;
-                    }
-                    let confidence = input.confidence(t.logprob, &mut previous);
+                    let confidence = if is_ddtree {
+                        let parent = u32::try_from(t.rng_offset).context("invalid ddtree parent")?;
+                        let idx = candidates.len();
+                        ensure!(parent <= idx as u32, "invalid ddtree parent topology");
+                        parents.as_mut().unwrap().push(parent);
+                        if !input.needs_confidence() {
+                            1.0
+                        } else {
+                            let current = t.logprob.exp();
+                            node_conf[idx + 1] = current;
+                            if input.probabilistic {
+                                node_conf[parent as usize]
+                            } else {
+                                current
+                            }
+                        }
+                    } else {
+                        if input.tree_roots & (1 << candidates.len()) != 0 {
+                            previous = 1.0;
+                        }
+                        input.confidence(t.logprob, &mut previous)
+                    };
                     ensure!((0.0..=1.0).contains(&confidence));
                     if input.tree_roots == 0
                         && !crate::dspark::accept_confidence(
@@ -780,6 +825,7 @@ impl DraftBatch<'_> {
                     index,
                     desc: d,
                     candidates,
+                    parents,
                 });
             }
             ensure!(used == n);
@@ -800,7 +846,9 @@ impl DraftBatch<'_> {
         output: &mut BatchReplies,
         run: &mut impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
     ) -> Result<usize> {
-        use crate::dspark::{apply_chain_outcome, build_block_chain_with_anchor, lookahead_page};
+        use crate::dspark::{
+            apply_chain_outcome, build_block_tree_chain_with_anchor, lookahead_page,
+        };
 
         crate::timetable::plan();
         let mut plans = Vec::new();
@@ -818,11 +866,12 @@ impl DraftBatch<'_> {
             let mut d = proposal.desc;
             d.row_start = rows.len() as u32;
             d.token_offset = d.row_start;
-            let mut plan = build_block_chain_with_anchor(
+            let mut plan = build_block_tree_chain_with_anchor(
                 d,
                 slots.len() as u32,
                 input.ids[0],
                 &proposal.candidates,
+                proposal.parents.as_deref(),
                 input.min_confidence,
                 input.min_cumulative_confidence,
             )?;
@@ -1477,6 +1526,166 @@ mod tests {
             (input.desc.committed_pos, input.desc.sampler.rng_offset),
             (71, 8)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ddtree_single_and_batched_non_contiguous_paths() -> Result<()> {
+        use crate::{dspark::DDTREE_VERIFY_KIND, profile::Tail};
+
+        // 1) Single-slot DDTree with non-contiguous accepted path [0, 1, 4, 9, 13]
+        let parents: [u32; 15] = [0, 1, 2, 1, 3, 0, 3, 5, 4, 6, 7, 8, 9, 11, 13];
+        let mut history = Tail::default();
+        history.extend(&[7; 62]);
+        let mut input = Input::new(SlotStepDescC {
+            slot_id: 1,
+            committed_pos: 62,
+            slot_generation: 19,
+            ..Default::default()
+        });
+        input.desc.sampler.temperature = 0.7;
+        input.desc.sampler.rng_offset = 100;
+        input.depth = 15;
+        input.tree_roots = DDTREE_VERIFY_KIND;
+        input.ids.push(9);
+        let (reply, next, rows) =
+            run_chain(&input, 256, &[55, 66], &[], &mut history, |s, out| {
+                let r = &mut out.slots[0];
+                if s.kind == 3 {
+                    assert_eq!(s.slots[0].verify_kind, DDTREE_VERIFY_KIND);
+                    r.new_committed_pos = 62;
+                    r.next_rng_offset = 100;
+                    r.token_count = 15;
+                    for (i, t) in out.tokens[..15].iter_mut().enumerate() {
+                        t.flags = 4;
+                        t.token_id = 101 + i as i32;
+                        t.rng_offset = u64::from(parents[i]);
+                    }
+                    return Ok((1, 15, 0));
+                }
+                assert_eq!(s.slots[0].verify_kind, 2);
+                assert_eq!(s.rows[7].parent_row, 3);
+                assert_eq!(s.rows[8].parent_row, 5);
+                assert_eq!(s.rows[13].parent_row, 9);
+                assert_eq!(
+                    s.verify_words[13],
+                    (1 << 0) | (1 << 1) | (1 << 4) | (1 << 9) | (1 << 13)
+                );
+                // Accept path [0, 1, 4, 9, 13] + pending bonus 200
+                let matched = [101, 104, 109, 113, 200];
+                r.token_count = matched.len() as u32;
+                r.accepted_count = 4;
+                r.pending_index = 4;
+                r.new_committed_pos = 67;
+                r.rollback_token_cursor = 67;
+                r.state_restore_cursor = 67;
+                r.next_rng_offset = 105;
+                for (i, (&tok, t)) in matched.iter().zip(out.tokens.iter_mut()).enumerate() {
+                    t.source_row = i as u32;
+                    t.flags = if i == 4 { 2 } else { 1 };
+                    t.token_id = tok;
+                    t.rng_offset = 101 + i as u64;
+                }
+                Ok((1, 5, 0))
+            })?
+            .unwrap();
+        assert_eq!((rows, next.committed_pos), (16, 67));
+        let draws = crate::wire::chain_draws(reply.bytes(), 256, 15)?;
+        assert_eq!(draws.iter().map(|d| d.token).collect::<Vec<_>>(), [101, 104, 109, 113, 200]);
+
+        // 2) Multi-slot C=3 mixed-depth batch (k=15 DDTree, k=5 DDTree, k=1 trimmed linear)
+        let mut slots = [None, None, None];
+        let mut tails = [Tail::default(), Tail::default(), Tail::default()];
+        let pages = [vec![10, 11], vec![20, 21], vec![30, 31]];
+        let depths = [15u32, 5, 1];
+        let mut inputs = Vec::new();
+        for i in 0..3 {
+            let mut inp = Input::new(SlotStepDescC {
+                slot_id: i as u32,
+                seq_id: 10 + i as u64,
+                committed_pos: 20 + i as u64,
+                slot_generation: 1,
+                ..Default::default()
+            });
+            inp.depth = depths[i];
+            inp.tree_roots = crate::dspark::trim_tree_roots(DDTREE_VERIFY_KIND, depths[i]);
+            inp.ids.push(5 + i as u32);
+            inp.chain_reply = true;
+            inputs.push(inp);
+        }
+        assert_eq!(inputs[0].tree_roots, DDTREE_VERIFY_KIND);
+        assert_eq!(inputs[1].tree_roots, DDTREE_VERIFY_KIND);
+        assert_eq!(inputs[2].tree_roots, 0);
+
+        let batch = DraftBatch {
+            slots: &mut slots,
+            tails: &mut tails,
+            pages: &pages,
+            vocab: 256,
+            cached_mask: &[],
+            slot_cap: 4,
+            row_cap: 64,
+        };
+        let p5: [u32; 5] = [0, 1, 0, 1, 3]; // local 4 -> parent 1, local 5 -> parent 3
+        let out = batch.run_chains_batched(&inputs, 15, |s, out| {
+            if s.kind == 3 {
+                let mut used = 0usize;
+                for (idx, (d, r)) in s.slots.iter().zip(out.slots.iter_mut()).enumerate() {
+                    r.token_start = used as u32;
+                    r.token_count = d.draft_k;
+                    r.new_committed_pos = d.committed_pos;
+                    r.next_rng_offset = d.sampler.rng_offset;
+                    for j in 0..d.draft_k as usize {
+                        let t = &mut out.tokens[used + j];
+                        t.flags = 4;
+                        t.source_row = d.row_start;
+                        t.token_id = (idx as i32 + 1) * 50 + j as i32;
+                        t.rng_offset = match idx {
+                            0 => u64::from(parents[j]),
+                            1 => u64::from(p5[j]),
+                            _ => d.sampler.rng_offset,
+                        };
+                    }
+                    used += d.draft_k as usize;
+                }
+                return Ok((3, used, 0));
+            }
+            assert_eq!(s.slots[0].verify_kind, 2);
+            assert_eq!(s.slots[1].verify_kind, 2);
+            assert_eq!(s.slots[2].verify_kind, 1);
+            let rs1 = s.slots[1].row_start;
+            assert_eq!(s.rows[(rs1 + 4) as usize].parent_row, rs1 + 1);
+            assert_eq!(s.verify_words[(rs1 + 4) as usize], (1 << 0) | (1 << 1) | (1 << 4));
+            assert_eq!(s.rows[(rs1 + 5) as usize].parent_row, rs1 + 3);
+            assert_eq!(s.verify_words[(rs1 + 5) as usize], (1 << 0) | (1 << 3) | (1 << 5));
+            let mut used = 0usize;
+            // Slot 0 accepts [1, 4, 9], Slot 1 accepts [3, 5], Slot 2 accepts [1]
+            let seqs: [&[i32]; 3] = [&[50, 53, 58, 200], &[102, 104, 201], &[150, 202]];
+            for (idx, (d, r)) in s.slots.iter().zip(out.slots.iter_mut()).enumerate() {
+                let seq = seqs[idx];
+                r.token_start = used as u32;
+                r.token_count = seq.len() as u32;
+                r.accepted_count = (seq.len() - 1) as u32;
+                r.pending_index = (used + seq.len() - 1) as u32;
+                r.new_committed_pos = d.committed_pos + seq.len() as u64;
+                r.rollback_token_cursor = r.new_committed_pos;
+                r.state_restore_cursor = r.new_committed_pos;
+                r.next_rng_offset = d.sampler.rng_offset;
+                for (i, &tok) in seq.iter().enumerate() {
+                    let t = &mut out.tokens[used + i];
+                    t.source_row = d.row_start + i as u32;
+                    t.flags = if i + 1 == seq.len() { 2 } else { 1 };
+                    t.token_id = tok;
+                    t.rng_offset = d.sampler.rng_offset;
+                }
+                used += seq.len();
+            }
+            Ok((3, used, 0))
+        })?;
+        assert_eq!(out.accepted, 3 + 2 + 1);
+        assert_eq!(slots[0].unwrap().committed_pos, 24);
+        assert_eq!(slots[1].unwrap().committed_pos, 24);
+        assert_eq!(slots[2].unwrap().committed_pos, 24);
         Ok(())
     }
 }

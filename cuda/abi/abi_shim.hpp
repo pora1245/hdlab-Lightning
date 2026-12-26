@@ -5,8 +5,12 @@
 
 namespace hdlab::abi {
 inline constexpr uint64_t HDLAB_FEATURE_VRAM_PREFIX_CACHE = 1ULL << 11;
+inline constexpr uint64_t HDLAB_FEATURE_VRAM_STATE_RAM = 1ULL << 12;
 
-// VRAM transfers repurpose shm_offset as the number of leading slot pages.
+// VRAM transfers repurpose shm_offset as the number of leading slot pages when
+// state pages live in VRAM (page_count == state_start + state_count). When
+// page_count == state_start (0 VRAM state pages), shm_offset addresses the
+// mapped host SHM state slot for 2-tier VRAM-global + RAM-state prefix cache.
 struct VramLayout {
     uint64_t full, k, state_start, state_count;
     bool tail;
@@ -21,6 +25,12 @@ struct VramLayout {
         return o.anchor_pos >= 64 && o.shm_bytes == packed && state_count &&
                o.shm_offset == (o.direction == 3 ? k : uint64_t(tail)) &&
                o.page_count == state_start + state_count;
+    }
+
+    bool valid_ram_state(const OffloadC& o,uint64_t packed,uint64_t align,uint64_t shm_extent) const {
+        return o.anchor_pos >= 64 && o.shm_bytes == packed && packed &&
+               o.page_count == state_start && align && (o.shm_offset % align == 0) &&
+               o.shm_offset <= shm_extent && o.shm_bytes <= shm_extent - o.shm_offset;
     }
 
     template<class PageId>

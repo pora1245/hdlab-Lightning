@@ -310,7 +310,15 @@ impl Search<'_> {
                     };
                     let mut low = min.max(tail_pages);
                     if let Some(cap) = max_pages {
-                        high = high.min(cap.max(low));
+                        ensure!(
+                            cap >= low,
+                            "max_kv_tokens ({} tokens / {} pages) is below minimum required by resident slots and driver transit tail ({} tokens / {} pages)",
+                            cap.saturating_mul(64),
+                            cap,
+                            low.saturating_mul(64),
+                            low,
+                        );
+                        high = high.min(cap);
                     }
                     let mut best = None;
                     while low <= high {
@@ -446,7 +454,12 @@ fn default_verify_cost() -> f32 {
 
 pub fn valid_draft_tree_spec(raw: &str) -> bool {
     let value = raw.trim();
-    if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("linear") {
+    if value.is_empty()
+        || value == "0"
+        || value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("linear")
+        || value.eq_ignore_ascii_case("ddtree")
+    {
         return true;
     }
     if matches!(value, "1" | "9" | "11") {
@@ -672,6 +685,13 @@ impl Profile {
         p.validate()?;
         Ok(p)
     }
+    pub fn min_kv_pool_tokens(&self) -> u64 {
+        let resident =
+            u64::from(self.n_active) + u64::from(self.n_pm) + u64::from(self.n_transit);
+        resident
+            .saturating_mul(self.min_context.div_ceil(64))
+            .saturating_mul(64)
+    }
     pub fn validate(&self) -> Result<()> {
         self.execution.validate_for_ranks(self.tp)?;
         ensure!(
@@ -816,17 +836,24 @@ impl Profile {
             );
         }
         if let Some(cap) = self.max_kv_tokens {
-            let resident = u64::from(self.n_active) + u64::from(self.n_pm) + u64::from(self.n_transit);
-            let min_pool = resident.saturating_mul(self.min_context);
+            let min_pool = self.min_kv_pool_tokens();
             ensure!(
                 cap == 0 || cap >= min_pool,
-                "max_kv_tokens ({cap}) must be 0 or >= resident_slots * min_context ({min_pool})"
+                "max_kv_tokens ({cap}) must be 0 or >= minimum KV pool ({min_pool})"
             );
         }
         if let Some(spec) = self.draft_tree.as_deref() {
             ensure!(
                 valid_draft_tree_spec(spec),
                 "invalid draft_tree specification {spec:?}"
+            );
+            let s = spec.trim();
+            let is_linear = s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("linear");
+            ensure!(
+                is_linear || self.draft == "dflash2",
+                "non-linear draft_tree {spec:?} is only supported when draft = 'dflash2'"
             );
         }
         // Glimmer can enable its sidecar at launch and default either limit independently.
@@ -1092,6 +1119,8 @@ fn profile_accepts_draft_tree_and_max_kv_tokens() -> Result<()> {
     assert_eq!(p.draft_tree.as_deref(), Some("11,2,1,1"));
     assert_eq!(p.max_kv_tokens, Some(270336));
     assert!(Profile::load(&format!("{base}\ndraft_tree = \"Linear\"\n")).is_ok());
+    assert!(Profile::load(&format!("{base}\ndraft_tree = \"ddtree\"\n")).is_ok());
+    assert!(Profile::load(&format!("{base}\ndraft_tree = \"DDTree\"\n")).is_ok());
     assert!(Profile::load(&format!("{base}\ndraft_tree = \"10,6\"\n")).is_err());
     assert!(Profile::load(&format!("{base}\nmax_kv_tokens = 4096\n")).is_err());
     let coexist = Profile::load(include_str!("../../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"))?;
@@ -1129,7 +1158,7 @@ fn parse_kv_tokens_and_vram_bytes_variants() -> Result<()> {
 
 
 #[test]
-fn choose_with_cap_below_tail_pages_raises_to_tail_pages() -> Result<()> {
+fn choose_with_cap_below_tail_pages_rejects_and_exact_tail_succeeds() -> Result<()> {
     let devices = [DeviceC {
         rank: 0,
         total_bytes: 24 * GIB,
@@ -1159,8 +1188,7 @@ fn choose_with_cap_below_tail_pages_raises_to_tail_pages() -> Result<()> {
         chunk_tokens: 1024,
         ..Default::default()
     };
-    // min = 3 * 64 = 192 pages, tail_pages = 197 pages; cap = 192 must raise cleanly to 197.
-    let plan = search.choose_with_execution_capped(cfg, Execution::default(), Some(192), |a| {
+    let query = |a: &ArenaConfigC| -> Result<(ModelCapsC, Vec<RankCapsC>)> {
         let p_bytes = a.pages * page_bytes;
         let s_slot = 64 * 1024 * 1024;
         let s_bytes = 3 * s_slot;
@@ -1196,7 +1224,14 @@ fn choose_with_cap_below_tail_pages_raises_to_tail_pages() -> Result<()> {
         caps.bundle_page_bytes[0] = page_bytes;
         caps.bundle_align[0] = 4096;
         Ok((caps, vec![rank]))
-    })?;
+    };
+    // min = 192 pages, tail_pages = 197 pages -> explicit cap 192 must FAIL (never exceed cap!)
+    let err = search
+        .choose_with_execution_capped(cfg, Execution::default(), Some(192), query)
+        .unwrap_err();
+    assert!(err.to_string().contains("197 pages"), "unexpected error: {err}");
+    // Explicit cap 197 succeeds with exact 197 pages
+    let plan = search.choose_with_execution_capped(cfg, Execution::default(), Some(197), query)?;
     assert_eq!(plan.config.pages, tail_pages);
     Ok(())
 }

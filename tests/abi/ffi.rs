@@ -662,3 +662,125 @@ fn vram_header_generation_digest_and_copy() {
     )
     .unwrap();
 }
+
+#[test]
+fn vram_ram_state_save_restore_and_corruption_rejection() {
+    use hdlab_sys::files::FileExt;
+    let file = hdlab_sys::files::temporary(c"hdlab-ffi-vram-ram").unwrap();
+    let extent = 16 * 4096u64;
+    file.set_len(extent).unwrap();
+    let (mock, caps) = ChaosMockBackend::with_slots(
+        3002,
+        1,
+        2,
+        1,
+        None,
+        Some((hdlab_sys::files::borrow(&file), extent)),
+        1,
+    )
+    .unwrap();
+    assert_ne!(caps.feature_bits & (1 << 12), 0);
+    let mut g = mock.group;
+    let page = |id| PageRefC {
+        id,
+        generation: id + 1,
+        ..Default::default()
+    };
+    let control = |g: &mut GroupHandle, d| {
+        submit(
+            g,
+            Step {
+                slots: &[d],
+                ..Default::default()
+            },
+        )
+    };
+    let source = slot(0, 1);
+    control(&mut g, source).unwrap();
+    let rows: Vec<_> = (0..128)
+        .map(|i| RowC {
+            token_index: i,
+            slot_generation: 1,
+            cache_salt: 19,
+            position: i.into(),
+            write_mask: 1,
+            grammar_index: HDLAB_NONE,
+            ..Default::default()
+        })
+        .collect();
+    submit(
+        &mut g,
+        Step {
+            kind: 1,
+            bucket_rows: 128,
+            slots: &[SlotStepDescC {
+                op: 0,
+                row_count: 128,
+                token_count: 128,
+                page_count: 2,
+                ..source
+            }],
+            ids: &[21; 128],
+            rows: &rows,
+            pages: &[page(0), page(1)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Page-aligned 2-tier VRAM save: 0 VRAM state pages, state ring written to SHM slot 1.
+    let save = OffloadC {
+        direction: 2,
+        slot_generation: 1,
+        state_generation: 1,
+        cache_salt: 19,
+        namespace_epoch: 7,
+        bundle_id: 4,
+        bundle_generation: 9,
+        anchor_pos: 128,
+        shm_offset: 4096,
+        shm_bytes: 384,
+        ..Default::default()
+    };
+    // Unaligned and out-of-bounds SHM offsets must be rejected.
+    assert!(
+        g.enqueue(
+            OffloadC {
+                shm_offset: 4097,
+                ..save
+            },
+            &[]
+        )
+        .is_err()
+    );
+    assert!(
+        g.enqueue(
+            OffloadC {
+                shm_offset: extent - 128,
+                ..save
+            },
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(transfer(&mut g, save, &[]).state, 1);
+
+    let dest = slot(1, 2);
+    control(&mut g, dest).unwrap();
+    let restore = OffloadC {
+        slot_id: 1,
+        state_slot_id: 1,
+        slot_generation: 2,
+        state_generation: 2,
+        direction: 3,
+        ..save
+    };
+    let shared = [page(0), page(1)];
+    // Corrupting the SHM state image (e.g. hole punch) must be rejected before mutating slot.
+    let mut saved_byte = [0u8; 1];
+    file.read_exact_at(&mut saved_byte, 4096 + 16).unwrap();
+    file.write_all_at(&[saved_byte[0] ^ 0xFF], 4096 + 16)
+        .unwrap();
+    assert_eq!(transfer(&mut g, restore, &shared).state, 3);
+    file.write_all_at(&saved_byte, 4096 + 16).unwrap();
+    assert_eq!(transfer(&mut g, restore, &shared).state, 1);
+}

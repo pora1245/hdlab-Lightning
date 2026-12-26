@@ -76,6 +76,8 @@ const VRAM_SAVE: u64 = 19;
 const VRAM_RESTORE: u64 = 20;
 const VRAM_INFO: u64 = 21;
 const POSITION: u64 = 22;
+const VRAM_RECLAIM: u64 = 23;
+pub const HDLAB_FEATURE_VRAM_STATE_RAM: u64 = 1 << 12;
 const DEFAULT_CHECKPOINT_BUDGET_BYTES: u64 = 8 << 30;
 fn operation(op: u64) -> &'static str {
     match op {
@@ -91,6 +93,7 @@ fn operation(op: u64) -> &'static str {
         RESTORE => "op=RESTORE",
         SEED => "op=SEED",
         RECLAIM => "op=RECLAIM",
+        VRAM_RECLAIM => "op=VRAM_RECLAIM",
         _ => "op=CONTROL",
     }
 }
@@ -219,8 +222,22 @@ fn host_mem_available_bytes() -> Option<u64> {
     }
 }
 
+fn wants_vram_state_ram(launch: &Launch) -> bool {
+    if !launch.vram_prefix_cache_enabled() {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("HDLAB_VRAM_STATE_OFFLOAD") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => return false,
+            "1" | "true" | "on" | "yes" => return true,
+            _ => {}
+        }
+    }
+    launch.profile().is_some_and(|p| p.glimmer())
+}
+
 fn resolve_checkpoint_budget(launch: &Launch) -> u64 {
-    if !launch.ram_checkpoint_offload_enabled() {
+    if !launch.ram_checkpoint_offload_enabled() && !wants_vram_state_ram(launch) {
         return 0;
     }
     if let Ok(raw) = std::env::var("HDLAB_CHECKPOINT_BUDGET_MIB") {
@@ -239,7 +256,10 @@ fn resolve_checkpoint_budget(launch: &Launch) -> u64 {
         }
     }
     if !launch.live() {
-        return u64::MAX;
+        return launch
+            .profile()
+            .and_then(|p| p.checkpoint_budget_bytes)
+            .unwrap_or(u64::MAX);
     }
     let base = launch
         .profile()
@@ -264,6 +284,7 @@ const PUNCH_CHUNK_BYTES: u64 = 64 << 20;
 #[derive(Clone, Copy)]
 struct PunchJob {
     req_id: u64,
+    opcode: u64,
     slot: u64,
     offset: u64,
     len: u64,
@@ -274,6 +295,7 @@ struct PunchJob {
 #[derive(Clone, Copy)]
 struct PunchDone {
     req_id: u64,
+    opcode: u64,
     slot: u64,
     ok: bool,
     freed: u64,
@@ -283,6 +305,7 @@ struct PunchDone {
 struct Puncher {
     tx: std::sync::mpsc::SyncSender<PunchJob>,
     rx: std::sync::mpsc::Receiver<PunchDone>,
+    in_flight: usize,
     reply_freed: u64,
     failed_slots: Vec<u64>,
 }
@@ -313,6 +336,7 @@ impl Puncher {
                 let freed = if ok { job.prev_bytes } else { 0 };
                 let _ = done_tx.send(PunchDone {
                     req_id: job.req_id,
+                    opcode: job.opcode,
                     slot: job.slot,
                     ok,
                     freed,
@@ -323,15 +347,34 @@ impl Puncher {
         Self {
             tx,
             rx,
+            in_flight: 0,
             reply_freed: 0,
             failed_slots: Vec::new(),
         }
     }
 
-    fn drain(&mut self, bundles: &mut Bundles, ep: &mut Endpoint) -> Result<()> {
+    fn send(&mut self, job: PunchJob) -> Result<()> {
+        self.tx.send(job).context("puncher stopped")?;
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    fn drain(
+        &mut self,
+        mut bundles: Option<&mut Bundles>,
+        mut state_pool: Option<&mut bundles::StatePool>,
+        ep: &mut Endpoint,
+    ) -> Result<()> {
         while let Ok(done) = self.rx.try_recv() {
+            self.in_flight = self.in_flight.saturating_sub(1);
             if done.slot != u64::MAX {
-                bundles.finish_reclaim(done.slot, done.ok);
+                if done.opcode == VRAM_RECLAIM {
+                    if let Some(pool) = state_pool.as_deref_mut() {
+                        pool.finish_reclaim(done.slot, done.ok);
+                    }
+                } else if let Some(b) = bundles.as_deref_mut() {
+                    b.finish_reclaim(done.slot, done.ok);
+                }
                 if done.ok {
                     self.reply_freed = self.reply_freed.saturating_add(done.freed);
                 } else {
@@ -342,14 +385,14 @@ impl Puncher {
                 let freed = self.reply_freed;
                 self.reply_freed = 0;
                 if self.failed_slots.is_empty() {
-                    ep.respond(done.req_id, RECLAIM, &freed.to_le_bytes())?;
+                    ep.respond(done.req_id, done.opcode, &freed.to_le_bytes())?;
                 } else {
                     let mut reply = Vec::with_capacity((1 + self.failed_slots.len()) * 8);
                     reply.extend_from_slice(&freed.to_le_bytes());
                     for slot in self.failed_slots.drain(..) {
                         reply.extend_from_slice(&slot.to_le_bytes());
                     }
-                    ep.respond(done.req_id, RECLAIM, &reply)?;
+                    ep.respond(done.req_id, done.opcode, &reply)?;
                 }
             }
         }
@@ -508,6 +551,8 @@ pub struct Worker {
     watermarks: KvWatermarks,
     vram_cache: Mutex<VramPrefixCache>,
     state_count: usize,
+    state_ram_slots: usize,
+    state_ram_slot_bytes: u64,
     admission: Mutex<KvAdmission>,
     active_count: AtomicU32,
     free_pages: AtomicU32,
@@ -668,9 +713,27 @@ impl Worker {
             process,
             if launch.live() { LIVE_TIMEOUT } else { TIMEOUT },
         )?;
-        let state_count = if launch.vram_prefix_cache_enabled() {
-            let reply = connection.call(0, VRAM_INFO, &[])?;
-            usize::try_from(u64::from_le_bytes(reply.data.as_slice().try_into()?))?
+        let (state_count, state_ram_slots, state_ram_slot_bytes) =
+            if launch.vram_prefix_cache_enabled() {
+                let reply = connection.call(0, VRAM_INFO, &[])?;
+                match reply.data.len() {
+                    8 => (
+                        usize::try_from(u64::from_le_bytes(reply.data.as_slice().try_into()?))?,
+                        0,
+                        0,
+                    ),
+                    24 => (
+                        usize::try_from(u64::from_le_bytes(reply.data[..8].try_into()?))?,
+                        usize::try_from(u64::from_le_bytes(reply.data[8..16].try_into()?))?,
+                        u64::from_le_bytes(reply.data[16..24].try_into()?),
+                    ),
+                    _ => bail!("invalid VRAM_INFO reply length"),
+                }
+            } else {
+                (0, 0, 0)
+            };
+        let checkpoint_budget = if launch.ram_checkpoint_offload_enabled() || state_ram_slots > 0 {
+            checkpoint_budget
         } else {
             0
         };
@@ -679,7 +742,14 @@ impl Worker {
             tail_pages,
             vision_page_bytes,
             state_count,
-            vram_cache: Mutex::new(VramPrefixCache::new(header.layout_id())),
+            state_ram_slots,
+            state_ram_slot_bytes,
+            vram_cache: Mutex::new(VramPrefixCache::with_state_config(
+                header.layout_id(),
+                state_count as u64,
+                state_ram_slots,
+                state_ram_slot_bytes,
+            )),
             path: path.into(),
             generation,
             tp,
@@ -958,8 +1028,19 @@ impl Worker {
         }
         Ok(())
     }
+    fn ram_checkpoint_live_bytes(&self) -> u64 {
+        if !self.launch.ram_checkpoint_offload_enabled() {
+            return 0;
+        }
+        self.checkpoints
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
     pub fn set_checkpoint_budget(&self, bytes: u64) {
-        if self.launch.ram_checkpoint_offload_enabled() {
+        if self.launch.ram_checkpoint_offload_enabled() || self.state_ram_enabled() {
             self.checkpoint_budget_bytes.store(bytes, Ordering::Relaxed);
         }
     }
@@ -973,9 +1054,15 @@ impl Worker {
             .saturating_add(pages.saturating_mul(self.checkpoint_page_bytes))
     }
     pub fn checkpoint_stats(&self) -> CheckpointStats {
+        let (state_bytes, state_slots) = if self.state_ram_enabled() {
+            let st = self.vram_stats();
+            (st.state_ram_bytes, st.state_ram_slots)
+        } else {
+            (0, 0)
+        };
         let slots = self.checkpoints.lock().unwrap();
-        let mut live_bytes = 0u64;
-        let mut slots_used = 0u64;
+        let mut live_bytes = state_bytes;
+        let mut slots_used = state_slots;
         for s in slots.iter() {
             live_bytes = live_bytes.saturating_add(s.bytes);
             if s.bytes > 0
@@ -993,10 +1080,12 @@ impl Worker {
             skipped_budget: self.checkpoint_skipped_budget.load(Ordering::Relaxed),
         }
     }
-    /// Punch holes in the child worker's memfd for every dead checkpoint slot.
+    /// Punch holes in the child worker's memfd for every dead checkpoint slot
+    /// and any evicted 2-tier VRAM state-ring slots.
     pub fn reclaim_dead_checkpoints(&self) -> Result<u64> {
+        let state_freed = self.reclaim_dead_vram_states()?;
         if !self.launch.ram_checkpoint_offload_enabled() {
-            return Ok(0);
+            return Ok(state_freed);
         }
         let _reclaim_guard = self.reclaim_lock.lock().unwrap();
         let dead: Vec<(usize, u64)> = {
@@ -1045,7 +1134,7 @@ impl Worker {
             }
         }
         restore.commit();
-        Ok(freed)
+        Ok(freed.saturating_add(state_freed))
     }
     #[cfg(test)]
     fn reserve_checkpoint(&self) -> Option<usize> {
@@ -1063,6 +1152,11 @@ impl Worker {
         if !self.launch.ram_checkpoint_offload_enabled() {
             return Err(None);
         }
+        let state_bytes = if self.state_ram_enabled() {
+            self.vram_cache.lock().unwrap().state_ram_occupied_bytes()
+        } else {
+            0
+        };
         let mut slots = self.checkpoints.lock().unwrap();
         let free_index = slots
             .iter()
@@ -1072,7 +1166,7 @@ impl Worker {
             let total: u64 = slots
                 .iter()
                 .map(|s| s.bytes)
-                .fold(0u64, u64::saturating_add);
+                .fold(state_bytes, u64::saturating_add);
             return Err(Some(total.saturating_add(needed).saturating_sub(budget)));
         };
         let other_bytes: u64 = slots
@@ -1080,7 +1174,7 @@ impl Worker {
             .enumerate()
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.bytes)
-            .fold(0u64, u64::saturating_add);
+            .fold(state_bytes, u64::saturating_add);
         let projected = other_bytes.saturating_add(needed);
         if projected > budget {
             return Err(Some(projected - budget));
@@ -1360,7 +1454,7 @@ impl Worker {
         if cut > restored {
             let step = self.intermediate_vram_step();
             let mut pos = restored;
-            if step >= 64 && cut.saturating_sub(restored) > step {
+            if step >= 64 {
                 let mut next = (pos / step + 1) * step;
                 while next < cut {
                     prefill(pos, next)?;
@@ -1396,6 +1490,9 @@ impl Worker {
                         Err(None) => break None,
                         Err(Some(deficit)) => {
                             if !evict(deficit) {
+                                if self.evict_vram_states_for_budget(deficit) {
+                                    continue;
+                                }
                                 let _ = self.reclaim_dead_checkpoints();
                                 break self.reserve_checkpoint_for(needed, budget).ok();
                             }
@@ -1679,6 +1776,12 @@ impl Worker {
         c.release(id, &mut kv);
         self.free_pages
             .store(kv.free_pages() as u32, Ordering::Release);
+        let has_dead = !c.dead_state_slots.is_empty();
+        drop(kv);
+        drop(c);
+        if result.is_ok() && has_dead {
+            let _ = self.reclaim_dead_vram_states();
+        }
         result
     }
     pub fn restart(&mut self, generation: u64) -> Result<()> {
@@ -1819,6 +1922,7 @@ struct Coordinator<'a> {
     boundary: u64,
     stream: Option<ring::DeviceRing>,
     bundles: Option<Bundles>,
+    vram_state_pool: Option<bundles::StatePool>,
     puncher: Option<Puncher>,
     gens: PageGenerations,
     shared: Vec<usize>,
@@ -1882,34 +1986,68 @@ impl Coordinator<'_> {
         let path = self.pages[slot].get(..k).context("short path")?;
         let mut refs = Vec::new();
         let words = wire::decode(&b[32..])?;
-        let states = if save {
-            ensure!(n == self.state_count);
-            if tail {
-                refs.push(self.gens.reference(path[full], false)?);
-                refs.push(self.gens.reference(extra.into(), true)?);
+        let shm_offset = if let Some(pool) = self.vram_state_pool.as_mut() {
+            ensure!(self.state_count == 0);
+            let state_slot = if save {
+                ensure!(n == 0 && words.len() == 1);
+                if tail {
+                    refs.push(self.gens.reference(path[full], false)?);
+                    refs.push(self.gens.reference(extra.into(), true)?);
+                }
+                words[0]
+            } else {
+                ensure!(
+                    d.committed_pos == 0
+                        && self.shared[slot] == full
+                        && n == k
+                        && words.len() == k + 2
+                        && words[0] == 0
+                );
+                for (i, &id) in path.iter().enumerate() {
+                    ensure!(id == u64::from(words[i + 1]));
+                    refs.push(self.gens.reference(id, i == full)?);
+                }
+                if tail {
+                    refs.push(self.gens.reference(extra.into(), false)?);
+                }
+                words[k + 1]
+            };
+            let off = pool.slot_offset(state_slot)?;
+            if save {
+                pool.mark_dirty(state_slot)?;
             }
-            &words[..]
+            off
         } else {
-            ensure!(
-                d.committed_pos == 0
-                    && self.shared[slot] == full
-                    && n == k
-                    && words.len() > k
-                    && words[0] as usize == self.state_count
-            );
-            for (i, &id) in path.iter().enumerate() {
-                ensure!(id == u64::from(words[i + 1]));
-                refs.push(self.gens.reference(id, i == full)?);
+            let states = if save {
+                ensure!(n == self.state_count);
+                if tail {
+                    refs.push(self.gens.reference(path[full], false)?);
+                    refs.push(self.gens.reference(extra.into(), true)?);
+                }
+                &words[..]
+            } else {
+                ensure!(
+                    d.committed_pos == 0
+                        && self.shared[slot] == full
+                        && n == k
+                        && words.len() > k
+                        && words[0] as usize == self.state_count
+                );
+                for (i, &id) in path.iter().enumerate() {
+                    ensure!(id == u64::from(words[i + 1]));
+                    refs.push(self.gens.reference(id, i == full)?);
+                }
+                if tail {
+                    refs.push(self.gens.reference(extra.into(), false)?);
+                }
+                &words[k + 1..]
+            };
+            ensure!(states.len() == self.state_count);
+            for &id in states {
+                refs.push(self.gens.reference(id.into(), save)?);
             }
-            if tail {
-                refs.push(self.gens.reference(extra.into(), false)?);
-            }
-            &words[k + 1..]
+            if save { u64::from(tail) } else { k as u64 }
         };
-        ensure!(states.len() == self.state_count);
-        for &id in states {
-            refs.push(self.gens.reference(id.into(), save)?);
-        }
         let o = OffloadC {
             direction: if save { 2 } else { 3 },
             slot_id: d.slot_id,
@@ -1921,7 +2059,7 @@ impl Coordinator<'_> {
             anchor_pos: t,
             bundle_id,
             bundle_generation: version,
-            shm_offset: if save { u64::from(tail) } else { k as u64 },
+            shm_offset,
             shm_bytes: self.packed,
             ..Default::default()
         };
@@ -2122,7 +2260,16 @@ impl Coordinator<'_> {
                         .to_le_bytes(),
                 );
             }
-            VRAM_INFO => return ep.respond(id, m.opcode, &(self.state_count as u64).to_le_bytes()),
+            VRAM_INFO => {
+                if let Some(pool) = &self.vram_state_pool {
+                    let mut reply = [0u8; 24];
+                    reply[..8].copy_from_slice(&(self.state_count as u64).to_le_bytes());
+                    reply[8..16].copy_from_slice(&(pool.slot_count() as u64).to_le_bytes());
+                    reply[16..24].copy_from_slice(&pool.slot_stride().to_le_bytes());
+                    return ep.respond(id, m.opcode, &reply);
+                }
+                return ep.respond(id, m.opcode, &(self.state_count as u64).to_le_bytes());
+            }
             VRAM_SAVE | VRAM_RESTORE => {
                 let bytes = self
                     .vram_transfer(existing.context("missing lease")?, m)
@@ -2160,13 +2307,49 @@ impl Coordinator<'_> {
                 for (sent, (idx, offset, len, prev_bytes)) in jobs.into_iter().enumerate() {
                     let job = PunchJob {
                         req_id: id,
+                        opcode: RECLAIM,
                         slot: idx,
                         offset,
                         len,
                         prev_bytes,
                         last: sent + 1 == queued,
                     };
-                    puncher.tx.send(job).context("puncher stopped")?;
+                    puncher.send(job)?;
+                }
+                return Ok(());
+            }
+            VRAM_RECLAIM => {
+                ensure!(m.data.len().is_multiple_of(8));
+                let (chunks, _) = m.data.as_chunks::<8>();
+                let (Some(puncher), Some(pool)) = (&mut self.puncher, &mut self.vram_state_pool)
+                else {
+                    return ep.respond(id, VRAM_RECLAIM, &0u64.to_le_bytes());
+                };
+                let mut jobs: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(chunks.len());
+                for raw in chunks {
+                    let idx = u32::try_from(u64::from_le_bytes(*raw))?;
+                    if jobs.iter().any(|&(seen, _, _, _)| seen == u64::from(idx)) {
+                        continue;
+                    }
+                    if let Some((offset, len, prev_bytes)) = pool.begin_reclaim(idx)? {
+                        jobs.push((u64::from(idx), offset, len, prev_bytes));
+                    }
+                }
+                if jobs.is_empty() {
+                    return ep.respond(id, VRAM_RECLAIM, &0u64.to_le_bytes());
+                }
+                let queued = jobs.len();
+                for (sent, (idx, offset, len, prev_bytes)) in jobs.into_iter().enumerate() {
+                    let job = PunchJob {
+                        req_id: id,
+                        opcode: VRAM_RECLAIM,
+                        slot: idx,
+                        offset,
+                        len,
+                        prev_bytes,
+                        last: sent + 1 == queued,
+                    };
+                    puncher.send(job)?;
                 }
                 return Ok(());
             }
@@ -2551,8 +2734,8 @@ impl Coordinator<'_> {
             let mut timed_out = false;
             for _ in 0..self.slots.len() {
                 let msg = loop {
-                    if let (Some(p), Some(b)) = (&mut self.puncher, &mut self.bundles) {
-                        p.drain(b, ep)?;
+                    if let Some(p) = &mut self.puncher {
+                        p.drain(self.bundles.as_mut(), self.vram_state_pool.as_mut(), ep)?;
                     }
                     let recv = timestamp();
                     if let Some(msg) = ep.receive()? {
@@ -2730,6 +2913,8 @@ impl Coordinator<'_> {
                 if last_decode_width != 0 && self.pending.is_empty() {
                     ep.spin_command(Duration::from_micros(200));
                 }
+            } else if self.puncher.as_ref().is_some_and(|p| p.in_flight > 0) {
+                ep.wait_command(Duration::from_millis(1));
             } else if last_decode_width != 0 || idle.elapsed() > Duration::from_millis(5) {
                 let sleep = timestamp();
                 if sleep != 0 {
@@ -2766,57 +2951,118 @@ fn needs_device_ring(launch: &Launch) -> bool {
             .is_some_and(|p| p.dspark() && p.draft != "dflash2" && !p.deepseek_v41())
 }
 
+struct CheckpointMapping {
+    file: Option<std::fs::File>,
+    ram_budget: u64,
+    state_base: u64,
+    state_extent: u64,
+    bundle_budget: u64,
+}
+
 fn checkpoint_mapping(
     launch: &Launch,
     capacity: u32,
     device_ring: bool,
-) -> Result<(Option<std::fs::File>, u64)> {
+) -> Result<CheckpointMapping> {
     let ram = launch.ram_checkpoint_offload_enabled();
-    if !ram && !device_ring {
-        return Ok((None, 0));
-    }
-    let bundles = (ram || device_ring)
-        .then(|| files::temporary(c"hdlab-checkpoints"))
-        .transpose()?;
-    let budget = if !ram {
-        ring::DeviceRing::BYTES
+    let vram_state_ram = wants_vram_state_ram(launch);
+    let ram_budget = if !ram {
+        0
     } else if launch.live() {
         bundles::mapping_budget(launch.profile().context("missing live profile")?, capacity)?
     } else {
         u64::from(capacity) * (32 << 20)
     };
-
-    if let Some(bundles) = &bundles {
-        // Only the checkpoint extent is advertised to the offload API.
-        bundles.set_len(
-            budget
-                .checked_add(if device_ring {
-                    ring::DeviceRing::BYTES
-                } else {
-                    0
-                })
-                .context("checkpoint trailer overflow")?,
-        )?;
-        #[cfg(unix)]
-        ensure!(
-            unsafe {
-                libc::fcntl(
-                    bundles.as_raw_fd(),
-                    libc::F_ADD_SEALS,
-                    libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
-                )
-            } == 0
-        );
+    let state_base = ram_budget
+        .checked_next_multiple_of(4096)
+        .context("VRAM state base overflow")?;
+    let state_extent = if !vram_state_ram {
+        0
+    } else {
+        let raw_budget = resolve_checkpoint_budget(launch);
+        if launch.live() {
+            let est_stride = launch
+                .profile()
+                .filter(|p| p.glimmer())
+                .map(bundles::glimmer_state_slot_stride)
+                .transpose()?
+                .unwrap_or(0);
+            if est_stride == 0 || raw_budget < est_stride {
+                0
+            } else {
+                let slots = (raw_budget / est_stride).clamp(1, 512);
+                slots
+                    .checked_mul(est_stride)
+                    .context("VRAM state mapping overflow")?
+            }
+        } else {
+            let est_stride = 4096u64;
+            if raw_budget < est_stride {
+                0
+            } else {
+                let slots = (raw_budget / est_stride).clamp(1, 256);
+                slots * est_stride
+            }
+        }
+    };
+    if !ram && state_extent == 0 && !device_ring {
+        return Ok(CheckpointMapping {
+            file: None,
+            ram_budget: 0,
+            state_base: 0,
+            state_extent: 0,
+            bundle_budget: 0,
+        });
     }
-    Ok((bundles, budget))
+    let name = if ram || device_ring {
+        c"hdlab-checkpoints"
+    } else {
+        c"hdlab-vram-states"
+    };
+    let file = files::temporary(name)?;
+    let bundle_budget = if !ram && state_extent == 0 {
+        ring::DeviceRing::BYTES
+    } else {
+        state_base
+            .checked_add(state_extent)
+            .context("checkpoint mapping extent overflow")?
+    };
+    // Only the checkpoint + 2-tier state extent is advertised to the offload API.
+    file.set_len(
+        bundle_budget
+            .checked_add(if device_ring {
+                ring::DeviceRing::BYTES
+            } else {
+                0
+            })
+            .context("checkpoint trailer overflow")?,
+    )?;
+    #[cfg(unix)]
+    ensure!(
+        unsafe {
+            libc::fcntl(
+                file.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+            )
+        } == 0
+    );
+    Ok(CheckpointMapping {
+        file: Some(file),
+        ram_budget,
+        state_base,
+        state_extent,
+        bundle_budget,
+    })
 }
 #[cfg(target_os = "linux")]
 #[test]
 fn sparse_device_ring_without_checkpoints() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let launch = Launch::Mock(Default::default());
-    let (file, budget) = checkpoint_mapping(&launch, 1, true)?;
-    let file = file.unwrap();
+    let mapping = checkpoint_mapping(&launch, 1, true)?;
+    let file = mapping.file.unwrap();
+    let budget = mapping.bundle_budget;
     assert_eq!(budget, ring::DeviceRing::BYTES);
     assert_eq!(file.metadata()?.len(), 2 * budget);
     assert_eq!(file.metadata()?.blocks(), 0);
@@ -2876,12 +3122,21 @@ pub fn child(args: &[String]) -> Result<()> {
     let ram = launch.ram_checkpoint_offload_enabled();
     let device_ring = needs_device_ring(&launch);
     let dspark = launch.live() && launch.profile().is_some_and(|p| p.dspark());
-    let (bundles, budget) = checkpoint_mapping(&launch, capacity, device_ring)?;
+    let mapping = checkpoint_mapping(&launch, capacity, device_ring)?;
     let stream = device_ring
-        .then(|| ring::DeviceRing::attach(bundles.as_ref().unwrap(), budget, generation))
+        .then(|| {
+            ring::DeviceRing::attach(
+                mapping.file.as_ref().unwrap(),
+                mapping.bundle_budget,
+                generation,
+            )
+        })
         .transpose()?;
     let manifest_fd = (files::borrow(&manifest), json.len() as u64);
-    let bundle_fd = bundles.as_ref().map(|f| (files::borrow(f), budget));
+    let bundle_fd = mapping
+        .file
+        .as_ref()
+        .map(|f| (files::borrow(f), mapping.bundle_budget));
     let pm = launch.profile().map_or(1, |p| p.n_pm);
     let opening = timetable::now();
     timetable::record("cb_worker_init", trace.start, opening, 0, 0, 0, "");
@@ -2938,15 +3193,56 @@ pub fn child(args: &[String]) -> Result<()> {
             .context("state overflow")?
     };
     ensure!(ranks[0].page_bytes > 0);
-    let state_count = usize::try_from(packed.div_ceil(ranks[0].page_bytes))?;
-    let (puncher, bundles) = if ram {
-        let f = bundles.context("missing mapping")?;
-        (
-            Some(Puncher::start(f.try_clone()?, 2 * capacity as usize)),
-            Some(Bundles::new(f, caps, execution, capacity, pages, budget)?),
-        )
+    let vram_state_pool = if mapping.state_extent > 0
+        && caps.feature_bits & HDLAB_FEATURE_VRAM_STATE_RAM != 0
+    {
+        let f = mapping.file.as_ref().context("missing state mapping")?;
+        let align = caps.bundle_align[0].max(4096);
+        match bundles::StatePool::new(
+            f,
+            mapping.state_base,
+            mapping.state_base + mapping.state_extent,
+            packed,
+            align,
+        ) {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                eprintln!("hdlab-worker: 2-tier VRAM state pool unavailable, falling back: {err}");
+                None
+            }
+        }
     } else {
-        (None, None)
+        None
+    };
+    let state_count = if vram_state_pool.is_some() {
+        0
+    } else {
+        usize::try_from(packed.div_ceil(ranks[0].page_bytes))?
+    };
+    let puncher_cap = (2 * capacity as usize)
+        + vram_state_pool
+            .as_ref()
+            .map_or(0, bundles::StatePool::slot_count);
+    let (puncher, bundles) = match (ram, vram_state_pool.is_some()) {
+        (true, _) => {
+            let f = mapping.file.context("missing mapping")?;
+            (
+                Some(Puncher::start(f.try_clone()?, puncher_cap)),
+                Some(Bundles::new(
+                    f,
+                    caps,
+                    execution,
+                    capacity,
+                    pages,
+                    mapping.ram_budget,
+                )?),
+            )
+        }
+        (false, true) => {
+            let f = mapping.file.context("missing state mapping")?;
+            (Some(Puncher::start(f, puncher_cap)), None)
+        }
+        (false, false) => (None, None),
     };
     let mut coordinator = Coordinator {
         backend: &mut backend,
@@ -3002,6 +3298,7 @@ pub fn child(args: &[String]) -> Result<()> {
         },
         puncher,
         bundles,
+        vram_state_pool,
         packed,
         state_count,
         shared: vec![0; slots],
@@ -3127,6 +3424,8 @@ mod chunk_tests {
             tail_pages: 0,
             vision_page_bytes: 0,
             state_count: 2,
+            state_ram_slots: 0,
+            state_ram_slot_bytes: 0,
             vram_cache: Mutex::default(),
             connection: Connection::new(endpoint, child, Duration::from_secs(2))?,
             path: Default::default(),

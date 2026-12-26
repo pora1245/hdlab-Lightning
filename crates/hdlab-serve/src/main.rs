@@ -19,6 +19,22 @@ impl Options {
     fn usage() -> &'static str {
         "Usage: hdlab-serve --profile FILE --checkpoint DIR [OPTIONS]\n\nOptions:\n  --profile FILE          Model profile TOML\n  --checkpoint DIR        Model checkpoint directory\n  --max-vram SIZE         GPU VRAM cap (e.g. 16g, 20g, 18000m, or max; alias: --vram)\n  --context SIZE          KV pool token cap (e.g. 64k, 128k, 256k, 1m, or max; aliases: --ctx, --max-kv-tokens)\n  --slots N               Concurrent active request slots (1..256)\n  --listen ADDR           Bind address (default: 127.0.0.1:8080 or HDLAB_LISTEN)\n  --model NAME            Served OpenAI model alias\n  --api-key KEY           Bearer API key (or HDLAB_API_KEY)\n  --exec-mode MODE        strict | fast\n  --lora SPEC             LoRA adapter spec (repeatable)\n  --mock                  Run offline mock worker (requires --api-key)\n  --self-test             Run two-replica mock smoke test\n  -h, --help              Show this help message"
     }
+    fn wants_help(args: &[String]) -> bool {
+        let mut iter = args.iter();
+        while let Some(flag) = iter.next() {
+            match flag.as_str() {
+                "-h" | "--help" => return true,
+                "--mock" | "--self-test" => {}
+                "--lora" | "--profile" | "--checkpoint" | "--context" | "--ctx"
+                | "--max-kv-tokens" | "--max-vram" | "--vram" | "--slots" | "--listen"
+                | "--model" | "--api-key" | "--exec-mode" => {
+                    let _ = iter.next();
+                }
+                _ => {}
+            }
+        }
+        false
+    }
     fn parse(args: &[String]) -> Result<Self> {
         let mut loras = Vec::new();
         let mut mock = false;
@@ -138,7 +154,7 @@ fn main() -> Result<()> {
     if args.first().map(String::as_str) == Some(hdlab_worker::CHILD_FLAG) {
         return hdlab_worker::child(&args[1..]);
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if Options::wants_help(&args) {
         println!("{}", Options::usage());
         return Ok(());
     }
@@ -394,6 +410,9 @@ mod tests {
             Options::parse(&["--mock", "--api-key", "k", "--slots", "4"].map(String::from))
                 .is_err()
         );
+        assert!(!Options::wants_help(&["--model", "-h"].map(String::from)));
+        assert!(Options::wants_help(&["--model", "foo", "--help"].map(String::from)));
+        assert!(Options::wants_help(&["-h"].map(String::from)));
         Ok(())
     }
 }

@@ -166,7 +166,7 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     kv.target = stride - kv.draft;
     let devices = group.devices().to_vec();
     let max_kv_tokens = p.max_kv_tokens.filter(|&v| v > 0);
-    let max_pages = max_kv_tokens.map(|t| t.div_ceil(64));
+    let max_pages = max_kv_tokens.map(|t| t / 64);
     let max_device_total = devices
         .iter()
         .map(|d| d.total_bytes)
@@ -225,16 +225,6 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     } else {
         fit(config)?
     };
-    if let Some(cap) = max_pages
-        && plan.config.pages > cap
-    {
-        eprintln!(
-            "hdlab-worker: raised KV pool from {} to {} pages ({} tokens) to fit minimum pool or driver transit tail",
-            cap,
-            plan.config.pages,
-            plan.config.pages * 64,
-        );
-    }
     plan.init_and_seal(group)?;
     let r = &plan.ranks[0];
     let mib = |bytes: u64| bytes as f64 / 1_048_576.0;

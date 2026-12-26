@@ -80,8 +80,11 @@ struct DFlash2Fitq {
                 ? Container::StreamAction::StreamRaw : Container::StreamAction::RepackSm80;
             return sp;
         });
+#ifdef __CUDACC__
         int dev = 0;
-        const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);
+        if (cudaGetDevice(&dev) != cudaSuccess)
+            throw std::runtime_error("FITQ drafter load failed: cudaGetDevice error");
+#endif
         std::mutex copy_mu, err_mu;
         std::atomic<bool> failed{false};
         std::exception_ptr worker_err;
@@ -91,10 +94,16 @@ struct DFlash2Fitq {
             if (parsed >= 1 && parsed <= 16) num_workers = std::min<unsigned>(4u, static_cast<unsigned>(parsed));
         }
         auto run_one = [&]() {
-            if (has_dev && cudaSetDevice(dev) != cudaSuccess) {
+#ifdef __CUDACC__
+            if (cudaSetDevice(dev) != cudaSuccess) {
                 failed.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!worker_err)
+                    worker_err = std::make_exception_ptr(
+                        std::runtime_error("FITQ drafter load failed: cudaSetDevice error"));
                 return;
             }
+#endif
             try {
                 Container::StreamScratch scratch;
                 file.run_stream_worker(*session, scratch, [&](void* user, uint64_t offset, fitq10::Bytes src) {

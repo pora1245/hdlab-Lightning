@@ -155,6 +155,66 @@ inline bool can_direct_bf16(fitq10::Mode mode, const WeightView* ws,
     return !mixed || fitq10::sm80::dense_tile(M, chunks) <= 16u;
 }
 
+struct HomogeneousSubgroups {
+    uint32_t count{};
+    uint32_t seg_counts[8]{};
+    uint32_t indices[8][8]{};
+};
+
+// Partition a mixed-code group sharing one input RHT transform into homogeneous
+// code subgroups eligible for direct BF16 output with splits == 1.
+inline bool build_direct_bf16_subgroups(fitq10::Mode mode, const WeightView* ws,
+                                        __nv_bfloat16* const* outs, uint32_t count,
+                                        uint32_t M, uint64_t src_id,
+                                        HomogeneousSubgroups& groups) {
+    groups = {};
+    if (mode != fitq10::Mode::Fast || count <= 1u || count > 8u || M == 0u) return false;
+    if (!ws[0].valid()) return false;
+    const uint32_t K = ws[0].K();
+    const auto spec = ws[0].w.group(src_id, 0u, 0u);
+    const auto c0 = ws[0].w.layout.code;
+    bool mixed = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (!ws[i].valid() || ws[i].K() != K || ws[i].w.rot_out > 128u) return false;
+        if (ws[i].w.group(src_id, 0u, 0u) != spec) return false;
+        mixed |= (ws[i].w.layout.code != c0);
+    }
+    if (!mixed) return false;
+
+    constexpr uint32_t chunk = fitq10::sm80::M_CTA;
+    bool visited[8]{};
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (visited[i]) continue;
+        const auto code = ws[i].w.layout.code;
+        const bool compact_i = (ws[i].N() % chunk) != 0u;
+        const uint32_t g = groups.count++;
+        WeightView sub_ws[8]{};
+        __nv_bfloat16* sub_outs[8]{};
+        uint32_t sub_n = 0u;
+        for (uint32_t j = i; j < count; ++j) {
+            if (visited[j] || ws[j].w.layout.code != code) continue;
+            const bool compact_j = (ws[j].N() % chunk) != 0u;
+            // Compact packets (N % M_CTA == M_CTA/2) are valid only as single-segment dispatches.
+            if (compact_i != compact_j || (compact_i && sub_n > 0u)) continue;
+            visited[j] = true;
+            groups.indices[g][sub_n] = j;
+            sub_ws[sub_n] = ws[j];
+            sub_outs[sub_n] = outs[j];
+            ++sub_n;
+        }
+        groups.seg_counts[g] = sub_n;
+        if (!can_direct_bf16(mode, sub_ws, sub_outs, sub_n, M)) return false;
+    }
+    return groups.count > 1u;
+}
+
+inline bool can_direct_bf16_subgroups(fitq10::Mode mode, const WeightView* ws,
+                                      __nv_bfloat16* const* outs, uint32_t count,
+                                      uint32_t M, uint64_t src_id) {
+    HomogeneousSubgroups groups{};
+    return build_direct_bf16_subgroups(mode, ws, outs, count, M, src_id, groups);
+}
+
 inline bool fuse_opt() {
     static const bool enabled = [] {
         const char* value = std::getenv("HDLAB_FITQ_FUSE_OPT");
@@ -213,37 +273,102 @@ inline bool launch_group(cudaStream_t st,
     }
     if (prof && prof->ev_b) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_b), st);
 
-    // Mixed-code groups (e.g. t4+t5 gate/up or q/gate at prefill M>16) cannot share one direct_bf16
-    // SegTab; split into per-segment calls reusing the already-converted f32_in buffer with zero extra VRAM.
+    const MatrixView in_v{f32_in, in_elems * sizeof(float), uint64_t(K) * sizeof(float),
+                          M, K, 16u, Dtype::F32};
+    const Workspace scratch{fitq_ws, fitq_ws_bytes, st};
+    const auto spec = ws[0].w.group(src_id, 0u, 0u);
+
+    bool did_split_prequant = false;
+#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+    // Mixed-code groups outside single-kernel dense_tile<=16 (e.g. t4+t5 prefill):
+    // share 1x RHT input prequantization (splits == 1) and dispatch homogeneous
+    // direct-BF16 code subgroups with zero f32_out roundtrips and zero register spills.
     if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
-        if (count > 1u && !direct_bf16 && !plan_only && !prequantized_splits) {
+        HomogeneousSubgroups subgroups{};
+        if (count > 1u && !direct_bf16 && mode == fitq10::Mode::Fast &&
+            build_direct_bf16_subgroups(mode, ws, outs, count, M, src_id, subgroups)) {
+            if (prequantized_splits > 1u) return false;
+            if (!sms) sms = fitq10::sm80::decode_sms();
+            auto fill_subtab = [&](uint32_t g, fitq10::SegTab& stab) -> bool {
+                stab = fitq10::SegTab{};
+                for (uint32_t s = 0u; s < subgroups.seg_counts[g]; ++s) {
+                    const uint32_t idx = subgroups.indices[g][s];
+                    const uint32_t N = ws[idx].N();
+                    const uint64_t seg_elems = uint64_t(M) * N;
+                    const MatrixView out_v{outs[idx], seg_elems * sizeof(uint16_t),
+                                           uint64_t(N) * sizeof(uint16_t), M, N, 8u, Dtype::Bf16};
+                    if (stab.append(spec, {ws[idx].w, out_v, false}) != DispatchStatus::Ok) return false;
+                }
+                return true;
+            };
+            fitq10::sm80::PrequantPlan shared_plan{};
+            for (uint32_t g = 0u; g < subgroups.count; ++g) {
+                fitq10::SegTab stab{};
+                if (!fill_subtab(g, stab)) return false;
+                fitq10::LaunchOptions lopt{};
+                lopt.mode = mode;
+                lopt.splits = 1u;
+                if (M > 32u) lopt.linear_sms = sms;
+                const auto p = fitq10::sm80::prequant_plan(stab, scratch, lopt);
+                if (!p.ok || p.splits != 1u || p.num_cnt != 0u) return false;
+                if (g == 0u) {
+                    shared_plan = p;
+                } else if (p.x.xq != shared_plan.x.xq || p.x.xamax != shared_plan.x.xamax ||
+                           p.x.xsum != shared_plan.x.xsum || p.x.stride != shared_plan.x.stride ||
+                           p.x.rows != shared_plan.x.rows) {
+                    return false;
+                }
+            }
+            if (plan_only) {
+                *plan_only = shared_plan;
+                return true;
+            }
+            did_split_prequant = true;
+            fitq10::sm80::PrequantPlan pq{};
+            for (uint32_t g = 0u; g < subgroups.count; ++g) {
+                fitq10::SegTab stab{};
+                if (!fill_subtab(g, stab)) return false;
+                fitq10::LaunchOptions lopt{};
+                lopt.mode = mode;
+                lopt.splits = 1u;
+                if (M > 32u) lopt.linear_sms = sms;
+                if (g == 0u && !prequantized_splits) {
+                    if (fitq10::sm80::launch_prequant_rht(in_v, stab, scratch, lopt, pq) != DispatchStatus::Ok)
+                        return false;
+                    if (!pq.ok || pq.splits != 1u) return false;
+                }
+                lopt.prequantized = true;
+                lopt.splits = 1u;
+                if (fitq10::integer_mma(in_v, stab, scratch, lopt) != DispatchStatus::Ok) return false;
+            }
+        }
+    }
+#endif
+
+    // Fallback for mixed-code groups that cannot share a common RHT prequant plan
+    // (e.g. mismatched input signs/rotations or non-stream codes).
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+        if (!did_split_prequant && count > 1u && !direct_bf16 && !plan_only && !prequantized_splits &&
+            mode == fitq10::Mode::Fast) {
             bool any_mixed = false;
             const auto c0 = ws[0].w.layout.code;
             for (uint32_t i = 1u; i < count; ++i) any_mixed |= (ws[i].w.layout.code != c0);
             if (any_mixed) {
+                did_split_prequant = true;
                 for (uint32_t i = 0u; i < count; ++i) {
                     if (!launch_group<OutT>(st, mode, sms, &ws[i], &outs[i], 1u, nullptr, M, src_id + i,
                                             f32_in, f32_in_elems, f32_out, f32_out_elems,
                                             fitq_ws, fitq_ws_bytes, nullptr, 0u, nullptr))
                         return false;
                 }
-                if (prof && prof->ev_c) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_c), st);
-                if (prof && prof->ev_d) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_d), st);
-                return cudaGetLastError() == cudaSuccess;
             }
         }
     }
 
-    const MatrixView in_v{f32_in, in_elems * sizeof(float), uint64_t(K) * sizeof(float),
-                          M, K, 16u, Dtype::F32};
-    const Workspace scratch{fitq_ws, fitq_ws_bytes, st};
-    const auto spec = ws[0].w.group(src_id, 0u, 0u);
-
     // Bound the legacy unpack buffer to one segment. Direct T4 shares the entire grid.
-    bool did_split_prequant = false;
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
     if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
-        if (direct_bf16 && count > 1u && M >= 512u && ws[0].w.layout.code == fitq10::Code::t4 &&
+        if (!did_split_prequant && direct_bf16 && count > 1u && M >= 512u && ws[0].w.layout.code == fitq10::Code::t4 &&
             !fitq10::t4_prefill_direct()) {
             uint64_t sum_chunks = 0;
             for (uint32_t i = 0; i < count; ++i) sum_chunks += ws[i].w.layout.n_tiles();
@@ -320,7 +445,7 @@ inline bool launch_group(cudaStream_t st,
     if (prof && prof->ev_c) cudaEventRecord(static_cast<cudaEvent_t>(prof->ev_c), st);
 
     if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
-        if (!direct_bf16) {
+        if (!direct_bf16 && !did_split_prequant) {
             for (uint32_t i = 0; i < count; ++i) {
                 const uint64_t seg_elems = uint64_t(M) * ws[i].N();
                 const uint64_t out_vec = (seg_elems + 3ull) / 4ull;

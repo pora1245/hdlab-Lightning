@@ -767,3 +767,292 @@ fn vram_intermediate_checkpoints_hit_partial_32k_prefix() {
     w.finish(3).unwrap();
     w.vram_reset_ns(NS);
 }
+
+
+#[test]
+fn vram_intermediate_step_floors_chunk_and_captures_resumed_boundary() {
+    let mut profile = hdlab_core::planner::Profile::load(include_str!(
+        "../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
+    ))
+    .unwrap();
+    profile.prefix_cache_mode = Some(PrefixCacheMode::Vram);
+    // Tiny explicit step (64) must be floored to prefill_chunk_tokens (1024).
+    profile.prefix_cache_step = Some(64);
+    let cap = profile.n_active;
+    let mut w = Worker::spawn_launch(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-worker")),
+        910,
+        1,
+        cap,
+        Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    // Prefill 4096 tokens: saves intermediate checkpoints at 1024, 2048, 3072 (not 64!).
+    let p1: Vec<u32> = (0..4_200).map(|i| 1 + (i as u32 % 7)).collect();
+    let r1 = w.begin_cached(1, NS, &p1, None).unwrap().unwrap();
+    assert_eq!(r1.restored, 0);
+    w.finish(1).unwrap();
+
+    // Diverge at token 1,500 -> hits 1,024 (NOT 1,472, proving step=64 was floored to 1024!).
+    let mut p2 = p1.clone();
+    for t in &mut p2[1_500..] {
+        *t = 8;
+    }
+    let r2 = w.begin_cached(2, NS, &p2, None).unwrap().unwrap();
+    assert_eq!(r2.restored, 1_024);
+    w.finish(2).unwrap();
+
+    // Extend p2 across a single boundary (restored=1024 -> cut=2048+... -> saves 2048 even if cut-restored <= 2*step).
+    let mut p3 = p2[..2_300].to_vec();
+    p3[2_200] = 9;
+    let r3 = w.begin_cached(3, NS, &p3, None).unwrap().unwrap();
+    assert_eq!(r3.restored, 2_048);
+    w.finish(3).unwrap();
+    w.vram_reset_ns(NS);
+}
+
+#[cfg(target_os = "linux")]
+fn worker_memfd_allocated_bytes(pid: u32, needle: &str) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    for fd in std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten() {
+        if let Ok(link) = fd.path().read_link()
+            && link.to_string_lossy().contains(needle)
+            && let Ok(meta) = std::fs::metadata(fd.path())
+        {
+            return Some(meta.blocks() * 512);
+        }
+    }
+    None
+}
+
+#[test]
+fn glimmer_2tier_vram_global_ram_state_128k_pool() {
+    let mut profile = hdlab_core::planner::Profile::load(include_str!(
+        "../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
+    ))
+    .unwrap();
+    // n_active=2 -> 2,048 VRAM pages = exact 128K coexist pool.
+    profile.n_active = 2;
+    profile.n_verify_cap = 2;
+    profile.prefix_cache_mode = Some(PrefixCacheMode::Vram);
+    profile.prefix_cache_step = None; // Exercise automatic 2K step unlocked by 0 VRAM state pages.
+    let mut w = Worker::spawn_launch(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-worker")),
+        911,
+        1,
+        profile.n_active,
+        Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(w.kv().free_pages(), 2048);
+    assert_eq!(w.vram_stats().state_vram_pages, 0);
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            worker_memfd_allocated_bytes(w.pid(), "hdlab-vram-states"),
+            Some(0)
+        );
+        assert_eq!(
+            worker_memfd_allocated_bytes(w.pid(), "hdlab-checkpoints"),
+            None
+        );
+    }
+
+    // Request 1: 32K prompt -> 16 dense 2K checkpoints (2K..32K) sharing 512 global KV pages,
+    // consuming 0 VRAM pages for SWA + draft state rings!
+    let p1: Vec<u32> = (0..32_768).map(|i| 1 + (i as u32 % 11)).collect();
+    let r1 = w.begin_cached(1, NS, &p1, None).unwrap().unwrap();
+    assert_eq!(r1.restored, 0);
+    assert!(r1.checkpoint.is_none());
+    let st = w.vram_stats();
+    assert_eq!(st.state_vram_pages, 0);
+    assert_eq!(st.entries, 16);
+    assert_eq!(
+        st.pages, 512,
+        "16 dense 2K snapshots must consume 0 extra VRAM state pages"
+    );
+    assert_eq!(st.state_ram_slots, 16);
+    let slot_bytes = st.state_ram_bytes / 16;
+    assert!(slot_bytes >= 4096);
+    assert_eq!(w.checkpoint_stats().live_bytes, 16 * slot_bytes);
+    #[cfg(target_os = "linux")]
+    assert!(worker_memfd_allocated_bytes(w.pid(), "hdlab-vram-states").unwrap() >= 16 * slot_bytes);
+    w.finish(1).unwrap();
+    assert_eq!(w.vram_stats().reclaimable_pages, 512);
+    assert_eq!(w.effective_free_ratio(), 1.0);
+
+    // Request 2: partial 32K prefix (92.2% shared) -> restores 28,672 from 2-tier cache.
+    let mut p2 = p1.clone();
+    for t in &mut p2[30_200..] {
+        *t = 19;
+    }
+    let r2 = w.begin_cached(2, NS, &p2, None).unwrap().unwrap();
+    assert_eq!(r2.restored, 28_672);
+    assert_eq!(w.token(2, 42).unwrap(), 42);
+    w.finish(2).unwrap();
+
+    // Request 3 & 4: non-page-aligned partial tail (30,720 + 17 = 30,737 tokens)
+    // uses only 1 private VRAM tail page + 1 RAM state slot (0 VRAM state pages).
+    let mut p3 = p1[..30_737].to_vec();
+    p3[30_725] = 23;
+    let r3 = w.begin_cached(3, NS, &p3, None).unwrap().unwrap();
+    assert_eq!(r3.restored, 30_720);
+    let tail_key = w.finish_with_prefix(3, &p3, true).unwrap().unwrap();
+    assert!(w.vram_contains(911, tail_key, NS));
+    let mut p4 = p3.clone();
+    p4.extend([29, 31, 37, 41, 43]);
+    let r4 = w.begin_cached(4, NS, &p4, None).unwrap().unwrap();
+    assert_eq!(r4.restored, 30_737);
+    assert_eq!(w.token(4, 77).unwrap(), 77);
+    w.finish(4).unwrap();
+
+    // Tight RAM budget: cap to 6 state slots -> LRU eviction + punch_hole reclamation.
+    let tight_budget = 6 * slot_bytes;
+    w.set_checkpoint_budget(tight_budget);
+    let p5: Vec<u32> = (0..32_768).map(|i| 50 + (i as u32 % 13)).collect();
+    let r5 = w.begin_cached(5, NS, &p5, None).unwrap().unwrap();
+    assert_eq!(r5.restored, 0);
+    w.finish(5).unwrap();
+    let st_tight = w.vram_stats();
+    assert!(
+        st_tight.state_ram_bytes <= tight_budget,
+        "state_ram_bytes={} exceeded budget={tight_budget}",
+        st_tight.state_ram_bytes
+    );
+    assert!(st_tight.state_ram_slots <= 6);
+    assert!(st_tight.evictions > 0);
+    assert!(w.checkpoint_stats().evictions > 0);
+    #[cfg(target_os = "linux")]
+    {
+        let disk_bytes = worker_memfd_allocated_bytes(w.pid(), "hdlab-vram-states").unwrap();
+        assert!(
+            disk_bytes <= tight_budget,
+            "memfd physical blocks ({disk_bytes}) exceeded tight_budget ({tight_budget})"
+        );
+    }
+    // With 6 RAM state slots (< 8), intermediate cadence auto-adapts from 2K -> 4K,
+    // and linear-ancestor-first LRU preserves the longest recent 4K checkpoints (through 32K).
+    let mut p6 = p5.clone();
+    for t in &mut p6[30_800..] {
+        *t = 99;
+    }
+    let r6 = w.begin_cached(6, NS, &p6, None).unwrap().unwrap();
+    assert_eq!(r6.restored, 28_672);
+    w.finish(6).unwrap();
+
+    // Anti-wipe check: pin r5 tip, lower budget to 1 slot (unsatisfiable while pinned holds 1 +
+    // another slot exists), verify pinned entry survives and new save cleanly falls back.
+    let tip_key = r5.vram_id.expect("r5 tip saved");
+    assert!(w.vram_pin(911, tip_key, NS, Instant::now() + Duration::from_secs(60)));
+    w.set_checkpoint_budget(slot_bytes);
+    let skipped_anti_wipe = w.checkpoint_stats().skipped_budget;
+    let p_anti: Vec<u32> = (0..4096).map(|i| 70 + (i as u32 % 5)).collect();
+    let r_anti = w.begin_cached(9, NS, &p_anti, None).unwrap().unwrap();
+    assert!(r_anti.vram_id.is_none());
+    w.finish(9).unwrap();
+    assert!(w.vram_contains(911, tip_key, NS));
+    assert!(w.checkpoint_stats().skipped_budget > skipped_anti_wipe);
+    w.set_checkpoint_budget(tight_budget);
+
+    // Clean fallback when RAM is pressure-paused or budget is 0: requests succeed without error.
+    let skipped_before = w.checkpoint_stats().skipped_budget;
+    w.set_checkpoint_pressure_paused(true);
+    let p7: Vec<u32> = (0..4096).map(|i| 80 + (i as u32 % 5)).collect();
+    let r7 = w.begin_cached(7, NS, &p7, None).unwrap().unwrap();
+    assert_eq!(r7.restored, 0);
+    assert!(r7.vram_id.is_none());
+    w.finish(7).unwrap();
+    assert!(w.checkpoint_stats().skipped_budget > skipped_before);
+
+    w.set_checkpoint_pressure_paused(false);
+    w.set_checkpoint_budget(0);
+    let skipped_before_zero = w.checkpoint_stats().skipped_budget;
+    let r8 = w.begin_cached(8, NS, &p7, None).unwrap().unwrap();
+    assert_eq!(r8.restored, 0);
+    assert!(r8.vram_id.is_none());
+    w.finish(8).unwrap();
+    assert!(w.checkpoint_stats().skipped_budget > skipped_before_zero);
+
+    // Full cleanup releases all VRAM pages and punches every RAM state page back to 0.
+    w.set_checkpoint_budget(tight_budget);
+    w.vram_reset_ns(NS);
+    assert_eq!(w.free_ratio(), 1.0);
+    let cleared = w.vram_stats();
+    assert_eq!(cleared.pages, 0);
+    assert_eq!(cleared.entries, 0);
+    assert_eq!(cleared.state_ram_slots, 0);
+    assert_eq!(cleared.state_ram_bytes, 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        worker_memfd_allocated_bytes(w.pid(), "hdlab-vram-states"),
+        Some(0)
+    );
+}
+
+#[test]
+fn glimmer_2tier_vram_ram_coexistence() {
+    let mut profile = hdlab_core::planner::Profile::load(include_str!(
+        "../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
+    ))
+    .unwrap();
+    profile.n_active = 2;
+    profile.n_verify_cap = 2;
+    profile.prefix_cache_mode = Some(PrefixCacheMode::VramRam);
+    profile.prefix_cache_step = Some(4096);
+    let mut w = Worker::spawn_launch(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-worker")),
+        912,
+        1,
+        profile.n_active,
+        Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(w.vram_stats().state_vram_pages, 0);
+    let prompt: Vec<u32> = (0..8193).map(|i| 1 + (i as u32 % 17)).collect();
+    let r1 = w.begin_cached(1, NS, &prompt, None).unwrap().unwrap();
+    let ram_cp = r1.checkpoint.expect("full RAM checkpoint in VramRam mode");
+    assert_eq!(ram_cp.len_tokens(), 8192);
+    assert!(w.vram_stats().state_ram_slots >= 2);
+    w.finish(1).unwrap();
+
+    // Hit 2-tier VRAM cache first.
+    let r2 = w
+        .begin_cached(2, NS, &prompt, Some(ram_cp.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(r2.restored, 8192);
+    assert_eq!(w.vram_stats().hits, 1);
+    w.finish(2).unwrap();
+
+    // Resetting VRAM punches ONLY the 2-tier StatePool; full-RAM Bundles stay intact.
+    w.vram_reset_ns(NS);
+    assert_eq!(w.vram_stats().state_ram_slots, 0);
+    assert_eq!(w.vram_stats().state_ram_bytes, 0);
+    let r3 = w
+        .begin_cached(3, NS, &prompt, Some(ram_cp.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(r3.restored, 8192);
+    assert_eq!(w.token(3, 55).unwrap(), 55);
+    w.finish(3).unwrap();
+
+    drop(r2);
+    drop(r3);
+    drop(ram_cp);
+    assert!(w.reclaim_dead_checkpoints().unwrap() > 0);
+    w.vram_reset_ns(NS);
+    assert_eq!(w.free_ratio(), 1.0);
+    assert_eq!(w.checkpoint_stats().live_bytes, 0);
+}
