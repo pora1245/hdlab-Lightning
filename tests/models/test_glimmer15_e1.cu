@@ -775,16 +775,18 @@ static bool test_chain_concurrent(glimmer15::Driver& driver, const GroupC& group
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "Usage: %s <checkpoint_dir> <oracle_bin> [w4a8|bf16|fitq10] [bench_iters] [draft_dir_or_fitq] [--draft-oracle] [dflash2_oracle_bin]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <checkpoint_dir> <oracle_bin> [w4a8|bf16|fitq10|fitq20] [bench_iters] [draft_dir_or_fitq] [--draft-oracle] [dflash2_oracle_bin]\n", argv[0]);
         return 2;
     }
     const std::string ckpt = argv[1];
     const std::string oracle_path = argv[2];
     const std::string mode_str = argc >= 4 ? argv[3] : "w4a8";
     const bool bf16 = mode_str == "bf16" || mode_str == "BF16";
-    const bool fitq_mode = mode_str == "fitq10" || mode_str == "FITQ10";
+    const bool fitq10_mode = mode_str == "fitq10" || mode_str == "FITQ10";
+    const bool fitq20_mode = mode_str == "fitq20" || mode_str == "FITQ20";
+    const bool fitq_mode = fitq10_mode || fitq20_mode;
     if (!bf16 && !fitq_mode && mode_str != "w4a8" && mode_str != "W4A8") {
-        std::fprintf(stderr, "Unsupported mode: %s (expected w4a8, bf16 or fitq10)\n", mode_str.c_str());
+        std::fprintf(stderr, "Unsupported mode: %s (expected w4a8, bf16, fitq10 or fitq20)\n", mode_str.c_str());
         return 2;
     }
     const int bench_iters = argc >= 5 ? std::atoi(argv[4]) : 50;
@@ -881,13 +883,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "bf16 requires a BF16 checkpoint\n");
         return 1;
     }
-    const bool fitq = drv.config().quant_kind == qlinear::QuantKind::Fitq10;
-    if (fitq_mode && !fitq) {
-        std::fprintf(stderr, "fitq10 requires a FITQ checkpoint\n");
+    const bool fitq = drv.config().quant_kind == qlinear::QuantKind::Fitq10 ||
+                      drv.config().quant_kind == qlinear::QuantKind::Fitq20;
+    if ((fitq10_mode && drv.config().quant_kind != qlinear::QuantKind::Fitq10) ||
+        (fitq20_mode && drv.config().quant_kind != qlinear::QuantKind::Fitq20)) {
+        std::fprintf(stderr, "%s requires a matching FITQ checkpoint\n", mode_str.c_str());
         return 1;
     }
     const char* qname = drv.config().quant_kind == qlinear::QuantKind::Bf16 ? "BF16" :
-                        (drv.config().quant_kind == qlinear::QuantKind::Fitq10 ? "fitq10" : "fractional_q4");
+                        (drv.config().quant_kind == qlinear::QuantKind::Fitq10 ? "fitq10" :
+                         (drv.config().quant_kind == qlinear::QuantKind::Fitq20 ? "fitq20" : "fractional_q4"));
     std::printf("Probe OK: sm=%u total=%.2f GiB avail=%.2f GiB quant=%s host_embed=%d mode=%s\n",
                 dev_info.sm_count, dev_info.total_bytes / 1073741824.0, dev_info.available_bytes / 1073741824.0,
                 qname, drv.host_embed() ? 1 : 0, mode_str.c_str());

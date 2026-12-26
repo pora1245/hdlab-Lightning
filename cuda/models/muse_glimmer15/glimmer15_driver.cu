@@ -9,7 +9,12 @@
 #include "models/muse_glimmer15/glimmer15_dflash2.cuh"
 #include "core/sampling_parallel.hpp"
 #include "quant/safetensors/safetensors.hpp"
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
 #include "quant/fitq10/fitq10_loader.hpp"
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+#include "quant/fitq20/fitq20_loader.hpp"
+#endif
 #ifdef HDLAB_ENABLE_VISION
 #include "models/muse_glimmer15/glimmer15_vision.cuh"
 #endif
@@ -24,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <sstream>
@@ -141,7 +147,8 @@ struct ComputeScratch {
 
     ComputeScratch(const ModelConfig& cfg, uint32_t max_chunk_rows, uint32_t max_logit_rows,
                    uint32_t max_slots, bool verify) {
-        const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
+        const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10 ||
+                             cfg.quant_kind == qlinear::QuantKind::Fitq20;
         const uint32_t H = cfg.hidden_size;
         const uint32_t I = cfg.intermediate_size;
         const uint32_t Q = cfg.num_attention_heads * cfg.head_dim;
@@ -205,9 +212,12 @@ struct LinearScratch {
 
     LinearScratch(const ModelConfig& cfg, uint32_t rows, qlinear::QuantKind kind,
                   unsigned sms = 0, uint32_t verify_rows = 0, ExecMode mode = ExecMode::Fast,
-                  uint32_t draft_input = 0, uint32_t draft_hidden = 0u, bool draft_f32_out = false) {
+                  uint32_t draft_input = 0, uint32_t draft_hidden = 0u, bool draft_f32_out = false,
+                  uint32_t f32_out_width = 0u) {
+        (void)f32_out_width;
         if (kind == qlinear::QuantKind::Bf16) return;
         if (kind == qlinear::QuantKind::Fitq10) {
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
             max_k = std::max({cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
             // The five concatenated taps widen only the input of draft fc.
             const auto input_k = std::max(max_k, draft_input);
@@ -231,6 +241,25 @@ struct LinearScratch {
 #endif
             fitq_ws_bytes = std::max(fitq_ws_bytes, align_up(uint64_t(rows) * (align_up(input_k, 64) + 8), 256));
             if (mode == ExecMode::Strict) return;
+#else
+            (void)draft_input; (void)draft_hidden; (void)draft_f32_out;
+            return;
+#endif
+        } else if (kind == qlinear::QuantKind::Fitq20) {
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            max_k = std::max({cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
+            const auto input_k = std::max(max_k, draft_input);
+            const auto out_w = std::max(input_k, f32_out_width);
+            fitq_in_bytes = align_up(uint64_t(rows) * input_k * sizeof(float), 256);
+            fitq_out_bytes = draft_f32_out ? align_up(uint64_t(rows) * out_w * sizeof(float), 256) : 0ull;
+            const uint64_t bf16_stage = align_up(uint64_t(rows) * input_k * sizeof(__nv_bfloat16), 256);
+            fitq_ws_bytes = std::max<uint64_t>({fitq20::rht_workspace_bytes(rows, input_k, 16u), bf16_stage, 16384ull});
+            (void)draft_hidden;
+            if (mode == ExecMode::Strict) return;
+#else
+            (void)draft_input; (void)draft_hidden; (void)draft_f32_out;
+            return;
+#endif
         } else {
             max_k = std::max({cfg.hidden_size * 5u, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
             act_q_bytes = align_up(uint64_t(rows) * max_k, 256);
@@ -245,7 +274,7 @@ struct LinearScratch {
             if (verify_rows && cfg.kv_format == KvFormat::RhtInt8Kv && cfg.num_key_value_heads &&
                 (cfg.num_attention_heads / cfg.num_key_value_heads) % 16u == 0)
                 verify_tc_split_limit = std::max(decode_split_limit, std::min(16u, verify_rows <= 64u ? 16u : 8u));
-            if (mode == ExecMode::Fast && kind == qlinear::QuantKind::Fitq10)
+            if (mode == ExecMode::Fast && (kind == qlinear::QuantKind::Fitq10 || kind == qlinear::QuantKind::Fitq20))
                 decode_split_limit = attention_splits(sms, cfg.num_attention_heads, 1, verify_tc_split_limit);
             split_bytes = uint64_t(std::max(decode_rows, verify_rows)) * cfg.num_attention_heads *
                           std::max(decode_split_limit, verify_tc_split_limit) * sizeof(AttentionPartial);
@@ -278,7 +307,7 @@ bool env_use_graph(const char* name = "HDLAB_GLIMMER_GRAPH") {
     return true;
 }
 
-bool env_host_embed(uint64_t available) {
+[[maybe_unused]] bool env_host_embed(uint64_t available) {
     if (const char* v = std::getenv("HDLAB_GLIMMER_HOST_EMBED")) {
         if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0) return true;
         if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) return false;
@@ -300,6 +329,7 @@ struct LayerWeights {
     const __nv_bfloat16* post_ffn_norm{};
 };
 
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
 bool qkvg_fused_ok(const LayerWeights& lw, uint32_t rows, bool fast_decode) {
     const auto& q = lw.q_proj.fitq.w;
     const auto code = q.layout.code;
@@ -333,6 +363,7 @@ bool qkvg_shared_ok(const LayerWeights& lw, __nv_bfloat16* const qkvg_out[4],
     return false;
 #endif
 }
+#endif
 
 } // namespace
 
@@ -404,9 +435,18 @@ struct Driver::Impl {
         uint32_t counted{}, unique{};
     };
     std::vector<Lease> leases;
+    static bool vision_requested(const ArenaConfigC& c) {
+        const char* path = std::getenv("HDLAB_GLIMMER_VISION_DIR");
+        return c.vision != 0 || (path && *path != 0);
+    }
 #ifdef HDLAB_ENABLE_VISION
     std::unique_ptr<vision::GlimmerVisionTower> tower;
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
     std::unique_ptr<fitq10::Container> sidecar;
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+    std::unique_ptr<fitq20::Container> sidecar20;
+#endif
     uint8_t* vision_work{};
     uint64_t vision_w{}, vision_f{}, tail_bytes{}, image_stride{};
     uint32_t image_limit{};
@@ -426,20 +466,67 @@ struct Driver::Impl {
         if (!c.vision && !(path && *path)) {
             if (!initialized) {
                 tower.reset();
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
                 sidecar.reset();
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+                sidecar20.reset();
+#endif
                 vision_w=vision_f=tail_bytes=image_stride=0;
             }
             return;
         }
-        if (cfg.quant_kind != qlinear::QuantKind::Fitq10 || cfg.hidden_size != vision::out_dim)
-            throw std::runtime_error("Glimmer vision requires FITQ10");
+        const bool vision_ok_quant =
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+            cfg.quant_kind == qlinear::QuantKind::Fitq10 ||
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            cfg.quant_kind == qlinear::QuantKind::Fitq20 ||
+#endif
+            false;
+        if (!vision_ok_quant || cfg.hidden_size != vision::out_dim)
+            throw std::runtime_error("Glimmer vision requires FITQ10 or FITQ20");
         if (initialized) return;
         if (!tower) {
-            std::string file = path && *path ? path : opts.checkpoint_dir + "/../vision_t4";
-            if (!file.ends_with(".fitq")) file += "/vision_t4.fitq";
-            sidecar.reset(new fitq10::Container(vision::Layout::open(file, false)));
-            tower = std::make_unique<vision::GlimmerVisionTower>(*sidecar,
-                opts.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict);
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+            if (cfg.quant_kind == qlinear::QuantKind::Fitq10) {
+                std::string file = path && *path ? path : opts.checkpoint_dir + "/../vision_t4";
+                if (!file.ends_with(".fitq")) file += "/vision_t4.fitq";
+                sidecar.reset(new fitq10::Container(vision::Layout::open(file, false)));
+                tower = std::make_unique<vision::GlimmerVisionTower>(*sidecar,
+                    opts.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict);
+            }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            if (cfg.quant_kind == qlinear::QuantKind::Fitq20) {
+                std::string dir;
+                if (path && *path) {
+                    dir = path;
+                } else {
+                    auto has_v2 = [](const std::string& d) {
+                        std::error_code ec;
+                        return std::filesystem::exists(std::filesystem::path(d) / "fitq_manifest.json", ec);
+                    };
+                    if (has_v2(opts.checkpoint_dir)) {
+                        auto probe_c = vision::Layout::open_v2(opts.checkpoint_dir, true);
+                        if (probe_c.find_tensor("model.vision_projection.weight")) {
+                            sidecar20 = std::make_unique<fitq20::Container>(std::move(probe_c));
+                        }
+                    }
+                    if (!sidecar20) {
+                        for (const char* rel : {"/../vision_fq4", "/../vision", "/../vision_t4"}) {
+                            std::string cand = opts.checkpoint_dir + rel;
+                            if (has_v2(cand)) { dir = std::move(cand); break; }
+                        }
+                        if (dir.empty()) dir = opts.checkpoint_dir + "/../vision";
+                    }
+                }
+                if (!sidecar20) {
+                    sidecar20 = std::make_unique<fitq20::Container>(vision::Layout::open_v2(dir, true));
+                }
+                tower = std::make_unique<vision::GlimmerVisionTower>(*sidecar20);
+            }
+#endif
         }
         const char* env = std::getenv("HDLAB_GLIMMER_VISION_MODE");
         std::string_view mode = env ? env : "auto";
@@ -480,8 +567,19 @@ struct Driver::Impl {
         } else {
             vision::check(allocate(&vision_work, vision_f));
         }
-        tower->init(*sidecar, w_buf+w_bytes-vision_w, vision_work, image_limit, vision_c_bytes());
-        sidecar.reset();
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+        if (sidecar) {
+            tower->init(*sidecar, w_buf+w_bytes-vision_w, vision_work, image_limit, vision_c_bytes());
+            sidecar.reset();
+        }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        if (sidecar20) {
+            sidecar20->verify_full(8);
+            tower->init(*sidecar20, w_buf+w_bytes-vision_w, vision_work, image_limit, vision_c_bytes());
+            sidecar20.reset();
+        }
+#endif
         std::fprintf(stderr,"Glimmer vision %s W=%llu scratch=%llu tail_pages=%zu\n",
             tower->streaming?"streaming":"resident",(unsigned long long)vision_w,
             (unsigned long long)tower->scratch_bytes(),tail_count);
@@ -697,6 +795,10 @@ struct Driver::Impl {
     dflash2::PinnedArray<PenaltyPair> penalty_pairs;
     std::string step_error;
 
+    std::string target_model_type;
+    std::string target_config_sha256;
+    std::string target_weights_sha256;
+    std::string target_signature;
     // Optional host-RAM BF16 embedding table (reduces GPU W by ~2.5 GiB on 16 GiB cards)
     bool use_host_embed{false};
     bool prof_enabled{false};
@@ -718,6 +820,17 @@ struct Driver::Impl {
     uint64_t h_embed_stage_bytes{};
 
     bool prepare_draft(const ArenaConfigC& ac, std::string& err) {
+        if (initialized || sealed) {
+            if (bool(ac.draft_mask) != bool(draft_limit)) {
+                err = "cannot change draft mode after initialization";
+                return false;
+            }
+            if (draft_limit && ac.max_k && ac.max_k > draft_limit) {
+                err = "cannot increase draft depth after initialization";
+                return false;
+            }
+            return true;
+        }
         if ((ac.draft_mask && ac.draft_mask != 8) ||
             (opts.from_manifest && opts.draft_enabled != bool(ac.draft_mask))) {
             err = "Glimmer requires matching block-tap draft strategy";
@@ -734,14 +847,36 @@ struct Driver::Impl {
             }
         }
         auto& dc = draft.cfg;
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
         const auto mode = opts.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict;
+#else
+        const int mode = 0;
+#endif
         if (!dc.hidden_size && !DFlash2Config::load(opts.draft_dir, dc, &err, mode, use_host_embed)) {
             dc = {};
             return false;
         }
-        if (bool(dc.fitq) != (cfg.quant_kind == qlinear::QuantKind::Fitq10)) {
-            err = "FITQ10 targets and drafters must be paired";
+        if (bool(dc.fitq) != (cfg.quant_kind == qlinear::QuantKind::Fitq10) ||
+            bool(dc.fitq20) != (cfg.quant_kind == qlinear::QuantKind::Fitq20)) {
+            err = "FITQ targets and drafters must match container version";
             return false;
+        }
+        if (dc.fitq20) {
+            if (!dc.fitq20->target_model_type.empty() &&
+                dc.fitq20->target_model_type != target_model_type) {
+                err = "FITQ20 drafter target model_type mismatch";
+                return false;
+            }
+            if (!dc.fitq20->target_config_sha256.empty() &&
+                dc.fitq20->target_config_sha256 != target_config_sha256) {
+                err = "FITQ20 drafter target config_sha256 mismatch";
+                return false;
+            }
+            if (!dc.fitq20->target_weights_sha256.empty() &&
+                dc.fitq20->target_weights_sha256 != target_weights_sha256) {
+                err = "FITQ20 drafter target weights_sha256 mismatch";
+                return false;
+            }
         }
         draft.place_codebooks();
         dc.kv_format = opts.draft_kv_format;
@@ -758,11 +893,27 @@ struct Driver::Impl {
     }
 
     uint32_t draft_input_width() const {
-        return draft_limit && draft.cfg.fitq ? draft.cfg.hidden_size * draft.cfg.num_taps() : 0u;
+        return draft_limit && draft.cfg.is_fitq() ? draft.cfg.hidden_size * draft.cfg.num_taps() : 0u;
+    }
+    uint32_t max_f32_out_width() const {
+        uint32_t w = std::max({cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
+        if (draft_limit && draft.cfg.is_fitq()) {
+            w = std::max({w, draft.cfg.hidden_size * draft.cfg.num_taps(), draft.cfg.intermediate_size,
+                          draft.cfg.num_attention_heads * draft.cfg.head_dim, draft.cfg.conv_proj_dim(),
+                          draft.cfg.selector_rank});
+        }
+#ifdef HDLAB_ENABLE_VISION
+        if (tower && tower->needs_f32_out()) w = std::max(w, 8960u);
+#endif
+        return w;
     }
     bool main_needs_f32_out{false};
     bool draft_needs_f32_out() const {
-        return main_needs_f32_out || (draft_limit && draft.cfg.fitq && draft.cfg.fitq->needs_f32_out);
+        return main_needs_f32_out || (draft_limit && draft.cfg.fitq_needs_f32_out())
+#ifdef HDLAB_ENABLE_VISION
+            || (tower && tower->needs_f32_out())
+#endif
+            ;
     }
 
     static uint32_t verify_slots(const ArenaConfigC& ac) {
@@ -799,7 +950,7 @@ struct Driver::Impl {
 
     // Arena allocations (single static allocations at init() time; ZERO post-seal allocations)
     uint8_t* w_buf{};
-    uint64_t w_bytes{};
+    uint64_t w_bytes{}, target_w_bytes{};
     uint8_t* s_buf{};
     uint64_t s_bytes{};
     uint8_t* p_buf{};
@@ -982,9 +1133,9 @@ struct Driver::Impl {
 
     uint64_t estimate_w_bytes() const {
         const uint64_t assistant = draft_limit ? draft.estimate_w_bytes() : 0;
-        if (cfg.quant_kind == qlinear::QuantKind::Fitq10) return w_bytes + assistant;
+        if (cfg.quant_kind == qlinear::QuantKind::Fitq10 ||
+            cfg.quant_kind == qlinear::QuantKind::Fitq20) return target_w_bytes + assistant;
         const uint64_t H = cfg.hidden_size;
-        const uint64_t I = cfg.intermediate_size;
         const uint64_t Q = uint64_t(cfg.num_attention_heads) * cfg.head_dim;
         const uint64_t KV = uint64_t(cfg.num_key_value_heads) * cfg.head_dim;
         const uint64_t V = cfg.vocab_size;
@@ -998,11 +1149,13 @@ struct Driver::Impl {
         total += mat_bytes(V, H); // embed
         total += mat_bytes(V, H); // lm_head
         total += align_up(H * 2, 256); // final norm
-        uint64_t per_layer =
+        const uint64_t attn_layer =
             mat_bytes(Q, H) + mat_bytes(KV, H) + mat_bytes(KV, H) + mat_bytes(Q, H) + mat_bytes(H, Q) +
-            mat_bytes(I, H) + mat_bytes(I, H) + mat_bytes(H, I) +
             4 * align_up(H * 2, 256);
-        total += per_layer * cfg.num_hidden_layers;
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const uint64_t I_l = cfg.layer_intermediate(l);
+            total += attn_layer + mat_bytes(I_l, H) + mat_bytes(I_l, H) + mat_bytes(H, I_l);
+        }
         return align_up(total + (16ull << 20), 1ull << 20) + assistant;
     }
 
@@ -1047,34 +1200,69 @@ struct Driver::Impl {
             return true;
         };
 
+        auto check_tensor = [&](const std::string& name, safetensors::Dtype exp_dt,
+                                uint64_t exp_nbytes, uint64_t d0, uint64_t d1 = 0u) -> bool {
+            const auto* tv = ckpt.find(name);
+            if (!tv) {
+                if (err) *err = "missing tensor: " + name;
+                return false;
+            }
+            if (tv->dtype != exp_dt || tv->nbytes != exp_nbytes) {
+                if (err) *err = "unexpected dtype/size for tensor: " + name;
+                return false;
+            }
+            if (d1 == 0u) {
+                if (tv->shape.size() != 1u || uint64_t(tv->shape[0]) != d0) {
+                    if (err) *err = "unexpected 1D shape for tensor: " + name;
+                    return false;
+                }
+            } else {
+                if (tv->shape.size() != 2u || uint64_t(tv->shape[0]) != d0 || uint64_t(tv->shape[1]) != d1) {
+                    if (err) *err = "unexpected 2D shape for tensor: " + name;
+                    return false;
+                }
+            }
+            return true;
+        };
+
         auto load_linear = [&](const std::string& prefix, uint32_t N, uint32_t K, qlinear::Weight& w) -> bool {
             if (cfg.quant_kind == qlinear::QuantKind::Bf16) {
+                const uint64_t need = uint64_t(N) * K * 2ull;
+                if (!check_tensor(prefix + ".weight", safetensors::Dtype::BF16, need, N, K)) return false;
                 const uint8_t* p = nullptr;
                 if (!upload(prefix + ".weight", &p)) return false;
                 w.kind = qlinear::QuantKind::Bf16;
                 w.bf16 = {reinterpret_cast<const uint16_t*>(p), N, K};
                 return true;
             } else {
+                const uint32_t G = cfg.quant_group_size;
+                if (G == 0u || (K % 2u) != 0u || (K % G) != 0u) {
+                    if (err) *err = "invalid FQ4 group geometry for: " + prefix;
+                    return false;
+                }
+                const uint32_t ng = K / G;
+                if (!check_tensor(prefix + ".weight_packed", safetensors::Dtype::U8, uint64_t(N) * (K / 2u), N, K / 2u)) return false;
+                if (!check_tensor(prefix + ".weight_scale", safetensors::Dtype::BF16, uint64_t(N) * ng * 2ull, N, ng)) return false;
+                if (!check_tensor(prefix + ".weight_offset", safetensors::Dtype::BF16, uint64_t(N) * ng * 2ull, N, ng)) return false;
                 const uint8_t *pp = nullptr, *ps = nullptr, *po = nullptr;
                 if (!upload(prefix + ".weight_packed", &pp)) return false;
                 if (!upload(prefix + ".weight_scale", &ps)) return false;
                 if (!upload(prefix + ".weight_offset", &po)) return false;
                 w.kind = qlinear::QuantKind::FractionalQ4;
                 w.fq4 = {pp, reinterpret_cast<const uint16_t*>(ps), reinterpret_cast<const uint16_t*>(po),
-                         N, K, cfg.quant_group_size};
+                         N, K, G};
                 return true;
             }
         };
 
+        const uint32_t H = cfg.hidden_size;
         auto load_norm = [&](const std::string& name, const __nv_bfloat16*& dst) -> bool {
+            if (!check_tensor(name, safetensors::Dtype::BF16, uint64_t(H) * 2ull, H)) return false;
             const uint8_t* p = nullptr;
             if (!upload(name, &p)) return false;
             dst = reinterpret_cast<const __nv_bfloat16*>(p);
             return true;
         };
-
-        const uint32_t H = cfg.hidden_size;
-        const uint32_t I = cfg.intermediate_size;
         const uint32_t Q = cfg.num_attention_heads * cfg.head_dim;
         const uint32_t KV = cfg.num_key_value_heads * cfg.head_dim;
         const uint32_t V = cfg.vocab_size;
@@ -1096,13 +1284,15 @@ struct Driver::Impl {
             if (!load_linear(p + ".self_attn.v_proj", KV, H, lw.v_proj)) return false;
             if (!load_linear(p + ".self_attn.gate_proj", Q, H, lw.gate_attn)) return false;
             if (!load_linear(p + ".self_attn.o_proj", H, Q, lw.o_proj)) return false;
-            if (!load_linear(p + ".mlp.gate_proj", I, H, lw.mlp_gate)) return false;
-            if (!load_linear(p + ".mlp.up_proj", I, H, lw.mlp_up)) return false;
-            if (!load_linear(p + ".mlp.down_proj", H, I, lw.mlp_down)) return false;
+            const uint32_t I_l = cfg.layer_intermediate(l);
+            if (!load_linear(p + ".mlp.gate_proj", I_l, H, lw.mlp_gate)) return false;
+            if (!load_linear(p + ".mlp.up_proj", I_l, H, lw.mlp_up)) return false;
+            if (!load_linear(p + ".mlp.down_proj", H, I_l, lw.mlp_down)) return false;
         }
         return true;
     }
 
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
     bool plan_fitq10(std::string* err, bool load) {
         if (load && fitq10::init_sm80() != DispatchStatus::Ok) {
             if (err) *err = "fitq10::init_sm80 failed";
@@ -1128,6 +1318,9 @@ struct Driver::Impl {
             enum Kind { Matrix, Norm, Embed } kind;
             qlinear::Weight* w_dst{};
             const __nv_bfloat16** norm_dst{};
+            uint32_t exp_n{};
+            uint32_t exp_k{};
+            uint8_t var_axis{}; // 0=fixed, 1=row (gate/up), 2=col (down)
             uint64_t bytes{};
             uint8_t* dst_dev{};
             uint8_t* dst_host{};
@@ -1137,14 +1330,20 @@ struct Driver::Impl {
         layers.assign(cfg.num_hidden_layers, LayerWeights{});
         slots.reserve(4 + size_t(cfg.num_hidden_layers) * 12);
 
-        auto add_mat = [&](const std::string& name, qlinear::Weight& dst) {
-            slots.push_back({name, Slot::Matrix, &dst, nullptr, 0, nullptr, nullptr, false});
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t Q = cfg.num_attention_heads * cfg.head_dim;
+        const uint32_t KV = cfg.num_key_value_heads * cfg.head_dim;
+        const uint32_t V = cfg.vocab_size;
+
+        auto add_mat = [&](const std::string& name, qlinear::Weight& dst, uint32_t n, uint32_t k, uint8_t var_axis = 0u) {
+            slots.push_back({name, Slot::Matrix, &dst, nullptr, n, k, var_axis, 0, nullptr, nullptr, false});
         };
         auto add_norm = [&](const std::string& name, const __nv_bfloat16*& dst) {
-            slots.push_back({name, Slot::Norm, nullptr, &dst, 0, nullptr, nullptr, false});
+            slots.push_back({name, Slot::Norm, nullptr, &dst, H, 1u, 0u, 0, nullptr, nullptr, false});
         };
-        slots.push_back({"model.language_model.embed_tokens.weight", Slot::Embed, &embed_w, nullptr, 0, nullptr, nullptr, false});
-        add_mat("lm_head.weight", lm_head_w);
+        slots.push_back({"model.language_model.embed_tokens.weight", Slot::Embed, &embed_w, nullptr, V, H, 0u, 0, nullptr, nullptr, false});
+        add_mat("lm_head.weight", lm_head_w, V, H);
         add_norm("model.language_model.norm.weight", final_norm);
         for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
             const std::string p = "model.language_model.layers." + std::to_string(l);
@@ -1153,14 +1352,16 @@ struct Driver::Impl {
             add_norm(p + ".post_attention_layernorm.weight", lw.post_attn_norm);
             add_norm(p + ".pre_feedforward_layernorm.weight", lw.pre_ffn_norm);
             add_norm(p + ".post_feedforward_layernorm.weight", lw.post_ffn_norm);
-            add_mat(p + ".self_attn.q_proj.weight", lw.q_proj);
-            add_mat(p + ".self_attn.k_proj.weight", lw.k_proj);
-            add_mat(p + ".self_attn.v_proj.weight", lw.v_proj);
-            add_mat(p + ".self_attn.gate_proj.weight", lw.gate_attn);
-            add_mat(p + ".self_attn.o_proj.weight", lw.o_proj);
-            add_mat(p + ".mlp.gate_proj.weight", lw.mlp_gate);
-            add_mat(p + ".mlp.up_proj.weight", lw.mlp_up);
-            add_mat(p + ".mlp.down_proj.weight", lw.mlp_down);
+            add_mat(p + ".self_attn.q_proj.weight", lw.q_proj, Q, H);
+            add_mat(p + ".self_attn.k_proj.weight", lw.k_proj, KV, H);
+            add_mat(p + ".self_attn.v_proj.weight", lw.v_proj, KV, H);
+            add_mat(p + ".self_attn.gate_proj.weight", lw.gate_attn, Q, H);
+            add_mat(p + ".self_attn.o_proj.weight", lw.o_proj, H, Q);
+            const uint32_t I_l = cfg.layer_intermediate(l);
+            const bool var_i = cfg.layer_intermediate_sizes.empty();
+            add_mat(p + ".mlp.gate_proj.weight", lw.mlp_gate, I_l, H, var_i ? 1u : 0u);
+            add_mat(p + ".mlp.up_proj.weight", lw.mlp_up, I_l, H, var_i ? 1u : 0u);
+            add_mat(p + ".mlp.down_proj.weight", lw.mlp_down, H, I_l, var_i ? 2u : 0u);
         }
 
         // Plan exact GPU W size (and host RAM embed size if use_host_embed)
@@ -1177,6 +1378,25 @@ struct Driver::Impl {
                 }
                 const auto& t = it->second;
                 if (sl.kind == Slot::Matrix) {
+                    if (t.shape.size() != 2u) {
+                        if (err) *err = "FITQ10 matrix is not 2D: " + sl.name;
+                        return false;
+                    }
+                    const uint64_t rows = t.shape[0], cols = t.shape[1];
+                    if (sl.var_axis == 1u) {
+                        if (!(cols == H && rows > 0 && rows <= I && (rows % 16u) == 0u)) {
+                            if (err) *err = "FITQ10 unexpected MLP gate/up shape: " + sl.name;
+                            return false;
+                        }
+                    } else if (sl.var_axis == 2u) {
+                        if (!(rows == H && cols > 0 && cols <= I && (cols % 16u) == 0u)) {
+                            if (err) *err = "FITQ10 unexpected MLP down shape: " + sl.name;
+                            return false;
+                        }
+                    } else if (rows != sl.exp_n || cols != sl.exp_k) {
+                        if (err) *err = "FITQ10 unexpected matrix shape: " + sl.name;
+                        return false;
+                    }
                     if (sl.name != "lm_head.weight" && !fitq10::sm80::stream_code(t.code)) {
                         main_needs_f32_out = true;
                     }
@@ -1191,6 +1411,10 @@ struct Driver::Impl {
                         return false;
                     }
                     sl.bytes = t.parts.at("data").byte_size();
+                    if (t.shape.size() != 1u || t.shape[0] != H || sl.bytes != uint64_t(H) * 2ull) {
+                        if (err) *err = "FITQ10 unexpected norm shape/size: " + sl.name;
+                        return false;
+                    }
                     gpu_cur = align_up(gpu_cur, 256);
                     sl.dst_dev = reinterpret_cast<uint8_t*>(gpu_cur);
                     gpu_cur += sl.bytes;
@@ -1200,6 +1424,11 @@ struct Driver::Impl {
                         return false;
                     }
                     sl.bytes = t.parts.at("data").byte_size();
+                    if (t.shape.size() != 2u || t.shape[0] != V || t.shape[1] != H ||
+                        sl.bytes != uint64_t(V) * H * 2ull) {
+                        if (err) *err = "FITQ10 unexpected embed_tokens shape/size";
+                        return false;
+                    }
                     host_embed_bytes = sl.bytes;
                     if (!use_host_embed) {
                         gpu_cur = align_up(gpu_cur, 256);
@@ -1215,10 +1444,11 @@ struct Driver::Impl {
         }
 
         const uint64_t planned = align_up(gpu_cur, 4096);
-        if (load && w_bytes && w_bytes != planned) {
+        if (load && target_w_bytes && target_w_bytes != planned) {
             if (err) *err = "FITQ10 weight size changed after probe";
             return false;
         }
+        target_w_bytes = planned;
         w_bytes = planned;
 #ifdef HDLAB_ENABLE_VISION
         if (load) w_bytes += vision_w;
@@ -1395,20 +1625,466 @@ struct Driver::Impl {
         }
         return true;
     }
+#endif // HDLAB_ENABLE_QUANT_FITQ10
+
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+    bool plan_fitq20(std::string* err, bool load) {
+        if (load && fitq20::init_gpu() != DispatchStatus::Ok) {
+            if (err) *err = "fitq20::init_gpu failed";
+            return false;
+        }
+        fitq20::ReadOptions ropt{};
+        ropt.verify = load ? fitq20::VerifyMode::Immediate : fitq20::VerifyMode::Lazy;
+        ropt.verify_threads = 8;
+        if (load && !target_weights_sha256.empty()) ropt.trusted_weights_sha256 = target_weights_sha256;
+
+        fitq20::Container cont;
+        try {
+            cont = fitq20::Container::open(opts.checkpoint_dir, ropt);
+        } catch (const std::exception& e) {
+            if (err) *err = std::string("FITQ20 open failed: ") + e.what();
+            return false;
+        }
+        if (load && !target_signature.empty() && cont.signature != target_signature) {
+            if (err) *err = "FITQ20 checkpoint manifest changed between probe and init";
+            return false;
+        }
+        std::string cur_model_type, cur_config_sha256;
+        ModelConfig::Val meta_v;
+        if (!ModelConfig::parse_config(cont.meta_json, meta_v) || meta_v.kind != ModelConfig::Val::Obj) {
+            if (err) *err = "invalid FITQ20 target metadata JSON";
+            return false;
+        }
+        if (const auto* mv = meta_v.get("model")) {
+            if (mv->kind != ModelConfig::Val::Obj) {
+                if (err) *err = "invalid FITQ20 target meta.model";
+                return false;
+            }
+            if (const auto* mt = mv->get("model_type"); mt && mt->kind != ModelConfig::Val::Null) {
+                if (mt->kind != ModelConfig::Val::Str || mt->s.empty()) {
+                    if (err) *err = "invalid FITQ20 target meta.model.model_type";
+                    return false;
+                }
+                cur_model_type = mt->s;
+            }
+            if (const auto* cs = mv->get("config_sha256"); cs && cs->kind != ModelConfig::Val::Null) {
+                if (cs->kind != ModelConfig::Val::Str || cs->s.empty()) {
+                    if (err) *err = "invalid FITQ20 target meta.model.config_sha256";
+                    return false;
+                }
+                cur_config_sha256 = cs->s;
+            }
+        }
+        target_weights_sha256 = cont.weights_sha256;
+        target_signature = cont.signature;
+        target_model_type = std::move(cur_model_type);
+        target_config_sha256 = std::move(cur_config_sha256);
+
+        const std::string pfx = cont.find_tensor("model.language_model.embed_tokens.weight")
+            ? "model.language_model." : "model.";
+
+        struct Slot {
+            std::string name;
+            enum Kind { Matrix, Norm, Embed } kind;
+            qlinear::Weight* w_dst{};
+            const __nv_bfloat16** norm_dst{};
+            uint32_t exp_n{};
+            uint32_t exp_k{};
+            uint8_t var_axis{}; // 0=fixed, 1=row (gate/up), 2=col (down)
+            uint64_t bytes{};
+            uint64_t off_dev{};
+            fitq20::StagePlan stage{};
+        };
+        std::vector<Slot> slots;
+        layers.assign(cfg.num_hidden_layers, LayerWeights{});
+        slots.reserve(4 + size_t(cfg.num_hidden_layers) * 12);
+
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t Q = cfg.num_attention_heads * cfg.head_dim;
+        const uint32_t KV = cfg.num_key_value_heads * cfg.head_dim;
+        const uint32_t V = cfg.vocab_size;
+
+        auto add_mat = [&](const std::string& name, qlinear::Weight& dst, uint32_t n, uint32_t k, uint8_t var_axis = 0u) {
+            slots.push_back({name, Slot::Matrix, &dst, nullptr, n, k, var_axis, 0, 0, {}});
+        };
+        auto add_norm = [&](const std::string& name, const __nv_bfloat16*& dst) {
+            slots.push_back({name, Slot::Norm, nullptr, &dst, H, 1u, 0u, 0, 0, {}});
+        };
+        slots.push_back({pfx + "embed_tokens.weight", Slot::Embed, &embed_w, nullptr, V, H, 0u, 0, 0, {}});
+        add_mat("lm_head.weight", lm_head_w, V, H);
+        add_norm(pfx + "norm.weight", final_norm);
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string p = pfx + "layers." + std::to_string(l);
+            auto& lw = layers[l];
+            add_norm(p + ".input_layernorm.weight", lw.input_norm);
+            add_norm(p + ".post_attention_layernorm.weight", lw.post_attn_norm);
+            add_norm(p + ".pre_feedforward_layernorm.weight", lw.pre_ffn_norm);
+            add_norm(p + ".post_feedforward_layernorm.weight", lw.post_ffn_norm);
+            add_mat(p + ".self_attn.q_proj.weight", lw.q_proj, Q, H);
+            add_mat(p + ".self_attn.k_proj.weight", lw.k_proj, KV, H);
+            add_mat(p + ".self_attn.v_proj.weight", lw.v_proj, KV, H);
+            add_mat(p + ".self_attn.gate_proj.weight", lw.gate_attn, Q, H);
+            add_mat(p + ".self_attn.o_proj.weight", lw.o_proj, H, Q);
+            const uint32_t I_l = cfg.layer_intermediate(l);
+            const bool var_i = cfg.layer_intermediate_sizes.empty();
+            add_mat(p + ".mlp.gate_proj.weight", lw.mlp_gate, I_l, H, var_i ? 1u : 0u);
+            add_mat(p + ".mlp.up_proj.weight", lw.mlp_up, I_l, H, var_i ? 1u : 0u);
+            add_mat(p + ".mlp.down_proj.weight", lw.mlp_down, H, I_l, var_i ? 2u : 0u);
+        }
+
+        // Plan unique sign bitmasks + weight layout deterministically (identical on probe & init).
+        std::map<std::string, uint64_t> sign_offs;
+        uint64_t gpu_cur = 0;
+        uint64_t host_embed_bytes = 0;
+        try {
+            for (auto& sl : slots) {
+                const auto* tp = cont.find_tensor(sl.name);
+                if (!tp) {
+                    if (err) *err = "FITQ20 missing tensor: " + sl.name;
+                    return false;
+                }
+                const auto& t = *tp;
+                if (sl.kind == Slot::Matrix) {
+                    if (t.shape.size() != 2u) {
+                        if (err) *err = "FITQ20 matrix is not 2D: " + sl.name;
+                        return false;
+                    }
+                    const uint64_t rows = t.shape[0], cols = t.shape[1];
+                    if (sl.var_axis != 0u) {
+                        const bool ok_shape = (sl.var_axis == 2u)
+                            ? (rows == H && cols > 0 && cols <= I && (cols % 16u) == 0u)
+                            : (cols == H && rows > 0 && rows <= I && (rows % 16u) == 0u);
+                        if (!ok_shape) {
+                            if (err) *err = "FITQ20 unexpected MLP shape: " + sl.name;
+                            return false;
+                        }
+                    } else if (rows != sl.exp_n || cols != sl.exp_k) {
+                        if (err) *err = "FITQ20 unexpected matrix shape: " + sl.name;
+                        return false;
+                    }
+                    if (t.kind == fitq20::Kind::Packed || t.kind == fitq20::Kind::Plain8) {
+                        if (t.rot_in > 8192u || t.rot_out > 8192u) {
+                            if (err) *err = "FITQ20 rot_in/rot_out > 8192 unsupported: " + sl.name;
+                            return false;
+                        }
+                        if (t.rot_in > 1u) {
+                            const uint32_t b_a8 = fitq20::resolve_a8_block_size(static_cast<uint32_t>(cols), cont.a8_block_size);
+                            const bool whole = (b_a8 == cols);
+                            if (b_a8 < 16u || (b_a8 % 16u) != 0u || b_a8 > 131072u || (cols % b_a8) != 0u ||
+                                (!whole && (((b_a8 & (b_a8 - 1u)) != 0u) || b_a8 > 8192u))) {
+                                if (err) *err = "FITQ20 unsupported a8_block_size for: " + sl.name;
+                                return false;
+                            }
+                        }
+                        if (sl.name != "lm_head.weight" && t.rot_out > 128u) {
+                            main_needs_f32_out = true;
+                        }
+                        if (t.rot_in > 1u && !sign_offs.count(t.sign_in)) {
+                            const auto& st = cont.tensor(t.sign_in);
+                            if (st.kind != fitq20::Kind::Signs) {
+                                if (err) *err = "FITQ20 sign_in is not Signs: " + t.sign_in;
+                                return false;
+                            }
+                            gpu_cur = align_up(gpu_cur, 256);
+                            sign_offs.emplace(t.sign_in, gpu_cur);
+                            gpu_cur += st.part("bits").nbytes;
+                        }
+                        sl.stage = fitq20::plan_weight_stage(t);
+                        sl.bytes = sl.stage.total_bytes;
+                        gpu_cur = align_up(gpu_cur, 256);
+                        sl.off_dev = gpu_cur;
+                        gpu_cur += sl.bytes;
+                    } else if (t.kind == fitq20::Kind::Exact && t.dtype == "BF16") {
+                        sl.bytes = t.part("data").nbytes;
+                        gpu_cur = align_up(gpu_cur, 256);
+                        sl.off_dev = gpu_cur;
+                        gpu_cur += sl.bytes;
+                    } else {
+                        if (err) *err = "FITQ20 unsupported matrix storage kind: " + sl.name;
+                        return false;
+                    }
+                } else if (sl.kind == Slot::Norm) {
+                    if (t.kind != fitq20::Kind::Exact || t.dtype != "BF16" ||
+                        t.shape.size() != 1u || t.shape[0] != H) {
+                        if (err) *err = "FITQ20 norm is not exact BF16[H]: " + sl.name;
+                        return false;
+                    }
+                    sl.bytes = t.part("data").nbytes;
+                    gpu_cur = align_up(gpu_cur, 256);
+                    sl.off_dev = gpu_cur;
+                    gpu_cur += sl.bytes;
+                } else {
+                    if (t.shape.size() != 2u || t.shape[0] != V || t.shape[1] != H) {
+                        if (err) *err = "FITQ20 embed_tokens shape mismatch";
+                        return false;
+                    }
+                    if (t.kind != fitq20::Kind::Exact && t.kind != fitq20::Kind::Int8Row &&
+                        t.kind != fitq20::Kind::PackedRow) {
+                        if (err) *err = "FITQ20 unsupported embed_tokens storage kind";
+                        return false;
+                    }
+                    if (t.kind == fitq20::Kind::Exact && t.dtype != "BF16") {
+                        if (err) *err = "FITQ20 exact embed_tokens must be BF16";
+                        return false;
+                    }
+                    sl.bytes = uint64_t(V) * H * sizeof(uint16_t);
+                    host_embed_bytes = sl.bytes;
+                    if (!use_host_embed) {
+                        gpu_cur = align_up(gpu_cur, 256);
+                        sl.off_dev = gpu_cur;
+                        gpu_cur += sl.bytes;
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            if (err) *err = std::string("FITQ20 plan failed: ") + e.what();
+            return false;
+        }
+
+        const uint64_t planned = align_up(gpu_cur, 4096);
+        if (load && target_w_bytes && target_w_bytes != planned) {
+            if (err) *err = "FITQ20 weight size changed after probe";
+            return false;
+        }
+        target_w_bytes = planned;
+        w_bytes = planned;
+        if (!load) return true;
+#ifdef HDLAB_ENABLE_VISION
+        w_bytes += vision_w;
+#endif
+
+        if (!cuda_ok(allocate(&w_buf, w_bytes))) {
+            if (err) *err = "cudaMalloc W arena failed for FITQ20";
+            return false;
+        }
+        if (const char* pv = std::getenv("HDLAB_GLIMMER_PROFILE")) {
+            prof_enabled = (std::strcmp(pv, "1") == 0);
+        }
+        if (prof_enabled) {
+            prof_recs.resize(kMaxProfRec);
+            for (auto& r : prof_recs) {
+                cudaEventCreate(&r.a);
+                cudaEventCreate(&r.b);
+                r.dst = nullptr;
+            }
+        }
+
+        free_host_embeddings();
+        if (use_host_embed) {
+#ifdef _WIN32
+            h_tok_embeddings = static_cast<uint8_t*>(_aligned_malloc(host_embed_bytes, 64));
+#else
+            h_tok_embeddings = static_cast<uint8_t*>(std::aligned_alloc(64, align_up(host_embed_bytes, 64)));
+#endif
+            if (!h_tok_embeddings) {
+                if (err) *err = "host embedding allocation failed";
+                return false;
+            }
+        }
+
+        auto h2d = [&](uint8_t* dst, const void* src, size_t nbytes) -> bool {
+            return nbytes == 0u || cuda_ok(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, stream));
+        };
+
+        std::unordered_map<std::string, const uint32_t*> sign_ptrs;
+        sign_ptrs.reserve(sign_offs.size() * 2 + 1);
+        for (const auto& [sname, off] : sign_offs) {
+            const auto& bits = cont.tensor(sname).part("bits");
+            if (!h2d(w_buf + off, bits.ptr, bits.nbytes)) {
+                if (err) *err = "FITQ20 sign upload failed: " + sname;
+                return false;
+            }
+            sign_ptrs.emplace(sname, reinterpret_cast<const uint32_t*>(w_buf + off));
+        }
+
+        auto f32_to_bf16_host = [](float x) -> uint16_t {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &x, sizeof(bits));
+            if ((bits & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+            const uint32_t lsb = (bits >> 16) & 1u;
+            return static_cast<uint16_t>((bits + 0x7fffu + lsb) >> 16);
+        };
+
+        const char* no_repack_env = std::getenv("HDLAB_FITQ20_NO_REPACK");
+        const bool enable_sm80_repack = !(no_repack_env && no_repack_env[0] == '1');
+        // Bounded 32 MiB transient GPU staging buffer for K-strip / N-strip SM80 repacking
+        // (allocated during init before KV pool & seal, freed immediately on scope exit -> 0 extra steady-state VRAM!).
+        struct TransientStage {
+            uint8_t* ptr{};
+            uint64_t bytes{};
+            cudaStream_t st{};
+            ~TransientStage() {
+                if (ptr) {
+                    if (st) cudaStreamSynchronize(st);
+                    cudaFree(ptr);
+                }
+            }
+        } repack_stage{nullptr, 0ull, stream};
+        if (enable_sm80_repack) {
+            constexpr uint64_t kStageBytes = 32ull << 20;
+            if (cuda_ok(cudaMalloc(reinterpret_cast<void**>(&repack_stage.ptr), kStageBytes))) {
+                repack_stage.bytes = kStageBytes;
+            }
+        }
+
+        for (const auto& sl : slots) {
+            const auto& t = cont.tensor(sl.name);
+            uint8_t* dst = w_buf + sl.off_dev;
+            if (sl.kind == Slot::Matrix) {
+                if (t.kind == fitq20::Kind::Packed || t.kind == fitq20::Kind::Plain8) {
+                    const auto& data_part = (t.kind == fitq20::Kind::Packed) ? t.part("streams") : t.part("u8");
+                    const auto& srow_part = t.part("s_row");
+                    fitq20::Fitq20Weight fw{};
+                    fw.data = dst + sl.stage.data_off;
+                    fw.s_row = reinterpret_cast<const float*>(dst + sl.stage.s_row_off);
+                    fw.sign_in = (t.rot_in > 1u) ? sign_ptrs.at(t.sign_in) : nullptr;
+                    fw.rows = static_cast<uint32_t>(t.shape[0]);
+                    fw.cols = static_cast<uint32_t>(t.shape[1]);
+                    fw.code = (t.kind == fitq20::Kind::Plain8) ? fitq20::Code::plain8 : t.code;
+                    fw.unit = (t.kind == fitq20::Kind::Plain8) ? 1.0f : t.unit;
+                    fw.rot_in = t.rot_in;
+                    fw.rot_out = t.rot_out;
+                    fw.a8_block_size = (t.rot_in == 1u)
+                        ? 0u
+                        : fitq20::resolve_a8_block_size(fw.cols, cont.a8_block_size);
+
+                    const bool do_repack = enable_sm80_repack && repack_stage.ptr != nullptr &&
+                                           fw.rot_in > 1u && fw.a8_block_size == 128u &&
+                                           fitq20::can_repack_sm80(fw.code, fw.rows, fw.cols);
+                    if (do_repack) {
+                        if (t.kind == fitq20::Kind::Packed) {
+                            const uint32_t k_chunks = fw.cols >> 6;
+                            const uint64_t bytes_per_kc = 4ull * (fw.rows >> 4) * fitq20::tile_words(fw.code) * 4ull;
+                            const uint32_t max_kc = static_cast<uint32_t>(repack_stage.bytes / bytes_per_kc);
+                            if (max_kc > 0u) {
+                                for (uint32_t kc = 0u; kc < k_chunks; kc += max_kc) {
+                                    const uint32_t cnt = std::min(max_kc, k_chunks - kc);
+                                    const uint64_t sb = uint64_t(cnt) * bytes_per_kc;
+                                    if (!h2d(repack_stage.ptr, data_part.ptr + uint64_t(kc) * bytes_per_kc, sb) ||
+                                        fitq20::repack_packed_kstrip_sm80(repack_stage.ptr, dst + sl.stage.data_off,
+                                                                          fw.code, fw.rows, fw.cols, kc, cnt, stream) != DispatchStatus::Ok) {
+                                        if (err) *err = "FITQ20 SM80 K-strip repack failed: " + sl.name;
+                                        return false;
+                                    }
+                                }
+                                fw.layout = 1u;
+                            }
+                        } else {
+                            const uint32_t n_chunks = (fw.rows + 127u) >> 7;
+                            const uint64_t bytes_per_nc = 128ull * fw.cols;
+                            const uint32_t max_nc = static_cast<uint32_t>(repack_stage.bytes / bytes_per_nc);
+                            if (max_nc > 0u) {
+                                for (uint32_t nc = 0u; nc < n_chunks; nc += max_nc) {
+                                    const uint32_t cnt = std::min(max_nc, n_chunks - nc);
+                                    const uint32_t rows_strip = std::min(fw.rows - nc * 128u, cnt * 128u);
+                                    const uint64_t sb = uint64_t(rows_strip) * fw.cols;
+                                    if (!h2d(repack_stage.ptr, data_part.ptr + uint64_t(nc) * bytes_per_nc, sb) ||
+                                        fitq20::repack_plain8_nstrip_sm80(repack_stage.ptr, dst + sl.stage.data_off,
+                                                                          fw.rows, fw.cols, nc, cnt, stream) != DispatchStatus::Ok) {
+                                        if (err) *err = "FITQ20 SM80 plain8 repack failed: " + sl.name;
+                                        return false;
+                                    }
+                                }
+                                fw.layout = 1u;
+                            }
+                        }
+                    }
+                    if (fw.layout == 0u) {
+                        if (!h2d(dst + sl.stage.data_off, data_part.ptr, sl.stage.data_bytes)) {
+                            if (err) *err = "FITQ20 matrix upload failed: " + sl.name;
+                            return false;
+                        }
+                    }
+                    if (!h2d(dst + sl.stage.s_row_off, srow_part.ptr, sl.stage.s_row_bytes)) {
+                        if (err) *err = "FITQ20 s_row upload failed: " + sl.name;
+                        return false;
+                    }
+                    const uint32_t* out_s_ptr = nullptr;
+                    if (t.rot_out > 1u) {
+                        const auto& os_part = t.part("out_signs");
+                        if (!h2d(dst + sl.stage.out_signs_off, os_part.ptr, sl.stage.out_signs_bytes)) {
+                            if (err) *err = "FITQ20 out_signs upload failed: " + sl.name;
+                            return false;
+                        }
+                        out_s_ptr = reinterpret_cast<const uint32_t*>(dst + sl.stage.out_signs_off);
+                    }
+                    fw.out_signs = out_s_ptr;
+                    if (!fw.valid()) {
+                        if (err) *err = "FITQ20 invalid weight descriptor: " + sl.name;
+                        return false;
+                    }
+                    sl.w_dst->kind = qlinear::QuantKind::Fitq20;
+                    sl.w_dst->fitq20.w = fw;
+                } else {
+                    const auto& dp = t.part("data");
+                    if (!h2d(dst, dp.ptr, dp.nbytes)) {
+                        if (err) *err = "FITQ20 BF16 matrix upload failed: " + sl.name;
+                        return false;
+                    }
+                    sl.w_dst->kind = qlinear::QuantKind::Bf16;
+                    sl.w_dst->bf16 = {reinterpret_cast<const uint16_t*>(dst),
+                                      static_cast<uint32_t>(t.shape[0]), static_cast<uint32_t>(t.shape[1])};
+                }
+            } else if (sl.kind == Slot::Norm) {
+                const auto& dp = t.part("data");
+                if (!h2d(dst, dp.ptr, dp.nbytes)) {
+                    if (err) *err = "FITQ20 norm upload failed: " + sl.name;
+                    return false;
+                }
+                *sl.norm_dst = reinterpret_cast<const __nv_bfloat16*>(dst);
+            } else {
+                if (t.kind == fitq20::Kind::Exact) {
+                    const auto& dp = t.part("data");
+                    if (use_host_embed) {
+                        std::memcpy(h_tok_embeddings, dp.ptr, dp.nbytes);
+                    } else if (!h2d(dst, dp.ptr, dp.nbytes)) {
+                        if (err) *err = "FITQ20 embed upload failed";
+                        return false;
+                    }
+                } else {
+                    std::vector<float> dec_f32;
+                    try {
+                        cont.decode_tensor_f32(sl.name, dec_f32);
+                    } catch (const std::exception& e) {
+                        if (err) *err = std::string("FITQ20 embed decode failed: ") + e.what();
+                        return false;
+                    }
+                    if (use_host_embed) {
+                        auto* out_h = reinterpret_cast<uint16_t*>(h_tok_embeddings);
+                        for (size_t i = 0; i < dec_f32.size(); ++i) out_h[i] = f32_to_bf16_host(dec_f32[i]);
+                    } else {
+                        std::vector<uint16_t> tmp(dec_f32.size());
+                        for (size_t i = 0; i < dec_f32.size(); ++i) tmp[i] = f32_to_bf16_host(dec_f32[i]);
+                        if (!cuda_ok(cudaMemcpy(dst, tmp.data(), tmp.size() * sizeof(uint16_t), cudaMemcpyHostToDevice))) {
+                            if (err) *err = "FITQ20 decoded embed upload failed";
+                            return false;
+                        }
+                    }
+                }
+                embed_w.kind = qlinear::QuantKind::Bf16;
+                embed_w.bf16 = {use_host_embed ? nullptr : reinterpret_cast<const uint16_t*>(dst), V, H};
+            }
+        }
+        if (!cuda_ok(cudaStreamSynchronize(stream))) {
+            if (err) *err = "FITQ20 weight upload sync failed";
+            return false;
+        }
+        return true;
+    }
+#endif // HDLAB_ENABLE_QUANT_FITQ20
 
     bool allocate_arenas(const ArenaConfigC& ac, std::string* err) {
-        const bool is_fitq = cfg.quant_kind == qlinear::QuantKind::Fitq10;
+        const bool is_fitq10 = cfg.quant_kind == qlinear::QuantKind::Fitq10;
+        const bool is_fitq20 = cfg.quant_kind == qlinear::QuantKind::Fitq20;
+        const bool is_fitq = is_fitq10 || is_fitq20;
         if (is_fitq && !qlinear::configure_kernels(
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-                dflash2::dflash2_qkv_kernel,
-#endif
                 bf16_lin::bf16_embed_lookup_kernel,
-                fitq10_lin::bf16_to_f32_vec_kernel, fitq10_lin::f32_to_bf16_vec_kernel,
                 rht_attention_kernel<true, true, float>, rht_attention_kernel<false, true, float>,
                 fitq_kernels::rmsnorm_centered_kernel<false, float>,
                 fitq_kernels::rmsnorm_centered_kernel<true, __nv_bfloat16>,
                 fitq_kernels::rmsnorm_post_res_pre_kernel<float>, fitq_kernels::rmsnorm_standard_kernel<float>,
-                fitq_kernels::decode_res_prenorm_kernel<false>, fitq_kernels::decode_res_prenorm_kernel<true>,
+                fitq_kernels::decode_res_prenorm_kernel<false>,
                 fitq_kernels::split_attention_kernel,
                 fitq_kernels::merge_attention_kernel, fitq_kernels::gqa_attn_gated_kernel<float>,
                 fitq_kernels::gqa_attn_gated_tc16_kernel<float>, fitq_kernels::swiglu_kernel<float>,
@@ -1419,6 +2095,33 @@ struct Driver::Impl {
             if (err) *err = "failed to configure FITQ kernels";
             return false;
         }
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+        if (is_fitq10 && !qlinear::configure_kernels(
+#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+                dflash2::dflash2_qkv_kernel,
+#endif
+                fitq10_lin::bf16_to_f32_vec_kernel, fitq10_lin::f32_to_bf16_vec_kernel,
+                fitq_kernels::decode_res_prenorm_kernel<true>)) {
+            if (err) *err = "failed to configure FITQ10 kernels";
+            return false;
+        }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        if (is_fitq20 && !qlinear::configure_kernels(
+                fitq_kernels::decode_res_prenorm_fitq20_kernel)) {
+            if (err) *err = "failed to configure FITQ20 kernels";
+            return false;
+        }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        if (is_fitq20 && (!qlinear::configure_kernels(fitq_kernels::decode_res_prenorm_fitq20_kernel,
+                                                      fitq_kernels::f32_to_bf16_vec_kernel) ||
+                          !qlinear::configure_linear_output<float>() ||
+                          !qlinear::configure_linear_output<__nv_bfloat16>())) {
+            if (err) *err = "failed to configure FITQ20 kernels";
+            return false;
+        }
+#endif
         if ((!is_fitq && !qlinear::configure_linear_kernels()) || !qlinear::configure_kernels(
                 rmsnorm_weightless_kernel, rmsnorm_centered_kernel<true>, rmsnorm_centered_kernel<false>,
                 rmsnorm_centered_res_prenorm_kernel, rmsnorm_centered_prequant_kernel,
@@ -1499,8 +2202,20 @@ struct Driver::Impl {
         token_counts.resize(V);
 
         // 1) Weights W
-        if (is_fitq) {
+        if (is_fitq10) {
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
             if (!plan_fitq10(err, true)) return false;
+#else
+            if (err) *err = "FITQ10 disabled at build time";
+            return false;
+#endif
+        } else if (is_fitq20) {
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            if (!plan_fitq20(err, true)) return false;
+#else
+            if (err) *err = "FITQ20 disabled at build time";
+            return false;
+#endif
         } else if (!load_weights_to_gpu(err)) return false;
 #ifdef _WIN32
         if (opts.on_arena_ready) opts.on_arena_ready("W", ac.guard_bytes);
@@ -1524,7 +2239,7 @@ struct Driver::Impl {
         // 2) Fixed scratch F
         const LinearScratch scratch(cfg, max_chunk_rows, cfg.quant_kind, sms, max_verify, opts.exec_mode,
                                     draft_input_width(), draft_limit ? draft.cfg.hidden_size : 0u,
-                                    draft_needs_f32_out());
+                                    draft_needs_f32_out(), max_f32_out_width());
         f_bytes = scratch.bytes();
         if (!cuda_ok(allocate(&f_buf, f_bytes))) {
             if (err) *err = "cudaMalloc F arena failed";
@@ -1536,7 +2251,8 @@ struct Driver::Impl {
         lctx.sms = sms;
         lctx.max_rows = max_chunk_rows;
         scratch.bind_activations(lctx, f_buf);
-        if (is_fitq) {
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+        if (is_fitq10) {
             const auto mode = opts.exec_mode == ExecMode::Fast ? fitq10::Mode::Fast : fitq10::Mode::Strict;
             auto* input = reinterpret_cast<float*>(f_buf);
             auto* output = reinterpret_cast<float*>(f_buf + scratch.fitq_in_bytes);
@@ -1553,6 +2269,32 @@ struct Driver::Impl {
             lctx.fitq_ws = workspace;
             lctx.fitq_ws_bytes = scratch.fitq_ws_bytes;
         }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        if (is_fitq20) {
+            auto* input = reinterpret_cast<float*>(f_buf);
+            auto* output = scratch.fitq_out_bytes ? reinterpret_cast<float*>(f_buf + scratch.fitq_in_bytes) : nullptr;
+            auto* workspace = f_buf + scratch.fitq_in_bytes + scratch.fitq_out_bytes;
+            const auto in_elems = scratch.fitq_in_bytes / sizeof(float);
+            const auto out_elems = scratch.fitq_out_bytes / sizeof(float);
+            if (draft.loaded) {
+                draft.lctx = {};
+                draft.lctx.sms = sms;
+                draft.lctx.input = input;
+                draft.lctx.input_elems = in_elems;
+                draft.lctx.output = output;
+                draft.lctx.output_elems = out_elems;
+                draft.lctx.workspace = workspace;
+                draft.lctx.workspace_bytes = scratch.fitq_ws_bytes;
+            }
+            lctx.fitq_in = input;
+            lctx.fitq_in_elems = in_elems;
+            lctx.fitq_out = output;
+            lctx.fitq_out_elems = out_elems;
+            lctx.fitq_ws = workspace;
+            lctx.fitq_ws_bytes = scratch.fitq_ws_bytes;
+        }
+#endif
         decode_split_limit = scratch.decode_split_limit;
         verify_tc_split_limit = scratch.verify_tc_split_limit;
         partials = scratch.split_bytes ? reinterpret_cast<AttentionPartial*>(f_buf + scratch.split_offset()) : nullptr;
@@ -1681,10 +2423,17 @@ struct Driver::Impl {
                 return false;
             }
             const uint64_t guard = ac.guard_bytes ? ac.guard_bytes : (512ull << 20);
-            if (draft.cfg.fitq) {
+            const uint64_t pending_vision_f =
+#ifdef HDLAB_ENABLE_VISION
+                vision_f;
+#else
+                0ull;
+#endif
+            if (draft.cfg.is_fitq()) {
                 // W, fixed scratch and both rings are already resident. Keep the
-                // requested guard and page tables free even on a 12 GiB card.
-                const uint64_t reserve = guard + reused + align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                // requested guard, pending resident vision scratch, and page tables free.
+                const uint64_t reserve = guard + reused + pending_vision_f +
+                    align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
                 const uint64_t fixed = w_bytes + draft.w_bytes + f_bytes + c_bytes + s_bytes + draft.s_bytes;
                 const uint64_t budget = std::min<uint64_t>(free_b, avail_vram > fixed ? avail_vram - fixed : 0);
                 // Explicit page counts are planned by the worker with its
@@ -1698,9 +2447,24 @@ struct Driver::Impl {
                     if (err) *err = "insufficient memory for FITQ draft KV pages and guard";
                     return false;
                 }
+            } else if (cfg.quant_kind == qlinear::QuantKind::Fitq10 ||
+                       cfg.quant_kind == qlinear::QuantKind::Fitq20) {
+                const uint64_t reserve = guard + pending_vision_f +
+                    align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                const uint64_t fixed = w_bytes + f_bytes + c_bytes + s_bytes;
+                const uint64_t budget = std::min<uint64_t>(free_b, avail_vram > fixed ? avail_vram - fixed : 0);
+                req_pages = budget > reserve ? (budget - reserve) / page_bytes : 0;
+                if (req_pages < max_slots) {
+                    if (err) *err = "insufficient memory for FITQ KV pages and guard";
+                    return false;
+                }
             } else {
-                const uint64_t budget = free_b > guard ? free_b - guard : 0;
-                const uint64_t reserve = (1ull << 30) + align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
+                const uint64_t fixed = w_bytes + draft.w_bytes + f_bytes + c_bytes + s_bytes + draft.s_bytes;
+                const uint64_t cap_rem = avail_vram > fixed ? avail_vram - fixed : 0;
+                const uint64_t eff_free = std::min<uint64_t>(free_b, cap_rem);
+                const uint64_t budget = eff_free > guard ? eff_free - guard : 0;
+                const uint64_t reserve = (1ull << 30) + pending_vision_f +
+                    align_up(uint64_t(max_slots) * 2048 * sizeof(int32_t), 4096);
                 req_pages = budget > reserve ? (budget - reserve) / page_bytes : 0;
                 if (req_pages < max_slots) {
                     if (err) *err = "insufficient memory for KV pages and guard";
@@ -1763,7 +2527,7 @@ struct Driver::Impl {
             const bool ready = prepare_decode_graphs(err);
             opts.trace = trace;
             if (!ready) return false;
-            if (draft.loaded && draft.cfg.fitq && !trace && !opts.draft_trace &&
+            if (draft.loaded && draft.cfg.is_fitq() && !trace && !opts.draft_trace &&
                 env_use_graph("HDLAB_GLIMMER_DRAFT_GRAPH") &&
                 !draft.prepare_graphs(stream, lm_head_w, d_logits, max_logit_rows, draft_limit, reused,
                                       [this] { note_allocation(); }, err)) return false;
@@ -1947,6 +2711,7 @@ struct Driver::Impl {
             d_hidden, draft.d_tap_buf, rows, h, draft.cfg.num_taps(), uint32_t(tap));
     }
 
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
     bool run_fitq(const int32_t* host_ids, uint32_t rows, const uint32_t* logit_rows, uint32_t num_logit_rows,
                   bool uniform_slot, std::string* err, const VerifyRow* verify, const StepPlanC* media=nullptr) {
         const uint32_t H = cfg.hidden_size;
@@ -2261,6 +3026,343 @@ struct Driver::Impl {
         }
         return cudaGetLastError() == cudaSuccess;
     }
+#endif // HDLAB_ENABLE_QUANT_FITQ10
+
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+    bool run_fitq20(const int32_t* host_ids, uint32_t rows, const uint32_t* logit_rows, uint32_t num_logit_rows,
+                    bool uniform_slot, std::string* err, const VerifyRow* verify, const StepPlanC* media = nullptr) {
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.intermediate_size;
+        const uint32_t V = cfg.vocab_size;
+        const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
+        const bool fast_decode = (rows <= decode_rows || verify) && opts.exec_mode != ExecMode::Strict;
+        const bool allow_fuse_rht = !(opts.trace && opts.trace->on_tensor) && opts.exec_mode != ExecMode::Strict;
+
+        auto residual_norm = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre,
+                                 const qlinear::Weight* ws, unsigned count,
+                                 fitq20::RhtA8Rows& preq_out) -> bool {
+            if (allow_fuse_rht && H <= norm_threads * 8u && (H % 128u) == 0u &&
+                ws && count > 0u && ws[0].kind == qlinear::QuantKind::Fitq20) {
+                const auto& w0 = ws[0].fitq20.w;
+                bool same = (w0.rot_in > 1u && w0.rot_in <= H && w0.a8_block_size == 128u && w0.cols == H);
+                for (unsigned i = 1u; same && i < count; ++i) {
+                    same = (ws[i].kind == qlinear::QuantKind::Fitq20 &&
+                            ws[i].fitq20.w.rot_in == w0.rot_in &&
+                            ws[i].fitq20.w.a8_block_size == w0.a8_block_size &&
+                            ws[i].fitq20.w.sign_in == w0.sign_in &&
+                            ws[i].fitq20.w.cols == H);
+                }
+                if (same && fitq20::bind_rht_workspace({lctx.fitq_ws, lctx.fitq_ws_bytes, stream},
+                                                       rows, H, 128u, preq_out)) {
+                    fitq_kernels::decode_res_prenorm_fitq20_kernel<<<rows, norm_threads, H * sizeof(float), stream>>>(
+                        d_hidden, d_proj_out, post, pre, H, cfg.post_norm_eps, cfg.rms_norm_eps,
+                        w0.rot_in, w0.sign_in, preq_out);
+                    return true;
+                }
+            }
+            if (fast_decode && H <= norm_threads * 8u && H % 8u == 0) {
+                fitq_kernels::decode_res_prenorm_kernel<false><<<rows, norm_threads, 0, stream>>>(
+                    lctx.fitq_in, d_hidden, d_proj_out, post, pre, H, cfg.post_norm_eps, cfg.rms_norm_eps);
+            } else {
+                fitq_kernels::rmsnorm_post_res_pre_kernel<float><<<rows, 256, 0, stream>>>(
+                    lctx.fitq_in, d_hidden, d_proj_out, post, pre, rows, H, cfg.post_norm_eps, cfg.rms_norm_eps);
+            }
+            return false;
+        };
+
+        auto run_proj_group = [&](const qlinear::Weight* ws, __nv_bfloat16* const* outs, uint32_t count,
+                                  const fitq20::RhtA8Rows* preq) -> bool {
+            bool all_fitq20 = true;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (ws[i].kind != qlinear::QuantKind::Fitq20) { all_fitq20 = false; break; }
+            }
+            if (all_fitq20) {
+                return lctx.linear_fitq20_group<__nv_bfloat16>(stream, ws, outs, count, lctx.fitq_in, rows, preq);
+            }
+            // Mixed FITQ20 + Exact BF16 decoder projections: run FITQ20 subset first (uses fitq_ws),
+            // then stage FP32 lctx.fitq_in -> BF16 into fitq_ws (zero aliasing with d_proj_out/d_norm).
+            qlinear::Weight fq_w[8]{};
+            __nv_bfloat16* fq_o[8]{};
+            uint32_t fq_n = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (ws[i].kind == qlinear::QuantKind::Fitq20) {
+                    fq_w[fq_n] = ws[i];
+                    fq_o[fq_n] = outs[i];
+                    ++fq_n;
+                }
+            }
+            if (fq_n > 0u && !lctx.linear_fitq20_group<__nv_bfloat16>(stream, fq_w, fq_o, fq_n, lctx.fitq_in, rows, nullptr)) {
+                return false;
+            }
+            const uint32_t k_dim = ws[0].K();
+            const uint64_t elems = uint64_t(rows) * k_dim;
+            if (elems * sizeof(__nv_bfloat16) > lctx.fitq_ws_bytes) return false;
+            auto* bf16_in = reinterpret_cast<__nv_bfloat16*>(lctx.fitq_ws);
+            const uint32_t blocks = uint32_t((((elems + 3ull) / 4ull) + 255ull) / 256ull);
+            fitq_kernels::f32_to_bf16_vec_kernel<<<blocks, 256, 0, stream>>>(lctx.fitq_in, bf16_in, elems);
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (ws[i].kind != qlinear::QuantKind::Fitq20) {
+                    if (!lctx.linear<__nv_bfloat16>(stream, ws[i], bf16_in, rows, outs[i])) return false;
+                }
+            }
+            return true;
+        };
+
+        prof_idx = 0;
+        auto t_begin = [&]() {
+            if (prof_enabled && prof_idx < kMaxProfRec) cudaEventRecord(prof_recs[prof_idx].a, stream);
+        };
+        auto t_end = [&](double& dst) {
+            if (!prof_enabled || prof_idx >= kMaxProfRec) return;
+            cudaEventRecord(prof_recs[prof_idx].b, stream);
+            prof_recs[prof_idx].dst = &dst;
+            ++prof_idx;
+        };
+        const auto wall0 = prof_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+        // 1) Embedding lookup + weightless RMSNorm
+        t_begin();
+        if (use_host_embed) {
+            if (host_ids && !stage_host_embed(rows, host_ids, err)) return false;
+        } else {
+            lctx.embed_lookup(stream, embed_w, d_token_ids, rows, d_norm);
+        }
+        t_end(prof_acc.embed_h2d_ms);
+        t_begin();
+        rmsnorm_weightless_kernel<<<rows, 256, 0, stream>>>(d_hidden, d_norm, rows, H, cfg.rms_norm_eps);
+#ifdef HDLAB_ENABLE_VISION
+        if (media) {
+            try { inject(*media); }
+            catch (const std::exception& e) { if (err) *err = e.what(); return false; }
+        }
+#else
+        (void)media;
+#endif
+        t_end(prof_acc.norms_act_ms);
+        if (opts.trace) emit_trace("embed_out", d_hidden + size_t(rows - 1) * H, H, false);
+
+        fitq20::RhtA8Rows qkvg_preq{};
+        bool has_qkvg_preq = false;
+        __nv_bfloat16* const qkvg_out[4]{d_q, d_k, d_v, d_gate};
+
+        // 2) Decoder Layers
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const auto& lw = layers[l];
+            const bool sliding = cfg.is_sliding[l] != 0;
+            const int32_t lidx = sliding ? cfg.sliding_idx[l] : cfg.global_idx[l];
+
+            if (l == 0) {
+                t_begin();
+                fitq_kernels::rmsnorm_centered_kernel<false, float><<<rows, 256, 0, stream>>>(
+                    lctx.fitq_in, nullptr, d_hidden, lw.input_norm, rows, H, cfg.rms_norm_eps);
+                t_end(prof_acc.norms_act_ms);
+                has_qkvg_preq = false;
+            }
+
+            // Q, K, V, Gate projections (shares single RHT+A8 across mixed FITQ 2.0 codes)
+            t_begin();
+            const bool kv_only = headless(l, num_logit_rows);
+            if (!kv_only) {
+                const qlinear::Weight qkvg_w[4]{lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_attn};
+                if (!run_proj_group(qkvg_w, qkvg_out, 4u, has_qkvg_preq ? &qkvg_preq : nullptr)) {
+                    if (err) *err = "FITQ20 attention QKV/gate projection failed";
+                    return false;
+                }
+            } else {
+                const qlinear::Weight kv_w[2]{lw.k_proj, lw.v_proj};
+                __nv_bfloat16* const kv_out[2]{d_k, d_v};
+                if (!run_proj_group(kv_w, kv_out, 2u, has_qkvg_preq ? &qkvg_preq : nullptr)) {
+                    if (err) *err = "FITQ20 KV-only projection failed";
+                    return false;
+                }
+            }
+            t_end(prof_acc.qkvg_ms);
+
+            __nv_bfloat16* layer_kv = sliding
+                ? (swa_kv_base + size_t(lidx) * 2ull * swa_layer_stride_elems)
+                : (global_kv_base + size_t(lidx) * 2ull * global_layer_stride_elems);
+            t_begin();
+            launch_qk_rope(l, rows, sliding, layer_kv, fast_decode, verify != nullptr, kv_only);
+            if (kv_only) break;
+
+            const bool use_tc16 = (!verify && rows >= 16u && cfg.head_dim == 128u &&
+                                   cfg.num_key_value_heads > 0u &&
+                                   cfg.num_attention_heads == cfg.num_key_value_heads * 16u);
+            const uint32_t heads = cfg.num_attention_heads;
+            const uint32_t splits = verify ? decode_split_limit : attention_splits(sms, heads, rows, decode_split_limit);
+            if (cfg.kv_format == KvFormat::RhtInt8Kv) {
+                launch_rht_attention(rows, sliding, layer_kv, lctx.fitq_in, attn_scale, uniform_slot,
+                                     fast_decode ? decode_split_limit : 0u, verify);
+            } else if (fast_decode && splits > 1 && !use_tc16) {
+                fitq_kernels::split_attention_kernel<<<dim3(heads, rows, splits), 512, 0, stream>>>(
+                    d_q, layer_kv, d_positions, d_slot_ids, sliding ? nullptr : d_page_tables,
+                    rows, heads, cfg.num_key_value_heads, sliding ? 1u : 0u,
+                    sliding ? swa_capacity : max_pages_per_slot, cfg.sliding_window,
+                    sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                    sliding ? swa_slot_stride_elems : global_page_stride_elems, attn_scale, partials, verify);
+                fitq_kernels::merge_attention_kernel<<<dim3((heads + 3u) / 4u, rows), 128, 0, stream>>>(
+                    partials, d_gate, d_positions, heads, sliding ? cfg.sliding_window : 0u, splits, lctx.fitq_in);
+            } else if (use_tc16) {
+                const dim3 tc_grid(cfg.num_key_value_heads, rows);
+                fitq_kernels::gqa_attn_gated_tc16_kernel<float><<<tc_grid, 128, 0, stream>>>(
+                    d_q, d_gate, layer_kv, d_positions, d_slot_ids,
+                    sliding ? nullptr : d_page_tables, lctx.fitq_in,
+                    rows, cfg.num_attention_heads, cfg.num_key_value_heads,
+                    sliding ? 1u : 0u,
+                    sliding ? swa_capacity : max_pages_per_slot,
+                    cfg.sliding_window,
+                    sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                    sliding ? swa_slot_stride_elems : global_page_stride_elems,
+                    attn_scale);
+            } else {
+                const dim3 attn_grid(cfg.num_attention_heads, rows);
+                fitq_kernels::gqa_attn_gated_kernel<float><<<attn_grid, 128, 0, stream>>>(
+                    d_q, d_gate, layer_kv, d_positions, d_slot_ids,
+                    sliding ? nullptr : d_page_tables, lctx.fitq_in,
+                    rows, cfg.num_attention_heads, cfg.num_key_value_heads,
+                    sliding ? 1u : 0u,
+                    sliding ? swa_capacity : max_pages_per_slot,
+                    cfg.sliding_window,
+                    sliding ? swa_layer_stride_elems : global_layer_stride_elems,
+                    sliding ? swa_slot_stride_elems : global_page_stride_elems,
+                    attn_scale, verify);
+            }
+            t_end(prof_acc.qk_rope_attn_ms);
+
+            // O projection
+            t_begin();
+            if (!run_proj_group(&lw.o_proj, &d_proj_out, 1u, nullptr)) {
+                if (err) *err = "FITQ20 o_proj failed";
+                return false;
+            }
+            t_end(prof_acc.o_proj_ms);
+            if (opts.trace && l == 0) emit_trace("l0_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == 3) emit_trace("l3_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
+
+            // Fused post-attn norm + residual + pre-FFN norm (+ FITQ 2.0 RHT+A8)
+            const uint32_t I_l = lw.mlp_gate.N();
+            if (I_l == 0u || I_l > I || lw.mlp_up.N() != I_l || lw.mlp_down.K() != I_l) {
+                if (err) *err = "FITQ20 invalid per-layer MLP intermediate_size";
+                return false;
+            }
+            const qlinear::Weight gu_w[2]{lw.mlp_gate, lw.mlp_up};
+            __nv_bfloat16* const gu_out[2]{d_mlp_gate, d_mlp_up};
+            fitq20::RhtA8Rows gu_preq{};
+            t_begin();
+            const bool has_gu_preq = residual_norm(lw.post_attn_norm, lw.pre_ffn_norm, gu_w, 2u, gu_preq);
+            t_end(prof_acc.norms_act_ms);
+
+            t_begin();
+            if (!run_proj_group(gu_w, gu_out, 2u, has_gu_preq ? &gu_preq : nullptr)) {
+                if (err) *err = "FITQ20 mlp gate/up failed";
+                return false;
+            }
+            t_end(prof_acc.mlp_gu_ms);
+
+            // Fused SwiGLU + RHT + Block-128 A8 -> MLP down
+            t_begin();
+            fitq20::RhtA8Rows down_preq{};
+            bool has_down_preq = false;
+            if (allow_fuse_rht && lw.mlp_down.kind == qlinear::QuantKind::Fitq20) {
+                const auto& dw = lw.mlp_down.fitq20.w;
+                if (dw.rot_in > 1u && dw.rot_in <= 8192u && dw.a8_block_size == 128u &&
+                    (I_l % 128u) == 0u && (I_l % dw.rot_in) == 0u) {
+                    if (fitq20::prequant_swiglu_rht_a8(d_mlp_gate, d_mlp_up, rows, I_l,
+                                                       dw.sign_in, dw.rot_in, 128u,
+                                                       {lctx.fitq_ws, lctx.fitq_ws_bytes, stream},
+                                                       down_preq) == DispatchStatus::Ok) {
+                        has_down_preq = true;
+                    }
+                }
+            }
+            if (!has_down_preq) {
+                const uint64_t total_i = uint64_t(rows) * I_l;
+                const uint32_t sw_blocks = uint32_t((((total_i + 3ull) / 4ull) + 255ull) / 256ull);
+                fitq_kernels::swiglu_kernel<float><<<sw_blocks, 256, 0, stream>>>(
+                    d_mlp_gate, d_mlp_up, lctx.fitq_in, total_i);
+            }
+            t_end(prof_acc.norms_act_ms);
+
+            t_begin();
+            if (!run_proj_group(&lw.mlp_down, &d_proj_out, 1u, has_down_preq ? &down_preq : nullptr)) {
+                if (err) *err = "FITQ20 mlp down failed";
+                return false;
+            }
+            t_end(prof_acc.mlp_down_ms);
+
+            // Post-FFN norm + residual (+ fused next-layer input_norm + RHT+A8)
+            t_begin();
+            if (l + 1u < cfg.num_hidden_layers) {
+                const auto& nw = layers[l + 1u];
+                const qlinear::Weight next[4]{nw.q_proj, nw.k_proj, nw.v_proj, nw.gate_attn};
+                const bool kv_next = headless(l + 1u, num_logit_rows);
+                has_qkvg_preq = residual_norm(lw.post_ffn_norm, nw.input_norm,
+                                              next + (kv_next ? 1u : 0u), kv_next ? 2u : 4u, qkvg_preq);
+            } else {
+                fitq_kernels::rmsnorm_centered_kernel<true, __nv_bfloat16><<<rows, 256, 0, stream>>>(
+                    nullptr, d_hidden, d_proj_out, lw.post_ffn_norm, rows, H, cfg.post_norm_eps);
+            }
+            t_end(prof_acc.norms_act_ms);
+
+            capture_tap(l, rows);
+            if (opts.trace && l == 0) emit_trace("l0_out", d_hidden + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == 3) emit_trace("l3_out", d_hidden + size_t(rows - 1) * H, H, false);
+            if (opts.trace && l == cfg.num_hidden_layers - 1) emit_trace("l51_out", d_hidden + size_t(rows - 1) * H, H, false);
+        }
+
+        // 3) Final STANDARD RMSNorm + lm_head + softcap
+        if (num_logit_rows > 0) {
+            if (lm_head_w.kind == qlinear::QuantKind::Fitq20) {
+                t_begin();
+                fitq_kernels::rmsnorm_standard_kernel<float><<<num_logit_rows, 256, 0, stream>>>(
+                    lctx.fitq_in, d_hidden, final_norm, logit_rows, num_logit_rows, H, cfg.rms_norm_eps);
+                t_end(prof_acc.norms_act_ms);
+                if (opts.trace) {
+                    emit_trace("final_hidden", lctx.fitq_in + size_t(num_logit_rows - 1) * H, H, true);
+                }
+                t_begin();
+                if (!lctx.linear_fitq20_group<float>(stream, &lm_head_w, &d_logits, 1u, lctx.fitq_in, num_logit_rows)) {
+                    if (err) *err = "FITQ20 lm_head failed";
+                    return false;
+                }
+                t_end(prof_acc.lm_head_ms);
+            } else {
+                t_begin();
+                rmsnorm_standard_indexed_kernel<<<num_logit_rows, 256, 0, stream>>>(
+                    d_norm, d_hidden, final_norm, logit_rows, num_logit_rows, H, cfg.rms_norm_eps);
+                t_end(prof_acc.norms_act_ms);
+                if (opts.trace) {
+                    emit_trace("final_hidden", d_norm + size_t(num_logit_rows - 1) * H, H, false);
+                }
+                t_begin();
+                if (!lctx.linear<float>(stream, lm_head_w, d_norm, num_logit_rows, d_logits)) {
+                    if (err) *err = "BF16 lm_head failed";
+                    return false;
+                }
+                t_end(prof_acc.lm_head_ms);
+            }
+            t_begin();
+            const uint64_t total_l = uint64_t(num_logit_rows) * V;
+            logit_softcap_kernel<<<uint32_t((total_l + 255ull) / 256ull), 256, 0, stream>>>(
+                d_logits, total_l, cfg.output_multiplier, cfg.final_logit_softcapping);
+            t_end(prof_acc.norms_act_ms);
+            if (opts.trace) emit_trace("final_logits", d_logits + size_t(num_logit_rows - 1) * V, V, true);
+        }
+
+        if (prof_enabled) {
+            cudaStreamSynchronize(stream);
+            for (uint32_t i = 0; i < prof_idx; ++i) {
+                float ms = 0.f;
+                cudaEventElapsedTime(&ms, prof_recs[i].a, prof_recs[i].b);
+                if (prof_recs[i].dst) *prof_recs[i].dst += double(ms);
+            }
+            prof_acc.wall_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - wall0).count();
+            prof_acc.steps += 1;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif // HDLAB_ENABLE_QUANT_FITQ20
 
     bool prepare_decode_graphs(std::string* err) {
         auto capture = [&](uint32_t rows, cudaGraphExec_t& exec, const VerifyRow* verify) {
@@ -2333,8 +3435,15 @@ struct Driver::Impl {
     bool run_forward_eager(uint32_t rows, const uint32_t* d_logit_rows_ptr, uint32_t num_logit_rows,
                            bool uniform_slot, std::string* err, const VerifyRow* verify = nullptr,
                            const int32_t* host_ids = nullptr) {
+        (void)host_ids;
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
         if (cfg.quant_kind == qlinear::QuantKind::Fitq10)
             return run_fitq(host_ids, rows, d_logit_rows_ptr, num_logit_rows, uniform_slot, err, verify);
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        if (cfg.quant_kind == qlinear::QuantKind::Fitq20)
+            return run_fitq20(host_ids, rows, d_logit_rows_ptr, num_logit_rows, uniform_slot, err, verify);
+#endif
         const uint32_t H = cfg.hidden_size;
         const uint32_t V = cfg.vocab_size;
         const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
@@ -2634,7 +3743,12 @@ struct Driver::Impl {
         spilled_images.reset();
         vision_work=nullptr;
         tower.reset();
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
         sidecar.reset();
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        sidecar20.reset();
+#endif
 #endif
         if (w_buf) { cudaFree(w_buf); w_buf = nullptr; }
         if (s_buf) { cudaFree(s_buf); s_buf = nullptr; }
@@ -2642,6 +3756,11 @@ struct Driver::Impl {
         if (c_buf) { cudaFree(c_buf); c_buf = nullptr; }
         if (f_buf) { cudaFree(f_buf); f_buf = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
+        target_w_bytes = 0;
+        target_model_type.clear();
+        target_config_sha256.clear();
+        target_weights_sha256.clear();
+        target_signature.clear();
         initialized = false;
         sealed = false;
     }
@@ -2711,8 +3830,19 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     }
     impl_->total_vram = tot_b;
     if (impl_->cfg.quant_kind == qlinear::QuantKind::Fitq10) {
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
         impl_->use_host_embed = env_host_embed(options_.available_bytes ? std::min<uint64_t>(options_.available_bytes, free_b) : free_b);
         if (!impl_->plan_fitq10(&err, false)) return abi::status(2, err.c_str());
+#else
+        return abi::status(2, "FITQ10 checkpoint detected, but binary was built without quant_fitq10");
+#endif
+    } else if (impl_->cfg.quant_kind == qlinear::QuantKind::Fitq20) {
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        impl_->use_host_embed = env_host_embed(options_.available_bytes ? std::min<uint64_t>(options_.available_bytes, free_b) : free_b);
+        if (!impl_->plan_fitq20(&err, false)) return abi::status(2, err.c_str());
+#else
+        return abi::status(2, "FITQ20 checkpoint detected, but binary was built without quant_fitq20");
+#endif
     }
     if (options_.draft_enabled || !options_.draft_dir.empty()) {
         auto ac = abi::record<ArenaConfigC>();
@@ -2720,7 +3850,9 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
         if (!impl_->prepare_draft(ac, err)) return abi::status(1, err.c_str());
     }
     // FITQ accounts for W, F, C, S, P explicitly and reserves G in the layout.
-    const bool exact_fitq = impl_->cfg.quant_kind == qlinear::QuantKind::Fitq10 || impl_->draft.cfg.fitq;
+    const bool exact_fitq = impl_->cfg.quant_kind == qlinear::QuantKind::Fitq10 ||
+                            impl_->cfg.quant_kind == qlinear::QuantKind::Fitq20 ||
+                            impl_->draft.cfg.is_fitq();
     const uint64_t safe_free = !exact_fitq && free_b > (1ull << 30) ? free_b - (1ull << 30) : free_b;
     impl_->avail_vram = options_.available_bytes ? std::min<uint64_t>(options_.available_bytes, safe_free) : safe_free;
     impl_->generation = o.generation;
@@ -2751,23 +3883,41 @@ StatusC Driver::query(const GroupC& g, const ArenaConfigC& c, ModelCapsC& out) {
     if (!est_w) return abi::status(1, "probe must plan weights before query");
     const uint32_t max_r = std::max(32u, c.chunk_tokens ? c.chunk_tokens : 1024u);
     const uint32_t max_verify = impl_->verify_capacity(c, max_r);
-    const uint64_t est_f = LinearScratch(cfg, max_r, cfg.quant_kind, impl_->sms, max_verify, options_.exec_mode,
-                                         impl_->draft_input_width(),
-                                         impl_->draft_limit ? impl_->draft.cfg.hidden_size : 0u,
-                                         impl_->draft_needs_f32_out()).bytes();
     const auto logits = std::max(max_verify, c.logits_rows ? c.logits_rows : 32u);
     const uint32_t resident = std::max(1u, c.n_active + c.n_pm + c.n_transit);
 #ifdef HDLAB_ENABLE_VISION
     try { impl_->plan_vision(c,resident); }
     catch (const std::exception& e) {return abi::status(1,e.what());}
     out.host_transit_bytes=impl_->tail_bytes;
-    out.host_fixed_bytes=impl_->tower && impl_->tower->streaming ?
-        impl_->tower->pinned_weights()+impl_->image_stride*resident : 0;
 #else
-    if(c.vision || std::getenv("HDLAB_GLIMMER_VISION_DIR")) return abi::status(1,"vision disabled");
+    if (Driver::Impl::vision_requested(c)) return abi::status(1,"vision disabled");
 #endif
+    const uint64_t est_f = LinearScratch(cfg, max_r, cfg.quant_kind, impl_->sms, max_verify, options_.exec_mode,
+                                         impl_->draft_input_width(),
+                                         impl_->draft_limit ? impl_->draft.cfg.hidden_size : 0u,
+                                         impl_->draft_needs_f32_out(), impl_->max_f32_out_width()).bytes();
     const ComputeScratch compute(cfg, max_r, logits, resident, max_verify != 0);
-    const uint64_t reused = impl_->draft_limit && cfg.quant_kind == qlinear::QuantKind::Fitq10
+    uint64_t host_fixed = impl_->draft.h_cb_bytes + 2ull * Driver::Impl::slab_bytes +
+                          (compute.o_s_scratch - compute.o_tid) +
+                          uint64_t(max_r) * (sizeof(int32_t) + 3ull * sizeof(uint32_t) + (max_verify ? sizeof(uint32_t) : 0ull));
+    if (impl_->use_host_embed) {
+        host_fixed += uint64_t(cfg.vocab_size) * cfg.hidden_size * 2ull;
+        const uint64_t stage_rows = std::max<uint64_t>(max_r, impl_->draft.input_rows);
+        host_fixed += align_up(impl_->draft.header_bytes + stage_rows * cfg.hidden_size * sizeof(__nv_bfloat16), 4096);
+    }
+#ifdef HDLAB_ENABLE_VISION
+    if (impl_->tower) {
+        if (impl_->tower->streaming)
+            host_fixed += impl_->tower->pinned_weights() + impl_->image_stride * resident;
+        const uint64_t large_b = uint64_t(impl_->image_limit) * 4ull * vision::D * 8ull;
+        const uint64_t vision_c_est = compute.o_tid - compute.o_nrm;
+        if (impl_->image_limit > 1024u && large_b / 4ull * 3ull > vision_c_est)
+            host_fixed += large_b;
+    }
+#endif
+    out.host_fixed_bytes = host_fixed;
+    const uint64_t reused = impl_->draft_limit &&
+        (cfg.quant_kind == qlinear::QuantKind::Fitq10 || cfg.quant_kind == qlinear::QuantKind::Fitq20)
         ? compute.sampler_reuse(est_f) : 0;
     const uint64_t est_c = compute.bytes - reused;
     const uint64_t s_slot = impl_->ring_slot_bytes(max_r);
@@ -2828,6 +3978,8 @@ StatusC Driver::init(const GroupC& g, const ArenaConfigC& c, uint64_t layout_id,
 #ifdef HDLAB_ENABLE_VISION
     try { impl_->plan_vision(c,std::max(1u,c.n_active+c.n_pm+c.n_transit)); }
     catch (const std::exception& e) {return abi::status(1,e.what());}
+#else
+    if (Driver::Impl::vision_requested(c)) return abi::status(1,"vision disabled");
 #endif
     if (!impl_->allocate_arenas(c, &err)) return abi::status(2, err.c_str());
     impl_->layout_id = layout_id;
@@ -3189,7 +4341,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             }
             const size_t bytes = header_bytes ? header_bytes : n * sizeof(int32_t);
             if (!cuda_ok(cudaMemcpyAsync(device_ids, ids, bytes, cudaMemcpyHostToDevice, b.stream))) return false;
-            if (b.draft.cfg.fitq) bf16_lin::launch_embed_lookup(b.stream, b.embed_w.bf16, device_ids, n, dst);
+            if (b.draft.cfg.is_fitq()) bf16_lin::launch_embed_lookup(b.stream, b.embed_w.bf16, device_ids, n, dst);
             else b.draft_ctx.embed_lookup(b.stream, b.embed_w, device_ids, n, dst);
             return true;
         };
@@ -3319,7 +4471,7 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
             b.toks[r] = 0;
             b.pos[r] = UINT32_MAX;
             b.sids[r] = 0;
-            b.verify_rows[r] = {0, 0};
+            b.verify_rows[r] = {0, 0, 0};
         }
     }
     auto upload = [&](void* dst, const void* src, size_t bytes) {
@@ -3345,9 +4497,22 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
                (verify && !upload(b.d_verify_rows, b.verify_rows.data(), bucket * sizeof(VerifyRow))) ||
                (indices && !upload(b.d_last_rows, b.sample_rows.data(), samples * sizeof(uint32_t))))
         return abi::status(2, "step upload failed");
-    const bool ok = p.num_vision_spans
-        ? b.run_fitq(b.toks.data(),rows,indices,samples,p.num_slots==1,&b.step_error,nullptr,&p)
-        : graph
+    const bool ok =
+#ifdef HDLAB_ENABLE_VISION
+        p.num_vision_spans
+        ? (
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            b.cfg.quant_kind == qlinear::QuantKind::Fitq20
+            ? b.run_fitq20(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error, nullptr, &p) :
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+            b.cfg.quant_kind == qlinear::QuantKind::Fitq10
+            ? b.run_fitq(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error, nullptr, &p) :
+#endif
+            false)
+        :
+#endif
+        graph
         ? b.stage_host_embed(bucket, b.toks.data(), &b.step_error) && cuda_ok(cudaGraphLaunch(graph, b.stream))
         : b.run_forward(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error,
                         verify ? b.d_verify_rows : nullptr);

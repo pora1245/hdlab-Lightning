@@ -15,6 +15,7 @@ model_deepseek_v41_flash = true
 model_muse_glimmer15 = true
 model_gemma4 = true
 quant_fitq10 = true
+quant_fitq20 = true
 quant_gguf_compat = false
 capability_vision = true
 capability_drafter = true

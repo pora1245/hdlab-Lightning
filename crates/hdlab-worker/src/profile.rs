@@ -56,7 +56,7 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
     ) {
         ensure!(matches!(
             profile.quant.as_str(),
-            "bf16" | "fractional_q4" | "fitq10"
+            "bf16" | "fractional_q4" | "fitq10" | "fitq20"
         ));
         // The native Glimmer driver charges the assistant rings in F
         // using checkpoint geometry. They never change target page stride.

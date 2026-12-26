@@ -1,7 +1,12 @@
 #pragma once
 
 #include "quant/fractional_q4/fractional_q4.cuh"
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
 #include "quant/fitq10/fitq10_rht.cuh"
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+#include "quant/fitq20/fitq20_rht.cuh"
+#endif
 #include "models/muse_glimmer15/glimmer15_kv.hpp"
 #include "quant/rht_kv/rht_kv.cuh"
 #include <cstdint>
@@ -2326,6 +2331,10 @@ void rmsnorm_standard_kernel(OutT* __restrict__ out,
 }
 
 
+__device__ __forceinline__ float centered_norm_val(float x, float inv, float w) {
+    return __fmul_rn(__fmul_rn(x, inv), __fadd_rn(1.0f, w));
+}
+
 template<bool Rht = false>
 __global__ __launch_bounds__(norm_threads)
 void decode_res_prenorm_kernel(float* __restrict__ norm_out,
@@ -2333,9 +2342,12 @@ void decode_res_prenorm_kernel(float* __restrict__ norm_out,
                                const __nv_bfloat16* __restrict__ proj,
                                const __nv_bfloat16* __restrict__ post_w,
                                const __nv_bfloat16* __restrict__ pre_w,
-                               uint32_t dim, float post_eps, float pre_eps,
-                               fitq10::sm80::PrequantPlan plan = {}, unsigned rot = 1,
-                               const uint8_t* signs = nullptr) {
+                               uint32_t dim, float post_eps, float pre_eps
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+                               , fitq10::sm80::PrequantPlan plan = {}, unsigned rot = 1,
+                               const uint8_t* signs = nullptr
+#endif
+                               ) {
     extern __shared__ float4 centered[];
     __shared__ float stripes[norm_threads], post[8], pre[8];
     const uint32_t t = threadIdx.x;
@@ -2347,17 +2359,15 @@ void decode_res_prenorm_kernel(float* __restrict__ norm_out,
     const uint4 h = valid ? residual[idx] : uint4{};
     const uint4 next = valid ? __ldg(reinterpret_cast<const uint4*>(pre_w) + t) : uint4{};
     const float inv1 = rsqrtf(decode_sum_sq(sum_sq_u4(x), stripes, post) / float(dim) + post_eps);
-    // Preserve both BF16 roundings at the residual boundary.
     const uint4 res = bf16_add_u4(h, scale_centered_u4(x, w, inv1));
     if (valid) residual[idx] = res;
     const float inv2 = rsqrtf(decode_sum_sq(sum_sq_u4(res), stripes, pre) / float(dim) + pre_eps);
     if (valid) {
-        // Keep the pre-linear result in FP32 through the input RHT.
         auto pair = [=](uint32_t a, uint32_t b) {
             const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
             const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
-            return make_float2(fitq10::sm80::centered_value(v.x, inv2, g.x),
-                               fitq10::sm80::centered_value(v.y, inv2, g.y));
+            return make_float2(centered_norm_val(v.x, inv2, g.x),
+                               centered_norm_val(v.y, inv2, g.y));
         };
         auto* dst = Rht ? reinterpret_cast<float2*>(centered) + t * 4
                         : reinterpret_cast<float2*>(norm_out) + idx * 4;
@@ -2366,9 +2376,223 @@ void decode_res_prenorm_kernel(float* __restrict__ norm_out,
         dst[2] = pair(res.z, next.z);
         dst[3] = pair(res.w, next.w);
     }
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
     if constexpr (Rht)
         fitq10::sm80::rht_prenorm_row<norm_threads>(centered, dim, rot, signs, plan);
+#endif
 }
+
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+__global__ __launch_bounds__(256, 4)
+void f32_to_bf16_vec_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, uint64_t n) {
+    const uint64_t idx4 = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+    const uint64_t base = idx4 << 2;
+    if (base + 3ull < n) {
+        const float4 v = reinterpret_cast<const float4*>(src)[idx4];
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 packed;
+        packed.x = *reinterpret_cast<const uint32_t*>(&b0);
+        packed.y = *reinterpret_cast<const uint32_t*>(&b1);
+        reinterpret_cast<uint2*>(dst)[idx4] = packed;
+    } else {
+        for (uint64_t i = base; i < n && i < base + 4ull; ++i) {
+            dst[i] = __float2bfloat16_rn(src[i]);
+        }
+    }
+}
+
+// Fused post-norm + residual add + pre-norm + FITQ 2.0 RHT + Block-128 A8 quantization.
+// Dynamic SMEM: dim * sizeof(float) (<= 32 KiB for dim <= 8192).
+__global__ __launch_bounds__(norm_threads)
+void decode_res_prenorm_fitq20_kernel(__nv_bfloat16* __restrict__ hidden,
+                                      const __nv_bfloat16* __restrict__ proj,
+                                      const __nv_bfloat16* __restrict__ post_w,
+                                      const __nv_bfloat16* __restrict__ pre_w,
+                                      uint32_t dim, float post_eps, float pre_eps,
+                                      uint32_t rot_in, const uint32_t* __restrict__ sign_in,
+                                      fitq20::RhtA8Rows out) {
+    extern __shared__ float4 centered[];
+    __shared__ float stripes[norm_threads], post[8], pre[8];
+    const uint32_t row = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    const uint32_t warp = t >> 5;
+    const uint32_t lane = t & 31u;
+    const bool valid = t < dim / 8u;
+    const size_t idx = size_t(row) * (dim / 8u) + t;
+    uint4* residual = reinterpret_cast<uint4*>(hidden);
+    const uint4 x = valid ? __ldg(reinterpret_cast<const uint4*>(proj) + idx) : uint4{};
+    const uint4 w = valid ? __ldg(reinterpret_cast<const uint4*>(post_w) + t) : uint4{};
+    const uint4 h = valid ? residual[idx] : uint4{};
+    const uint4 next = valid ? __ldg(reinterpret_cast<const uint4*>(pre_w) + t) : uint4{};
+    const float inv1 = rsqrtf(decode_sum_sq(sum_sq_u4(x), stripes, post) / float(dim) + post_eps);
+    const uint4 res = bf16_add_u4(h, scale_centered_u4(x, w, inv1));
+    if (valid) residual[idx] = res;
+    const float inv2 = rsqrtf(decode_sum_sq(sum_sq_u4(res), stripes, pre) / float(dim) + pre_eps);
+    if (valid) {
+        // Each thread owns 8 contiguous elements (base = t*8), all 8 sign bits live in 1 byte of sign_in[t >> 2]!
+        const uint32_t s8 = sign_in ? ((__ldg(sign_in + (t >> 2)) >> ((t & 3u) * 8u)) & 0xFFu) : 0u;
+        auto pair = [=](uint32_t a, uint32_t b, uint32_t s2) {
+            const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+            const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+            float y0 = centered_norm_val(v.x, inv2, g.x);
+            float y1 = centered_norm_val(v.y, inv2, g.y);
+            y0 = __uint_as_float(__float_as_uint(y0) ^ ((s2 & 1u) << 31));
+            y1 = __uint_as_float(__float_as_uint(y1) ^ (((s2 >> 1) & 1u) << 31));
+            return make_float2(y0, y1);
+        };
+        auto* dst = reinterpret_cast<float2*>(centered) + t * 4u;
+        dst[0] = pair(res.x, next.x, (s8 >> 0) & 3u);
+        dst[1] = pair(res.y, next.y, (s8 >> 2) & 3u);
+        dst[2] = pair(res.z, next.z, (s8 >> 4) & 3u);
+        dst[3] = pair(res.w, next.w, (s8 >> 6) & 3u);
+    }
+    __syncthreads();
+
+    // Fast path for rot_in == 512 (dim % 512 == 0): 1 warp = 512 elems in 4 float4 regs -> 0 SMEM butterfly passes!
+    const uint32_t dim4 = dim >> 2;
+    const uint32_t num_warps = norm_threads >> 5;
+    if (rot_in == 512u && (dim & 511u) == 0u) {
+        const uint32_t n_chunks512 = dim >> 9;
+        auto* xq_u32 = reinterpret_cast<uint32_t*>(out.xq + size_t(row) * dim);
+        float* sc_row = out.scales + size_t(row) * out.num_blocks;
+        const float inv = rsqrtf(512.0f);
+        float row_wsum = 0.0f;
+        auto warp_fwht128 = [&](float4 v) -> float4 {
+            const float x0 = __fadd_rn(v.x, v.y), x1 = __fsub_rn(v.x, v.y);
+            const float x2 = __fadd_rn(v.z, v.w), x3 = __fsub_rn(v.z, v.w);
+            v = make_float4(__fadd_rn(x0, x2), __fadd_rn(x1, x3),
+                            __fsub_rn(x0, x2), __fsub_rn(x1, x3));
+            #pragma unroll
+            for (uint32_t d = 1u; d <= 16u; d <<= 1) {
+                float4 o;
+                o.x = __shfl_xor_sync(0xffffffffu, v.x, static_cast<int>(d));
+                o.y = __shfl_xor_sync(0xffffffffu, v.y, static_cast<int>(d));
+                o.z = __shfl_xor_sync(0xffffffffu, v.z, static_cast<int>(d));
+                o.w = __shfl_xor_sync(0xffffffffu, v.w, static_cast<int>(d));
+                v = (lane & d) ? fitq20::gpu::rht_sub4(o, v) : fitq20::gpu::rht_add4(v, o);
+            }
+            return v;
+        };
+        for (uint32_t c = warp; c < n_chunks512; c += num_warps) {
+            const uint32_t b4 = c * 128u + lane;
+            float4 v0 = warp_fwht128(centered[b4 +  0u]);
+            float4 v1 = warp_fwht128(centered[b4 + 32u]);
+            float4 v2 = warp_fwht128(centered[b4 + 64u]);
+            float4 v3 = warp_fwht128(centered[b4 + 96u]);
+            { float4 a = fitq20::gpu::rht_add4(v0, v1), b = fitq20::gpu::rht_sub4(v0, v1); v0 = a; v1 = b; }
+            { float4 a = fitq20::gpu::rht_add4(v2, v3), b = fitq20::gpu::rht_sub4(v2, v3); v2 = a; v3 = b; }
+            { float4 a = fitq20::gpu::rht_add4(v0, v2), b = fitq20::gpu::rht_sub4(v0, v2); v0 = a; v2 = b; }
+            { float4 a = fitq20::gpu::rht_add4(v1, v3), b = fitq20::gpu::rht_sub4(v1, v3); v1 = a; v3 = b; }
+            auto emit = [&](float4 v, uint32_t sub) {
+                v = fitq20::gpu::rht_mul4(v, inv);
+                float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                amax = fmaxf(amax, 1e-8f);
+                const float s_inv = __fdiv_rn(127.0f, amax);
+                const float scale = __fdiv_rn(amax, 127.0f);
+                int32_t sum_a = 0;
+                xq_u32[b4 + sub * 32u] = fitq20::gpu::pack_a8_4(v, s_inv, sum_a);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    sum_a += __shfl_xor_sync(0xffffffffu, sum_a, off);
+                if (lane == 0u) {
+                    sc_row[c * 4u + sub] = scale;
+                    row_wsum = __fadd_rn(row_wsum, __fmul_rn(scale, __int2float_rn(sum_a)));
+                }
+            };
+            emit(v0, 0u); emit(v1, 1u); emit(v2, 2u); emit(v3, 3u);
+        }
+        if (lane == 0u) stripes[warp] = row_wsum;
+        __syncthreads();
+        if (warp == 0u) {
+            float acc = (lane < num_warps) ? stripes[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+            if (lane == 0u) out.weighted_sum[row] = acc;
+        }
+        return;
+    }
+    if (rot_in > 128u) {
+        for (uint32_t i4 = t; i4 < dim4; i4 += norm_threads) {
+            float4 v = centered[i4];
+            const float x0 = __fadd_rn(v.x, v.y), x1 = __fsub_rn(v.x, v.y);
+            const float x2 = __fadd_rn(v.z, v.w), x3 = __fsub_rn(v.z, v.w);
+            v = make_float4(__fadd_rn(x0, x2), __fadd_rn(x1, x3),
+                            __fsub_rn(x0, x2), __fsub_rn(x1, x3));
+            #pragma unroll
+            for (uint32_t d = 1u; d <= 16u; d <<= 1) {
+                float4 o;
+                o.x = __shfl_xor_sync(0xffffffffu, v.x, static_cast<int>(d));
+                o.y = __shfl_xor_sync(0xffffffffu, v.y, static_cast<int>(d));
+                o.z = __shfl_xor_sync(0xffffffffu, v.z, static_cast<int>(d));
+                o.w = __shfl_xor_sync(0xffffffffu, v.w, static_cast<int>(d));
+                v = (lane & d) ? fitq20::gpu::rht_sub4(o, v) : fitq20::gpu::rht_add4(v, o);
+            }
+            centered[i4] = v;
+        }
+        __syncthreads();
+        const uint32_t rot4 = rot_in >> 2;
+        for (uint32_t h4 = 32u; h4 < rot4; h4 <<= 1) {
+            const uint32_t pairs = dim4 >> 1;
+            for (uint32_t p = t; p < pairs; p += norm_threads) {
+                const uint32_t blk = p / h4;
+                const uint32_t off = p % h4;
+                const uint32_t si = blk * (h4 << 1) + off;
+                const float4 a = centered[si];
+                const float4 b = centered[si + h4];
+                centered[si] = fitq20::gpu::rht_add4(a, b);
+                centered[si + h4] = fitq20::gpu::rht_sub4(a, b);
+            }
+            __syncthreads();
+        }
+        const float inv = rsqrtf(static_cast<float>(rot_in));
+        for (uint32_t i4 = t; i4 < dim4; i4 += norm_threads) {
+            centered[i4] = fitq20::gpu::rht_mul4(centered[i4], inv);
+        }
+        __syncthreads();
+    }
+
+    // Block-128 A8 quantization (1 warp per 128-element block).
+    const uint32_t n_blocks = out.num_blocks;
+    auto* xq_u32 = reinterpret_cast<uint32_t*>(out.xq + static_cast<size_t>(row) * dim);
+    float* sc_row = out.scales + static_cast<size_t>(row) * n_blocks;
+    float local_wsum = 0.0f;
+    for (uint32_t b = warp; b < n_blocks; b += num_warps) {
+        const uint32_t col4 = b * 32u + lane;
+        float4 v = centered[col4];
+        if (rot_in <= 128u) fitq20::gpu::warp_fwht_128(v, lane, rot_in);
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        amax = fmaxf(amax, 1e-8f);
+        const float s_inv = __fdiv_rn(127.0f, amax);
+        const float scale = __fdiv_rn(amax, 127.0f);
+        int32_t sum_a = 0;
+        xq_u32[col4] = fitq20::gpu::pack_a8_4(v, s_inv, sum_a);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            sum_a += __shfl_xor_sync(0xffffffffu, sum_a, off);
+        if (lane == 0u) {
+            sc_row[b] = scale;
+            local_wsum = __fadd_rn(local_wsum, __fmul_rn(scale, __int2float_rn(sum_a)));
+        }
+    }
+    if (lane == 0u) stripes[warp] = local_wsum;
+    __syncthreads();
+    if (warp == 0u) {
+        float acc = (lane < num_warps) ? stripes[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+        if (lane == 0u) out.weighted_sum[row] = acc;
+    }
+}
+#endif
 
 __global__ __launch_bounds__(512, 2)
 void split_attention_kernel(const __nv_bfloat16* __restrict__ q,

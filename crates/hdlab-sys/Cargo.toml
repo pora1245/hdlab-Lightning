@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["model-qwen38-fn", "model-qwen4-35b", "model-muse-glimmer15", "model-gemma4", "model-deepseek-v41-flash", "quant-fitq10", "capability-vision", "capability-drafter"]
+default = ["model-qwen38-fn", "model-qwen4-35b", "model-muse-glimmer15", "model-gemma4", "model-deepseek-v41-flash", "quant-fitq10", "quant-fitq20", "capability-vision", "capability-drafter"]
 model-qwen38-fn = []
 model-qwen4-35b = []
 model-muse-glimmer15 = []
@@ -13,6 +13,7 @@ model-gemma4 = []
 model-glm53-flash = []
 model-deepseek-v41-flash = []
 quant-fitq10 = []
+quant-fitq20 = []
 quant-gguf-compat = []
 capability-vision = []
 capability-drafter = []

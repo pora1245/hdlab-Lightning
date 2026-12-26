@@ -5,8 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["quant-fitq10", "capability-vision", "capability-drafter"]
+default = ["quant-fitq10", "quant-fitq20", "capability-vision", "capability-drafter"]
 quant-fitq10 = ["hdlab-sys/quant-fitq10"]
+quant-fitq20 = ["hdlab-sys/quant-fitq20"]
 quant-gguf-compat = ["hdlab-sys/quant-gguf-compat"]
 capability-vision = ["hdlab-sys/capability-vision"]
 capability-drafter = ["hdlab-sys/capability-drafter"]

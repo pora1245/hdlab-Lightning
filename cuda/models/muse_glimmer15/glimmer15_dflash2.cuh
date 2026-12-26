@@ -929,7 +929,7 @@ void dflash2_selector_walk_kernel(const int32_t* __restrict__ cand_ids,
     }
 }
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(HDLAB_ENABLE_QUANT_FITQ10) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
 // Q/K/V have different sign masks. Each 128-column tile selects its own
 // prequantized rows, but all three T4 products share one grid. The FITQ
 // drafter has full tiles and no output rotation.
@@ -998,7 +998,11 @@ using DFlash2Trace = TraceHooks;
 // drafter projection has its own input signs, so they cannot share an RHT.
 struct DraftLinear {
     const qlinear::Context* legacy{};
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
     fitq10::Mode mode{};
+#else
+    int mode{};
+#endif
     unsigned sms{};
     float* input{};
     uint64_t input_elems{};
@@ -1007,10 +1011,13 @@ struct DraftLinear {
     void* workspace{};
     uint64_t workspace_bytes{};
 
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(HDLAB_ENABLE_QUANT_FITQ10) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
     bool fused_qkv(cudaStream_t st, const qlinear::MultiTarget (&targets)[3],
                    const __nv_bfloat16* src, uint32_t rows) const {
         if (mode != fitq10::Mode::Fast) return false;
+        for (const auto& target : targets) {
+            if (!target.w || target.w->kind != qlinear::QuantKind::Fitq10) return false;
+        }
         unsigned tiles = 0;
         for (const auto& target : targets) tiles += target.w->fitq.w.layout.n_tiles();
         if (uint64_t(tiles) * ((rows + 31) / 32) < sms) return false;
@@ -1045,9 +1052,29 @@ struct DraftLinear {
     bool linear(cudaStream_t st, const qlinear::Weight& w, const __nv_bfloat16* x,
                 uint32_t rows, Out* out) const {
         if (legacy) return legacy->linear(st, w, x, rows, out, /*prefer_stream32=*/true);
-        return w.kind == qlinear::QuantKind::Fitq10 &&
-               fitq10_lin::launch_linear(st, mode, sms, w.fitq, x, rows, uintptr_t(x), out,
-                                        input, input_elems, output, output_elems, workspace, workspace_bytes);
+        if (w.kind == qlinear::QuantKind::Bf16) {
+            return bf16_lin::launch_linear<Out>(st, sms, w.bf16, x, rows, out);
+        }
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        if (w.kind == qlinear::QuantKind::Fitq20) {
+            const uint32_t K = w.fitq20.K(), N = w.fitq20.N();
+            const Dtype out_dt = std::is_same_v<Out, float> ? Dtype::F32 : Dtype::Bf16;
+            MatrixView in_v{const_cast<__nv_bfloat16*>(x), uint64_t(rows) * K * 2ull,
+                            uint64_t(K) * 2ull, rows, K, 16u, Dtype::Bf16};
+            MatrixView out_v{out, uint64_t(rows) * N * sizeof(Out),
+                             uint64_t(N) * sizeof(Out), rows, N, 16u, out_dt};
+            Workspace ws{workspace, workspace_bytes, st};
+            return fitq20::linear(in_v, w.fitq20.w, out_v, ws, sms,
+                                  output, output_elems * sizeof(float)) == DispatchStatus::Ok;
+        }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+        if (w.kind == qlinear::QuantKind::Fitq10) {
+            return fitq10_lin::launch_linear(st, mode, sms, w.fitq, x, rows, uintptr_t(x), out,
+                                             input, input_elems, output, output_elems, workspace, workspace_bytes);
+        }
+#endif
+        return false;
     }
 };
 
@@ -1184,29 +1211,47 @@ struct DFlash2Engine : DraftScratch {
     // Resolve placement before the worker queries W, retaining a successful
     // mapping through init. On failure append both books to the device plan.
     void place_codebooks() {
-        if (!cfg.fitq || !cfg.fitq->host_codebooks || !cfg.fitq->host_bytes || h_cb_buf) return;
-        auto& f = *cfg.fitq;
-        int dev{};
-        cudaDeviceProp prop{};
-        h_cb_bytes = align_up(f.host_bytes, 4096);
-        void* mapped = nullptr;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-            prop.canMapHostMemory && cudaHostAlloc(&h_cb_buf, h_cb_bytes, cudaHostAllocMapped) == cudaSuccess &&
-            cudaHostGetDevicePointer(&mapped, h_cb_buf, 0) == cudaSuccess) {
-            h_cb_dev = static_cast<uint8_t*>(mapped);
-            std::fprintf(stderr, "[DFlash2] mapped %zu bytes of codebooks in host memory\n", size_t(h_cb_bytes));
-            return;
+        auto try_map = [&](uint64_t host_bytes) -> bool {
+            int dev{};
+            cudaDeviceProp prop{};
+            h_cb_bytes = align_up(host_bytes, 4096);
+            void* mapped = nullptr;
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                prop.canMapHostMemory && cudaHostAlloc(&h_cb_buf, h_cb_bytes, cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer(&mapped, h_cb_buf, 0) == cudaSuccess) {
+                h_cb_dev = static_cast<uint8_t*>(mapped);
+                std::fprintf(stderr, "[DFlash2] mapped %zu bytes of codebooks in host memory\n", size_t(h_cb_bytes));
+                return true;
+            }
+            cudaGetLastError();
+            if (h_cb_buf) cudaFreeHost(h_cb_buf);
+            h_cb_buf = h_cb_dev = nullptr;
+            h_cb_bytes = 0;
+            return false;
+        };
+        if (cfg.fitq && cfg.fitq->host_codebooks && cfg.fitq->host_bytes && !h_cb_buf) {
+            if (try_map(cfg.fitq->host_bytes)) return;
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+            auto& f = *cfg.fitq;
+            const auto base = align_up(f.bytes, 256);
+            for (auto& entry : f.slots)
+                if (entry.second.codebook) entry.second.offset += base;
+            f.bytes = align_up(base + f.host_bytes, 4096);
+            f.host_bytes = 0;
+            f.host_codebooks = false;
+#endif
+        } else if (cfg.fitq20 && cfg.fitq20->host_codebooks && cfg.fitq20->host_bytes && !h_cb_buf) {
+            if (try_map(cfg.fitq20->host_bytes)) return;
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            auto& f = *cfg.fitq20;
+            const auto base = align_up(f.bytes, 256);
+            for (auto& entry : f.slots)
+                if (entry.second.codebook) entry.second.offset += base;
+            f.bytes = align_up(base + f.host_bytes, 4096);
+            f.host_bytes = 0;
+            f.host_codebooks = false;
+#endif
         }
-        cudaGetLastError();
-        if (h_cb_buf) cudaFreeHost(h_cb_buf);
-        h_cb_buf = h_cb_dev = nullptr;
-        h_cb_bytes = 0;
-        const auto base = align_up(f.bytes, 256);
-        for (auto& entry : f.slots)
-            if (entry.second.codebook) entry.second.offset += base;
-        f.bytes = align_up(base + f.host_bytes, 4096);
-        f.host_bytes = 0;
-        f.host_codebooks = false;
     }
 
     void cleanup(bool keep_mapping = false) {
@@ -1222,6 +1267,7 @@ struct DFlash2Engine : DraftScratch {
 
     uint64_t estimate_w_bytes() const {
         if (cfg.fitq) return cfg.fitq->bytes;
+        if (cfg.fitq20) return cfg.fitq20->bytes;
         const uint64_t H = cfg.hidden_size, I = cfg.intermediate_size, V = cfg.vocab_size;
         const uint64_t Q = uint64_t(cfg.num_attention_heads) * cfg.head_dim;
         const uint64_t KV = uint64_t(cfg.num_key_value_heads) * cfg.head_dim;
@@ -1256,9 +1302,9 @@ struct DFlash2Engine : DraftScratch {
         ring_cap = cfg.ring_capacity(win_cap);
 
         safetensors::Checkpoint ckpt;
-        if (!cfg.fitq && !ckpt.open_dir(dir, {}, err)) return false;
+        if (!cfg.is_fitq() && !ckpt.open_dir(dir, {}, err)) return false;
 
-        uint64_t wb = cfg.fitq ? cfg.fitq->bytes : 0;
+        uint64_t wb = cfg.fitq ? cfg.fitq->bytes : (cfg.fitq20 ? cfg.fitq20->bytes : 0);
         for (const auto& [name, tv] : ckpt.tensors()) {
             (void)name;
             wb = align_up(wb, 256) + tv.nbytes;
@@ -1269,6 +1315,7 @@ struct DFlash2Engine : DraftScratch {
             return false;
         }
 
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
         if (cfg.fitq) {
             try {
                 cfg.fitq->upload(
@@ -1285,6 +1332,25 @@ struct DFlash2Engine : DraftScratch {
                 return false;
             }
         }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        if (cfg.fitq20) {
+            try {
+                cfg.fitq20->upload(
+                    [&](uint64_t dst, fitq20::Bytes b) {
+                        return cudaMemcpy(w_buf + dst, b.data(), b.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+                    },
+                    [&](uint64_t dst, fitq20::Bytes b) {
+                        if (!h_cb_buf || dst + b.size() > h_cb_bytes) return false;
+                        std::memcpy(h_cb_buf + dst, b.data(), b.size());
+                        return true;
+                    });
+            } catch (const std::exception& e) {
+                if (err) *err = e.what();
+                return false;
+            }
+        }
+#endif
         std::unordered_map<std::string, uint8_t*> ptrs;
         uint64_t off = 0;
         for (const auto& [name, tv] : ckpt.tensors()) {
@@ -1303,16 +1369,27 @@ struct DFlash2Engine : DraftScratch {
             return tv && tv->dtype == dtype && tv->numel() == elements;
         };
         auto get_bf16 = [&](const std::string& k, uint64_t elements) -> const __nv_bfloat16* {
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
             if (cfg.fitq) {
                 const auto& slot = cfg.fitq->slots.at(k);
                 if (slot.bytes != elements * 2) return nullptr;
                 return reinterpret_cast<const __nv_bfloat16*>(w_buf + slot.offset);
             }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            if (cfg.fitq20) {
+                const auto& slot = cfg.fitq20->slots.at(k);
+                if (!slot.is_bf16 || slot.bytes != elements * 2) return nullptr;
+                const auto* base = (slot.codebook && cfg.fitq20->host_codebooks) ? h_cb_dev : w_buf;
+                return reinterpret_cast<const __nv_bfloat16*>(base + slot.offset);
+            }
+#endif
             if (!matches(k, safetensors::Dtype::BF16, elements)) return nullptr;
             auto it = ptrs.find(k);
             return it == ptrs.end() ? nullptr : reinterpret_cast<const __nv_bfloat16*>(it->second);
         };
         auto bind_lin = [&](const std::string& pfx, uint32_t N, uint32_t K, qlinear::Weight& w, bool force_bf16 = false) -> bool {
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
             if (cfg.fitq) {
                 const auto& slot = cfg.fitq->slots.at(pfx + ".weight");
                 w.kind = qlinear::QuantKind::Fitq10;
@@ -1320,6 +1397,37 @@ struct DFlash2Engine : DraftScratch {
                 w.fitq.w.data = w_buf + slot.offset;
                 return w.valid() && w.N() == N && w.K() == K;
             }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            if (cfg.fitq20) {
+                const auto& slot = cfg.fitq20->slots.at(pfx + ".weight");
+                const auto& t = *slot.tensor;
+                uint8_t* dst = w_buf + slot.offset;
+                if (slot.is_bf16) {
+                    w.kind = qlinear::QuantKind::Bf16;
+                    w.bf16 = {reinterpret_cast<const uint16_t*>(dst), N, K};
+                    return w.valid();
+                }
+                fitq20::Fitq20Weight fw{};
+                fw.data = dst + slot.stage.data_off;
+                fw.s_row = reinterpret_cast<const float*>(dst + slot.stage.s_row_off);
+                fw.sign_in = (t.rot_in > 1u)
+                    ? reinterpret_cast<const uint32_t*>(w_buf + cfg.fitq20->sign_offs.at(t.sign_in)) : nullptr;
+                fw.out_signs = (t.rot_out > 1u)
+                    ? reinterpret_cast<const uint32_t*>(dst + slot.stage.out_signs_off) : nullptr;
+                fw.rows = N;
+                fw.cols = K;
+                fw.code = (t.kind == fitq20::Kind::Plain8) ? fitq20::Code::plain8 : t.code;
+                fw.unit = (t.kind == fitq20::Kind::Plain8) ? 1.0f : t.unit;
+                fw.rot_in = t.rot_in;
+                fw.rot_out = t.rot_out;
+                fw.a8_block_size = (t.rot_in == 1u)
+                    ? 0u : fitq20::resolve_a8_block_size(K, cfg.fitq20->file.a8_block_size);
+                w.kind = qlinear::QuantKind::Fitq20;
+                w.fitq20.w = fw;
+                return w.valid() && w.N() == N && w.K() == K;
+            }
+#endif
             if (force_bf16 || cfg.quant_kind == qlinear::QuantKind::Bf16) {
                 const auto* data = get_bf16(pfx + ".weight", uint64_t(N) * K);
                 if (!data) {
@@ -1357,6 +1465,7 @@ struct DFlash2Engine : DraftScratch {
 
         auto bind_book = [&](const std::string& name, SelectorRowsBF16& bf, SelectorRows8& plain) {
             const uint64_t count = uint64_t(V) * R;
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
             if (cfg.fitq) {
                 const auto& slot = cfg.fitq->slots.at(name);
                 const auto* base = (slot.codebook && cfg.fitq->host_codebooks) ? h_cb_dev : w_buf;
@@ -1364,6 +1473,24 @@ struct DFlash2Engine : DraftScratch {
                 plain = {reinterpret_cast<const int8_t*>(data), reinterpret_cast<const float*>(data + count)};
                 return true;
             }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+            if (cfg.fitq20) {
+                const auto& slot = cfg.fitq20->slots.at(name);
+                const auto* base = (slot.codebook && cfg.fitq20->host_codebooks) ? h_cb_dev : w_buf;
+                const auto* data = base + slot.offset;
+                if (slot.is_rows8) {
+                    const uint64_t scale_off = (count + 3ull) & ~3ull;
+                    plain = {reinterpret_cast<const int8_t*>(data), reinterpret_cast<const float*>(data + scale_off)};
+                    return true;
+                }
+                bf.values = reinterpret_cast<const __nv_bfloat16*>(data);
+                return bf.values != nullptr;
+            }
+#endif
+#if !defined(HDLAB_ENABLE_QUANT_FITQ10) && !defined(HDLAB_ENABLE_QUANT_FITQ20)
+            (void)plain;
+#endif
             bf.values = get_bf16(name, count);
             return bf.values != nullptr;
         };
@@ -1714,7 +1841,7 @@ struct DFlash2Engine : DraftScratch {
 
             const qlinear::MultiTarget qkv[] = {{&lw.q_proj, d_q}, {&lw.k_proj, d_k}, {&lw.v_proj, d_v}};
             bool fused = lctx.legacy && lctx.legacy->try_fused_multi(st, qkv, 3, d_conv_in, M, nullptr, true);
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
+#if defined(HDLAB_ENABLE_QUANT_FITQ10) && HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
             if constexpr (Batched) {
                 if (count > 1 && !lctx.legacy) fused = lctx.fused_qkv(st, qkv, d_conv_in, M);
             }
@@ -1828,7 +1955,9 @@ struct DFlash2Engine : DraftScratch {
                 single.anchor, cfg.selector_top_k, cfg.selector_rank, picks, confidence, batch,
                 single, d_proposals, cfg.max_draft_k());
         };
-        if (cfg.quant_kind == qlinear::QuantKind::Fitq10) walk(pred_cb8, succ_cb8);
+        const bool use_cb8 = (cfg.quant_kind == qlinear::QuantKind::Fitq10) ||
+                             (cfg.fitq20 && cfg.fitq20->codebooks_u8);
+        if (use_cb8) walk(pred_cb8, succ_cb8);
         else walk(pred_cb, succ_cb);
         if (trace && trace->on_tensor) {
             if (cudaStreamSynchronize(st) != cudaSuccess) return false;

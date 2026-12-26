@@ -142,25 +142,12 @@ class GlimmerVisionTower {
     // A full Exact BF16 block takes ~71 MiB. Use one bank on the compute
     // stream when two would exceed the 130 MiB tail including page rounding.
     bool double_buffered() const { return layout.bank <= (36ull<<20); }
-public:
-    bool streaming{};
-    explicit GlimmerVisionTower(const fitq10::Container& c,fitq10::Mode mode):layout(c,mode){}
-    GlimmerVisionTower(const GlimmerVisionTower&)=delete;
-    ~GlimmerVisionTower(){
-        if(copy)cudaStreamDestroy(copy);
-        for(int i=0;i<2;++i){if(ready[i])cudaEventDestroy(ready[i]);if(done[i])cudaEventDestroy(done[i]);}
-        if(host)cudaFreeHost(host);
-        if(large_host)cudaFreeHost(large_host);
-    }
-    void sync_copy() { if (copy) cudaStreamSynchronize(copy); }
-    uint64_t pinned_weights()const{return streaming?layout.bytes:0;}
-    uint64_t weight_bytes()const{return streaming?0:layout.bytes;}
-    uint64_t scratch_bytes()const{return work_bytes+(streaming?(double_buffered()?2:1)*layout.bank:0);}
-    void init(const fitq10::Container& c,uint8_t* w,uint8_t* work,unsigned max_tokens,uint64_t c_bytes){
+    template<class LoadFn>
+    void init_impl(LoadFn load_fn,uint8_t* w,uint8_t* work,unsigned max_tokens,uint64_t c_bytes){
         weights=w;scratch=work;
         if(streaming){
             check(cudaHostAlloc(&host,layout.bytes,cudaHostAllocDefault));
-            layout.load(c,host);
+            load_fn(host);
             if(double_buffered()){
                 check(cudaStreamCreateWithFlags(&copy,cudaStreamNonBlocking));
                 for(int i=0;i<2;++i){
@@ -170,7 +157,7 @@ public:
             }
         }else{
             std::vector<uint8_t> tmp(layout.bytes);
-            layout.load(c,tmp.data());
+            load_fn(tmp.data());
             check(cudaMemcpy(w,tmp.data(),layout.bytes,cudaMemcpyHostToDevice));
         }
         // At the maximum 16K-patch grid one plane is exactly 48 MiB.
@@ -189,6 +176,36 @@ public:
             large=static_cast<B*>(mapped);
         }
     }
+public:
+    bool streaming{};
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+    explicit GlimmerVisionTower(const fitq10::Container& c,fitq10::Mode mode):layout(c,mode){}
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+    explicit GlimmerVisionTower(const fitq20::Container& c):layout(c){}
+#endif
+    GlimmerVisionTower(const GlimmerVisionTower&)=delete;
+    ~GlimmerVisionTower(){
+        if(copy)cudaStreamDestroy(copy);
+        for(int i=0;i<2;++i){if(ready[i])cudaEventDestroy(ready[i]);if(done[i])cudaEventDestroy(done[i]);}
+        if(host)cudaFreeHost(host);
+        if(large_host)cudaFreeHost(large_host);
+    }
+    void sync_copy() { if (copy) cudaStreamSynchronize(copy); }
+    uint64_t pinned_weights()const{return streaming?layout.bytes:0;}
+    bool needs_f32_out()const{return layout.needs_f32_out;}
+    uint64_t weight_bytes()const{return streaming?0:layout.bytes;}
+    uint64_t scratch_bytes()const{return work_bytes+(streaming?(double_buffered()?2:1)*layout.bank:0);}
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
+    void init(const fitq10::Container& c,uint8_t* w,uint8_t* work,unsigned max_tokens,uint64_t c_bytes){
+        init_impl([&](uint8_t* dst){ layout.load(c,dst); },w,work,max_tokens,c_bytes);
+    }
+#endif
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+    void init(const fitq20::Container& c,uint8_t* w,uint8_t* work,unsigned max_tokens,uint64_t c_bytes){
+        init_impl([&](uint8_t* dst){ layout.load(c,dst); },w,work,max_tokens,c_bytes);
+    }
+#endif
     B* encode(cudaStream_t st,qlinear::Context ctx,const B* patches,Grid grid,B* output,
               B* text_c=nullptr,uint64_t c_bytes=0){
         if(grid.h<=0 || grid.w<=0 || ((grid.h|grid.w)&1) ||
@@ -214,8 +231,18 @@ public:
         }
         auto* a=reinterpret_cast<B*>(scratch+(48ull<<20));
         B* b=a+tile*D,*mlp=b+tile*D,*post=mlp+tile*8960;
-        int chunk=int(std::min<uint64_t>(tile,ctx.fitq_in_elems/8960));
-        if(ctx.fitq_out_elems)chunk=std::min(chunk,int(ctx.fitq_out_elems/8960));
+        int chunk=tile;
+#if defined(HDLAB_ENABLE_QUANT_FITQ10) || defined(HDLAB_ENABLE_QUANT_FITQ20)
+        if(ctx.fitq_in_elems)chunk=std::min(chunk,int(ctx.fitq_in_elems/8960));
+        if(layout.needs_f32_out || ctx.fitq_out_elems)chunk=std::min(chunk,int(ctx.fitq_out_elems/8960));
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+        if(ctx.fitq_ws_bytes){
+            while(chunk>0 && fitq20::rht_workspace_bytes(uint32_t(chunk),8960u,16u)>ctx.fitq_ws_bytes) --chunk;
+        }
+#else
+        if(ctx.fitq_ws_bytes)chunk=std::min(chunk,int((ctx.fitq_ws_bytes>4096?ctx.fitq_ws_bytes-4096:0)/9472));
+#endif
+#endif
         if(!chunk)throw std::runtime_error("short vision F scratch");
         auto stage=[&](int i){
             if(!copy)return;
@@ -244,12 +271,32 @@ public:
                 const auto& p=g.params[j];
                 bool ok;
                 if(p.packed) {
+#ifdef HDLAB_ENABLE_QUANT_FITQ10
                     qlinear::Weight w{};
                     w.kind=qlinear::QuantKind::Fitq10;
                     w.fitq.w=p.plan;
                     w.fitq.w.data=base+p.offset;
                     ok=ctx.linear(st,w,src,rows,dst);
-                } else {
+#else
+                    ok=false;
+#endif
+                }
+#ifdef HDLAB_ENABLE_QUANT_FITQ20
+                else if(p.packed20) {
+                    qlinear::Weight w{};
+                    w.kind=qlinear::QuantKind::Fitq20;
+                    w.fitq20.w=p.plan20;
+                    const uint8_t* pbase=base+p.offset;
+                    w.fitq20.w.data=pbase+p.v2_data_off;
+                    w.fitq20.w.s_row=reinterpret_cast<const float*>(pbase+p.v2_srow_off);
+                    if(w.fitq20.w.rot_out>1u)
+                        w.fitq20.w.out_signs=reinterpret_cast<const uint32_t*>(pbase+p.v2_osign_off);
+                    if(w.fitq20.w.rot_in>1u)
+                        w.fitq20.w.sign_in=reinterpret_cast<const uint32_t*>(pbase+p.v2_isign_off);
+                    ok=ctx.linear(st,w,src,rows,dst);
+                }
+#endif
+                else {
                     ok=bf16_lin::launch_linear(st,ctx.sms,
                         {reinterpret_cast<const uint16_t*>(ptr(j)),p.n,p.k},src,rows,dst);
                 }

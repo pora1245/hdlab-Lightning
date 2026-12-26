@@ -26,6 +26,7 @@ CMAKE = {
     "model_gemma4": "MODEL_GEMMA4",
     "model_muse_glimmer15": "MODEL_MUSE_GLIMMER15",
     "quant_fitq10": "QUANT_FITQ10",
+    "quant_fitq20": "QUANT_FITQ20",
     "quant_gguf_compat": "QUANT_GGUF",
     "capability_vision": "VISION",
     "capability_drafter": "DRAFTER",
@@ -146,7 +147,7 @@ def check(root, require_build_files=False):
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        flags = {key: key in ("model_qwen38_fn", "model_qwen4_35b", "model_muse_glimmer15", "model_deepseek_v41_flash", "model_gemma4", "quant_fitq10", "capability_vision",
+        flags = {key: key in ("model_qwen38_fn", "model_qwen4_35b", "model_muse_glimmer15", "model_deepseek_v41_flash", "model_gemma4", "quant_fitq10", "quant_fitq20", "capability_vision",
                              "capability_drafter") for key in CMAKE}
         manifest = ('[build]\ncuda_arch = "80-real"\nrust_version = "1.100.1"\n'
                     '[features]\nanthropic_api = false\n')

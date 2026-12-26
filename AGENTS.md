@@ -33,13 +33,16 @@ Ask two short, everyday questions before picking a checkpoint or starting `hdlab
 
 Match the user's **chosen AI VRAM budget** (not necessarily full GPU size) and usage style to the right profile and KV budget, and explain *why* in 2-3 plain sentences before launching.
 
-- **Choosing & downloading `Muse-Glimmer-1.5-30B` FITQ checkpoints:** use the unified Hugging Face checkpoint catalog ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning) · machine-readable [`presets.json`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning/raw/main/presets.json)) to select and download only the needed folders (`t2`/`t3`/`t4`, `3l-kor`/`5l-kor`/`t2-only-*`, `vision_t4`).
+- **Choosing & downloading `Muse-Glimmer-1.5-30B` FITQ checkpoints:**
+  - **8–11 GB VRAM (Recommended `FITQ 2.0`):** [`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning) (`presets.json` · `t2` + `drafters/3l` or `drafters/5l`; use `configs/glimmer15_fitq20_dflash2_tp1.toml` or `configs/glimmer15_fitq20_tp1_8gb.toml`).
+  - **12–80 GB VRAM / Vision (`FITQ 1.0` suite):** [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning) ([`presets.json`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning/raw/main/presets.json) · `t2`/`t3`/`t4`, `3l-kor`/`5l-kor`/`t2-only-*`, `vision_t4`).
   - Quick VRAM budget mapping: **8–11 GB** → `t2` + `t2-only-3l/5l-kor` (`--slots 2 --context 64k`) · **12–17 GB** → `t3` + `3l/5l-kor` (`--slots 2..4 --context 64k..128k`) · **18–24 GB** → `t4` + `5l-kor` (`--slots 2..4 --context 128k..256k`) · **25–80 GB+** → `t4` (or `BF16` on 80 GB) + `5l-kor` (`--slots 4..64 --context 256k..512k`).
 
 ### Base Profiles & Shared KV Pool Reference
 
 - **Base profiles in `configs/`:**
-  - `Muse-Glimmer-1.5 FITQ + DFlash-2`: `configs/glimmer15_fitq10_dflash2_24gb_coexist.toml` (up to 4 slots, vision enabled) or `configs/glimmer15_fitq10_dflash2_tp1_a100.toml` (higher concurrency — shrink cleanly with `--slots N`)
+  - `Muse-Glimmer-1.5 FITQ 2.0 + DFlash-2`: `configs/glimmer15_fitq20_dflash2_tp1.toml` (text-only `vision = false`, `--slots N` / `--max-vram` / `--context` adjustable) or NoDraft `configs/glimmer15_fitq20_tp1_8gb.toml`
+  - `Muse-Glimmer-1.5 FITQ 1.0 + DFlash-2`: `configs/glimmer15_fitq10_dflash2_24gb_coexist.toml` (up to 4 slots, vision enabled) or `configs/glimmer15_fitq10_dflash2_tp1_a100.toml` (higher concurrency — shrink cleanly with `--slots N`)
   - `Muse-Glimmer-1.5 FITQ (NoDraft)`: `configs/glimmer15_fitq10_tp1_5080.toml`
   - `Qwen4-35B FITQ`: `configs/qwen4_35b_fitq10_tp1.toml`
   - `Gemma-4-31B BF16`: `configs/gemma4_31b_bf16_tp1.toml`

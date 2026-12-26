@@ -36,6 +36,12 @@ struct ModelConfig {
     float rope_theta{500000.0f};
     std::vector<uint8_t> is_sliding;   // 1 = sliding_attention, 0 = full_attention
     std::vector<float> layer_rope;     // 0.0f = NoPE, else theta
+    std::vector<uint32_t> layer_intermediate_sizes; // optional per-layer MLP width
+
+    uint32_t layer_intermediate(uint32_t layer) const {
+        return (layer < layer_intermediate_sizes.size() && layer_intermediate_sizes[layer] > 0u)
+            ? layer_intermediate_sizes[layer] : intermediate_size;
+    }
     std::vector<int32_t> sliding_idx;  // layer -> index in SWA ring (or -1)
     std::vector<int32_t> global_idx;   // layer -> index in paged global KV (or -1)
     uint32_t num_sliding_layers{};
@@ -163,7 +169,9 @@ struct ModelConfig {
 
         auto req_u32 = [&](const Val* obj, const char* k, uint32_t& dst) {
             const Val* x = obj->get(k);
-            if (!x || x->kind != Val::Num) return false;
+            if (!x || x->kind != Val::Num || !(x->d >= 0.0 && x->d <= double(UINT32_MAX)) ||
+                x->d != std::floor(x->d))
+                return false;
             dst = static_cast<uint32_t>(std::llround(x->d));
             return true;
         };
@@ -172,13 +180,36 @@ struct ModelConfig {
         };
 
         if (!req_u32(tc, "hidden_size", out.hidden_size) ||
-            !req_u32(tc, "intermediate_size", out.intermediate_size) ||
             !req_u32(tc, "num_hidden_layers", out.num_hidden_layers) ||
             !req_u32(tc, "num_attention_heads", out.num_attention_heads) ||
             !req_u32(tc, "num_key_value_heads", out.num_key_value_heads) ||
             !req_u32(tc, "vocab_size", out.vocab_size) ||
             !req_u32(tc, "sliding_window", out.sliding_window))
             return fail("missing required text_config dimensions");
+        uint32_t scalar_i = 0u;
+        const bool has_scalar_key = tc->get("intermediate_size") != nullptr && tc->get("intermediate_size")->kind != Val::Null;
+        const bool has_i = req_u32(tc, "intermediate_size", scalar_i);
+        if (has_scalar_key && (!has_i || scalar_i == 0u))
+            return fail("invalid text_config.intermediate_size");
+        if (const Val* li = tc->get("layer_intermediate_sizes"); li && li->kind != Val::Null) {
+            if (li->kind != Val::Arr || li->a.size() != out.num_hidden_layers)
+                return fail("invalid text_config.layer_intermediate_sizes");
+            out.layer_intermediate_sizes.reserve(out.num_hidden_layers);
+            uint32_t max_i = 0u;
+            for (const auto& item : li->a) {
+                if (item.kind != Val::Num || !(item.d >= 1.0 && item.d <= double(UINT32_MAX)) ||
+                    item.d != std::floor(item.d))
+                    return fail("invalid text_config.layer_intermediate_sizes entry");
+                const uint32_t v = static_cast<uint32_t>(std::llround(item.d));
+                out.layer_intermediate_sizes.push_back(v);
+                if (v > max_i) max_i = v;
+            }
+            out.intermediate_size = max_i;
+        } else if (!has_i || scalar_i == 0u) {
+            return fail("missing text_config.intermediate_size");
+        } else {
+            out.intermediate_size = scalar_i;
+        }
 
         if (!out.num_attention_heads) return fail("invalid attention heads");
         if (!req_u32(tc, "head_dim", out.head_dim))
@@ -218,24 +249,34 @@ struct ModelConfig {
             if (out.is_sliding[l]) out.sliding_idx[l] = int32_t(out.num_sliding_layers++);
             else out.global_idx[l] = int32_t(out.num_global_layers++);
         }
+        if (out.num_global_layers == 0u || out.num_key_value_heads == 0u || out.head_dim == 0u)
+            return fail("config must have at least one global attention layer and nonzero KV geometry");
 
         out.quant_kind = qlinear::QuantKind::Bf16;
         std::error_code ec;
-        if (std::filesystem::exists(checkpoint_dir + "/model.fitq", ec) && !ec) {
+        if (std::filesystem::exists(checkpoint_dir + "/fitq_manifest.json", ec) && !ec) {
+            out.quant_kind = qlinear::QuantKind::Fitq20;
+        } else if (std::filesystem::exists(checkpoint_dir + "/model.fitq", ec) && !ec) {
             out.quant_kind = qlinear::QuantKind::Fitq10;
         } else if (const Val* qc = root.get("quantization_config"); qc && qc->kind == Val::Obj) {
             const Val* qm = qc->get("quant_method");
             if (qm && qm->kind == Val::Str && qm->s == "fractional_q4") {
                 out.quant_kind = qlinear::QuantKind::FractionalQ4;
                 req_u32(qc, "group_size", out.quant_group_size);
+            } else if (qm && qm->kind == Val::Str && qm->s == "fitq") {
+                out.quant_kind = qlinear::QuantKind::Fitq20;
             } else {
                 return fail("unsupported quantization_config.quant_method");
             }
         }
-        if (out.quant_kind == qlinear::QuantKind::FractionalQ4 &&
-            (out.quant_group_size != fq4::GROUP_SIZE || out.hidden_size % fq4::GROUP_SIZE ||
-             out.intermediate_size % fq4::GROUP_SIZE || (out.num_attention_heads * out.head_dim) % fq4::GROUP_SIZE))
-            return fail("invalid fractional_q4 group geometry");
+        if (out.quant_kind == qlinear::QuantKind::FractionalQ4) {
+            bool bad_i = (out.intermediate_size % fq4::GROUP_SIZE) != 0u;
+            for (uint32_t l = 0; !bad_i && l < out.num_hidden_layers; ++l)
+                if ((out.layer_intermediate(l) % fq4::GROUP_SIZE) != 0u) bad_i = true;
+            if (out.quant_group_size != fq4::GROUP_SIZE || out.hidden_size % fq4::GROUP_SIZE ||
+                bad_i || (out.num_attention_heads * out.head_dim) % fq4::GROUP_SIZE)
+                return fail("invalid fractional_q4 group geometry");
+        }
         if (out.head_dim != 128 || out.num_attention_heads == 0 ||
             out.num_key_value_heads == 0 || (out.num_attention_heads % out.num_key_value_heads) != 0)
             return fail("invalid attention geometry");

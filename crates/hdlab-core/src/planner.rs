@@ -724,9 +724,12 @@ impl Profile {
         self.watermarks.validate()?;
         ensure!(
             !self.model.trim().is_empty()
-                && (matches!(self.quant.as_str(), "fitq10" | "bf16" | "fractional_q4")
+                && (matches!(self.quant.as_str(), "fitq10" | "fitq20" | "bf16" | "fractional_q4")
                     || (self.deepseek_v41() && self.quant == "fitq_hybrid"))
         );
+        if self.quant == "fitq20" {
+            ensure!(self.glimmer(), "fitq20 profile is currently supported for muse-glimmer-1.5");
+        }
         ensure!(self.graph_count <= 2);
         let (active, unused) = self.graph_rows.split_at(self.graph_count as usize);
         ensure!(unused.iter().all(|&rows| rows == 0));
@@ -811,7 +814,7 @@ impl Profile {
             ));
             ensure!(matches!(
                 self.quant.as_str(),
-                "bf16" | "fractional_q4" | "fitq10"
+                "bf16" | "fractional_q4" | "fitq10" | "fitq20"
             ));
             ensure!(self.tp == 1 && self.n_verify_cap > 0);
             ensure!(matches!(
@@ -866,7 +869,13 @@ impl Profile {
         Ok(())
     }
     pub fn validate_build(&self) -> Result<()> {
-        ensure!(self.gemma4() || cfg!(feature = "quant-fitq10"));
+        if self.quant == "fitq20" {
+            ensure!(cfg!(feature = "quant-fitq20"));
+        } else if self.quant == "fitq10" || self.quant == "fitq_hybrid" {
+            ensure!(cfg!(feature = "quant-fitq10"));
+        } else {
+            ensure!(self.gemma4() || cfg!(feature = "quant-fitq10") || cfg!(feature = "quant-fitq20"));
+        }
         ensure!(!self.vision || cfg!(feature = "capability-vision"));
         ensure!(self.draft == "off" || cfg!(feature = "capability-drafter"));
         Ok(())
@@ -934,6 +943,102 @@ mod draft_tests {
         };
         bind_layout(&mut caps, exec).unwrap();
         assert!(bundle_extent(&caps, 64, 0).is_err());
+    }
+
+    #[test]
+    fn glimmer_accepts_fitq20_profile() -> Result<()> {
+        let mut profile = Profile::load(include_str!(
+            "../../../configs/glimmer15_fitq10_tp1_a100.toml"
+        ))?;
+        profile.quant = "fitq20".into();
+        profile.validate()?;
+        #[cfg(feature = "quant-fitq20")]
+        profile.validate_build()?;
+        #[cfg(not(feature = "quant-fitq20"))]
+        assert!(profile.validate_build().is_err());
+
+        let mut draft_profile = Profile::load(include_str!(
+            "../../../configs/glimmer15_fitq10_dflash2_tp1_a100.toml"
+        ))?;
+        draft_profile.quant = "fitq20".into();
+        draft_profile.validate()?;
+        #[cfg(all(feature = "quant-fitq20", feature = "capability-drafter"))]
+        draft_profile.validate_build()?;
+        #[cfg(not(all(feature = "quant-fitq20", feature = "capability-drafter")))]
+        assert!(draft_profile.validate_build().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn search_respects_streaming_tail_lower_bound() -> Result<()> {
+        let devices = [DeviceC {
+            rank: 0,
+            total_bytes: 24 * GIB,
+            available_bytes: 24 * GIB,
+            ..Default::default()
+        }];
+        let page_bytes = 64 * 1024 * 1024;
+        let tail_pages = 80u64;
+        let search = Search {
+            devices: &devices,
+            ceiling: 24 * GIB,
+            kv: Kv {
+                target: page_bytes / 64,
+                draft: 0,
+                separate_draft: 0,
+            },
+            min_active: 1,
+            min_chunk: 512,
+            min_context: 128,
+            extra_pages: 0,
+        };
+        let cfg = ArenaConfigC {
+            n_active: 1,
+            n_pm: 0,
+            n_transit: 1,
+            chunk_tokens: 512,
+            ..Default::default()
+        };
+        let plan = search.choose(cfg, |a| {
+            if a.pages != 0 && a.pages < tail_pages {
+                anyhow::bail!("insufficient vision tail pages");
+            }
+            let p = a.pages * page_bytes;
+            let peak = 10 * GIB + 2 * GIB + 512 * 1024 * 1024 + p;
+            let r = RankCapsC {
+                rank: 0,
+                W: 10 * GIB,
+                F: 2 * GIB,
+                S_slot: 256 * 1024 * 1024,
+                S: 512 * 1024 * 1024,
+                P: p,
+                G: 512 * 1024 * 1024,
+                arena_align: 4096,
+                state_align: 256,
+                io_align: 4096,
+                page_tokens: 64,
+                page_count: a.pages,
+                page_bytes,
+                page_align: 256,
+                kv_bytes_per_token: page_bytes / 64,
+                usable_bytes: 24 * GIB,
+                init_peak_bytes: peak,
+                serve_peak_bytes: peak,
+                ..Default::default()
+            };
+            let mut caps = ModelCapsC {
+                layout_id: 7,
+                context_tokens: 131072,
+                rank_count: 1,
+                host_transit_bytes: tail_pages * page_bytes,
+                ..Default::default()
+            };
+            caps.bundle_page_bytes[0] = page_bytes;
+            caps.bundle_align[0] = 4096;
+            Ok((caps, vec![r]))
+        })?;
+        assert!(plan.config.pages >= tail_pages);
+        Ok(())
     }
 
     #[test]
