@@ -302,10 +302,16 @@ impl Search<'_> {
                 };
                 if let Ok(zero) = attempt(0) {
                     let mut high = zero.ranks.iter().map(|r| r.page_limit).min().unwrap();
+                    let page_bytes = zero.driver_caps.bundle_page_bytes[0];
+                    let tail_pages = if page_bytes > 0 {
+                        zero.driver_caps.host_transit_bytes.div_ceil(page_bytes)
+                    } else {
+                        0
+                    };
+                    let mut low = min.max(tail_pages);
                     if let Some(cap) = max_pages {
-                        high = high.min(cap);
+                        high = high.min(cap.max(low));
                     }
-                    let mut low = min;
                     let mut best = None;
                     while low <= high {
                         let mid = low + (high - low) / 2;
@@ -543,6 +549,53 @@ pub struct Profile {
     #[serde(default)]
     pub graph_rows: [u32; 2],
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvContextSpec {
+    /// Explicitly fill all remaining GPU VRAM (`max`, `auto`, `unlimited`, `0`).
+    Max,
+    /// Explicit KV pool token cap (`32k`, `128k`, `1m`, `131072`, ...).
+    Tokens(u64),
+    /// Apply the GPU- and profile-aware recommendation without prompting (`recommended`, `rec`).
+    Recommended,
+    /// Force an interactive terminal prompt (`ask`).
+    Ask,
+}
+
+/// Parse a user-supplied KV pool context specification (`32k`, `128k`, `1m`,
+/// raw token count, `max`/`auto`/`0`, `recommended`/`rec`, or `ask`).
+pub fn parse_kv_context_spec(raw: &str) -> Result<KvContextSpec> {
+    let s = raw.trim().to_ascii_lowercase();
+    ensure!(!s.is_empty(), "empty context specification");
+    match s.as_str() {
+        "0" | "max" | "auto" | "unlimited" => return Ok(KvContextSpec::Max),
+        "recommended" | "rec" => return Ok(KvContextSpec::Recommended),
+        "ask" => return Ok(KvContextSpec::Ask),
+        _ => {}
+    }
+    let (digits, mult) = if let Some(prefix) = s.strip_suffix('k') {
+        (prefix, 1024_u64)
+    } else if let Some(prefix) = s.strip_suffix('m') {
+        (prefix, 1024_u64 * 1024_u64)
+    } else {
+        (s.as_str(), 1_u64)
+    };
+    ensure!(
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
+        "invalid context specification {raw:?} (expected e.g. 32k, 128k, 1m, 65536, recommended, or max)"
+    );
+    let base: u64 = digits
+        .parse()
+        .map_err(|_| anyhow::anyhow!("context specification overflow: {raw:?}"))?;
+    ensure!(
+        base > 0,
+        "invalid context specification {raw:?} (use 0 or max to fill remaining VRAM)"
+    );
+    let tokens = base
+        .checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("context specification overflow: {raw:?}"))?;
+    Ok(KvContextSpec::Tokens(tokens))
+}
+
 impl Profile {
     pub fn deepseek_v41(&self) -> bool {
         matches!(
@@ -583,6 +636,15 @@ impl Profile {
         }
         p.validate()?;
         Ok(p)
+    }
+    /// Minimum KV pool tokens required by all resident slots at `min_context`,
+    /// rounded up to whole 64-token pages per slot.
+    pub fn min_kv_pool_tokens(&self) -> u64 {
+        let resident =
+            u64::from(self.n_active) + u64::from(self.n_pm) + u64::from(self.n_transit);
+        resident
+            .saturating_mul(self.min_context.div_ceil(64))
+            .saturating_mul(64)
     }
     pub fn validate(&self) -> Result<()> {
         self.execution.validate_for_ranks(self.tp)?;
@@ -1009,5 +1071,130 @@ fn profile_accepts_draft_tree_and_max_kv_tokens() -> Result<()> {
     let coexist = Profile::load(include_str!("../../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"))?;
     assert_eq!(coexist.max_kv_tokens, Some(131072));
     assert_eq!(coexist.draft_tree.as_deref(), Some("11,2,1,1"));
+    Ok(())
+}
+
+
+#[test]
+fn parse_kv_context_spec_variants() -> Result<()> {
+    assert_eq!(parse_kv_context_spec("max")?, KvContextSpec::Max);
+    assert_eq!(parse_kv_context_spec("AUTO")?, KvContextSpec::Max);
+    assert_eq!(parse_kv_context_spec("unlimited")?, KvContextSpec::Max);
+    assert_eq!(parse_kv_context_spec("0")?, KvContextSpec::Max);
+    assert_eq!(
+        parse_kv_context_spec("recommended")?,
+        KvContextSpec::Recommended
+    );
+    assert_eq!(parse_kv_context_spec("REC")?, KvContextSpec::Recommended);
+    assert_eq!(parse_kv_context_spec("ask")?, KvContextSpec::Ask);
+    assert_eq!(
+        parse_kv_context_spec("32k")?,
+        KvContextSpec::Tokens(32_768)
+    );
+    assert_eq!(
+        parse_kv_context_spec("128K")?,
+        KvContextSpec::Tokens(131_072)
+    );
+    assert_eq!(
+        parse_kv_context_spec("1m")?,
+        KvContextSpec::Tokens(1_048_576)
+    );
+    assert_eq!(
+        parse_kv_context_spec("65536")?,
+        KvContextSpec::Tokens(65_536)
+    );
+    for bad in [
+        "",
+        " ",
+        "0k",
+        "0m",
+        "-128k",
+        "12.5k",
+        "abc",
+        "999999999999999999m",
+    ] {
+        assert!(
+            parse_kv_context_spec(bad).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+    let p = Profile::load(include_str!(
+        "../../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
+    ))?;
+    assert_eq!(p.min_kv_pool_tokens(), 6 * 4096);
+    Ok(())
+}
+
+
+#[test]
+fn choose_with_cap_below_tail_pages_raises_to_tail_pages() -> Result<()> {
+    let devices = [DeviceC {
+        rank: 0,
+        total_bytes: 24 * GIB,
+        available_bytes: 24 * GIB,
+        ..Default::default()
+    }];
+    let kv = Kv {
+        target: 6864,
+        draft: 0,
+        separate_draft: 0,
+    };
+    let page_bytes = kv.kv_tok()? * 64;
+    let tail_pages = 197_u64;
+    let search = Search {
+        devices: &devices,
+        ceiling: 24 * GIB,
+        kv,
+        min_active: 1,
+        min_chunk: 1024,
+        min_context: 4096,
+        extra_pages: 0,
+    };
+    let cfg = ArenaConfigC {
+        n_active: 1,
+        n_pm: 1,
+        n_transit: 1,
+        chunk_tokens: 1024,
+        ..Default::default()
+    };
+    // min = 3 * 64 = 192 pages, tail_pages = 197 pages; cap = 192 must raise cleanly to 197.
+    let plan = search.choose_with_execution_capped(cfg, Execution::default(), Some(192), |a| {
+        let p_bytes = a.pages * page_bytes;
+        let s_slot = 64 * 1024 * 1024;
+        let s_bytes = 3 * s_slot;
+        let peak = 10 * GIB + 512 * 1024 * 1024 + s_bytes + p_bytes;
+        let rank = RankCapsC {
+            rank: 0,
+            W: 10 * GIB,
+            F: 512 * 1024 * 1024,
+            S_slot: s_slot,
+            S: s_bytes,
+            P: p_bytes,
+            G: 512 * 1024 * 1024,
+            arena_align: 4096,
+            state_align: 256,
+            io_align: 4096,
+            page_tokens: 64,
+            page_count: a.pages,
+            page_bytes,
+            page_align: 256,
+            kv_bytes_per_token: kv.target,
+            usable_bytes: 24 * GIB,
+            init_peak_bytes: peak,
+            serve_peak_bytes: peak,
+            ..Default::default()
+        };
+        let mut caps = ModelCapsC {
+            layout_id: 7,
+            context_tokens: 131_072,
+            rank_count: 1,
+            host_transit_bytes: tail_pages * page_bytes,
+            ..Default::default()
+        };
+        caps.bundle_page_bytes[0] = page_bytes;
+        caps.bundle_align[0] = 4096;
+        Ok((caps, vec![rank]))
+    })?;
+    assert_eq!(plan.config.pages, tail_pages);
     Ok(())
 }

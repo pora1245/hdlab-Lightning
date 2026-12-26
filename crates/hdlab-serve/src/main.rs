@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use hdlab_core::{
     launch::Launch,
-    planner::Profile,
+    planner::{KvContextSpec, Profile, parse_kv_context_spec},
     state::{ExecMode, Execution},
 };
 use hdlab_serve::{Gateway, vision::Bounds};
@@ -11,16 +11,35 @@ use std::{path::PathBuf, time::Duration};
 struct Options {
     loras: Vec<String>,
     launch: Launch,
+    context: Option<KvContextSpec>,
     model: Option<String>,
     key: Option<String>,
     listen: String,
 }
 impl Options {
+    fn usage() -> &'static str {
+        "Usage: hdlab-serve --profile FILE --checkpoint DIR [OPTIONS]
+
+Options:
+  --profile FILE          Model profile TOML
+  --checkpoint DIR        Model checkpoint directory
+  --context SIZE          KV pool cap: e.g. 32k, 64k, 128k, 256k, 1m, recommended, ask, or max
+                          (aliases: --ctx, --max-kv-tokens; omit to choose interactively on TTY)
+  --listen ADDR           Bind address (default: 127.0.0.1:8080 or HDLAB_LISTEN)
+  --model NAME            Served OpenAI model alias
+  --api-key KEY           Bearer API key (or HDLAB_API_KEY)
+  --exec-mode MODE        strict | fast
+  --lora SPEC             LoRA adapter spec (repeatable)
+  --mock                  Run offline mock worker (requires --api-key)
+  --self-test             Run two-replica mock smoke test
+  -h, --help              Show this help message"
+    }
     fn parse(args: &[String]) -> Result<Self> {
         let mut loras = Vec::new();
         let mut mock = false;
         let mut profile = None;
         let mut checkpoint = None;
+        let mut context = None;
         let mut model = None;
         let mut key = std::env::var("HDLAB_API_KEY").ok();
         let mut listen = std::env::var("HDLAB_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
@@ -41,6 +60,9 @@ impl Options {
                 }
                 "--profile" => profile = Some(Profile::load(&std::fs::read_to_string(value)?)?),
                 "--checkpoint" => checkpoint = Some(PathBuf::from(value)),
+                "--context" | "--ctx" | "--max-kv-tokens" => {
+                    context = Some(parse_kv_context_spec(value)?);
+                }
                 "--listen" => listen = value.clone(),
                 "--model" => model = Some(value.clone()),
                 "--api-key" => key = Some(value.clone()),
@@ -59,8 +81,12 @@ impl Options {
             "--mock conflicts with --checkpoint"
         );
         ensure!(
+            !mock || context.is_none(),
+            "--mock conflicts with --context"
+        );
+        ensure!(
             mock || (checkpoint.is_some() && profile.is_some()),
-            "supply --profile FILE --checkpoint DIR [--listen ADDR], --mock or --self-test"
+            "supply --profile FILE --checkpoint DIR [--context SIZE] [--listen ADDR], --mock or --self-test"
         );
         ensure!(
             !mock || key.is_some(),
@@ -89,9 +115,10 @@ impl Options {
                 ..Default::default()
             })
         };
-        launch.resolve_env()?;
+        let effective_context = launch.resolve_env_with_context(context)?;
         Ok(Self {
             launch,
+            context: effective_context,
             model,
             key,
             listen,
@@ -107,8 +134,14 @@ fn main() -> Result<()> {
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
     let exe = std::env::current_exe()?;
+    if args.first().map(String::as_str) == Some(hdlab_worker::CHILD_FLAG) {
+        return hdlab_worker::child(&args[1..]);
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", Options::usage());
+        return Ok(());
+    }
     match args.first().map(String::as_str) {
-        Some(hdlab_worker::CHILD_FLAG) => return hdlab_worker::child(&args[1..]),
         Some("--self-test") => {
             let g = Gateway::mock(&exe, &["self-test"], 2, 2, Bounds::default())?;
             g.supervise();
@@ -117,7 +150,8 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let options = Options::parse(&args)?;
+    let mut options = Options::parse(&args)?;
+    hdlab_serve::context::resolve_launch_context(&mut options.launch, options.context)?;
     if !options.loras.is_empty() {
         let spec = options.loras.join(",");
         hdlab_serve::lora::registry(&spec)?;
@@ -282,5 +316,76 @@ mod tests {
         );
         assert!(Options::parse(&args[..2]).is_err());
         assert!(Options::parse(&["--mock", "--checkpoint", "dir"].map(String::from)).is_err());
+        assert!(
+            Options::parse(&["--mock", "--api-key", "k", "--context", "64k"].map(String::from))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_context_flag_overrides_toml_and_supports_modes() -> Result<()> {
+        let coexist = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
+        );
+        // CLI --context 64k overrides TOML max_kv_tokens = 131072
+        let opts = Options::parse(
+            &[
+                "--profile",
+                coexist,
+                "--checkpoint",
+                "/tmp/ckpt",
+                "--context",
+                "64k",
+            ]
+            .map(String::from),
+        )?;
+        assert_eq!(opts.launch.profile().unwrap().max_kv_tokens, Some(65_536));
+
+        // CLI --ctx max overrides TOML to explicit 0 (auto-fill)
+        let opts_max = Options::parse(
+            &[
+                "--profile",
+                coexist,
+                "--checkpoint",
+                "/tmp/ckpt",
+                "--ctx",
+                "max",
+            ]
+            .map(String::from),
+        )?;
+        assert_eq!(opts_max.launch.profile().unwrap().max_kv_tokens, Some(0));
+
+        // CLI --context ask clears TOML max_kv_tokens so prompt triggers
+        let opts_ask = Options::parse(
+            &[
+                "--profile",
+                coexist,
+                "--checkpoint",
+                "/tmp/ckpt",
+                "--context",
+                "ask",
+            ]
+            .map(String::from),
+        )?;
+        assert_eq!(opts_ask.launch.profile().unwrap().max_kv_tokens, None);
+        assert_eq!(opts_ask.context, Some(KvContextSpec::Ask));
+
+        // Below minimum pool (24K for coexist) is rejected early
+        assert!(
+            Options::parse(
+                &[
+                    "--profile",
+                    coexist,
+                    "--checkpoint",
+                    "/tmp/ckpt",
+                    "--context",
+                    "8k",
+                ]
+                .map(String::from),
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

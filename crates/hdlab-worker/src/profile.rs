@@ -225,6 +225,16 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<ModelCa
     } else {
         fit(config)?
     };
+    if let Some(cap) = max_pages
+        && plan.config.pages > cap
+    {
+        eprintln!(
+            "hdlab-worker: raised KV pool from {} to {} pages ({} tokens) to fit driver transit tail",
+            cap,
+            plan.config.pages,
+            plan.config.pages * 64,
+        );
+    }
     plan.init_and_seal(group)?;
     let r = &plan.ranks[0];
     let mib = |bytes: u64| bytes as f64 / 1_048_576.0;

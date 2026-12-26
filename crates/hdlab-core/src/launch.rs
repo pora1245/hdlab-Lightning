@@ -2,7 +2,7 @@
 //! The HTTP credential and served model alias never cross this boundary.
 pub use crate::planner::PrefixCacheMode;
 use crate::{
-    planner::Profile,
+    planner::{KvContextSpec, Profile, parse_kv_context_spec},
     state::Execution,
 };
 use anyhow::{Result, ensure};
@@ -67,46 +67,84 @@ impl Launch {
         }
     }
     pub fn resolve_env(&mut self) -> Result<()> {
+        let pending = self.resolve_env_with_context(None)?;
+        if let Some(spec @ (KvContextSpec::Recommended | KvContextSpec::Ask)) = pending {
+            anyhow::bail!(
+                "HDLAB_MAX_KV_TOKENS={spec:?} requires interactive/CLI context resolution; use a concrete size (e.g. 128k) or max"
+            );
+        }
+        Ok(())
+    }
+
+    /// Resolve environment overrides with optional CLI `--context` precedence:
+    /// CLI > `HDLAB_MAX_KV_TOKENS` > TOML `max_kv_tokens`.
+    /// When `cli_context` is `Some`, `HDLAB_MAX_KV_TOKENS` is skipped so a
+    /// stale or malformed env var never defeats an explicit CLI override.
+    /// Returns the winning context spec if one was supplied via CLI or env.
+    pub fn resolve_env_with_context(
+        &mut self,
+        cli_context: Option<KvContextSpec>,
+    ) -> Result<Option<KvContextSpec>> {
+        let env_kv = std::env::var("HDLAB_MAX_KV_TOKENS").ok();
+        self.resolve_env_with_sources(cli_context, env_kv.as_deref())
+    }
+
+    pub fn resolve_env_with_sources(
+        &mut self,
+        cli_context: Option<KvContextSpec>,
+        env_max_kv_tokens: Option<&str>,
+    ) -> Result<Option<KvContextSpec>> {
         self.set_mode(PrefixCacheMode::resolve(
             Some(self.prefix_cache_mode()),
             std::env::var("HDLAB_PREFIX_CACHE_MODE").ok().as_deref(),
             std::env::var("HDLAB_CHECKPOINT_OFFLOAD").ok().as_deref(),
         )?);
-        if let Self::Profile { profile, .. } = self {
-            if let Some(raw) = std::env::var("HDLAB_AVAILABLE_BYTES")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-            {
-                let bytes: u64 = raw
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid HDLAB_AVAILABLE_BYTES {raw:?}"))?;
-                profile.available_bytes = (bytes > 0).then_some(bytes);
-            } else if let Some(raw) = std::env::var("HDLAB_MAX_VRAM_MIB")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-            {
-                let mib: u64 = raw
-                    .trim()
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid HDLAB_MAX_VRAM_MIB {raw:?}"))?;
-                let bytes = mib
-                    .checked_mul(1 << 20)
-                    .ok_or_else(|| anyhow::anyhow!("HDLAB_MAX_VRAM_MIB overflow"))?;
-                profile.available_bytes = (bytes > 0).then_some(bytes);
-            }
-            if let Ok(raw) = std::env::var("HDLAB_MAX_KV_TOKENS") {
-                let t = raw.trim();
-                if !t.is_empty() {
-                    let tokens: u64 = t
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("invalid HDLAB_MAX_KV_TOKENS {raw:?}"))?;
-                    profile.max_kv_tokens = Some(tokens);
+        let Self::Profile { profile, .. } = self else {
+            return Ok(None);
+        };
+        if let Some(raw) = std::env::var("HDLAB_AVAILABLE_BYTES")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            let bytes: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid HDLAB_AVAILABLE_BYTES {raw:?}"))?;
+            profile.available_bytes = (bytes > 0).then_some(bytes);
+        } else if let Some(raw) = std::env::var("HDLAB_MAX_VRAM_MIB")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            let mib: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid HDLAB_MAX_VRAM_MIB {raw:?}"))?;
+            let bytes = mib
+                .checked_mul(1 << 20)
+                .ok_or_else(|| anyhow::anyhow!("HDLAB_MAX_VRAM_MIB overflow"))?;
+            profile.available_bytes = (bytes > 0).then_some(bytes);
+        }
+        let winning = if let Some(spec) = cli_context {
+            Some(spec)
+        } else if let Some(raw) = env_max_kv_tokens.filter(|v| !v.trim().is_empty()) {
+            Some(
+                parse_kv_context_spec(raw)
+                    .map_err(|e| anyhow::anyhow!("invalid HDLAB_MAX_KV_TOKENS {raw:?}: {e}"))?,
+            )
+        } else {
+            None
+        };
+        if let Some(spec) = winning {
+            match spec {
+                KvContextSpec::Max => profile.max_kv_tokens = Some(0),
+                KvContextSpec::Tokens(tokens) => profile.max_kv_tokens = Some(tokens),
+                KvContextSpec::Recommended | KvContextSpec::Ask => {
+                    profile.max_kv_tokens = None;
                 }
             }
-            profile.validate()?;
         }
-        Ok(())
+        profile.validate()?;
+        Ok(winning)
     }
     pub fn vram_prefix_cache_enabled(&self) -> bool {
         self.prefix_cache_mode().vram_enabled()
@@ -358,4 +396,34 @@ fn deepseek_tp3_manifest() -> Result<()> {
     p.draft = "off".into();
     p.n_verify_cap = 0;
     p.validate()
+}
+
+
+#[test]
+fn cli_context_overrides_bad_env_and_mock_ignores_env() -> Result<()> {
+    let profile = Profile::load(include_str!(
+        "../../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"
+    ))?;
+    // Bad env (too small or malformed) is ignored when CLI --context is explicit
+    for bad_env in ["8k", "not-a-size"] {
+        let mut launch = Launch::Profile {
+            profile: Box::new(profile.clone()),
+            checkpoint: Some("/weights".into()),
+        };
+        let win = launch.resolve_env_with_sources(Some(KvContextSpec::Tokens(65_536)), Some(bad_env))?;
+        assert_eq!(win, Some(KvContextSpec::Tokens(65_536)));
+        assert_eq!(launch.profile().unwrap().max_kv_tokens, Some(65_536));
+    }
+    // Mock launch ignores HDLAB_MAX_KV_TOKENS completely
+    let mut mock = Launch::Mock(Default::default());
+    assert_eq!(mock.resolve_env_with_sources(None, Some("garbage"))?, None);
+    // Env recommended clears TOML cap and returns Recommended
+    let mut launch = Launch::Profile {
+        profile: Box::new(profile),
+        checkpoint: Some("/weights".into()),
+    };
+    let win = launch.resolve_env_with_sources(None, Some("recommended"))?;
+    assert_eq!(win, Some(KvContextSpec::Recommended));
+    assert_eq!(launch.profile().unwrap().max_kv_tokens, None);
+    Ok(())
 }

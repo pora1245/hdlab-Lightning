@@ -101,6 +101,8 @@ CUDA_MODULE_LOADING=EAGER \
   --api-key local
 ```
 
+When `max_kv_tokens` is unset, `hdlab-serve` prompts interactively on a terminal with exact per-tier KV VRAM estimates and a GPU-aware recommendation (or applies that recommendation automatically in non-interactive runs instead of pre-allocating 100% of remaining VRAM). Pass `--context <size>` (`32k`, `64k`, `128k`, `256k`, `1m`, `recommended`, `ask`, or `max`), set `HDLAB_MAX_KV_TOKENS`, or set `max_kv_tokens` in TOML to skip the prompt.
+
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H "Authorization: Bearer local" \
