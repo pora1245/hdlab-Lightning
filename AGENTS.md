@@ -74,3 +74,11 @@ HDLAB_GLIMMER_VISION_MODE=streaming \
 - `--slots <N>`: concurrent active request slots (`1..256`; when raising above a profile's original `n_active`, pick a larger-concurrency profile if you also want higher speculative verify concurrency)
 - For 3-layer `DFlash-2` drafters (`3l-kor` / `t2-only-3l-kor`), set `HDLAB_GLIMMER_TREE="7,2,1,1"` (`k=11`); for GPU-native dynamic tree verification (`v0.90.0+`), set `HDLAB_GLIMMER_TREE="ddtree"` (or `draft_tree = "ddtree"` in TOML).
 - Equivalent TOML fields: `available_bytes`, `max_kv_tokens`, `n_active`, `draft_tree`, `drafter_path`.
+
+---
+
+## Documentation Maintenance Rule (For Agents Pushing Updates)
+
+- **Keep `README.md` dry, concise, and fixed in tone:** do **not** keep appending per-patch kernel details or stacking new benchmark rows on every commit.
+- **On a new release:** update only the `Latest release` line in `README.md`, replace outdated numbers in-place in the summary table if superseded, and record detailed release notes / A/B benchmarks in `docs/BENCHMARKS.md` (and GitHub Releases).
+- **Keep repository boundaries strict:** GitHub (`hdlab-Lightning`) is engine-first; Hugging Face (`Muse-Glimmer-1.5-30B-FITQ-Lightning`) is checkpoint-first (do not copy engine patch notes, build flags, or internal QA logs onto Hugging Face).
