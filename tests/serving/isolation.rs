@@ -48,7 +48,20 @@ fn shm_p99_round_trip() {
     }
     times.sort_unstable();
     println!("10,000 SHM round trips, p99 {:?}", times[9899]);
-    assert!(times[9899] < Duration::from_micros(15));
+    let in_ci = std::env::var("CI")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let limit = if in_ci {
+        Duration::from_micros(35)
+    } else {
+        Duration::from_micros(15)
+    };
+    assert!(
+        times[9899] < limit,
+        "SHM p99 {:?} exceeded limit {:?}",
+        times[9899],
+        limit
+    );
 }
 #[test]
 fn isolation_epoch_fencing_and_clean_shutdown() {

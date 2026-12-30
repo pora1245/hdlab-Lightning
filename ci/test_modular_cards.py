@@ -30,19 +30,26 @@ class ModelCards(unittest.TestCase):
 
     def test_public(self):
         for q in ("fitq10", "fitq20"):
-            for enabled in (False, True):
-                with self.subTest(quant=q, enabled=enabled):
-                    root, paths = self.export("public/muse_glimmer15", quant=q, vision=enabled,
-                                              drafter="dynamic" if enabled else "off")
-                    self.assertIn(f"cuda/quant/{q}/{q}_kernels.cu", paths)
-                    self.assertFalse(any(p.startswith(("cuda/comm/", "cuda/capabilities/")) for p in paths))
-                    self.assertEqual("cuda/models/muse_glimmer15/glimmer15_vision.cuh" in paths, enabled)
-                    self.assertEqual("cuda/models/muse_glimmer15/glimmer15_dflash2.cuh" in paths, enabled)
-                    launch = (root / "crates/hdlab-core/src/launch.rs").read_text()
-                    if enabled:
-                        self.assertIn('if p.dspark() { "block-tap" } else { p.draft.as_str() }', launch)
-                        self.assertIn("fn glimmer_dflash2_manifest_maps_to_block_tap()", launch)
-                    compile((root / "tools/build.py").read_bytes(), "build.py", "exec")
+            for vision in (False, True):
+                for drafter in ("off", "dynamic"):
+                    with self.subTest(quant=q, vision=vision, drafter=drafter):
+                        root, paths = self.export("public/muse_glimmer15", quant=q, vision=vision, drafter=drafter)
+                        self.assertIn(f"cuda/quant/{q}/{q}_kernels.cu", paths)
+                        self.assertFalse(any(p.startswith(("cuda/comm/", "cuda/capabilities/")) for p in paths))
+                        self.assertEqual("cuda/models/muse_glimmer15/glimmer15_vision.cuh" in paths, vision)
+                        self.assertEqual("cuda/models/muse_glimmer15/glimmer15_dflash2.cuh" in paths, drafter == "dynamic")
+                        win32 = (root / "crates/hdlab-worker/src/win32.rs").read_text()
+                        for sym in ("struct MappedRegion", "OpenFileMappingW", "FILE_MAP_READ"):
+                            self.assertEqual(sym in win32, vision, f"win32.rs {sym} mismatch for vision={vision}")
+                        if not vision:
+                            for rs in (root / "crates/hdlab-worker/src").glob("*.rs"):
+                                self.assertNotIn("MappedRegion", rs.read_text(), f"leaked MappedRegion in {rs.name}")
+                            self.assertFalse(any(p.endswith("_vision.toml") for p in paths))
+                        launch = (root / "crates/hdlab-core/src/launch.rs").read_text()
+                        if drafter == "dynamic":
+                            self.assertIn('if p.dspark() { "block-tap" } else { p.draft.as_str() }', launch)
+                            self.assertIn("fn glimmer_dflash2_manifest_maps_to_block_tap()", launch)
+                        compile((root / "tools/build.py").read_bytes(), "build.py", "exec")
 
     def test_bindings(self):
         for tier in ("public", "dev"):

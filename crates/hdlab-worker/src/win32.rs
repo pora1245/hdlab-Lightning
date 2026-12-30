@@ -17,7 +17,9 @@ const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const INVALID_HANDLE_VALUE: RawHandle = -1isize as RawHandle;
 const PAGE_READWRITE: u32 = 4;
 const FILE_MAP_WRITE: u32 = 2;
+// @card capability_vision
 const FILE_MAP_READ: u32 = 4;
+// @end
 const ERROR_ALREADY_EXISTS: i32 = 183;
 const FILE_MAP_ALL_ACCESS: u32 = 0x000f_001f;
 const DUPLICATE_SAME_ACCESS: u32 = 2;
@@ -127,7 +129,9 @@ unsafe extern "system" {
         low: u32,
         name: *const u16,
     ) -> RawHandle;
+    // @card capability_vision
     fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> RawHandle;
+    // @end
     fn MapViewOfFile(
         section: RawHandle,
         access: u32,
@@ -358,6 +362,7 @@ pub(crate) fn stage_images(
     Ok((section, id))
 }
 
+// @card capability_vision
 pub(crate) struct MappedRegion {
     view: View,
     len: usize,
@@ -382,6 +387,7 @@ impl MappedRegion {
         self.len
     }
 }
+// @end
 
 fn duplicate(source: RawHandle, target: RawHandle, access: u32) -> io::Result<RawHandle> {
     let mut copy = null_mut();

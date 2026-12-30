@@ -1545,6 +1545,26 @@ fn render_muse_glimmer_with_prefill(
     {
         sys_parts.push(format!("Reasoning strength: {strength}."));
     }
+    if !auto_tools.is_empty() && forced_tools.is_empty() {
+        let first_name = auto_tools
+            .first()
+            .and_then(|t| t.get("function").unwrap_or(t).get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(esc_glimmer_header);
+        let func_recip = match first_name {
+            Some(ref n) => format!("\"[func_name] (e.g., {n})\""),
+            None => "\"[func_name]\"".to_owned(),
+        };
+        sys_parts.push(format!(
+            "Use the appropriate recipient for each message:\n\n\
+             - \"self\": private reasoning and tool planning.\n\
+             - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+             - \"tool\" or \"[tool name]\": the name of the tool to call.\n\
+             - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+             # Valid recipients: \"self\", \"commentary\", {func_recip}, \"user\"."
+        ));
+    }
     prompt.push_str("<|start|>system<|message|>");
     prompt.push_str(&sys_parts.join("\n\n"));
     prompt.push_str("<|eot|>");

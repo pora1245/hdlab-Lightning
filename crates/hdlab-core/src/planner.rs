@@ -1253,8 +1253,9 @@ impl Profile {
         );
         if let Some(path) = &self.vision_path {
             // @card internal
-            ensure!(self.model == "qwen38-fn" && self.vision && !path.trim().is_empty());
-            // @end let _ = path; anyhow::bail!("vision_path unavailable in this pack");
+            let allowed = self.model == "qwen38-fn" || self.glimmer();
+            // @end let allowed = self.glimmer();
+            ensure!(allowed && self.vision && !path.trim().is_empty());
         }
         if let Some(path) = &self.drafter_path {
             ensure!(self.draft != "off" && !path.trim().is_empty());
@@ -2263,3 +2264,21 @@ fn bundled_configs_match_build_features() -> Result<()> {
     ensure!(checked > 0, "no bundled configs found in {}", dir.display());
     Ok(())
 }
+
+// @card capability_vision
+#[cfg(all(test, feature = "capability-vision"))]
+#[test]
+fn glimmer_vision_path_requires_vision_enabled() -> Result<()> {
+    let mut p = Profile::load(include_str!(
+        "../../../configs/glimmer15_fitq20_dflash2_tp1_8gb.toml"
+    ))?;
+    p.vision = true;
+    p.max_vision_pixels = 16_777_216;
+    p.max_image_tiles = 4_096;
+    p.vision_path = Some("./vision_fq4".into());
+    p.validate()?;
+    p.vision = false;
+    assert!(p.validate().is_err());
+    Ok(())
+}
+// @end

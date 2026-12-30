@@ -2334,6 +2334,7 @@ async fn metrics(State(g): State<Gateway>) -> String {
             ("checkpoint_slots_used", ckpt.slots_used),
             ("checkpoint_evictions_total", ckpt.evictions),
             ("checkpoint_skipped_budget_total", ckpt.skipped_budget),
+            ("checkpoint_save_rejected_total", ckpt.save_rejected),
         ] {
             result.push_str(&format!("hdlab_{name}{{replica=\"{i}\"}} {value}\n"));
         }

@@ -27,6 +27,9 @@ struct DriverOptions {
     TraceHooks* trace{};
     std::string draft_dir{};
     bool draft_enabled{};
+#ifdef HDLAB_ENABLE_VISION
+    std::string vision_path{};
+#endif
     TraceHooks* draft_trace{};
 #ifdef _WIN32
     // Optional host telemetry for the standalone WDDM benchmark.

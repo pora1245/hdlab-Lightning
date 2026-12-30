@@ -396,6 +396,12 @@ bool configure(const abi::ManifestSpec& s, DriverOptions& out) {
     if (s.drafter_mode != "off" && s.drafter_mode != "block-tap") return false;
     out.draft_enabled = s.drafter_mode == "block-tap";
     if (out.draft_enabled) out.draft_dir = s.drafter_path;
+#ifdef HDLAB_ENABLE_VISION
+    if (!s.vision_enabled && !s.vision_path.empty()) return false;
+    out.vision_path = s.vision_path;
+#else
+    if (s.vision_enabled || !s.vision_path.empty()) return false;
+#endif
     auto parse_format = [](std::string name, KvFormat& format, bool draft) {
         for (char& c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
         if (name == "bf16") format = KvFormat::Bf16;
@@ -450,10 +456,17 @@ struct Driver::Impl {
         uint32_t counted{}, unique{};
     };
     std::vector<Lease> leases;
+#ifdef HDLAB_ENABLE_VISION
+    bool vision_requested(const ArenaConfigC& c) const {
+        const char* path = std::getenv("HDLAB_GLIMMER_VISION_DIR");
+        return c.vision != 0 || (path && *path != 0) || !opts.vision_path.empty();
+    }
+#else
     static bool vision_requested(const ArenaConfigC& c) {
         const char* path = std::getenv("HDLAB_GLIMMER_VISION_DIR");
         return c.vision != 0 || (path && *path != 0);
     }
+#endif
 #ifdef HDLAB_ENABLE_VISION
     std::unique_ptr<vision::GlimmerVisionTower> tower;
 #ifdef HDLAB_ENABLE_QUANT_FITQ10
@@ -477,7 +490,10 @@ struct Driver::Impl {
     size_t tail_count{};
 
     void plan_vision(const ArenaConfigC& c, unsigned slots) {
-        const char* path = std::getenv("HDLAB_GLIMMER_VISION_DIR");
+        const char* env_path = std::getenv("HDLAB_GLIMMER_VISION_DIR");
+        const char* path = (env_path && *env_path)
+            ? env_path
+            : (!opts.vision_path.empty() ? opts.vision_path.c_str() : nullptr);
         if (!c.vision && !(path && *path)) {
             if (!initialized) {
                 tower.reset();

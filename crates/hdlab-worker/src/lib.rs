@@ -112,6 +112,7 @@ pub struct CheckpointStats {
     pub slots_used: u64,
     pub evictions: u64,
     pub skipped_budget: u64,
+    pub save_rejected: u64,
 }
 
 #[derive(Clone)]
@@ -810,6 +811,7 @@ pub struct Worker {
     checkpoint_pressure_paused: AtomicBool,
     checkpoint_evictions: AtomicU64,
     checkpoint_skipped_budget: AtomicU64,
+    checkpoint_save_rejected: AtomicU64,
     reclaim_lock: Mutex<()>,
     reclaim_seq: AtomicU64,
     cached_mask: Arc<[u32]>,
@@ -1066,6 +1068,7 @@ impl Worker {
             checkpoint_pressure_paused: AtomicBool::new(false),
             checkpoint_evictions: AtomicU64::new(0),
             checkpoint_skipped_budget: AtomicU64::new(0),
+            checkpoint_save_rejected: AtomicU64::new(0),
             reclaim_lock: Mutex::new(()),
             reclaim_seq: AtomicU64::new(1),
             cached_mask: Arc::from([]),
@@ -1430,6 +1433,7 @@ impl Worker {
             slots_used,
             evictions: self.checkpoint_evictions.load(Ordering::Relaxed),
             skipped_budget: self.checkpoint_skipped_budget.load(Ordering::Relaxed),
+            save_rejected: self.checkpoint_save_rejected.load(Ordering::Relaxed),
         }
     }
     /// Punch holes in the child worker's memfd for every dead checkpoint slot
@@ -1980,16 +1984,28 @@ impl Worker {
                         shm_bytes: 0,
                     };
                     let reply = self.connection.call(id, SAVE, &fresh.wire())?;
-                    fresh.shm_bytes = u64::from_le_bytes(reply.data.as_slice().try_into()?);
-                    ensure!(fresh.shm_bytes != u64::MAX, "checkpoint SAVE failed");
-                    let fresh = Arc::new(fresh);
-                    {
-                        let mut slots = self.checkpoints.lock().unwrap();
-                        slots[index].weak = Some(Arc::downgrade(&fresh));
-                        slots[index].bytes = fresh.shm_bytes;
+                    let saved_bytes = u64::from_le_bytes(reply.data.as_slice().try_into()?);
+                    if saved_bytes == u64::MAX {
+                        // Optional RAM checkpoint persistence was rejected cleanly by the worker
+                        // (e.g., prompt exceeds per-slot RAM bundle stride or transient save timeout).
+                        // Keep the rollback guard uncommitted so partial pages are reclaimed, and
+                        // continue serving the request instead of aborting with HTTP 503.
+                        self.checkpoint_save_rejected
+                            .fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "hdlab-worker: optional RAM checkpoint SAVE skipped for {id} (cut={cut}); continuing request"
+                        );
+                    } else {
+                        fresh.shm_bytes = saved_bytes;
+                        let fresh = Arc::new(fresh);
+                        {
+                            let mut slots = self.checkpoints.lock().unwrap();
+                            slots[index].weak = Some(Arc::downgrade(&fresh));
+                            slots[index].bytes = fresh.shm_bytes;
+                        }
+                        reservation.commit();
+                        checkpoint = Some(fresh);
                     }
-                    reservation.commit();
-                    checkpoint = Some(fresh);
                 } else {
                     self.checkpoint_skipped_budget
                         .fetch_add(1, Ordering::Relaxed);
@@ -4607,6 +4623,7 @@ mod chunk_tests {
             checkpoint_pressure_paused: AtomicBool::new(false),
             checkpoint_evictions: AtomicU64::new(0),
             checkpoint_skipped_budget: AtomicU64::new(0),
+            checkpoint_save_rejected: AtomicU64::new(0),
             reclaim_lock: Mutex::new(()),
             reclaim_seq: AtomicU64::new(1),
             cached_mask: Arc::from([]),
@@ -5243,6 +5260,83 @@ mod chunk_tests {
                 0
             );
         }
+        worker.connection.fence();
+        Ok(())
+    }
+    #[test]
+    fn optional_ram_save_rejection_continues_request_without_failing() -> Result<()> {
+        let (worker, mut peer) = test_worker()?;
+        let ns = Namespace {
+            cache_salt: 17,
+            namespace_epoch: 1,
+            nonce: 9,
+        };
+        let cancel = AtomicBool::new(false);
+        let skipped_before = worker.checkpoint_skipped_budget.load(Ordering::Relaxed);
+        let rejected_before = worker.checkpoint_save_rejected.load(Ordering::Relaxed);
+        let prompt_len = 4096 + worker.prefill_chunk_tokens();
+        let prompt = vec![7u32; prompt_len];
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                worker.begin_request_cancellable(
+                    42,
+                    ns,
+                    &prompt,
+                    None,
+                    1,
+                    false,
+                    &cancel,
+                    |_| false,
+                )
+            });
+            let start = Instant::now();
+            let mut saw_save = 0usize;
+            let mut prefill_chunks = 0usize;
+            let total_chunks = prompt_len / worker.prefill_chunk_tokens();
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                let Some(m) = peer.receive().unwrap() else {
+                    std::thread::yield_now();
+                    continue;
+                };
+                match m.opcode {
+                    BEGIN => peer.respond(m.id, BEGIN, &[]).unwrap(),
+                    PREFILL => {
+                        prefill_chunks += 1;
+                        peer.respond(m.id, PREFILL, &[]).unwrap();
+                        if saw_save > 0 && prefill_chunks == total_chunks {
+                            break;
+                        }
+                    }
+                    SAVE => {
+                        saw_save += 1;
+                        assert!(worker.checkpoints.lock().unwrap()[0].weak.is_none());
+                        peer.respond(m.id, SAVE, &u64::MAX.to_le_bytes()).unwrap();
+                    }
+                    other => panic!("unexpected opcode {other}"),
+                }
+            }
+            let adm = request.join().unwrap().unwrap().expect("request must stay admitted");
+            assert_eq!(saw_save, 1);
+            assert_eq!(prefill_chunks, total_chunks);
+            assert!(adm.checkpoint.is_none());
+        });
+        assert_eq!(
+            worker.checkpoint_skipped_budget.load(Ordering::Relaxed),
+            skipped_before
+        );
+        assert_eq!(
+            worker.checkpoint_stats().save_rejected,
+            rejected_before + 1
+        );
+        assert_eq!(
+            worker.checkpoints.lock().unwrap()[0]
+                .weak
+                .as_ref()
+                .unwrap()
+                .strong_count(),
+            0
+        );
         worker.connection.fence();
         Ok(())
     }

@@ -25,6 +25,106 @@ fn trailing_incomplete_glimmer_end(text: &str) -> Option<usize> {
     .then_some(start)
 }
 
+const ATEM_CALLS_OPEN: &str = "<atem:function_calls>";
+const ATEM_CALLS_CLOSE: &str = "</atem:function_calls>";
+const GLIMMER_USER_ATEM_MAX_LEADING_WS: usize = 64;
+const GLIMMER_USER_ATEM_BUFFER_LIMIT: usize = 65_536;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum GlimmerUserAtem {
+    #[default]
+    TurnStart,
+    Buffering,
+    PlainText,
+}
+
+enum StandaloneAtem<'a> {
+    ToolCalls(Vec<(String, String)>),
+    TruncatedProtocol,
+    PlainText,
+    #[allow(dead_code)]
+    _Marker(std::marker::PhantomData<&'a ()>),
+}
+
+fn inspect_standalone_user_atem<'a>(r: &Prepared, chunk: &'a str) -> StandaloneAtem<'a> {
+    let leading_ws = chunk.len() - chunk.trim_start().len();
+    if chunk.len() > GLIMMER_USER_ATEM_BUFFER_LIMIT
+        || leading_ws > GLIMMER_USER_ATEM_MAX_LEADING_WS
+    {
+        return StandaloneAtem::PlainText;
+    }
+    let trimmed = chunk.trim();
+    if trimmed.is_empty() {
+        return StandaloneAtem::PlainText;
+    }
+    if !trimmed.starts_with(ATEM_CALLS_OPEN) {
+        // Truncated opening tag (e.g. `<atem:function_cal`) at turn flush.
+        if trimmed.starts_with("<atem:") && ATEM_CALLS_OPEN.starts_with(trimmed) {
+            return StandaloneAtem::TruncatedProtocol;
+        }
+        return StandaloneAtem::PlainText;
+    }
+    let mut cursor = 0usize;
+    let mut all_calls = Vec::new();
+    while cursor < trimmed.len() {
+        let rest = trimmed[cursor..].trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let consumed = trimmed.len() - cursor - rest.len();
+        cursor += consumed;
+        if !rest.starts_with(ATEM_CALLS_OPEN) {
+            // If we already parsed valid declared tool call(s) and hit a truncated
+            // opening of a subsequent ATEM block at max_tokens flush, preserve the
+            // parsed call(s) and suppress the trailing partial tag instead of leaking XML.
+            if !all_calls.is_empty()
+                && rest.starts_with("<atem:")
+                && ATEM_CALLS_OPEN.starts_with(rest)
+            {
+                return StandaloneAtem::ToolCalls(all_calls);
+            }
+            // Trailing prose after an ATEM block means this is not a standalone tool call.
+            return StandaloneAtem::PlainText;
+        }
+        let body_start = ATEM_CALLS_OPEN.len();
+        let Some(rel_close) = rest[body_start..].find(ATEM_CALLS_CLOSE) else {
+            // Unclosed `<atem:function_calls>` at max_tokens flush.
+            // Only suppress if it is not an explicit undeclared example.
+            if let Some(inv) = rest.find("<atem:invoke name=\"") {
+                let after = &rest[inv + "<atem:invoke name=\"".len()..];
+                if let Some(q) = after.find('"')
+                    && !r.tool_properties.contains_key(&after[..q])
+                {
+                    return StandaloneAtem::PlainText;
+                }
+            }
+            return if all_calls.is_empty() {
+                StandaloneAtem::TruncatedProtocol
+            } else {
+                StandaloneAtem::ToolCalls(all_calls)
+            };
+        };
+        let block_end = body_start + rel_close + ATEM_CALLS_CLOSE.len();
+        let block = &rest[..block_end];
+        let (parsed, malformed) = parse_atem_blocks(r, block);
+        if parsed.is_empty()
+            || !malformed.is_empty()
+            || !parsed
+                .iter()
+                .all(|(name, _)| r.tool_properties.contains_key(name))
+        {
+            return StandaloneAtem::PlainText;
+        }
+        all_calls.extend(parsed);
+        cursor += block_end;
+    }
+    if all_calls.is_empty() {
+        StandaloneAtem::PlainText
+    } else {
+        StandaloneAtem::ToolCalls(all_calls)
+    }
+}
+
 fn parse_atem_blocks(r: &Prepared, src: &str) -> (Vec<(String, String)>, Vec<(usize, usize)>) {
     let mut calls = Vec::new();
     let mut malformed = Vec::new();
@@ -210,6 +310,8 @@ struct OutputState {
     glimmer_buf: String,
     glimmer_channel: u8, // 0=header, 1=self(reasoning), 2=user/commentary(content), 3=tool
     glimmer_turn_start: usize,
+    glimmer_is_user_channel: bool,
+    glimmer_user_atem: GlimmerUserAtem,
     // @end
     suppressed_ranges: VecDeque<(usize, usize)>,
 }
@@ -412,11 +514,14 @@ impl OutputState {
                     let hdr = self.glimmer_buf[..mpos].to_owned();
                     let rest = self.glimmer_buf[mpos + "<|message|>".len()..].to_owned();
                     self.glimmer_buf = rest;
-                    self.glimmer_channel = match parse_glimmer_recipient(&hdr) {
+                    let recip = parse_glimmer_recipient(&hdr);
+                    self.glimmer_channel = match recip {
                         Some("self") => 1,
                         Some("user") | Some("commentary") | None => 2,
                         Some(_) => 3,
                     };
+                    self.glimmer_is_user_channel = recip == Some("user");
+                    self.glimmer_user_atem = GlimmerUserAtem::TurnStart;
                     continue;
                 }
                 if flush_end && !self.glimmer_buf.is_empty() {
@@ -442,6 +547,7 @@ impl OutputState {
                 (None, None) => None,
             };
             let chunk_start = self.raw_len.saturating_sub(self.glimmer_buf.len());
+            let mut trailing_end_suppress: Option<(usize, usize)> = None;
             let (chunk, closed) = if let Some((pos, elen)) = end {
                 let c = self.glimmer_buf[..pos].to_owned();
                 let rest = self.glimmer_buf[pos + elen..].to_owned();
@@ -451,15 +557,53 @@ impl OutputState {
                 let mut c = std::mem::take(&mut self.glimmer_buf);
                 // Strip any trailing incomplete closing delimiter (`<|`, `<|e`, `<|eo`,
                 // `<|eom`, `<|eom|`, `<|eot`, `<|eot|`) when max_tokens truncates mid-tag,
-                // while leaving ordinary `<` (e.g. `x < y`) untouched.
+                // while leaving ordinary `<` (e.g. `x < y`) untouched. Defer queuing its
+                // suppression range until after chunk body ranges so `suppressed_ranges`
+                // stays monotonically ordered.
                 if let Some(pos) = trailing_incomplete_glimmer_end(&c) {
-                    self.suppress_range(chunk_start + pos, self.raw_len);
+                    trailing_end_suppress = Some((chunk_start + pos, self.raw_len));
                     c.truncate(pos);
                 }
                 (c, true)
             } else if self.glimmer_channel == 3 {
                 break; // wait for closing tag on tool call
             } else {
+                if self.glimmer_channel == 2
+                    && r.auto_tools
+                    && self.glimmer_is_user_channel
+                    && self.glimmer_user_atem != GlimmerUserAtem::PlainText
+                {
+                    match self.glimmer_user_atem {
+                        GlimmerUserAtem::TurnStart => {
+                            let trimmed = self.glimmer_buf.trim_start();
+                            if trimmed.is_empty() {
+                                if self.glimmer_buf.len() <= GLIMMER_USER_ATEM_MAX_LEADING_WS {
+                                    break;
+                                }
+                                self.glimmer_user_atem = GlimmerUserAtem::PlainText;
+                            } else if trimmed.starts_with(ATEM_CALLS_OPEN) {
+                                self.glimmer_user_atem = GlimmerUserAtem::Buffering;
+                                break;
+                            } else if ATEM_CALLS_OPEN.starts_with(trimmed) {
+                                break;
+                            } else {
+                                self.glimmer_user_atem = GlimmerUserAtem::PlainText;
+                            }
+                        }
+                        GlimmerUserAtem::Buffering => {
+                            let pending_delim = trailing_incomplete_glimmer_end(&self.glimmer_buf)
+                                .map(|p| self.glimmer_buf.len() - p)
+                                .unwrap_or_else(|| usize::from(self.glimmer_buf.ends_with('<')));
+                            if self.glimmer_buf.len().saturating_sub(pending_delim)
+                                <= GLIMMER_USER_ATEM_BUFFER_LIMIT
+                            {
+                                break;
+                            }
+                            self.glimmer_user_atem = GlimmerUserAtem::PlainText;
+                        }
+                        GlimmerUserAtem::PlainText => {}
+                    }
+                }
                 // Hold back up to 8 bytes so <|eom|>/<|eot|> never splits across chunks
                 let hold = 8usize;
                 if self.glimmer_buf.len() <= hold {
@@ -475,19 +619,51 @@ impl OutputState {
                 (c, false)
             };
             let emit_end = self.raw_len.saturating_sub(self.glimmer_buf.len());
+            let body_end = trailing_end_suppress.map_or(emit_end, |(s, _)| s);
             if !chunk.is_empty() {
                 if self.glimmer_channel == 1 {
                     self.reasoning.push_str(&chunk);
-                    deltas.push((json!({"reasoning_content": chunk}), emit_end));
+                    deltas.push((json!({"reasoning_content": chunk}), body_end));
                 } else if self.glimmer_channel == 2 {
-                    self.visible_content.push_str(&chunk);
-                    deltas.push((json!({"content": chunk}), emit_end));
+                    if r.auto_tools
+                        && self.glimmer_is_user_channel
+                        && self.glimmer_user_atem != GlimmerUserAtem::PlainText
+                    {
+                        match inspect_standalone_user_atem(r, &chunk) {
+                            StandaloneAtem::ToolCalls(parsed) => {
+                                self.suppress_range(self.glimmer_turn_start, body_end);
+                                for (name, args) in parsed {
+                                    let idx = self.parsed_tools.len();
+                                    self.parsed_tools.push((name.clone(), args.clone()));
+                                    deltas.push((
+                                        json!({"tool_calls": [{
+                                            "index": idx,
+                                            "id": format!("call_{id:x}_{idx}"),
+                                            "type": "function",
+                                            "function": {"name": name, "arguments": args}
+                                        }]}),
+                                        body_end,
+                                    ));
+                                }
+                            }
+                            StandaloneAtem::TruncatedProtocol => {
+                                self.suppress_range(self.glimmer_turn_start, body_end);
+                            }
+                            StandaloneAtem::PlainText | StandaloneAtem::_Marker(_) => {
+                                self.visible_content.push_str(&chunk);
+                                deltas.push((json!({"content": chunk}), body_end));
+                            }
+                        }
+                    } else {
+                        self.visible_content.push_str(&chunk);
+                        deltas.push((json!({"content": chunk}), body_end));
+                    }
                 } else if self.glimmer_channel == 3 {
                     let (parsed, malformed) = parse_atem_blocks(r, &chunk);
                     if !parsed.is_empty() {
                         for (s, e) in malformed {
                             let end_pos = if e >= chunk.len() {
-                                emit_end
+                                body_end
                             } else {
                                 chunk_start + e
                             };
@@ -503,25 +679,30 @@ impl OutputState {
                                     "type": "function",
                                     "function": {"name": name, "arguments": args}
                                 }]}),
-                                emit_end,
+                                body_end,
                             ));
                         }
                     } else if {
                         let t = chunk.trim_start();
                         !(t.contains("<atem:")
-                            || (!t.is_empty() && "<atem:function_calls>".starts_with(t)))
+                            || (!t.is_empty() && ATEM_CALLS_OPEN.starts_with(t)))
                     } {
                         self.visible_content.push_str(&chunk);
-                        deltas.push((json!({"content": chunk}), emit_end));
+                        deltas.push((json!({"content": chunk}), body_end));
                     } else {
                         // Suppress incomplete or malformed ATEM tool-call markup from both
                         // visible content and logprobs.
-                        self.suppress_range(self.glimmer_turn_start, emit_end);
+                        self.suppress_range(self.glimmer_turn_start, body_end);
                     }
                 }
             }
+            if let Some((s, e)) = trailing_end_suppress {
+                self.suppress_range(s, e);
+            }
             if closed {
                 self.glimmer_channel = 0;
+                self.glimmer_is_user_channel = false;
+                self.glimmer_user_atem = GlimmerUserAtem::TurnStart;
                 self.glimmer_turn_start = emit_end;
             } else {
                 break;
@@ -4584,6 +4765,177 @@ mod glimmer_reasoning_tests {
                     "stream={stream} missing valid content logprob: {joined}"
                 );
             }
+        }
+
+        // Issue #9: auto tool-call prompt includes official Valid recipients, and if the model
+        // emits a standalone declared-tool ATEM envelope under `to=user`, both JSON and 1-char
+        // SSE streaming extract identical `tool_calls` with zero leaked content, while fenced
+        // prose examples (even referencing declared tools!), `to=commentary`, and undeclared
+        // examples stay untouched as ordinary content.
+        let i9_req = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "Call lookup_box with name Orion."}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup_box",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"]
+                    }
+                }
+            }],
+            "tool_choice": "auto",
+            "reasoning_effort": "medium"
+        }))
+        .unwrap();
+        let i9_prep =
+            request::prepare(i9_req, true, &model, crate::vision::Bounds::default(), 2048).unwrap();
+        assert!(i9_prep.auto_tools);
+        let i9_prompt = model.vocab.tokenizer.decode(&i9_prep.prompt, false).unwrap();
+        assert!(
+            i9_prompt.contains("# Valid recipients:") && i9_prompt.contains("lookup_box"),
+            "missing Valid recipients guidance in Glimmer auto-tool prompt: {i9_prompt}"
+        );
+        // Standalone to=user ATEM (with leading & trailing newlines) -> identical in JSON and 1-char SSE
+        let i9_raw = " to=self<|message|>Need Orion.<|eom|><|start|>assistant to=user<|message|>\n<atem:function_calls>\n<atem:invoke name=\"lookup_box\">\n<atem:parameter name=\"name\">Orion</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n<|eot|>";
+        let mut results = Vec::new();
+        for stream in [false, true] {
+            let mut st = OutputState::default();
+            let mut tool_deltas = Vec::new();
+            if stream {
+                for ch in i9_raw.chars() {
+                    let s = ch.to_string();
+                    for (d, _) in st.format(&i9_prep, &model.vocab, 77, &s, false) {
+                        if let Some(arr) = d.get("tool_calls").and_then(Value::as_array) {
+                            tool_deltas.extend(arr.iter().cloned());
+                        }
+                    }
+                }
+                for (d, _) in st.format(&i9_prep, &model.vocab, 77, "", true) {
+                    if let Some(arr) = d.get("tool_calls").and_then(Value::as_array) {
+                        tool_deltas.extend(arr.iter().cloned());
+                    }
+                }
+            } else {
+                for (d, _) in st.format(&i9_prep, &model.vocab, 77, i9_raw, true) {
+                    if let Some(arr) = d.get("tool_calls").and_then(Value::as_array) {
+                        tool_deltas.extend(arr.iter().cloned());
+                    }
+                }
+            }
+            assert_eq!(st.reasoning, "Need Orion.", "stream={stream}");
+            assert!(
+                st.visible_content.is_empty(),
+                "stream={stream} leaked content: {:?}",
+                st.visible_content
+            );
+            assert_eq!(st.parsed_tools.len(), 1, "stream={stream}");
+            assert_eq!(st.parsed_tools[0].0, "lookup_box", "stream={stream}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&st.parsed_tools[0].1).unwrap(),
+                json!({"name": "Orion"}),
+                "stream={stream}"
+            );
+            assert_eq!(tool_deltas.len(), 1, "stream={stream}");
+            results.push((st.reasoning, st.visible_content, st.parsed_tools));
+        }
+        assert_eq!(results[0], results[1], "JSON and SSE outputs must match identically");
+
+        // Codex P1 #2: Declared tool inside Markdown prose example must NEVER become an executable tool call!
+        let fenced_raw = " to=user<|message|>한글 예시입니다:\n```xml\n<atem:function_calls>\n<atem:invoke name=\"lookup_box\">\n<atem:parameter name=\"name\">Orion</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n```\n<|eot|>";
+        for stream in [false, true] {
+            let mut st = OutputState::default();
+            if stream {
+                for ch in fenced_raw.chars() {
+                    let s = ch.to_string();
+                    st.format(&i9_prep, &model.vocab, 78, &s, false);
+                }
+                st.format(&i9_prep, &model.vocab, 78, "", true);
+            } else {
+                st.format(&i9_prep, &model.vocab, 78, fenced_raw, true);
+            }
+            assert!(st.parsed_tools.is_empty(), "stream={stream} hijacked markdown example");
+            assert!(st.visible_content.contains("한글 예시입니다:"), "stream={stream}");
+            assert!(st.visible_content.contains("<atem:invoke name=\"lookup_box\">"), "stream={stream}");
+        }
+
+        // `to=commentary` shares channel 2 but must never trigger `to=user` ATEM recovery.
+        let comm_raw = " to=commentary<|message|><atem:function_calls><atem:invoke name=\"lookup_box\"><atem:parameter name=\"name\">Orion</atem:parameter></atem:invoke></atem:function_calls><|eom|>";
+        let mut comm_st = OutputState::default();
+        comm_st.format(&i9_prep, &model.vocab, 79, comm_raw, true);
+        assert!(comm_st.parsed_tools.is_empty());
+        assert!(comm_st.visible_content.contains("lookup_box"));
+
+        // Truncated standalone ATEM + truncated closing delimiter `<|eo` keeps suppressed_ranges sorted!
+        let trunc_raw = " to=user<|message|><atem:function_calls><atem:invoke name=\"lookup_box\"><atem:parameter name=\"name\">Orion</atem:parameter></atem:invoke></atem:function_calls><|eo";
+        let mut trunc_st = OutputState::default();
+        trunc_st.format(&i9_prep, &model.vocab, 80, trunc_raw, true);
+        assert_eq!(trunc_st.parsed_tools.len(), 1);
+        assert!(trunc_st.visible_content.is_empty());
+        let ranges: Vec<(usize, usize)> = trunc_st.suppressed_ranges.iter().copied().collect();
+        assert!(
+            ranges.windows(2).all(|w| w[0].1 <= w[1].0),
+            "suppressed_ranges out of order: {ranges:?}"
+        );
+
+        // Truncated opening/invoke ATEM at max_tokens flush does not leak partial XML.
+        for partial in [
+            " to=user<|message|><atem:function_cal",
+            " to=user<|message|><atem:function_calls><atem:invoke name=\"lookup_bo",
+        ] {
+            let mut pst = OutputState::default();
+            pst.format(&i9_prep, &model.vocab, 81, partial, true);
+            assert!(pst.parsed_tools.is_empty());
+            assert!(pst.visible_content.is_empty(), "leaked partial ATEM: {:?}", pst.visible_content);
+        }
+        // Valid declared envelope followed by truncated second `<atem:function_cal` preserves first call without leaking XML.
+        let trail_trunc = " to=user<|message|><atem:function_calls><atem:invoke name=\"lookup_box\"><atem:parameter name=\"name\">Orion</atem:parameter></atem:invoke></atem:function_calls><atem:function_cal";
+        let mut tst = OutputState::default();
+        tst.format(&i9_prep, &model.vocab, 82, trail_trunc, true);
+        assert_eq!(tst.parsed_tools.len(), 1);
+        assert!(tst.visible_content.is_empty(), "leaked trailing truncated ATEM: {:?}", tst.visible_content);
+
+        // Exact streaming == single-shot symmetry for 65 leading spaces & >64 KiB envelope.
+        let ws65 = format!(
+            " to=user<|message|>{}<atem:function_calls><atem:invoke name=\"lookup_box\"><atem:parameter name=\"name\">Orion</atem:parameter></atem:invoke></atem:function_calls><|eot|>",
+            " ".repeat(65)
+        );
+        let big_arg = format!(
+            " to=user<|message|><atem:function_calls><atem:invoke name=\"lookup_box\"><atem:parameter name=\"name\">{}</atem:parameter></atem:invoke></atem:function_calls><|eot|>",
+            "A".repeat(70_000)
+        );
+        for payload in [&ws65, &big_arg] {
+            let mut oneshot = OutputState::default();
+            oneshot.format(&i9_prep, &model.vocab, 83, payload, true);
+            let mut streamed = OutputState::default();
+            for chunk in payload.as_bytes().chunks(37) {
+                let s = std::str::from_utf8(chunk).unwrap();
+                streamed.format(&i9_prep, &model.vocab, 83, s, false);
+            }
+            streamed.format(&i9_prep, &model.vocab, 83, "", true);
+            assert_eq!(oneshot.parsed_tools, streamed.parsed_tools);
+            assert_eq!(oneshot.visible_content, streamed.visible_content);
+            assert!(oneshot.parsed_tools.is_empty());
+        }
+        // Exact 65,536-byte boundary + split closing delimiter (`<|eo` then `t|>`) matches single-shot!
+        let prefix = "<atem:function_calls><atem:invoke name=\"lookup_box\"><atem:parameter name=\"name\">";
+        let suffix = "</atem:parameter></atem:invoke></atem:function_calls>";
+        let exact_body = format!(
+            "{prefix}{}{suffix}",
+            "B".repeat(GLIMMER_USER_ATEM_BUFFER_LIMIT - prefix.len() - suffix.len())
+        );
+        assert_eq!(exact_body.len(), GLIMMER_USER_ATEM_BUFFER_LIMIT);
+        let full_exact = format!(" to=user<|message|>{exact_body}<|eot|>");
+        let mut exact_one = OutputState::default();
+        exact_one.format(&i9_prep, &model.vocab, 84, &full_exact, true);
+        assert_eq!(exact_one.parsed_tools.len(), 1);
+        for split in ["<", "<|eo", "<|eot|"] {
+            let mut exact_st = OutputState::default();
+            exact_st.format(&i9_prep, &model.vocab, 84, &format!(" to=user<|message|>{exact_body}{split}"), false);
+            exact_st.format(&i9_prep, &model.vocab, 84, &"<|eot|>"[split.len()..], true);
+            assert_eq!(exact_one.parsed_tools, exact_st.parsed_tools, "split={split}");
+            assert_eq!(exact_one.visible_content, exact_st.visible_content, "split={split}");
         }
 
         // Truncated closing delimiters (`<|eo`, `<|eot|`, etc.) at max_tokens must not

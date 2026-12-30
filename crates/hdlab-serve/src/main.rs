@@ -1314,6 +1314,12 @@ Server, Security & Timeouts:
                         env_overrides.push(("HDLAB_GLIMMER_VISION_DIR", Some(dir)));
                     }
                 }
+            } else if profile.glimmer()
+                && profile.vision
+                && env("HDLAB_GLIMMER_VISION_DIR").is_none()
+                && let Some(dir) = profile.vision_path.clone()
+            {
+                env_overrides.push(("HDLAB_GLIMMER_VISION_DIR", Some(dir)));
             }
             if let Some(tiles) = max_image_tiles {
                 profile.max_image_tiles = tiles;
@@ -2536,4 +2542,54 @@ fn tuning_overrides_follow_source_precedence() -> Result<()> {
 }
 // @end
 // @end
+// @end
+
+// @card capability_vision
+#[cfg(all(test, feature = "capability-vision"))]
+#[test]
+fn glimmer_cli_vision_dir_is_accepted_and_forwarded() -> Result<()> {
+    let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../configs/glimmer15_fitq20_dflash2_tp1_8gb.toml");
+    let args = vec![
+        "--profile".into(),
+        profile.display().to_string(),
+        "--checkpoint".into(),
+        "/tmp/glimmer-t3".into(),
+        "--vision".into(),
+        "/tmp/vision_fq4".into(),
+        "--api-key".into(),
+        "k".into(),
+    ];
+    let opts = Options::parse_with_env(&args, |_| None, |_| None)?;
+    let prof = opts.launch.profile().expect("live profile");
+    assert!(prof.vision);
+    assert_eq!(prof.vision_path.as_deref(), Some("/tmp/vision_fq4"));
+    assert_eq!(prof.max_vision_pixels, 16_777_216);
+    assert_eq!(prof.max_image_tiles, 4_096);
+    assert!(opts
+        .env_overrides
+        .iter()
+        .any(|(k, v)| *k == "HDLAB_GLIMMER_VISION_DIR" && v.as_deref() == Some("/tmp/vision_fq4")));
+    // Explicit --no-vision clears inherited HDLAB_GLIMMER_VISION_DIR.
+    let no_vis_args = vec![
+        "--profile".into(),
+        profile.display().to_string(),
+        "--checkpoint".into(),
+        "/tmp/glimmer-t3".into(),
+        "--no-vision".into(),
+        "--api-key".into(),
+        "k".into(),
+    ];
+    let no_vis = Options::parse_with_env(
+        &no_vis_args,
+        |k| (k == "HDLAB_GLIMMER_VISION_DIR").then(|| "/inherited".into()),
+        |_| None,
+    )?;
+    assert!(!no_vis.launch.profile().unwrap().vision);
+    assert!(no_vis
+        .env_overrides
+        .iter()
+        .any(|(k, v)| *k == "HDLAB_GLIMMER_VISION_DIR" && v.is_none()));
+    Ok(())
+}
 // @end
