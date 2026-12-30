@@ -1,4 +1,22 @@
-# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.93.0`)
+# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.93.1`)
+
+## `v0.93.1` — Glimmer 1.5 `--vision` CLI/Path, Best-Effort RAM Prefix-Cache `SAVE`, Windows `--no-vision`, and Issue #9 ATEM Tool-Call Recovery
+
+Key fixes since `v0.93.0`:
+- **Muse Glimmer 1.5 `--vision` CLI & TOML `vision_path` support:** enables `--vision <dir> --vision-mode streaming|resident` and profile `vision_path` directly on Muse Glimmer 1.5 (previously rejected in `planner.rs` for non-Gemma4 models and unforwarded in `hdlab-serve`/`glimmer15_driver.cu`), while preserving fail-closed rejection when compiled with `--no-vision`; adds `configs/glimmer15_fitq20_dflash2_8gb_vision.toml` (auto-excluded on `--no-vision`).
+- **Best-effort RAM prefix-cache `SAVE` on 128K+ `--prefix-cache vram+ram`:** clean worker `SAVE` rejection (`u64::MAX`) now skips caching gracefully instead of returning HTTP 503 during long-context prefill, and exports `hdlab_checkpoint_save_rejected_total` in `/metrics` (malformed/empty IPC replies still fail cleanly).
+- **Windows `--no-vision` modular compile fix:** guards Win32 `MappedRegion` / `FILE_MAP_READ` / `OpenFileMappingW` in `crates/hdlab-worker/src/win32.rs` with `// @card capability_vision` matching `wire.rs` stripping; extends `ci/test_modular_cards.py` across all 4 `(vision, drafter)` combinations.
+- **Issue #9 (`tool_choice: auto` + `reasoning_effort` ATEM tool-call recovery):** restores official `chat_template.jinja` `Valid recipients` guidance for auto tools and adds exact streaming/single-shot symmetric standalone `to=user` ATEM recovery (`GlimmerUserAtem` 3-state machine preserving Markdown code-fence examples, isolating `to=commentary`, and handling split delimiters / 64 KiB cap).
+
+### Verified Host CI, Modular CUDA 13.0 Slim Packs (`sm_80`), and `Muse-Glimmer-1.5-30B-Uncensored` `FITQ 2.0` Suite
+
+| Verification Target | Result | Measured Details |
+|---|---|---|
+| Full workspace host CI & blind audit | **pass** | `RUSTFLAGS=-Dwarnings cargo test --workspace --locked --offline` (`0` failed, `0` ignored), `ci/test_native.sh`, 6 Python CI gates (incl. 4-combo `test_modular_cards`), 4-round cross-model blind audit (`0` P0 / `0` P1) |
+| Slim HF `engine/` (`public/muse_glimmer15_fitq20`, vision ON / OFF) | **pass** | Vision ON: `190` files (`3.2 MB`, `0` leaks), `libhdlab_backend.so` `18 MB` (`0` cuBLAS, `0` spills); Vision OFF: `186` files (`0` leaks, `0` `MappedRegion`/`*_vision.toml`), `libhdlab_backend.so` `18 MB` |
+| `Muse-Glimmer-1.5-30B-Uncensored` `FITQ 2.0` (`t4`/`t3`/`t2` + 4 drafters + `vision_fq4`) | **pass** | Win11 Strict VRAM-cap live measurements (`v0.93.0`): 16 GB `t4+5l` `320K` ctx (`152.3` tok/s, `98.7%` STD24 / `99.9%` KO16), 12 GB `t3+5l`/`3l` `185K`/`250K` ctx (`172.0`/`131.3` tok/s), 8 GB `t2+3l` `105K` ctx (`161.8` tok/s); `88K`–`262K` NIAH PASS & streaming vision E2E PASS |
+
+---
 
 ## `v0.93.0` — Modular Model-Card Builds, HF Model-Scoped Engine Packs, Forced Tool-Call Fix & Admission/Windows Hardening
 
