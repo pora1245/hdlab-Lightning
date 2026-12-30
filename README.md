@@ -2,11 +2,12 @@
 
 Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 2.0`, `FITQ 1.0`, `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, speculative decoding (`DFlash-2`, `DSpark`), multimodal vision, prefix caching, CUDA Graph execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports all INT8 Tensor Core-capable NVIDIA GPUs (`sm_80`–`sm_121` + `compute_80` PTX forward compatibility); physically verified on Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
 
-**Latest release:** [`v0.92.2`](https://github.com/pora1245/hdlab-Lightning/tags) — 8 GB planner shortfall diagnostics & auto-fit `n_pm` sync (#1), Windows prefix-cache state-slot recycling on `punch_hole` error 87 (#2), Muse Glimmer 1.5 token-level `reasoning_tokens` & channel-aware `LangGuard` (#3), and `reasoning_effort` `off`/`none`/`minimal` & direct-answer prefill (#4) ([release benchmarks](docs/BENCHMARKS.md)).
+**Latest release:** [`v0.93.0`](https://github.com/pora1245/hdlab-Lightning/tags) — modular model-card builds (`tools/build.py`, single-model backend `8.3–18.1 MB` vs. `60.7 MB` full, zero unused models/formats/codecs) & unpacked model-scoped Hugging Face `engine/` packs, Muse Glimmer 1.5 forced `tool_choice` fix (#5), Windows `quant_fitq20` DLL link & adaptive `DFlash-2` CUDA graph priority (#6), and `--queue-timeout` admission wait with cancellation-safe slot handoff + `HDLAB_MAX_TOOLS` (#7) ([release benchmarks](docs/BENCHMARKS.md)).
 
 ## Footprint
 
 Measured on Release builds:
+- Modular single-model card (Linux `sm_80`, `tools/build.py`): `libhdlab_backend.so` `8.3–9.4 MB` (`FITQ 1.0`) or `15.5–18.1 MB` (`FITQ 2.0`) vs. `60.7 MB` full multi-model build (`dev/all`).
 - Native Windows 11 single-arch (`sm_120`): `hdlab-serve.exe` `9.0 MiB` + `hdlab-worker.exe` `0.95 MiB` + `hdlab_backend.dll` `9.1 MiB` (`19.0 MiB` total).
 - Linux dual-arch (`sm_80;sm_86`): `hdlab-serve` `12.6 MiB` + `hdlab-worker` `1.9 MiB` + `libhdlab_backend.so` `40.3 MiB` (`54.8 MiB` total).
 
@@ -26,7 +27,7 @@ HDLab Lightning compiles into two runtime binaries (`hdlab-serve` HTTP gateway +
 | `crates/hdlab-serve` | HTTP/SSE gateway (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/health/ready`, `/metrics`), reasoning/tool parsing, `LangGuard`, prefix-cache eviction, `SIGTERM` drain |
 | `crates/hdlab-worker`, `crates/hdlab-core`, `crates/hdlab-sys` | Isolated GPU worker supervisor (Linux POSIX / Windows Win32 Job Object + named shared memory), ring IPC, adaptive draft controller (`draft_verify_row_budget`), grammar masks (`llguidance`), C ABI bindings |
 | `cuda/core/`, `cuda/quant/` | Sealed static arena, custom `bf16_tc` Tensor Core GEMM/SwiGLU, GPU-parallel exact sampler, CUDA graph policy, `FITQ 2.0` (`fq1p25`–`fq4`/`plain8`), `FITQ 1.0` (`t2`/`t3`/`t3p5`/`t4`/`t5`/`plain8`), `fractional_q4` W4A8, `BF16` linear, `safetensors` loader, `RHT_INT8` KV cache |
-| `cuda/models/`, `cuda/capabilities/`, `tools/` | Model drivers, speculative drafters (`DFlash-2`, `DSpark`), vision hooks, offline `fitq_repack` CLI |
+| `cuda/models/`, `cuda/capabilities/`, `profiles/`, `tools/` | Model drivers, speculative drafters (`DFlash-2`, `DSpark`), vision hooks, modular model cards (`profiles/public/`, `profiles/dev/`), `tools/build.py` modular builder, offline `fitq_repack` CLI |
 
 ## Architecture
 
@@ -36,9 +37,26 @@ The CUDA backend pre-allocates and seals all weight, activation, and paged KV ar
 
 ## Build
 
-### Linux (x86-64)
+### Modular Model-Card Build (Recommended)
 
-Requires Linux x86-64, CUDA Toolkit (12.x/13.x), CMake `>= 3.24`, a C++20 compiler, Python `>= 3.10`, and Rust matching [`rust-toolchain.toml`](rust-toolchain.toml).
+Build only the model, quantization format, vision, and drafter components you need with `tools/build.py` (strips unused models, formats, multi-GPU `comm`/`dma`, and — with `--no-vision` — all 14 Rust image codec crates). Requires Python `>= 3.11`, CMake `>= 3.24`, Ninja, CUDA Toolkit (`12.8+`/`13.x`), and Rust matching [`rust-toolchain.toml`](rust-toolchain.toml).
+
+```bash
+# Single-model FITQ 2.0 build (e.g. RTX 30xx sm_86; use 80-real for A100/170HX, 89-real for 40xx, 120-real for 50xx):
+python3 tools/build.py --profile public/muse_glimmer15_fitq20 --cuda-arch 86-real --verify
+
+# Single-model FITQ 1.0 build (optional further trimming with --no-vision and/or --drafter off):
+python3 tools/build.py --profile public/muse_glimmer15_fitq10 --no-vision --drafter off --cuda-arch 86-real --verify
+
+# Native Windows 11 (x64 Native Tools Command Prompt, e.g. RTX 5080):
+python tools\build.py --profile public/muse_glimmer15_fitq10 --cuda-arch 120-real --fast-fmad --verify
+```
+
+Outputs are written to `build/public/<card>/cuda/libhdlab_backend.so` and `build/public/<card>/rust/release/hdlab-{serve,worker}` (on Windows, `hdlab_backend.dll` is automatically copied beside `hdlab-serve.exe`). See [`docs/MODULAR_BUILD_GUIDE.md`](docs/MODULAR_BUILD_GUIDE.md) for all model cards (`public/*` and `dev/*`) and standalone Hugging Face `engine/` packs.
+
+### Full Multi-Model Build — Linux (x86-64)
+
+Requires Linux x86-64, CUDA Toolkit (12.x/13.x), CMake `>= 3.24`, a C++20 compiler, Python `>= 3.11`, and Rust matching [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```bash
 # Universal multi-arch fatbin + compute_80 PTX (Ampere/Ada/Hopper/Blackwell + future SM80+ GPUs):
@@ -67,7 +85,7 @@ HDLAB_BACKEND_LIB_DIR="$(pwd)/build/cuda" \
   cargo build --release --bin hdlab-serve --bin hdlab-worker
 ```
 
-### Windows 11 (native, no WSL2)
+### Full Multi-Model Build — Windows 11 (native, no WSL2)
 
 Requires Visual Studio 2022 Build Tools (MSVC C++20), Ninja, CMake `>= 3.24`, CUDA Toolkit `>= 13.0`, and Rust (`x86_64-pc-windows-msvc`). Run from an x64 Native Tools Command Prompt:
 
@@ -95,6 +113,8 @@ Without `HDLAB_BACKEND_LIB_DIR`, `hdlab-sys` compiles the CPU mock driver for ho
 ## Usage
 
 ```bash
+# Modular card build: use build/public/<card>/cuda and build/public/<card>/rust/release/hdlab-serve
+# Full workspace build: use build/cuda and target/release/hdlab-serve
 LD_LIBRARY_PATH="$(pwd)/build/cuda:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" \
 CUDA_MODULE_LOADING=EAGER \
 ./target/release/hdlab-serve \
@@ -135,7 +155,7 @@ All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOC
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 142.0 tok/s (`FMAD`) / 110.7 | 1,736.7 tok/s (`C=32`) | 11,263 tok/s (`4K`, 0 `cuBLASLt`) | 129.0 tok/s (`DSpark`) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen4-35B-A3B` | `BF16` / `FITQ 1.0 4.50 bpw` | 96.7 / 63.5 tok/s | 340.8 (`C=16`) / 1,312.5 tok/s (`C=32`) | 3,400 / 3,678 tok/s (`3.3K`) | — (`1.05M / 5.16M` KV) |
 
-Ready-to-run `Muse-Glimmer 1.5 30B` checkpoints: `FITQ 2.0` 8 GB `t2` + `DFlash-2` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning)) and `FITQ 1.0` suite `t4`/`t3`/`t2` + `vision_t4` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning)). Full engine version history (`v0.87`–`v0.92.2`), concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Ready-to-run `Muse-Glimmer 1.5 30B` checkpoints (each bundling an unpacked model-scoped `engine/` folder for direct local builds): `FITQ 2.0` 8 GB `t2` + `DFlash-2` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning)) and `FITQ 1.0` suite `t4`/`t3`/`t2` + `vision_t4` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning)). Full engine version history (`v0.87`–`v0.93.0`), concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Host gates
 
@@ -144,6 +164,7 @@ Same checks run by [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 ```bash
 python3 ci/check_features_sync.py --self-test
 python3 ci/check_features_sync.py
+python3 ci/test_modular_cards.py
 python3 ci/check_tier2_isolation.py --self-test
 python3 ci/check_tier2_isolation.py --objects
 python3 ci/check_spill_and_regs.py --self-test
@@ -153,6 +174,8 @@ RUSTFLAGS=-Dwarnings cargo test --workspace --locked
 
 ## Docs
 
+- [`docs/MODULAR_BUILD_GUIDE.md`](docs/MODULAR_BUILD_GUIDE.md): modular model-card build workflow, VRAM-tier card table, and standalone source packs
+- [`docs/MODULAR_BUILD_MATRIX.md`](docs/MODULAR_BUILD_MATRIX.md): clean build sizes, kernel counts, and SASS verification matrix across cards
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md): hardware test results, concurrency sweeps, and runtime flags
 - [`docs/ENGINE_SPEC_V1.md`](docs/ENGINE_SPEC_V1.md): C ABI, static arena, process isolation, and acceptance gates
 - [`docs/ENGINE_RULES.md`](docs/ENGINE_RULES.md): tier isolation, shared FITQ core, and zero-spill constraints

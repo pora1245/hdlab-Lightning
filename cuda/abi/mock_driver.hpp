@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -48,6 +49,7 @@ class MockDriver : public IBackendDriver {
         ~Fd() { clear(); }
     } manifest, bundle;
     uint64_t last_generation{}, group_id{}, layout{}, seq{}, submitted{}, next_op{}, extent{};
+    uint64_t last_ram_bundle{};
     uint32_t ranks{};
     bool initialized{}, sealed{}, canceled{}, pending{};
     ArenaConfigC config{};
@@ -167,6 +169,8 @@ class MockDriver : public IBackendDriver {
                 }
             }
             slot.position = o.anchor_pos;
+        } else {
+            last_ram_bundle = o.bundle_id;
         }
         return true;
     }
@@ -241,7 +245,7 @@ public:
             d.available_bytes = d.total_bytes = 1ULL << 30;
             d.peer_mask = d.atomic_mask = ((1u << ranks) - 1) ^ (1u << i);
         }
-        submitted = seq = 0;
+        last_ram_bundle = submitted = seq = 0;
         return status();
     }
     StatusC query(const GroupC& g, const ArenaConfigC& a, ModelCapsC& c) override {
@@ -316,6 +320,14 @@ public:
         if (!l.live || l.salt != o.cache_salt || l.epoch != o.namespace_epoch ||
             l.generation != o.slot_generation || l.state != o.state_generation ||
             l.position != (restore ? 0 : o.anchor_pos)) return status(5);
+        // Host-only serving tests can model a catalog smaller than the SHM store.
+        if (o.direction == 1) {
+            if (const auto* mode = std::getenv("HDLAB_MOCK_RAM_RESTORE")) {
+                if (!std::strcmp(mode, "single") && o.bundle_id != last_ram_bundle)
+                    return status(5, "evicted RAM KV bundle");
+                if (!std::strcmp(mode, "fatal")) return status(10, "fatal RAM restore");
+            }
+        }
         ++prepare_id;
         for (unsigned i = 0; i < o.page_count; ++i) {
             const auto& ref = o.pages[i];

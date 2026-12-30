@@ -44,6 +44,14 @@ inline bool bind_rht_workspace(Workspace ws, uint32_t rows, uint32_t cols, uint3
     return true;
 }
 
+// Select a row from a padded A8 allocation, retaining its physical pitch
+// while exposing only the physical RHT blocks staged for this expert.
+HDLAB_HD constexpr RhtA8Rows a8_row(RhtA8Rows a, uint32_t row, uint32_t cols, uint32_t block) {
+    if (!block) block = cols; // zero requests one scale for the whole token
+    return {a.xq + size_t(row) * a.cols, a.scales + size_t(row) * a.num_blocks,
+            a.weighted_sum + row, 1, cols, block, cols / block};
+}
+
 // Compute GPU VRAM bytes needed to stage one FITQ 2.0 linear tensor (Packed or Plain8)
 // into a sealed weight arena W (256-byte aligned per part, zero CPU repacking).
 struct StagePlan {
@@ -84,8 +92,65 @@ inline bool can_repack_sm80(Code c, uint32_t rows, uint32_t cols) {
            cols >= 64u && (cols % 64u) == 0u;
 }
 
+// Tile-aligned views of a replicated Sm80Chunk128x64 weight. Each 128
+// output rows own a complete run of K64 tiles, including Plain8 weights.
+inline bool row_window(const Fitq20Weight& w, unsigned begin, unsigned count, Fitq20Weight& out) {
+    if (!w.valid() || w.layout != 1 || !count || begin > w.rows || count > w.rows - begin ||
+        !w.rot_out || begin % w.rot_out || count % w.rot_out || (begin | count) % 128 || w.cols % 64)
+        return false;
+    out = w;
+    out.data = static_cast<const uint8_t*>(w.data) + uint64_t(begin) * (w.cols / 64) * geometry(w.code).W;
+    out.rows = count;
+    out.s_row += begin;
+    if (out.out_signs) out.out_signs += begin / 32;
+    return true;
+}
+inline bool column_window_supported(const Fitq20Weight& w, unsigned begin, unsigned count) {
+    return w.valid() && w.layout == 1 && count && begin <= w.cols && count <= w.cols - begin &&
+           w.rot_in > 1 && w.rot_out && w.rot_out <= 128 && w.a8_block_size == 128 &&
+           !(begin % w.rot_in) && !(count % w.rot_in) && !((begin | count | w.rows | w.cols) % 128);
+}
+DispatchStatus linear_columns(MatrixView input, const Fitq20Weight& w, unsigned begin,
+                              MatrixView output, Workspace scratch, unsigned sms);
+
 // Device API (implemented in fitq20_kernels.cu).
 DispatchStatus init_gpu();
+struct M1Residency {
+    unsigned dense[unsigned(Code::invalid)]{};
+    // Indexed by M8 accumulator count minus one, then by weight code.
+    unsigned split[2][unsigned(Code::invalid)]{}, direct[2][unsigned(Code::invalid)]{};
+    unsigned gate[2]{}, down[2]{};
+};
+struct DecodePolicy {
+    bool split{}, grouped{};
+    unsigned resident{}, global_experts{};
+    unsigned dense{}, routed{}, groups{}, shared{};
+    unsigned fallback_rows{}, prepacked_hits{};
+    const void* source{};
+    const uint32_t* signs{};
+    unsigned rotation{};
+    const uint32_t* second_signs{};
+    unsigned second_rotation{};
+    RhtA8Rows prepacked{};
+    unsigned* tickets{};
+    void* auxiliary{};
+    bool short_wide{};
+    bool m1_dense{true}, m1_routed{true};
+    unsigned compact_dense{}, compact_gate{}, fused_down{};
+    M1Residency m1{};
+    unsigned low_gate{}, low_down{}, fused_norm{}, fused_pack{};
+    unsigned gate_wave{}, down_wave{}, dense_wave{};
+    bool dense16{true}, stream8{true}, shared32{}, prefetch8{true};
+    unsigned tiles16{}, wave16{}, streamed{}, shared_tiles{};
+    unsigned* distinct{};
+    bool pipe16{};
+    static constexpr unsigned ticket_count = 4096;
+    unsigned* counters(void* stream) const {
+        return tickets ? tickets + (stream == auxiliary ? ticket_count : 0) : nullptr;
+    }
+};
+// Per host submission thread. The graph holds only device pointers and scalars.
+DecodePolicy& decode_state();
 
 DispatchStatus repack_packed_kstrip_sm80(const void* src_strip, void* dst_sm80,
                                          Code code, uint32_t rows, uint32_t cols,
@@ -100,6 +165,11 @@ DispatchStatus repack_to_sm80(const void* src_canonical, void* dst_sm80,
 
 DispatchStatus prequant_rht_a8(MatrixView input, const uint32_t* sign_in, uint32_t rot_in,
                                uint32_t b_a8, Workspace scratch, RhtA8Rows& out);
+
+DispatchStatus prequant_clamped_swiglu_rht_a8(const void* gate_bf16, const void* up_bf16,
+                                              uint32_t rows, uint32_t cols, float clamp_limit,
+                                              const uint32_t* sign_in, uint32_t rot_in,
+                                              uint32_t b_a8, Workspace scratch, RhtA8Rows& out);
 
 DispatchStatus prequant_swiglu_rht_a8(const void* gate_bf16, const void* up_bf16,
                                       uint32_t rows, uint32_t cols,
@@ -121,6 +191,31 @@ DispatchStatus linear(MatrixView input, const Fitq20Weight& w, MatrixView output
 DispatchStatus linear_group(MatrixView input, const SegTab& tab, Workspace scratch,
                             unsigned sms = 0u,
                             void* f32_out_scratch = nullptr, uint64_t f32_out_scratch_bytes = 0u);
+
+// Independent adjacent input groups, common packed shape and rotation.
+// The packed row must outlive the next projection and be disjoint from
+// both projections' scratch. Reserve a second scale row for block terms.
+struct M1Pack {
+    RhtA8Rows dst{};
+    const uint32_t* signs{};
+    unsigned rotation{};
+    const void* norm{};
+};
+inline M1Pack plan_m1_pack(Workspace arena, const Fitq20Weight& next, unsigned begin,
+                           unsigned width, const void* norm = nullptr) {
+    M1Pack pack{};
+    if (!column_window_supported(next, begin, width) || next.rot_in > 128 ||
+        (uintptr_t(arena.data) & 15) || !bind_rht_workspace(arena, 2, width, 128, pack.dst)) return {};
+    pack.dst.rows = 1;
+    pack.signs = next.sign_in ? next.sign_in + begin / 32 : nullptr;
+    pack.rotation = next.rot_in;
+    pack.norm = norm;
+    return pack;
+}
+DispatchStatus linear_bases(MatrixView input, const SegTab& tab, RhtA8Rows staging, Workspace partial,
+                            unsigned sms, M1Pack pack = {});
+DispatchStatus linear_independent(MatrixView input, const SegTab& tab, Workspace scratch, unsigned sms,
+                                  M1Pack pack = {});
 
 DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
                                      void* stream, unsigned sms = 0u,

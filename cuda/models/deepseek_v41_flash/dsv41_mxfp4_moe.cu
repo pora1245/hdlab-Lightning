@@ -638,7 +638,7 @@ struct TailStage {
 // 16 rows and 16 columns of each projection. Gate and up can have different
 // split boundaries, so each visits its K intervals independently, last to first.
 template <bool FUSE_SWIGLU>
-__global__ __launch_bounds__(128, 3) void mxfp4_moe_reference_tail(
+__global__ __launch_bounds__(128, 4) void mxfp4_moe_reference_tail(
     const __nv_bfloat16* __restrict__ A, const uint4* __restrict__ weights,
     const uint8_t* __restrict__ scales, __nv_bfloat16* __restrict__ C,
     const int32_t* sorted, const int32_t* experts, const int32_t* padded,
@@ -1470,7 +1470,7 @@ static int launch_adaptive16(
     const int32_t* num_tokens_post_padded, const float* topk_weights,
     int size_m, int size_n, int size_k, int max_m_blocks,
     int top_k, int mul_topk_weights, float swiglu_limit, cudaStream_t stream) {
-    constexpr int TILE_M = BM == 128 ? 64 : BM;
+    constexpr int TILE_M = BM > 32 ? 32 : BM;
     const bool reference_shape = FUSE_SWIGLU
         ? size_k == 5120 && size_n == 3072 && top_k == 6 && !mul_topk_weights
         : size_k == 1536 && size_n == 5120 && top_k == 1 && mul_topk_weights;
@@ -1480,7 +1480,7 @@ static int launch_adaptive16(
     const int ref_m = tokens > 2048 ? 64 : 32;
     int ref_grid = 0, tail_blocks = 0;
     if (reference_shape) {
-        ref_grid = 2 * hdlab::dsv41::min_sm_count;
+        ref_grid = 2 * hdlab::dsv41::runtime_group_min_sm();
         // Allow an initial half-tile when two caller blocks share a reference tile.
         const int reference_rows = (2 * ref_grid + size_n / 128 - 1) / (size_n / 128);
         tail_blocks = BM < ref_m ? 2 * reference_rows + 1 : reference_rows;
@@ -1522,7 +1522,7 @@ static int launch_standard(
     const int32_t* num_tokens_post_padded, const float* topk_weights,
     int size_m, int size_n, int size_k, int max_m_blocks,
     int top_k, int mul_topk_weights, float swiglu_limit, cudaStream_t stream) {
-    static bool configured[16] = {false};
+    static thread_local bool configured[16] = {false};
     constexpr int META = ((BM * 12 + 127) / 128) * 128;
     constexpr int PIPE = STAGES * (BM * 64 * 2 + 4 * (BN / 64) * 32 * 16 + 2 * (BN / 64) * 64);
     constexpr int BN_OUT = BN / 2;
@@ -1768,15 +1768,15 @@ __device__ __forceinline__ float swiglu_clamp_f32(float g, float u, float limit)
 
 template<int LOCAL_E>
 struct alignas(256) Meta {
-    static_assert(LOCAL_E == 128 || LOCAL_E == 48);
-    static constexpr int MAX_SLOTS = LOCAL_E == 128 ? 144 : 64;
+    static constexpr int MAX_SLOTS = 24 * (LOCAL_E == 48 ? 3 : 6);
     int count;
-    uint8_t rows[MAX_SLOTS][CHUNK], expert[MAX_SLOTS], len[MAX_SLOTS];
+    uint8_t rows[MAX_SLOTS][CHUNK], len[MAX_SLOTS];
+    uint16_t expert[MAX_SLOTS];
     unsigned mask[24];
     int completed[80];
-    int ready[MAX_SLOTS][18];
+    // Variable-length [slots, inter/128] completion counters follow Meta.
+    __device__ int* ready() { return reinterpret_cast<int*>(this + 1); }
 };
-static_assert(sizeof(Meta<128>) == 12288 && sizeof(Meta<48>) == 5888, "Unexpected metadata layout");
 
 template <int GLOBAL_E>
 __device__ __forceinline__ int local_expert(int id, const int* map) {
@@ -1786,20 +1786,20 @@ __device__ __forceinline__ int local_expert(int id, const int* map) {
 // Group 32 pairs at once, then prefix-sum the chunk counts in expert order.
 // Pad the final warp with zero counts so every lane participates in the scan.
 template <int WARPS, int TOPK, int GLOBAL_E, int LOCAL_E>
-__global__ void build(const int* ids, const int* map, Meta<LOCAL_E>* m, int pairs) {
+__global__ void build(const int* ids, const int* map, Meta<LOCAL_E>* m, int pairs, int local_experts, int chunks_per_row) {
     int t = threadIdx.x;
     __shared__ int slot_count;
     for (int i = t; i < 80; i += blockDim.x)
         m->completed[i] = 0;
     __shared__ unsigned members[WARPS][LOCAL_E];
-    __shared__ int base[LOCAL_E], warp_chunks[4];
+    __shared__ int base[LOCAL_E], warp_chunks[WARPS];
     for (int i = t; i < WARPS * LOCAL_E; i += blockDim.x)
         members[i / LOCAL_E][i % LOCAL_E] = 0;
     __syncthreads();
     int e = t < pairs ? local_expert<GLOBAL_E>(ids[t], map) : -1;
     int warp = t >> 5, lane = t & 31;
     unsigned match = __match_any_sync(0xffffffffu, e);
-    bool valid = unsigned(e) < unsigned(LOCAL_E);
+    bool valid = unsigned(e) < unsigned(local_experts);
     __shared__ unsigned local_bits[WARPS + 1];
     unsigned routed = __ballot_sync(0xffffffffu, valid);
     if (lane == 0)
@@ -1835,21 +1835,14 @@ __global__ void build(const int* ids, const int* map, Meta<LOCAL_E>* m, int pair
     }
     __syncthreads();
     if (t < LOCAL_E) {
-        if constexpr (LOCAL_E > 32) {
-            if (warp >= 1)
-                prefix += warp_chunks[0];
-            if (warp >= 2)
-                prefix += warp_chunks[1];
-            if (warp >= 3)
-                prefix += warp_chunks[2];
-        }
+        for (int w = 0; w < warp; ++w) prefix += warp_chunks[w];
         base[t] = prefix - chunks;
         if (t == LOCAL_E - 1)
             slot_count = m->count = min(prefix, Meta<LOCAL_E>::MAX_SLOTS);
     }
     __syncthreads();
-    for (int i = t; i < slot_count * 18; i += blockDim.x)
-        m->ready[i / 18][i % 18] = 0;
+    for (int i = t; i < slot_count * chunks_per_row; i += blockDim.x)
+        m->ready()[i] = 0;
     if (valid) {
         int rank = __popc(match & ((1u << lane) - 1)), total = 0;
 #pragma unroll
@@ -1926,10 +1919,9 @@ __device__ __forceinline__ void unpack(uint32_t w, uint32_t e0, uint32_t e1, uin
 // Transpose the product: sixteen weight columns form the m16 operand;
 // up to eight routed rows occupy the n8 operand. Two K=16 steps share one
 // UE8M0 scale load.
-template <int K, int N, int WK, int COLUMN_WARPS = 1>
+template <int WK, int COLUMN_WARPS = 1>
 __device__ __forceinline__ void dot(const __nv_bfloat16* __restrict__ x, const uint4* __restrict__ w,
-                                    const uint8_t* __restrict__ s, int nt, float (&a)[4][4], int kb = 0,
-                                    int ke = K / 16) {
+                                    const uint8_t* __restrict__ s, int nt, float (&a)[4][4], int N, int kb, int ke) {
     int lane = threadIdx.x & 31, wk = (threadIdx.x >> 5) / COLUMN_WARPS, q = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -2006,50 +1998,51 @@ __device__ __forceinline__ float activate(float gate, float up) {
 // Four warps cover 128 output columns and one contiguous reduction interval.
 template <int TOPK, int LOCAL_E>
 __global__ void gate(const __nv_bfloat16* x, const uint4* w, const uint8_t* s, Meta<LOCAL_E>* m, float* buf,
-                     float* extra, __nv_bfloat16* mid) {
+                     float* extra, __nv_bfloat16* mid, int inter) {
+    const int half_tiles = inter / 128, tiles = 2 * half_tiles;
     constexpr int WIDTH = 2;
-    const int work = m->count * 36 * K_SPLITS;
+    const int work = m->count * tiles * K_SPLITS;
     int lane = threadIdx.x & 31, wk = threadIdx.x / (32 * WIDTH), side = threadIdx.x / 32 % WIDTH;
     __shared__ __align__(16) float red[2][WIDTH][8][64];
     __shared__ int last;
     // Grid size changes CTA ownership only. Every tile uses the same four K intervals.
     for (int item = blockIdx.x; item < work; item += gridDim.x) {
         int tile = item / K_SPLITS, k_part = item % K_SPLITS;
-        int slot = tile / 36, tile128 = tile % 36, nt = tile128 * 2 + side;
+        int slot = tile / tiles, tile128 = tile % tiles, nt = tile128 * 2 + side;
         int start = k_part * K_CHUNK, stop = start + K_CHUNK;
         int len = m->len[slot], p = m->rows[slot][lane / 4], e = m->expert[slot];
         float a[4][4];
-        dot<5120, 4608, 2, 2>(x + (p / TOPK) * 5120, w + size_t(e) * 320 * 2304, s + size_t(e) * 160 * 4608, nt,
-                              a, start * 4, stop * 4);
+        dot<2, 2>(x + (p / TOPK) * 5120, w + size_t(e) * 320 * inter, s + size_t(e) * 160 * (2 * inter), nt,
+                              a, 2 * inter, start * 4, stop * 4);
         store_fragment(red[wk][side], a);
         __syncthreads();
         for (int i = threadIdx.x; i < len * 32; i += blockDim.x) {
             int r = i / 32, c = (i % 32) * 4, col = (c % 64) ^ ((r / 2) * 8);
             int pair = m->rows[slot][r];
-            float* dst = k_part == 0 ? buf + pair * 4608 + tile128 * 128
+            float* dst = k_part == 0 ? buf + pair * (2 * inter) + tile128 * 128
                                      : extra + size_t(tile) * EXTRA_TILE + ((k_part - 1) * 8 + r) * 128;
             *reinterpret_cast<float4*>(dst + c) =
                 add4(*reinterpret_cast<const float4*>(&red[0][c / 64][r][col]),
                      *reinterpret_cast<const float4*>(&red[1][c / 64][r][col]));
         }
-        int coltile = tile128 % 18, gt = slot * 36 + coltile, ut = gt + 18;
+        int coltile = tile128 % half_tiles, gt = slot * tiles + coltile, ut = gt + half_tiles;
         // The last of eight gate/up publishers observes the previous count (seven).
         __syncthreads();
         if (threadIdx.x == 0)
-            last = publish_partial(&m->ready[slot][coltile]) == 2 * K_SPLITS - 1;
+            last = publish_partial(&m->ready()[slot * half_tiles + coltile]) == 2 * K_SPLITS - 1;
         __syncthreads();
         if (last) {
             for (int i = threadIdx.x; i < len * 32; i += blockDim.x) {
                 int r = i / 32, c = i % 32 * 4, pair = m->rows[slot][r], column = coltile * 128 + c;
-                const float* initial = buf + pair * 4608 + column;
+                const float* initial = buf + pair * (2 * inter) + column;
                 const float* cuts = extra + r * 128 + c;
-                float4 g = load_partial4(initial), u = load_partial4(initial + 2304);
+                float4 g = load_partial4(initial), u = load_partial4(initial + inter);
 #pragma unroll
                 for (int j = 0; j < K_SPLITS - 1; ++j) {
                     g = add4(g, load_partial4(cuts + size_t(gt) * EXTRA_TILE + j * 8 * 128));
                     u = add4(u, load_partial4(cuts + size_t(ut) * EXTRA_TILE + j * 8 * 128));
                 }
-                auto* output = reinterpret_cast<__nv_bfloat162*>(mid + pair * 2304 + column);
+                auto* output = reinterpret_cast<__nv_bfloat162*>(mid + pair * inter + column);
                 output[0] = __floats2bfloat162_rn(activate(g.x, u.x), activate(g.y, u.y));
                 output[1] = __floats2bfloat162_rn(activate(g.z, u.z), activate(g.w, u.w));
             }
@@ -2068,7 +2061,7 @@ const __nv_bfloat16* __restrict__ mid,
                                                 const uint4* __restrict__ w, const uint8_t* __restrict__ s,
                                                 Meta<LOCAL_E>* __restrict__ m, const float* __restrict__ tw,
                                                 const __nv_bfloat16* shared, __nv_bfloat16* out,
-                                                __nv_bfloat16* __restrict__ partial, int tokens) {
+                                                __nv_bfloat16* __restrict__ partial, int tokens, int inter) {
     int first = blockIdx.y, nt = blockIdx.x, t = threadIdx.x;
     int groups = min(int(gridDim.y), m->count);
     if (first >= max(1, groups))
@@ -2080,7 +2073,7 @@ const __nv_bfloat16* __restrict__ mid,
         __shared__ float red[WK][8][64];
 
         float a[4][4];
-        dot<2304, 5120, WK>(mid + p * 2304, w + size_t(e) * 144 * 2560, s + size_t(e) * 72 * 5120, nt, a);
+        dot<WK>(mid + p * inter, w + size_t(e) * (inter / 16) * 2560, s + size_t(e) * (inter / 32) * 5120, nt, a, 5120, 0, inter / 16);
         store_fragment(red[wk], a);
         __syncthreads();
         for (int i = t; i < m->len[slot] * 64; i += WK * 32) {
@@ -2135,28 +2128,39 @@ const __nv_bfloat16* __restrict__ mid,
 }
 
 template <int TOPK, int LOCAL_E>
-constexpr size_t workspace_bytes(int m) {
-    if (m < 1 || m > 24)
+constexpr size_t metadata_bytes(int m, int inter) {
+    return (sizeof(Meta<LOCAL_E>) + size_t(m) * TOPK * (inter / 128) * sizeof(int) + 255) & ~size_t(255);
+}
+template <int TOPK, int LOCAL_E>
+constexpr size_t workspace_bytes(int m, int inter) {
+    if (m < 1 || m > 24 || inter < 128 || inter % 128 || inter > INT32_MAX / (2 * 24 * TOPK))
         return 0;
     const size_t pairs = m * TOPK;
-    const size_t max_slots = std::min<size_t>(pairs, Meta<LOCAL_E>::MAX_SLOTS);
-    return sizeof(Meta<LOCAL_E>) + pairs * (2304 * sizeof(__nv_bfloat16) + 4608 * sizeof(float)) +
-           max_slots * 36 * EXTRA_TILE * sizeof(float);
+    const size_t gate_bytes = pairs * (2 * inter + (inter / 64) * EXTRA_TILE) * sizeof(float);
+    // Down reuses the gate partials, including for narrow column splits.
+    return metadata_bytes<TOPK, LOCAL_E>(m, inter) + pairs * inter * sizeof(__nv_bfloat16) +
+           std::max(gate_bytes, pairs * 5120 * sizeof(__nv_bfloat16));
 }
 } // namespace small_m
+extern "C" size_t sm80_mxfp4_moe_small_m_ep_n_workspace_bytes(int m, int local_experts, int inter) {
+    if (local_experts < 1 || local_experts > 384) return 0;
+    return small_m::workspace_bytes<6, 384>(m, inter);
+}
 extern "C" size_t sm80_mxfp4_moe_small_m_ep3_workspace_bytes(int m) {
-    return small_m::workspace_bytes<6, 128>(m);
+    return sm80_mxfp4_moe_small_m_ep_n_workspace_bytes(m, 128, 2304);
 }
+#if HDLAB_DSV41_DRAFTER
 extern "C" size_t sm80_mxfp4_moe_small_m_dspark_ep3_workspace_bytes(int m) {
-    return small_m::workspace_bytes<3, 48>(m);
+    return small_m::workspace_bytes<3, 128>(m, 2304);
 }
+#endif
 // Returns cudaErrorInvalidValue for an invalid host argument; otherwise the
 // immediate launch status. Asynchronous errors follow normal CUDA semantics.
-extern "C" int sm80_mxfp4_moe_small_m_ep3(const void* x, const void* w13, const void* s13, const void* w2,
+extern "C" int sm80_mxfp4_moe_small_m_ep_n(const void* x, const void* w13, const void* s13, const void* w2,
                                       const void* s2, const int32_t* topk_ids, const int32_t* expert_map,
                                       const float* topk_weights, const void* shared_out, void* out,
-                                      void* workspace, size_t workspace_bytes, int m, cudaStream_t stream) {
-    size_t need = sm80_mxfp4_moe_small_m_ep3_workspace_bytes(m);
+                                      void* workspace, size_t workspace_bytes, int m, int local_experts, int inter, cudaStream_t stream) {
+    size_t need = sm80_mxfp4_moe_small_m_ep_n_workspace_bytes(m, local_experts, inter);
     if (!need || !x || !w13 || !s13 || !w2 || !s2 || !topk_ids || !expert_map || !topk_weights || !out ||
         !workspace || workspace_bytes < need)
         return int(cudaErrorInvalidValue);
@@ -2169,8 +2173,9 @@ extern "C" int sm80_mxfp4_moe_small_m_ep3(const void* x, const void* w13, const 
     if ((reinterpret_cast<uintptr_t>(workspace) & 255) || (vector_alignment & 15) || (scalar_alignment & 3) ||
         ((reinterpret_cast<uintptr_t>(s13) | reinterpret_cast<uintptr_t>(s2)) & 7))
         return int(cudaErrorInvalidValue);
-    auto meta = static_cast<small_m::Meta<128>*>(workspace);
-    auto mid = reinterpret_cast<__nv_bfloat16*>(meta + 1);
+    auto meta = static_cast<small_m::Meta<384>*>(workspace);
+    auto mid = reinterpret_cast<__nv_bfloat16*>(static_cast<uint8_t*>(workspace) +
+        small_m::metadata_bytes<6, 384>(m, inter));
     auto shared = static_cast<const __nv_bfloat16*>(shared_out);
     auto output = static_cast<__nv_bfloat16*>(out);
     int dev;
@@ -2178,23 +2183,30 @@ extern "C" int sm80_mxfp4_moe_small_m_ep3(const void* x, const void* w13, const 
     const int sm_count = sm80_common::cached_sms(dev);
     if (!sm_count) return -3;
     const int stripes = sm_count * 4 < small_m::MAX_STRIPES ? sm_count * 4 : small_m::MAX_STRIPES;
-    if (m <= 8)
-        small_m::build<4, 6, 384, 128><<<1, 128, 0, stream>>>(topk_ids, expert_map, meta, m * 6);
-    else
-        small_m::build<5, 6, 384, 128><<<1, 160, 0, stream>>>(topk_ids, expert_map, meta, m * 6);
+    small_m::build<12, 6, 384, 384><<<1, 384, 0, stream>>>(
+        topk_ids, expert_map, meta, m * 6, local_experts, inter / 128);
     const int cap = m <= 6 ? 8 : (m <= 8 ? 12 : 32);
     const int slots = m * 6 < cap ? m * 6 : cap;
-    auto buf = reinterpret_cast<float*>(mid + m * 6 * 2304);
+    auto buf = reinterpret_cast<float*>(mid + m * 6 * inter);
     small_m::gate<6><<<stripes, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x), static_cast<const uint4*>(w13),
-        static_cast<const uint8_t*>(s13), meta, buf, buf + m * 6 * 4608, mid);
+        static_cast<const uint8_t*>(s13), meta, buf, buf + m * 6 * (2 * inter), mid, inter);
     small_m::down<8, 6><<<dim3(80, slots), 256, 0, stream>>>(mid, static_cast<const uint4*>(w2),
                                                              static_cast<const uint8_t*>(s2), meta, topk_weights,
-                                                             shared, output, mid + m * 6 * 2304, m);
+                                                             shared, output, mid + m * 6 * inter, m, inter);
     return int(cudaGetLastError());
 }
 
-// DSpark MTP specialization: GLOBAL_E=128, LOCAL_E=48 (EP3), TOPK=3, K=5120, inter=2304.
+extern "C" int sm80_mxfp4_moe_small_m_ep3(const void* x, const void* w13, const void* s13, const void* w2,
+                                      const void* s2, const int32_t* topk_ids, const int32_t* expert_map,
+                                      const float* topk_weights, const void* shared_out, void* out,
+                                      void* workspace, size_t workspace_bytes, int m, cudaStream_t stream) {
+    return sm80_mxfp4_moe_small_m_ep_n(x, w13, s13, w2, s2, topk_ids, expert_map, topk_weights,
+                                         shared_out, out, workspace, workspace_bytes, m, 128, 2304, stream);
+}
+
+// DSpark MTP specialization: GLOBAL_E=128, one map entry per global expert, TOPK=3, K=5120, inter=2304.
+#if HDLAB_DSV41_DRAFTER
 extern "C" int sm80_mxfp4_moe_small_m_dspark_ep3(const void* x, const void* w13, const void* s13, const void* w2,
                                              const void* s2, const int32_t* topk_ids, const int32_t* expert_map,
                                              const float* topk_weights, const void* shared_out, void* out,
@@ -2212,8 +2224,9 @@ extern "C" int sm80_mxfp4_moe_small_m_dspark_ep3(const void* x, const void* w13,
     if ((reinterpret_cast<uintptr_t>(workspace) & 255) || (vector_alignment & 15) || (scalar_alignment & 3) ||
         ((reinterpret_cast<uintptr_t>(s13) | reinterpret_cast<uintptr_t>(s2)) & 7))
         return int(cudaErrorInvalidValue);
-    auto meta = static_cast<small_m::Meta<48>*>(workspace);
-    auto mid = reinterpret_cast<__nv_bfloat16*>(meta + 1);
+    auto meta = static_cast<small_m::Meta<128>*>(workspace);
+    auto mid = reinterpret_cast<__nv_bfloat16*>(static_cast<uint8_t*>(workspace) +
+        small_m::metadata_bytes<3, 128>(m, 2304));
     auto shared = static_cast<const __nv_bfloat16*>(shared_out);
     auto output = static_cast<__nv_bfloat16*>(out);
     int dev;
@@ -2222,18 +2235,19 @@ extern "C" int sm80_mxfp4_moe_small_m_dspark_ep3(const void* x, const void* w13,
     if (!sm_count) return -3;
     const int stripes = sm_count * 4 < small_m::MAX_STRIPES ? sm_count * 4 : small_m::MAX_STRIPES;
     // m <= 24 -> pairs = m * 3 <= 72 -> WARPS=4 (128 threads) handles all m in [1, 24] cleanly!
-    small_m::build<4, 3, 128, 48><<<1, 128, 0, stream>>>(topk_ids, expert_map, meta, m * 3);
+    small_m::build<4, 3, 128, 128><<<1, 128, 0, stream>>>(topk_ids, expert_map, meta, m * 3, 128, 2304 / 128);
     const int cap = m <= 6 ? 8 : (m <= 10 ? 12 : 24);
     const int slots = m * 3 < cap ? m * 3 : cap;
     auto buf = reinterpret_cast<float*>(mid + m * 3 * 2304);
     small_m::gate<3><<<stripes, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x), static_cast<const uint4*>(w13),
-        static_cast<const uint8_t*>(s13), meta, buf, buf + m * 3 * 4608, mid);
+        static_cast<const uint8_t*>(s13), meta, buf, buf + m * 3 * 4608, mid, 2304);
     small_m::down<8, 3><<<dim3(80, slots), 256, 0, stream>>>(mid, static_cast<const uint4*>(w2),
                                                              static_cast<const uint8_t*>(s2), meta, topk_weights,
-                                                             shared, output, mid + m * 3 * 2304, m);
+                                                             shared, output, mid + m * 3 * 2304, m, 2304);
     return int(cudaGetLastError());
 }
+#endif
 
 }  // namespace hdlab_mxfp4_small_m
 
@@ -2243,7 +2257,7 @@ namespace {
 // interval of slot IDs. Its private histogram supplies stable within-warp
 // ranks; the second pass combines the eight histograms in input order.
 namespace mid_m {
-constexpr int bm = 16, warps = 8, threads = warps * 32;
+constexpr int bm = 16, warps = 12, threads = warps * 32;
 constexpr int max_experts = threads, max_pairs = 224 * 8;
 // A populated expert costs at most bm-1 padding rows. No empty expert gets a tile.
 constexpr int tile_capacity(int pairs, int experts) {

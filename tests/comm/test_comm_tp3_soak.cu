@@ -138,9 +138,11 @@ struct Group {
                 }
                 if (!times.empty()) {
                     std::sort(times.begin(), times.end());
-                    const auto path = path_for(config, {epoch, 0, 11, m, width, m > 8, precision});
+                    const auto path = transfer_path_for(config, {epoch, 0, 11, m, width, m > 8, precision});
                     const char* name = path == Path::Bf16Staged ? "Bf16Staged" :
-                                       bf ? "ExactBf16" : "BlockInt8";
+                                       path == Path::BlockInt8Push ? "BlockInt8Push" :
+                                       path == Path::Bf16Push ? "Bf16Push" :
+                                       bf ? "Bf16Read" : "BlockInt8";
                     std::printf("%s M=%u%s bit_diff=0 median(%zu)=%.2f us\n",
                                 name, m, disjoint ? " disjoint" : "",
                                 times.size(), times[times.size() / 2]);
@@ -163,8 +165,65 @@ struct Group {
             CUDA(cudaMemcpy(host.data(), recv, host.size(), cudaMemcpyDeviceToHost));
             CHECK(!std::memcmp(host.data(), payload, host.size()));
         };
-        for (unsigned m : {1, 6, 64, 512, 3072}) reduce(Precision::BlockInt8, m, false, 12);
-        for (unsigned m : {1, 6, 8, 16, 32, 64, 512, 3072}) {
+        // Capture a relative ticket once and replay through both banks.
+        // Reuse the idle AllGather send allocation for the sequence scalar.
+        auto replay = [&](Precision precision, unsigned m) {
+            auto* base = reinterpret_cast<uint64_t*>(send);
+            transport.set_graph_seq_base(base);
+            cudaGraph_t graph{};
+            cudaGraphExec_t exec{};
+            CUDA(cudaStreamBeginCapture(compute, cudaStreamCaptureModeThreadLocal));
+            CHECK(transport.enqueue({epoch, 0, 15, m, width, false, precision},
+                                    values, buf.sequence(), compute));
+            CUDA(cudaStreamEndCapture(compute, &graph));
+            CUDA(cudaGraphInstantiate(&exec, graph, 0));
+            std::vector<float> host(size_t(m) * width);
+            for (unsigned k = 0; k < 3; ++k) {
+                std::fill(host.begin(), host.end(), float(r + k + 1));
+                CUDA(cudaMemcpyAsync(values, host.data(), host.size() * sizeof(float),
+                                     cudaMemcpyHostToDevice, compute));
+                CUDA(cudaMemcpyAsync(base, &seq, sizeof(seq), cudaMemcpyHostToDevice, compute));
+                CUDA(cudaStreamSynchronize(compute));
+                gate.arrive_and_wait();
+                CUDA(cudaGraphLaunch(exec, compute));
+                ++seq;
+                check();
+                CUDA(cudaMemcpy(host.data(), values, host.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (float value : host) CHECK(std::abs(value - float(6 + 3 * k)) < 1.e-5f);
+            }
+            CUDA(cudaGraphExecDestroy(exec));
+            CUDA(cudaGraphDestroy(graph));
+            transport.set_graph_seq_base(nullptr);
+        };
+        for (unsigned m : {4, 6, 8}) {
+            if (!uses_staging(ranks, transfer_path_for(config, {epoch, 0, 15, m, width, false, Precision::Bf16})))
+                replay(Precision::Bf16, m);
+            if (!uses_staging(ranks, transfer_path_for(config, {epoch, 0, 15, m, width, false, Precision::BlockInt8})))
+                replay(Precision::BlockInt8, m);
+        }
+        // A partial last group per row exercises the compact scale plane.
+        {
+            constexpr unsigned m = 32, cols = 31, n = m * cols;
+            std::vector<uint16_t> input(n * ranks), output(n * ranks);
+            for (unsigned i = 0; i < input.size(); ++i) input[i] = uint16_t(0x3f00 + i % 257);
+            CUDA(cudaMemcpyAsync(send, input.data() + r * n, n * 2, cudaMemcpyHostToDevice, compute));
+            CHECK(transport.hdlab_comm_allgather_bf16_int8({epoch, seq, 16, m, cols},
+                {reinterpret_cast<const uint16_t*>(send), n},
+                {reinterpret_cast<uint16_t*>(recv), ranks * n}, buf.sequence(), compute));
+            ++seq;
+            check();
+            CUDA(cudaMemcpy(output.data(), recv, output.size() * 2, cudaMemcpyDeviceToHost));
+            double error = 0, norm = 0;
+            for (unsigned i = 0; i < input.size(); ++i) {
+                const double ref = detail::widen(input[i]);
+                const double diff = detail::widen(output[i]) - ref;
+                error += diff * diff;
+                norm += ref * ref;
+            }
+            CHECK(std::sqrt(error / norm) < 1.e-2);
+        }
+        for (unsigned m : {1, 4, 6, 8, 24, 25, 64, 512, 3072}) reduce(Precision::BlockInt8, m, false, 12);
+        for (unsigned m : {1, 4, 6, 8, 9, 16, 32, 64, 512, 3072}) {
             reduce(Precision::Bf16, m, false, m >= 8 && m <= 64 ? 52 : 12);
             reduce(Precision::Bf16, m, true, 2);
         }

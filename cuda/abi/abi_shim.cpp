@@ -1,6 +1,7 @@
 #include "abi_shim.hpp"
 #include <cstddef>
 #include <exception>
+#include <stdexcept>
 #ifdef HDLAB_MOCK_DRIVER
 #include "mock_driver.hpp"
 #else
@@ -92,7 +93,11 @@ StatusC open_group(const OpenC& o, GroupC& g, ProbeC& p) {
     auto s = detail::read_manifest(o, spec);
     if (s.code) return s;
     auto& driver = call.owned.driver;
-    driver = create_driver_from_manifest(spec);
+    try {
+        driver = create_driver_from_manifest(spec);
+    } catch (const std::invalid_argument& e) {
+        return status(2, e.what());
+    }
     if (!driver) return status(2, "unsupported deployment manifest");
     s = driver->probe(o, g, p);
     if (s.code || s.status_class != HDLAB_OK) return s;
@@ -137,7 +142,9 @@ extern "C" {
 uint32_t hdlab_abi_version() { return HDLAB_ABI_VERSION; }
 StatusC hdlab_backend_probe(const OpenC* o, GroupC* g, ProbeC* p) {
     auto s = protect([&] {
-        if (o->reserved0 || o->required_features & ~(uint64_t{255} | HDLAB_FEATURE_VRAM_PREFIX_CACHE | HDLAB_FEATURE_VRAM_STATE_RAM)) return status(1);
+        constexpr uint64_t known = uint64_t{255} | HDLAB_FEATURE_VRAM_PREFIX_CACHE |
+                                   HDLAB_FEATURE_VRAM_STATE_RAM | HDLAB_FEATURE_GREEN_CTX_ACTIVE | HDLAB_FEATURE_CED_V1;
+        if (o->reserved0 || o->required_features & ~known) return status(1);
         if (installed) return installed->probe(*o, *g, *p);
 #ifdef HDLAB_MOCK_DRIVER
         return mock_driver().probe(*o, *g, *p);

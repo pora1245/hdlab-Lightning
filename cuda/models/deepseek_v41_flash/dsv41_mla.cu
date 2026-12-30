@@ -3,6 +3,8 @@
 // Clean-room SM80+ Sparse MLA kernels (prefill H=16 D=512 + decode 8-warp FP8-KV + SWA).
 
 #include "dsv41_plan.hpp"
+#include "quant/rht_kv/rht_kv.cuh"
+#include "dsv41_ops.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -98,48 +100,33 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// SMEM layout (72,192 B = 70.5 KiB -> 2 CTAs/SM on SM80):
-//   [2 x KV stage: 32 rows x 1040 B] [s_p: 2 split-K halves x 16 heads x 40 float] [cos|sin row: 128 float]
-//
-// Skewed rows: row r of a [ROWS, 512] bf16 tile starts at r * 1040 B (1024 + one 16 B chunk). Eight
-// consecutive rows at one chunk index land in eight different 16 B bank groups, so every ldmatrix 8x8
-// (plain or .trans) is bank-conflict free - and, unlike an XOR swizzle, the address is LINEAR: a per-lane
-// base register + a compile-time immediate, i.e. zero integer math per ldmatrix / cp.async in the tile loop.
-//
-// Why this shape (all measured on the 108-SM card, ~1.45 GHz):
-//   * The SM serves ONE 128 B SMEM matrix per cycle (ldmatrix.x4 = 4 cycles) while its tensor cores take one
-//     m16n8k16 every 2 cycles, so SMEM reads - not MMAs - bound the compute. Q therefore lives in REGISTERS
-//     (64 A-fragment regs per thread) instead of being re-read from SMEM for every tile, and K is loaded as
-//     two B operands per ldmatrix.x4: 32 ldmatrix per warp-tile instead of 80.
-//   * Dropping Q from SMEM is also what pays for the second KV stage: tile t+1 is gathered while tile t runs
-//     QK^T + softmax + PV. BK stays 32 (BK = 16 double-buffered was slower than single-buffered BK = 32:
-//     twice the barriers / softmax bookkeeping per key and no gather win, the gather is bandwidth- not
-//     latency-bound).
-//   * The gather alternates rows between cp.async.cg and cp.async.ca (see above); all-.cg is path-limited,
-//     all-.ca stalls the ldmatrix stream.
-// ---------------------------------------------------------------------------------------------------
+// Eight warps split QK across four 128-wide K ranges and two key
+// ranges. Each lane holds 32 Q words and 32 FP32 O values. Stage 1
+// holds Q only until every warp has loaded its register fragments.
+// Two skewed KV stages, four partial score planes and private RoPE
+// staging for the two high output warps fit in 76 KiB.
 static constexpr int MLA_RS = 1040;                            // skewed SMEM row stride (bytes)
 static constexpr int MLA_BK = 32;                              // keys per tile
 static constexpr int MLA_SP_STRIDE = 40;                       // 32 keys + 8 float pad -> 2 lanes/bank (float2 minimum)
-static constexpr int MLA_SP_HALF = 16 * MLA_SP_STRIDE;         // floats per split-K half
+static constexpr int MLA_SP_PLANE = 16 * MLA_SP_STRIDE;         // floats per split-K range
 static constexpr int MLA_STAGE_BYTES = MLA_BK * MLA_RS;        // 33,280 B per KV stage
-static constexpr int MLA_SP_BYTES = 2 * MLA_SP_HALF * 4;       //  5,120 B
+static constexpr int MLA_SP_BYTES = 4 * MLA_SP_PLANE * 4;       //  10,240 B
 static constexpr int MLA_SCS_FLOATS = 128;                     // max rope_head_dim
-static constexpr int MLA_SMEM_BYTES = 2 * MLA_STAGE_BYTES + MLA_SP_BYTES + MLA_SCS_FLOATS * 4;   // 72,192 B
+static constexpr int MLA_SMEM_BYTES = 2 * MLA_STAGE_BYTES + MLA_SP_BYTES + 2 * MLA_SCS_FLOATS * 4;
 
 // Issue the cp.async gather of one 32-key tile and return its 32-bit validity mask.
 // `slot` holds, per lane, the tile's slot index (lane i <-> key i, -1 beyond kv_len), so validity is one
 // ballot kept in a register (no SMEM s_valid -> nothing for the next tile's gather to overwrite). Warp w
-// gathers rows [8w, 8w+8): 16 cp.async per thread, every instruction = 512 contiguous bytes of one KV row.
-// `g_lane_s` = destination stage + 8*w rows + 16*lane.
+// gathers rows [4w, 4w+4): 8 cp.async per thread, every instruction = 512 contiguous bytes of one KV row.
+// `g_lane_s` = destination stage + 4*w rows + 16*lane.
 __device__ __forceinline__ uint32_t mla_issue_kv_tile(
-    const uint8_t* __restrict__ kv_lane_b, int slot, int num_kv, uint32_t kv_stride_b, uint32_t g_lane_s, int wid) {
+    const uint8_t* __restrict__ kv_lane_b, int slot, int num_kv, int64_t kv_stride_b, uint32_t g_lane_s, int wid) {
     const uint32_t vmask = __ballot_sync(0xffffffffu, static_cast<uint32_t>(slot) < static_cast<uint32_t>(num_kv));
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int s = __shfl_sync(0xffffffffu, slot, wid * 8 + r);
+    for (int r = 0; r < 4; ++r) {
+        const int s = __shfl_sync(0xffffffffu, slot, wid * 4 + r);
         const bool ok = static_cast<uint32_t>(s) < static_cast<uint32_t>(num_kv);
-        const uint8_t* src = kv_lane_b + static_cast<uint64_t>(static_cast<uint32_t>(ok ? s : 0)) * kv_stride_b;
+        const uint8_t* src = kv_lane_b + int64_t(ok ? s : 0) * kv_stride_b;
         const int nbytes = ok ? 16 : 0;
         if (r & 1) {
             mla_cp_async_16_ca(g_lane_s + r * MLA_RS, src, nbytes);
@@ -155,7 +142,7 @@ __device__ __forceinline__ uint32_t mla_issue_kv_tile(
 // FUSE_INV_ROPE = true additionally applies the inverse GPT-J RoPE to dims [512 - rope_head_dim, 512) in
 // the epilogue (bit-identical NoPE dims, no extra pass over the [T, H, 512] output).
 template <bool FUSE_INV_ROPE>
-__global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
+__global__ __launch_bounds__(256, 2) void sparse_mla_prefill_h16_d512_kernel(
     const uint16_t* __restrict__ q_ptr,        // [num_queries, 16, 512]
     const uint16_t* __restrict__ kv_ptr,       // [num_kv, 512]
     const int32_t* __restrict__ indices_ptr,   // [nnz]
@@ -181,21 +168,21 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
     // sit at multiples of 16 B / 8 B from smem_raw.
     extern __shared__ __align__(16) uint8_t smem_raw[];
     const uint32_t skv_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));   // stage 0 | stage 1
-    float* s_p = reinterpret_cast<float*>(smem_raw + 2 * MLA_STAGE_BYTES);                 // [2][16][MLA_SP_STRIDE]
-    float* s_cs = s_p + 2 * MLA_SP_HALF;                                                   // [MLA_SCS_FLOATS]
+    float* s_p = reinterpret_cast<float*>(smem_raw + 2 * MLA_STAGE_BYTES);                 // [4][16][MLA_SP_STRIDE]
+    float* s_cs = s_p + 4 * MLA_SP_PLANE + ((threadIdx.x >> 5) & 1) * MLA_SCS_FLOATS;                                                   // [MLA_SCS_FLOATS]
 
     const int q_idx = blockIdx.x;
     const int tid = threadIdx.x;
-    const int wid = tid >> 5;   // 0..3
+    const int wid = tid >> 5;   // 0..7
     const int lane = tid & 31;
     const int gid = lane >> 2;  // 0..7
     const int tid_g = lane & 3; // 0..3
 
-    // Inverse-RoPE position: read now (warp 3 only) so the load is long done when the last tile iteration
+    // Inverse-RoPE position: read now (warps 6 and 7 only) so the load is long done when the last tile iteration
     // fetches the cos|sin row; pos < 0 skips both the fetch and the rotation.
     int64_t rope_pos = -1;
     if (FUSE_INV_ROPE) {
-        if (wid == 3) {
+        if (wid >= 6) {
             rope_pos = pos_is_i32
                 ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(positions_ptr)[q_idx])
                 : reinterpret_cast<const int64_t*>(positions_ptr)[q_idx];
@@ -211,14 +198,14 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
     const int mat = lane >> 3;
     const int a_row = (lane & 7) + ((mat & 1) << 3);   // A-operand / V.trans lane row (0..15)
     const int a_ch = (mat >> 1);                       // A-operand / V.trans lane chunk (0..1)
-    const int kh = wid >> 1;                           // QK^T: warps {0,1} -> keys 0..15, warps {2,3} -> keys 16..31
-    const int dh = wid & 1;                            //       even warp -> dims 0..255, odd warp -> dims 256..511
+    const int kh = wid >> 2;
+    const int dh = wid & 3;
     // K as two B operands per ldmatrix.x4: {keys 16kh+0..7 | chunk c, c+1}, {keys 16kh+8..15 | chunk c, c+1}
-    const uint32_t k_lane0 = skv_base + (kh * 16 + (lane & 7) + ((lane >> 4) << 3)) * MLA_RS + (dh * 32 + ((lane >> 3) & 1)) * 16;
-    const uint32_t v_lane0 = skv_base + a_row * MLA_RS + (wid * 16 + a_ch) * 16;
-    const uint32_t g_lane0 = skv_base + (wid * 8) * MLA_RS + lane * 16;       // gather destination in stage 0
+    const uint32_t k_lane0 = skv_base + (kh * 16 + (lane & 7) + ((lane >> 4) << 3)) * MLA_RS + (dh * 16 + ((lane >> 3) & 1)) * 16;
+    const uint32_t v_lane0 = skv_base + a_row * MLA_RS + (wid * 8 + a_ch) * 16;
+    const uint32_t g_lane0 = skv_base + (wid * 4) * MLA_RS + lane * 16;       // gather destination in stage 0
     const uint8_t* kv_lane = reinterpret_cast<const uint8_t*>(kv_ptr) + lane * 16;
-    const uint32_t kv_stride_b = static_cast<uint32_t>(kv_stride_n) * 2u;     // host: 0 <= kv_stride_n < 2^30
+    const int64_t kv_stride_b = kv_stride_n * 2;
     // (num_kv is clamped to >= 0 by the host, so the unsigned "slot < num_kv" tests reject negative slots.)
 
     // ---- Prologue: Q (-> stage 1 rows 0..15) and KV tile 0 (-> stage 0) are issued together, ONE wait for
@@ -229,13 +216,13 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
         int slot_cur = -1;
         if (lane < kv_len) slot_cur = idx_lane[0];
         if (lane < kv_len - MLA_BK) slot_nxt = idx_lane[MLA_BK];
-        // Q[q_idx, 0..15, 0..511]: 1024 chunks / 128 threads = 8 cp.async/thread, 512 contiguous bytes per instr
+        // Q[q_idx, 0..15, 0..511]: 1024 chunks / 256 threads = 4 cp.async/thread, 512 contiguous bytes per instr
         const uint32_t dst = skv_base + MLA_STAGE_BYTES + (tid >> 6) * MLA_RS + (tid & 63) * 16;
         const uint16_t* q_src = q_ptr + (int64_t)q_idx * q_stride_t + (int64_t)(tid >> 6) * q_stride_h + ((tid & 63) << 3);
         #pragma unroll
-        for (int step = 0; step < 8; ++step) {
-            mla_cp_async_16_ca(dst + step * 2 * MLA_RS, q_src + (int64_t)(step * 2) * q_stride_h,
-                               (((tid >> 6) + step * 2) < num_heads) ? 16 : 0);
+        for (int step = 0; step < 4; ++step) {
+            mla_cp_async_16_ca(dst + step * 4 * MLA_RS, q_src + (int64_t)(step * 4) * q_stride_h,
+                               (((tid >> 6) + step * 4) < num_heads) ? 16 : 0);
         }
         // kv_len <= 0: every slot is -1 -> an all-invalid (zero-filled) tile and vmask == 0.
         vmask = mla_issue_kv_tile(kv_lane, slot_cur, num_kv, kv_stride_b, g_lane0, wid);
@@ -244,36 +231,31 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
     mla_cp_async_wait<0>();
     __syncthreads();
 
-    // Q A-fragments for this warp's 256 dims -> 64 registers; the tile loop never reads Q from SMEM.
-    uint32_t qf[16][4];
-    {
-        const uint32_t q_lane_s = skv_base + MLA_STAGE_BYTES + a_row * MLA_RS + (dh * 32 + a_ch) * 16;
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            mla_ldmatrix_x4(qf[i][0], qf[i][1], qf[i][2], qf[i][3], q_lane_s + i * 32);
-        }
-    }
-    __syncthreads();   // every warp holds its Q fragments -> stage 1 may be overwritten by tile 1
-
-    // Per-warp accumulators O_w[16, 128] = 16 n8-tiles x 4 floats = 64 float regs
-    float o_acc[16][4];
+    uint32_t query[8][4];
+    const uint32_t q_lane_s = skv_base + MLA_STAGE_BYTES + a_row * MLA_RS + (dh * 16 + a_ch) * 16;
     #pragma unroll
-    for (int j = 0; j < 16; ++j) {
+    for (int i = 0; i < 8; ++i)
+        mla_ldmatrix_x4(query[i][0],query[i][1],query[i][2],query[i][3],q_lane_s + i * 32);
+    __syncthreads();
+
+    float o_acc[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
         o_acc[j][0] = 0.f; o_acc[j][1] = 0.f; o_acc[j][2] = 0.f; o_acc[j][3] = 0.f;
     }
 
     const float NEG_LARGE = -3.4028234663852886e38f;
-    float m_lo = NEG_LARGE, m_hi = NEG_LARGE;
-    float l_lo = 0.f, l_hi = 0.f;
+    float running_max = NEG_LARGE, running_sum = 0.f;
     const bool h_lo = gid < num_heads;
     const bool h_hi = (gid + 8) < num_heads;
     // Split-K masking: the dims-half-0 warp stores NEG_LARGE for a masked score, the dims-half-1 warp stores 0,
     // so (half0 + half1) is exactly NEG_LARGE for masked entries and the softmax never looks at the mask.
     const float mask_fill = dh ? 0.f : NEG_LARGE;
-    float* sp_w = s_p + dh * MLA_SP_HALF + gid * MLA_SP_STRIDE + kh * 16 + tid_g * 2;   // QK^T partial store
-    const float* sp_r = s_p + gid * MLA_SP_STRIDE + tid_g * 2;                          // softmax loads
+    float* sp_w = s_p + dh * MLA_SP_PLANE + gid * MLA_SP_STRIDE + kh * 16 + tid_g * 2;   // QK^T partial store
+    const uint32_t prob_lane = skv_base + 2*MLA_STAGE_BYTES
+                             + a_row*MLA_SP_STRIDE*sizeof(float) + a_ch*16;
     const int key_sh = kh * 16 + tid_g * 2;
-    const uint32_t scs_lane = skv_base + 2 * MLA_STAGE_BYTES + MLA_SP_BYTES + lane * 4;      // cos|sin staging (warp 3)
+    const uint32_t scs_lane = skv_base + 2 * MLA_STAGE_BYTES + MLA_SP_BYTES + ((wid & 1) * MLA_SCS_FLOATS + lane) * 4;      // cos|sin staging (warps 6 and 7)
 
     for (int tile = 0; tile < num_tiles; ++tile) {
         const uint32_t stage_cur = static_cast<uint32_t>(tile & 1) * MLA_STAGE_BYTES;
@@ -291,7 +273,7 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
             // Last tile: nothing left to prefetch, so this group carries the cos|sin row of the query's
             // position -> s_cs instead (4 B copies: cache rows are only float-aligned). Its latency hides
             // behind the last tile's compute.
-            if (wid == 3 && rope_pos >= 0) {
+            if (wid >= 6 && rope_pos >= 0) {
                 const float* cs = cos_sin_ptr + rope_pos * cos_sin_stride;
                 #pragma unroll
                 for (int i = 0; i < MLA_SCS_FLOATS / 32; ++i) {
@@ -301,7 +283,7 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
         }
         mla_cp_async_commit();
 
-        // ---- Phase 1: QK^T split-K: this warp = Q[16 heads, 256 dims] @ K[16 keys, 256 dims]^T (32 MMAs).
+        // ---- Phase 1: QK^T split-K: this warp = Q[16 heads, 128 dims] @ K[16 keys, 128 dims]^T (16 MMAs).
         // One ldmatrix.x4 feeds TWO MMAs (two 8-key B operands) and the A operand comes from registers. The
         // MMAs are dealt onto 4 independent FP32 accumulator sets (an m16n8k16 result is ~27 cycles away, the
         // tensor core accepts one every 8), added once at the end. ----
@@ -313,13 +295,14 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
             for (int c = 0; c < 2; ++c) { acc[g][c][0] = 0.f; acc[g][c][1] = 0.f; acc[g][c][2] = 0.f; acc[g][c][3] = 0.f; }
         }
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 8; ++i) {
             uint32_t k0, k1, k2, k3;
+            const auto& qf = query[i];
             mla_ldmatrix_x4(k0, k1, k2, k3, k_lane + i * 32);
             mla_mma_m16n8k16_bf16(acc[0][i & 1][0], acc[0][i & 1][1], acc[0][i & 1][2], acc[0][i & 1][3],
-                                  qf[i][0], qf[i][1], qf[i][2], qf[i][3], k0, k1);
+                                  qf[0], qf[1], qf[2], qf[3], k0, k1);
             mla_mma_m16n8k16_bf16(acc[1][i & 1][0], acc[1][i & 1][1], acc[1][i & 1][2], acc[1][i & 1][3],
-                                  qf[i][0], qf[i][1], qf[i][2], qf[i][3], k2, k3);
+                                  qf[0], qf[1], qf[2], qf[3], k2, k3);
         }
         // Scaled partial scores -> s_p[dh][16][MLA_SP_STRIDE] (float2: 2 lanes/bank minimum).
         {
@@ -340,80 +323,64 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
         }
         __syncthreads();
 
-        // ---- Phase 2: Online Softmax in registers (sum the two split-K halves; 16 float2 loads/thread) ----
-        float sc[4][4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 lo0 = *reinterpret_cast<const float2*>(sp_r + j * 8);
-            const float2 lo1 = *reinterpret_cast<const float2*>(sp_r + j * 8 + MLA_SP_HALF);
-            const float2 hi0 = *reinterpret_cast<const float2*>(sp_r + j * 8 + 8 * MLA_SP_STRIDE);
-            const float2 hi1 = *reinterpret_cast<const float2*>(sp_r + j * 8 + 8 * MLA_SP_STRIDE + MLA_SP_HALF);
-            sc[j][0] = lo0.x + lo1.x; sc[j][1] = lo0.y + lo1.y;
-            sc[j][2] = hi0.x + hi1.x; sc[j][3] = hi0.y + hi1.y;
+        // Two warps own eight heads each. Only the owning warp reads
+        // the four score planes for a head, then it can reuse plane zero
+        // for a BF16 probability row and the online normalization state.
+        if (wid < 2) {
+            float* row = s_p + (wid*8+gid)*MLA_SP_STRIDE;
+            float2 score[4];
+            float peak = running_max;
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                const auto* p = row + j*8 + tid_g*2;
+                const auto a = *reinterpret_cast<const float2*>(p);
+                const auto b = *reinterpret_cast<const float2*>(p+MLA_SP_PLANE);
+                const auto c = *reinterpret_cast<const float2*>(p+2*MLA_SP_PLANE);
+                const auto d = *reinterpret_cast<const float2*>(p+3*MLA_SP_PLANE);
+                score[j] = make_float2((a.x+b.x)+(c.x+d.x),(a.y+b.y)+(c.y+d.y));
+                peak = fmaxf(peak,fmaxf(score[j].x,score[j].y));
+            }
+            peak = fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,1));
+            peak = fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,2));
+            const float alpha = __expf(running_max-peak);
+            const float sub = peak > NEG_LARGE*0.5f ? peak : -NEG_LARGE;
+            float mass = 0.f;
+            __syncwarp();
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                const float a = __expf(score[j].x-sub), b = __expf(score[j].y-sub);
+                mass += a+b;
+                reinterpret_cast<uint32_t*>(row)[4*j+tid_g] = pack_bf16x2(a,b);
+            }
+            mass += __shfl_xor_sync(0xffffffffu,mass,1);
+            mass += __shfl_xor_sync(0xffffffffu,mass,2);
+            running_max = peak;
+            running_sum = running_sum*alpha+mass;
+            if (!tid_g) {
+                row[32] = alpha;
+                row[33] = peak;
+                row[34] = running_sum;
+            }
         }
-        float mb_lo = fmaxf(fmaxf(fmaxf(sc[0][0], sc[0][1]), fmaxf(sc[1][0], sc[1][1])),
-                            fmaxf(fmaxf(sc[2][0], sc[2][1]), fmaxf(sc[3][0], sc[3][1])));
-        float mb_hi = fmaxf(fmaxf(fmaxf(sc[0][2], sc[0][3]), fmaxf(sc[1][2], sc[1][3])),
-                            fmaxf(fmaxf(sc[2][2], sc[2][3]), fmaxf(sc[3][2], sc[3][3])));
-        mb_lo = fmaxf(mb_lo, __shfl_xor_sync(0xffffffffu, mb_lo, 1));
-        mb_lo = fmaxf(mb_lo, __shfl_xor_sync(0xffffffffu, mb_lo, 2));
-        mb_hi = fmaxf(mb_hi, __shfl_xor_sync(0xffffffffu, mb_hi, 1));
-        mb_hi = fmaxf(mb_hi, __shfl_xor_sync(0xffffffffu, mb_hi, 2));
-
-        const float m_new_lo = fmaxf(m_lo, mb_lo);
-        const float m_new_hi = fmaxf(m_hi, mb_hi);
-        // alpha needs no "row was empty" select: an empty row has o_acc == 0 and l == 0, so any finite alpha
-        // (exp(0) = 1 while it stays empty, exp(-huge) = 0 when it becomes live) leaves both at 0.
-        const float alpha_lo = __expf(m_lo - m_new_lo);
-        const float alpha_hi = __expf(m_hi - m_new_hi);
-        // A still-empty row (no valid key so far) must give p == 0 although score == max == NEG_LARGE:
-        // subtract +LARGE instead of the max there (-> exp(-inf) == 0). One select per head, not per score.
-        const float msub_lo = (m_new_lo > NEG_LARGE * 0.5f) ? m_new_lo : -NEG_LARGE;
-        const float msub_hi = (m_new_hi > NEG_LARGE * 0.5f) ? m_new_hi : -NEG_LARGE;
-
-        float l_add_lo = 0.f, l_add_hi = 0.f;
-        float p_f[4][4];
+        __syncthreads();
+        const float alpha_lo = s_p[gid*MLA_SP_STRIDE+32];
+        const float alpha_hi = s_p[(gid+8)*MLA_SP_STRIDE+32];
+        uint32_t pa0, pa1, pa2, pa3, pb0, pb1, pb2, pb3;
+        mla_ldmatrix_x4(pa0,pa1,pa2,pa3,prob_lane);
+        mla_ldmatrix_x4(pb0,pb1,pb2,pb3,prob_lane+32);
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            p_f[j][0] = __expf(sc[j][0] - msub_lo);
-            p_f[j][1] = __expf(sc[j][1] - msub_lo);
-            p_f[j][2] = __expf(sc[j][2] - msub_hi);
-            p_f[j][3] = __expf(sc[j][3] - msub_hi);
-            l_add_lo += p_f[j][0] + p_f[j][1];
-            l_add_hi += p_f[j][2] + p_f[j][3];
-        }
-        l_add_lo += __shfl_xor_sync(0xffffffffu, l_add_lo, 1);
-        l_add_lo += __shfl_xor_sync(0xffffffffu, l_add_lo, 2);
-        l_add_hi += __shfl_xor_sync(0xffffffffu, l_add_hi, 1);
-        l_add_hi += __shfl_xor_sync(0xffffffffu, l_add_hi, 2);
-
-        l_lo = l_lo * alpha_lo + l_add_lo;
-        l_hi = l_hi * alpha_hi + l_add_hi;
-        m_lo = m_new_lo;
-        m_hi = m_new_hi;
-
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j=0; j<8; ++j) {
             o_acc[j][0] *= alpha_lo;
             o_acc[j][1] *= alpha_lo;
             o_acc[j][2] *= alpha_hi;
             o_acc[j][3] *= alpha_hi;
         }
 
-        const uint32_t pa0 = pack_bf16x2(p_f[0][0], p_f[0][1]);
-        const uint32_t pa1 = pack_bf16x2(p_f[0][2], p_f[0][3]);
-        const uint32_t pa2 = pack_bf16x2(p_f[1][0], p_f[1][1]);
-        const uint32_t pa3 = pack_bf16x2(p_f[1][2], p_f[1][3]);
-        const uint32_t pb0 = pack_bf16x2(p_f[2][0], p_f[2][1]);
-        const uint32_t pb1 = pack_bf16x2(p_f[2][2], p_f[2][3]);
-        const uint32_t pb2 = pack_bf16x2(p_f[3][0], p_f[3][1]);
-        const uint32_t pb3 = pack_bf16x2(p_f[3][2], p_f[3][3]);
-
-        // ---- Phase 3: PV (warp w owns 128 dims = chunks [16w, 16w+16)). Keys 0..15 first, then keys 16..31:
-        // the two MMAs that hit one accumulator are 16 MMAs apart (no read-after-write stall). ----
+        // ---- Phase 3: PV (warp w owns 64 dims = chunks [8w, 8w+8)). Keys 0..15 first, then keys 16..31:
+        // the two MMAs that hit one accumulator are 8 MMAs apart (no read-after-write stall). ----
         const uint32_t v_lane = v_lane0 + stage_cur;
         #pragma unroll
-        for (int dp = 0; dp < 8; ++dp) {
+        for (int dp = 0; dp < 4; ++dp) {
             uint32_t v00, v01, v10, v11;
             mla_ldmatrix_x4_trans(v00, v01, v10, v11, v_lane + dp * 32);
             mla_mma_m16n8k16_bf16(o_acc[dp * 2 + 0][0], o_acc[dp * 2 + 0][1],
@@ -424,7 +391,7 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
                                   pa0, pa1, pa2, pa3, v10, v11);
         }
         #pragma unroll
-        for (int dp = 0; dp < 8; ++dp) {
+        for (int dp = 0; dp < 4; ++dp) {
             uint32_t v20, v21, v30, v31;
             mla_ldmatrix_x4_trans(v20, v21, v30, v31, v_lane + dp * 32 + 16 * MLA_RS);
             mla_mma_m16n8k16_bf16(o_acc[dp * 2 + 0][0], o_acc[dp * 2 + 0][1],
@@ -442,6 +409,11 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
         vmask = vmask_nxt;
     }
 
+    // Empty index lists never published a probability row.
+    const float m_lo = num_tiles > 0 ? s_p[gid*MLA_SP_STRIDE+33] : NEG_LARGE;
+    const float m_hi = num_tiles > 0 ? s_p[(gid+8)*MLA_SP_STRIDE+33] : NEG_LARGE;
+    const float l_lo = num_tiles > 0 ? s_p[gid*MLA_SP_STRIDE+34] : 0.f;
+    const float l_hi = num_tiles > 0 ? s_p[(gid+8)*MLA_SP_STRIDE+34] : 0.f;
     // Final normalization + optional attn_sink
     float inv_lo = 0.f, inv_hi = 0.f;
     if (has_attn_sink) {
@@ -460,16 +432,16 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
         inv_hi = (l_hi > 0.f) ? (1.0f / fmaxf(l_hi, 1.0e-30f)) : 0.f;
     }
     #pragma unroll
-    for (int j = 0; j < 16; ++j) {
+    for (int j = 0; j < 8; ++j) {
         o_acc[j][0] *= inv_lo; o_acc[j][1] *= inv_lo;
         o_acc[j][2] *= inv_hi; o_acc[j][3] *= inv_hi;
     }
 
     if (FUSE_INV_ROPE) {
-        // Inverse GPT-J RoPE on dims [512 - rope_head_dim, 512): all inside warp 3 (dims 384..511), and each
+        // Inverse GPT-J RoPE on dims [512 - rope_head_dim, 512): all inside warps 6 and 7 (dims 384..511), and each
         // (even, odd) pair already sits in ONE thread: (o_acc[j][0], o_acc[j][1]) for head gid and
         // (o_acc[j][2], o_acc[j][3]) for head gid + 8. pos < 0 -> identity (no cache row is touched).
-        if (wid == 3 && rope_pos >= 0) {
+        if (wid >= 6 && rope_pos >= 0) {
             if (num_tiles <= 0) {         // no tile iteration fetched the cos|sin row
                 const float* cs = cos_sin_ptr + rope_pos * cos_sin_stride;
                 #pragma unroll
@@ -480,9 +452,9 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
                 mla_cp_async_wait<0>();
             }
             const int half = rope_head_dim >> 1;
-            const int nope_w = 128 - rope_head_dim;          // first RoPE column inside warp 3
+            const int nope_w = 512 - wid * 64 - rope_head_dim;          // first RoPE column inside warps 6 and 7
             #pragma unroll
-            for (int j = 0; j < 16; ++j) {
+            for (int j = 0; j < 8; ++j) {
                 if (j * 8 + 8 > nope_w) {                    // warp-uniform: n8-tile j holds >= 1 RoPE column
                     const int rel = j * 8 + tid_g * 2 - nope_w;
                     const bool rot = rel >= 0;
@@ -502,24 +474,24 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
 
     if (out_vec16) {
         // Per-thread 4 B stores (8 rows x 16 B per instruction) cost ~4x the time of whole-row stores for the
-        // same bytes, so transpose through SMEM first: every thread drops its 32 bf16 pairs into a [16][512]
+        // same bytes, so transpose through SMEM first: every thread drops its 16 bf16 pairs into a [16][512]
         // staging tile (KV stage 0 is free now; skewed rows -> conflict-free), then warp w streams rows
-        // [4w, 4w+4) out with 16 B per lane = 512 contiguous bytes per store instruction.
+        // [2w, 2w+2) out with 16 B per lane = 512 contiguous bytes per store instruction.
         {
-            uint32_t* st_lo = reinterpret_cast<uint32_t*>(smem_raw + gid * MLA_RS + (wid * 128 + tid_g * 2) * 2);
-            uint32_t* st_hi = reinterpret_cast<uint32_t*>(smem_raw + (gid + 8) * MLA_RS + (wid * 128 + tid_g * 2) * 2);
+            uint32_t* st_lo = reinterpret_cast<uint32_t*>(smem_raw + gid * MLA_RS + (wid * 64 + tid_g * 2) * 2);
+            uint32_t* st_hi = reinterpret_cast<uint32_t*>(smem_raw + (gid + 8) * MLA_RS + (wid * 64 + tid_g * 2) * 2);
             #pragma unroll
-            for (int j = 0; j < 16; ++j) {
+            for (int j = 0; j < 8; ++j) {
                 st_lo[j * 4] = pack_bf16x2(o_acc[j][0], o_acc[j][1]);
                 st_hi[j * 4] = pack_bf16x2(o_acc[j][2], o_acc[j][3]);
             }
         }
         __syncthreads();
-        const uint8_t* st_lane = smem_raw + (wid * 4) * MLA_RS + lane * 16;
-        uint16_t* out_lane = out_ptr + (int64_t)q_idx * out_stride_t + (int64_t)(wid * 4) * out_stride_h + lane * 8;
+        const uint8_t* st_lane = smem_raw + (wid * 2) * MLA_RS + lane * 16;
+        uint16_t* out_lane = out_ptr + (int64_t)q_idx * out_stride_t + (int64_t)(wid * 2) * out_stride_h + lane * 8;
         #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            if (wid * 4 + r < num_heads) {
+        for (int r = 0; r < 2; ++r) {
+            if (wid * 2 + r < num_heads) {
                 const uint4 a = *reinterpret_cast<const uint4*>(st_lane + r * MLA_RS);
                 const uint4 b = *reinterpret_cast<const uint4*>(st_lane + r * MLA_RS + 512);
                 uint16_t* orow = out_lane + (int64_t)r * out_stride_h;
@@ -530,11 +502,11 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
         return;
     }
     // Output rows that are only 4 B aligned: per-thread uint32_t stores.
-    uint16_t* out_base = out_ptr + (int64_t)q_idx * out_stride_t + wid * 128;
+    uint16_t* out_base = out_ptr + (int64_t)q_idx * out_stride_t + wid * 64;
     if (h_lo) {
         uint16_t* row_lo = out_base + (int64_t)gid * out_stride_h;
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < 8; ++j) {
             int col = j * 8 + tid_g * 2;
             *reinterpret_cast<uint32_t*>(row_lo + col) = pack_bf16x2(o_acc[j][0], o_acc[j][1]);
         }
@@ -542,7 +514,7 @@ __global__ __launch_bounds__(128, 2) void sparse_mla_prefill_h16_d512_kernel(
     if (h_hi) {
         uint16_t* row_hi = out_base + (int64_t)(gid + 8) * out_stride_h;
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < 8; ++j) {
             int col = j * 8 + tid_g * 2;
             *reinterpret_cast<uint32_t*>(row_hi + col) = pack_bf16x2(o_acc[j][2], o_acc[j][3]);
         }
@@ -608,8 +580,9 @@ static bool mla_prefill_args_ok(
         ((out_stride_t & 1) != 0) || ((out_stride_h & 1) != 0)) {
         return false;
     }
-    // The kernel forms KV row offsets as slot (u32) x row bytes (u32).
-    if (kv_stride_n < 0 || kv_stride_n > 0x3fffffff) return false;
+    // Bound the complete gather span in bytes, including the last BF16 row.
+    if (kv_stride_n < 0 || kv_stride_n > (INT64_MAX - 1024) / 2 / (num_kv > 1 ? num_kv - 1 : 1))
+        return false;
     return true;
 }
 
@@ -646,7 +619,7 @@ extern "C" int hdlab_sparse_mla_prefill_h16_d512(
     }
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (mla_ensure_dynamic_smem<false>(MLA_SMEM_BYTES) != 0) return -2;
-    sparse_mla_prefill_h16_d512_kernel<false><<<num_queries, 128, MLA_SMEM_BYTES, stream>>>(
+    sparse_mla_prefill_h16_d512_kernel<false><<<num_queries, 256, MLA_SMEM_BYTES, stream>>>(
         reinterpret_cast<const uint16_t*>(q_ptr),
         reinterpret_cast<const uint16_t*>(kv_ptr),
         reinterpret_cast<const int32_t*>(indices_ptr),
@@ -702,7 +675,7 @@ extern "C" int hdlab_sparse_mla_prefill_h16_d512_inv_rope(
     }
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (mla_ensure_dynamic_smem<true>(MLA_SMEM_BYTES) != 0) return -2;
-    sparse_mla_prefill_h16_d512_kernel<true><<<num_queries, 128, MLA_SMEM_BYTES, stream>>>(
+    sparse_mla_prefill_h16_d512_kernel<true><<<num_queries, 256, MLA_SMEM_BYTES, stream>>>(
         reinterpret_cast<const uint16_t*>(q_ptr),
         reinterpret_cast<const uint16_t*>(kv_ptr),
         reinterpret_cast<const int32_t*>(indices_ptr),
@@ -715,6 +688,332 @@ extern "C" int hdlab_sparse_mla_prefill_h16_d512_inv_rope(
         num_heads, num_kv > 0 ? num_kv : 0, rope_head_dim, pos_is_i32 ? 1 : 0, scale, has_attn_sink,
         mla_out_vec16(out_ptr, out_stride_t, out_stride_h));
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+// SM80: independent gather, QK/softmax and PV warp groups. Each ring slot
+// moves through three counted barriers. Use the non-aligned PTX forms:
+// other warps in this CTA can be executing a completely different phase.
+// No role can lap another (a slot must be returned by PV before reuse).
+template<int Count>
+__device__ __forceinline__ void ready(int id) {
+    asm volatile("barrier.arrive %0, %1;" :: "r"(id), "n"(Count) : "memory");
+}
+template<int Count>
+__device__ __forceinline__ void acquire(int id) {
+    asm volatile("barrier.sync %0, %1;" :: "r"(id), "n"(Count) : "memory");
+}
+
+template<int Heads> struct PrefillRing {
+    static constexpr int panels = Heads / 16;
+    static constexpr int parts = 4 / panels;
+    static constexpr int stages = Heads == 32 ? 3 : 2;
+    static constexpr int producers = Heads==32 ? 4 : 2;
+    static constexpr int threads = 64 * producers + panels * 128;
+    static constexpr int exchange = parts == 2 ? panels * 16 * 32 : 0;
+    // H32: load Q to registers, then recycle its storage for KV.
+    // H64: retain Q in shared memory to bound register pressure.
+    static constexpr int q_offset = Heads == 32 ? 0 : stages * MLA_STAGE_BYTES;
+    static constexpr int meta = stages * MLA_STAGE_BYTES + (Heads == 32 ? 0 : Heads * MLA_RS);
+    struct alignas(16) Stage {
+        unsigned mask;
+        alignas(16) uint16_t prob[Heads][40]; // 32 BF16 probabilities + FP32 alpha
+        float partial[exchange ? exchange : 1];
+    };
+    static constexpr int bytes = meta + stages * sizeof(Stage) + Heads * sizeof(float);
+};
+
+constexpr float prefill_min = -3.4028234663852886e38f;
+__device__ __forceinline__ float prefill_inverse(float peak, float sum, const float* sink, int h) {
+    if (!sum) return 0.f;
+    if (!sink) return 1.f / sum;
+    const float s = sink[h], m = fmaxf(peak, s), a = __expf(peak - m);
+    return a / (sum * a + __expf(s - m));
+}
+
+template<int Heads, bool Rht>
+__global__ __launch_bounds__(PrefillRing<Heads>::threads, 1)
+void sparse_mla_prefill_ws(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kv,
+        const int* __restrict__ ids, const int* __restrict__ offsets, const float* sink,
+        uint16_t* out, int rows, int stride, const int* pos, const float* cs, const int* limits) {
+    using Ring = PrefillRing<Heads>;
+    constexpr int S = Ring::stages, parts = Ring::parts;
+    constexpr int W=Ring::producers, rows_per_warp=32/W;
+    constexpr int gather_qk = 64*W, qk_pv = Ring::threads - 32*W;
+    constexpr int batch=Ring::panels*parts/W;
+    extern __shared__ __align__(16) uint8_t storage[];
+    const unsigned base = uint32_t(__cvta_generic_to_shared(storage));
+    auto* ring = reinterpret_cast<typename Ring::Stage*>(storage + Ring::meta);
+    auto* inv = reinterpret_cast<float*>(ring + S);
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int r = blockIdx.x, h0 = blockIdx.y * Heads;
+    const int g = lane / 4, pair = lane % 4, row = lane % 16, ch = lane / 16;
+
+    // Stage Q once per CTA in 16 B segments. Each async group
+    // contains at most sixteen copies per producer thread.
+    if (warp >= W && warp < 2*W) {
+        #pragma unroll 8
+        for (int i=0; i<Heads/W; ++i) {
+            const int h = (warp-W)*(Heads/W)+i;
+            const auto* src = q + int64_t(r)*stride+h0*512+h*512 + lane*8;
+            const auto dst = base+Ring::q_offset+h*MLA_RS+lane*16;
+            mla_cp_async_16_cg(dst, src, 16);
+            mla_cp_async_16_cg(dst+512, src+256, 16);
+            if (i%8 == 7) mla_cp_async_commit();
+        }
+        mla_cp_async_wait<0>();
+        if constexpr (parts == 2) acquire<32*W>(12);
+    }
+    // QK owns 16 heads x 32 keys per panel. The two H32 warps split
+    // D, then exchange only the half of the scores owned by the peer.
+    uint32_t query[parts == 2 ? 16 : 1][4];
+    const int first_panel = (warp-W) / parts, part = (warp-W) & (parts-1);
+    const unsigned qa = base + Ring::q_offset + (first_panel*16+row)*MLA_RS + ch*16;
+    if constexpr (parts == 2) {
+        if (warp >= W && warp < 2*W) {
+            #pragma unroll
+            for (int j=0; j<16; ++j)
+                mla_ldmatrix_x4(query[j][0],query[j][1],query[j][2],query[j][3],qa+part*512+j*32);
+        }
+    }
+    __syncthreads();
+
+    if (warp < W) {
+        // Engine IDs already encode visibility. Physical compressed IDs are
+        // not token positions. Only compare against an explicit slot bound.
+        const int bound = limits ? max(0,min(rows,limits[r])) : rows;
+        const int first = offsets[r], end = offsets[r+1];
+        int stage = 0, issued = 0;
+        for (int k=first; ; k+=32) {
+            const int slot = lane < end-k ? ids[k+lane] : -1;
+            const unsigned mask = __ballot_sync(~0u, unsigned(slot) < unsigned(bound));
+            if (!mask && k < end) continue; // skip even interior holes
+            if (issued >= S) acquire<qk_pv>(1+stage);
+            if (!tid) ring[stage].mask = mask;
+            if (mask) {
+                const unsigned addr = base + stage*MLA_STAGE_BYTES + warp*rows_per_warp*MLA_RS + lane*16;
+                #pragma unroll
+                for (int i=0; i<rows_per_warp; ++i) {
+                    const int id = __shfl_sync(~0u,slot,warp*rows_per_warp+i);
+                    const bool valid = unsigned(id) < unsigned(bound);
+                    if constexpr (Rht) {
+                        using Page=hdlab::quant::rht_kv::Page<512>;
+                        const int index=valid ? id : 0;
+                        const auto& page=reinterpret_cast<const Page*>(kv)[index/Page::slots];
+                        const int t=index%Page::slots;
+                        mla_cp_async_16_cg(addr+i*MLA_RS,page.row(t)+lane*16,valid ? 16 : 0);
+                        if (!lane && valid)
+                            mla_cp_async_4_ca(addr+i*MLA_RS+512,page.scale+t);
+                    } else {
+                        const uint16_t* src = kv + int64_t(valid ? id : 0)*512 + lane*8;
+                        mla_cp_async_16_cg(addr+i*MLA_RS,src,valid ? 16 : 0);
+                        mla_cp_async_16_cg(addr+i*MLA_RS+512,src+256,valid ? 16 : 0);
+                    }
+                    if (i%8 == 7) mla_cp_async_commit();
+                }
+                mla_cp_async_wait<0>();
+                if constexpr (Rht) {
+                    // The common RHT codec stores one FP32 scale per row.
+                    // Read the compressed half before widening in place.
+                    __syncwarp();
+                    #pragma unroll 1
+                    for (int i=0; i<rows_per_warp; ++i) {
+                        using Vector=hdlab::quant::rht_kv::Warp<512>;
+                        const int key=warp*rows_per_warp+i;
+                        auto* buf=storage+stage*MLA_STAGE_BYTES+key*MLA_RS;
+                        const bool valid=(mask>>key)&1u;
+                        const float scale=valid ? *reinterpret_cast<float*>(buf+512) : 0.f;
+                        Vector::Codes codes{reinterpret_cast<uint4*>(buf)[lane],scale};
+                        Vector v;
+                        const float factor=codes.unpack(v);
+                        #pragma unroll
+                        for (int j=0; j<16; ++j) v.values[j]*=factor;
+                        v.inverse();
+                        __syncwarp();
+                        #pragma unroll
+                        for (int j=0; j<8; ++j)
+                            reinterpret_cast<uint32_t*>(buf)[lane*8+j]=pack_bf16x2(v.values[j*2],v.values[j*2+1]);
+                    }
+                }
+            }
+            ready<gather_qk>(4+stage);
+            if (!mask) break; // ordered end marker, including empty lists
+            stage = (stage+1)%S;
+            ++issued;
+        }
+    } else if (warp < 2*W) {
+        constexpr int owned = 2/parts;
+        float peak[owned*batch], sum[owned*batch];
+        #pragma unroll
+        for (int i=0; i<owned*batch; ++i) { peak[i]=prefill_min; sum[i]=0.f; }
+        for (int s=0; ; s=(s+1)%S) {
+            acquire<gather_qk>(4+s);
+            auto& tile = ring[s];
+            const unsigned mask = tile.mask;
+            if (!mask) {
+                ready<qk_pv>(7+s);
+                break;
+            }
+            #pragma unroll
+            for (int z=0; z<batch; ++z) {
+                const int panel=first_panel+z*W;
+                const unsigned ka = base+s*MLA_STAGE_BYTES + (lane%8+ch*8)*MLA_RS
+                                  + ((lane/8)%2)*16 + part*512;
+                float score[4][4]{};
+                #pragma unroll (parts == 2 ? 16 : 4)
+                for (int j=0; j<32/parts; ++j) {
+                    uint32_t a,b,c,d;
+                    if constexpr (parts == 2) {
+                        a=query[j][0]; b=query[j][1]; c=query[j][2]; d=query[j][3];
+                    } else {
+                        mla_ldmatrix_x4(a,b,c,d,qa+z*W*16*MLA_RS+j*32);
+                    }
+                    #pragma unroll
+                    for (int n=0; n<4; n+=2) {
+                        uint32_t x,y,z,w;
+                        mla_ldmatrix_x4(x,y,z,w,ka+n*8*MLA_RS+j*32);
+                        mla_mma_m16n8k16_bf16(score[n][0],score[n][1],score[n][2],score[n][3],a,b,c,d,x,y);
+                        mla_mma_m16n8k16_bf16(score[n+1][0],score[n+1][1],score[n+1][2],score[n+1][3],a,b,c,d,z,w);
+                    }
+                }
+                if constexpr (parts == 2) {
+                    auto* p = tile.partial + panel*512 + lane*2;
+                    #pragma unroll
+                    for (int n=0; n<4; ++n) {
+                        *reinterpret_cast<float2*>(p+part*256+n*64) = part ? make_float2(score[n][0],score[n][1]) : make_float2(score[n][2],score[n][3]);
+                    }
+                    acquire<64>(10+panel);
+                    #pragma unroll
+                    for (int n=0; n<4; ++n) {
+                        const auto other = *reinterpret_cast<float2*>(p+(1-part)*256+n*64);
+                        score[n][0] = (part ? score[n][2] : score[n][0])+other.x;
+                        score[n][1] = (part ? score[n][3] : score[n][1])+other.y;
+                    }
+                }
+                #pragma unroll
+                for (int h=0; h<owned; ++h) {
+                    auto* prob = tile.prob[panel*16+(part+h)*8+g];
+                    float m = peak[z*owned+h];
+                    #pragma unroll
+                    for (int n=0; n<4; ++n) {
+                        #pragma unroll
+                        for (int i=0; i<2; ++i) {
+                            auto& x = score[n][2*h+i];
+                            x = (mask & (1u<<(n*8+pair*2+i))) ? x * (1.f/sqrtf(512.f)) : prefill_min;
+                            m = fmaxf(m,x);
+                        }
+                    }
+                    m = fmaxf(m,__shfl_xor_sync(~0u,m,1));
+                    m = fmaxf(m,__shfl_xor_sync(~0u,m,2));
+                    const float alpha = __expf(peak[z*owned+h]-m);
+                    float mass = 0.f;
+                    #pragma unroll
+                    for (int n=0; n<4; ++n) {
+                        const float a = __expf(score[n][2*h]-m), b = __expf(score[n][2*h+1]-m);
+                        mass += a+b;
+                        reinterpret_cast<uint32_t*>(prob)[n*4+pair] = pack_bf16x2(a,b);
+                    }
+                    mass += __shfl_xor_sync(~0u,mass,1);
+                    mass += __shfl_xor_sync(~0u,mass,2);
+                    peak[z*owned+h]=m;
+                    sum[z*owned+h]=sum[z*owned+h]*alpha+mass;
+                    if (!pair) *reinterpret_cast<float*>(prob+32)=alpha;
+                }
+            }
+            ready<qk_pv>(7+s);
+        }
+        #pragma unroll
+        for (int i=0; i<owned*batch; ++i) {
+            const int h = (first_panel+i/owned*W)*16+(part+i%owned)*8+g;
+            if (!pair) inv[h]=prefill_inverse(peak[i],sum[i],sink,h0+h);
+        }
+    } else {
+        const int hp = ((warp-2*W)/4)*16, dim = (warp%4)*128;
+        float acc[16][4]{};
+        for (int s=0; ; s=(s+1)%S) {
+            acquire<qk_pv>(7+s);
+            auto& tile=ring[s];
+            if (!tile.mask) break;
+            const float lo = *reinterpret_cast<const float*>(tile.prob[hp+g]+32);
+            const float hi = *reinterpret_cast<const float*>(tile.prob[hp+g+8]+32);
+            #pragma unroll
+            for (int n=0; n<16; ++n) {
+                acc[n][0]*=lo; acc[n][1]*=lo; acc[n][2]*=hi; acc[n][3]*=hi;
+            }
+            const unsigned pa=uint32_t(__cvta_generic_to_shared(tile.prob[hp+row]))+ch*16;
+            const unsigned va=base+s*MLA_STAGE_BYTES+row*MLA_RS+dim*2+ch*16;
+            #pragma unroll
+            for (int i=0; i<2; ++i) {
+                uint32_t a,b,c,d;
+                mla_ldmatrix_x4(a,b,c,d,pa+i*32);
+                #pragma unroll
+                for (int n=0; n<16; n+=2) {
+                    uint32_t x,y,z,w;
+                    mla_ldmatrix_x4_trans(x,y,z,w,va+i*16*MLA_RS+n*16);
+                    mla_mma_m16n8k16_bf16(acc[n][0],acc[n][1],acc[n][2],acc[n][3],a,b,c,d,x,y);
+                    mla_mma_m16n8k16_bf16(acc[n+1][0],acc[n+1][1],acc[n+1][2],acc[n+1][3],a,b,c,d,z,w);
+                }
+            }
+            ready<qk_pv>(1+s);
+        }
+        // Reuse the drained ring for an FP32 transpose. Normalize after
+        // the transpose so the rotary address arithmetic never competes
+        // with live accumulator fragments. Pad each row by eight floats.
+        acquire<Ring::threads>(13);
+        constexpr int pitch=520;
+        static_assert(Heads*pitch*sizeof(float) <= Ring::meta);
+        auto* raw=reinterpret_cast<float*>(storage);
+        #pragma unroll
+        for (int n=0; n<16; ++n) {
+            auto* dst=raw+(hp+g)*pitch+dim+n*8+pair*2;
+            *reinterpret_cast<float2*>(dst)=make_float2(acc[n][0],acc[n][1]);
+            *reinterpret_cast<float2*>(dst+8*pitch)=make_float2(acc[n][2],acc[n][3]);
+        }
+        acquire<Ring::threads-gather_qk>(14);
+        const int p = pos && cs ? pos[r] : -1;
+        #pragma unroll 1
+        for (int v=tid-gather_qk; v<Heads*64; v+=Ring::threads-gather_qk) {
+            const int h=v/64, col=v%64*8;
+            const float norm=inv[h];
+            uint4 result;
+            #pragma unroll
+            for (int i=0;i<4;++i) {
+                const float2 f=*reinterpret_cast<float2*>(raw+h*pitch+col+i*2);
+                float a=f.x*norm,b=f.y*norm;
+                if (col>=448 && p>=0) {
+                    const float* rot=cs+int64_t(p)*64+(col-448)/2+i;
+                    const float real=a*rot[0]+b*rot[32];
+                    b=b*rot[0]-a*rot[32];
+                    a=real;
+                }
+                reinterpret_cast<uint32_t*>(&result)[i]=pack_bf16x2(a,b);
+            }
+            *reinterpret_cast<uint4*>(out+int64_t(r)*stride+h0*512+v*8)=result;
+        }
+        return;
+    }
+    acquire<Ring::threads>(13);
+}
+
+template<int Heads, bool Rht=false>
+static int launch_ws(const uint16_t* q, const void* kv, const int* ids, const int* offsets,
+                     const float* sink, uint16_t* out, int m, int rows, int heads, int stride,
+                     cudaStream_t stream, const int* pos, const float* table, const int* limits) {
+    using Ring = PrefillRing<Heads>;
+    static std::atomic<uint64_t> configured{0};
+    int dev;
+    if (cudaGetDevice(&dev) != cudaSuccess) return -2;
+    const uint64_t bit = unsigned(dev)<64 ? 1ULL<<dev : 0;
+    if (!(configured.load() & bit)) {
+        int cap;
+        if (cudaDeviceGetAttribute(&cap,cudaDevAttrMaxSharedMemoryPerBlockOptin,dev)!=cudaSuccess) return -2;
+        if (cap < int(Ring::bytes)) return 1;
+        if (cudaFuncSetAttribute(sparse_mla_prefill_ws<Heads,Rht>,cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 Ring::bytes)!=cudaSuccess) return -2;
+        configured.fetch_or(bit);
+    }
+    sparse_mla_prefill_ws<Heads,Rht><<<dim3(m,heads/Heads),Ring::threads,Ring::bytes,stream>>>(
+        q,static_cast<const uint16_t*>(kv),ids,offsets,sink,out,rows,stride,pos,table,limits);
+    return cudaGetLastError()==cudaSuccess ? 0 : -2;
 }
 
 }  // namespace hdlab_mla_prefill
@@ -1258,7 +1557,7 @@ __global__ __launch_bounds__(256, hdlab::sm90_relax_blocks(2)) void sm80_sparse_
             const bool is_m = (nx_is_main != 0);
             const bool ok_l = (slot >= 0) && (slot < (is_m ? main_num_rows : extra_num_rows));
             unsigned long long tok_l = 0ull;
-            int sc_delta_l = 0;
+            long long sc_delta_l = 0;
             if (ok_l) {
                 int blk, pos;
                 if (is_m) mladec_divmod(slot, main_block_size, main_bs_shift, blk, pos);
@@ -1285,15 +1584,15 @@ __global__ __launch_bounds__(256, hdlab::sm90_relax_blocks(2)) void sm80_sparse_
                     if (!is_m) {
                         tok_l = reinterpret_cast<unsigned long long>(blk_ptr) + static_cast<unsigned long long>(pos) * 352ull;
                         // FP4 scale byte address = token address + (352 * block_size - 320 * pos) + group (0..27)
-                        sc_delta_l = extra_block_size * 352 - pos * 320;
+                        sc_delta_l = extra_block_size * 352LL - pos * 320LL;
                     } else {
                         tok_l = reinterpret_cast<unsigned long long>(blk_ptr) + static_cast<unsigned long long>(pos) * 576ull;
-                        sc_delta_l = main_block_size * 576 - pos * 568;
+                        sc_delta_l = main_block_size * 576LL - pos * 568LL;
                     }
                 } else {
                     tok_l = reinterpret_cast<unsigned long long>(blk_ptr) + static_cast<unsigned long long>(pos) * 576ull;
                     // scale byte address = token address + (576 * block_size - 568 * pos) + group
-                    sc_delta_l = (is_m ? main_block_size : extra_block_size) * 576 - pos * 568;
+                    sc_delta_l = (is_m ? main_block_size : extra_block_size) * 576LL - pos * 568LL;
                 }
             }
             nx_ok = __ballot_sync(0xffffffffu, ok_l);
@@ -1305,7 +1604,7 @@ __global__ __launch_bounds__(256, hdlab::sm90_relax_blocks(2)) void sm80_sparse_
                 if (i < n_fp8 && !(nx_half && ((fp_hi_mask >> i) & 1u))) {
                     // Shuffles stay outside any lane-divergent branch (all 32 lanes participate).
                     const uint8_t* tok = reinterpret_cast<const uint8_t*>(__shfl_sync(0xffffffffu, tok_l, fp_row[i]));
-                    const int sc_delta = __shfl_sync(0xffffffffu, sc_delta_l, fp_row[i]);
+                    const int64_t sc_delta = __shfl_sync(0xffffffffu, sc_delta_l, fp_row[i]);
                     if ((nx_ok >> fp_row[i]) & 1u) {
                         const int off = fp_off(i);
                         if constexpr (EXTRA_FP4) {
@@ -1827,16 +2126,23 @@ __global__ __launch_bounds__(64) void sm80_sparse_mla_decode_reduce_kernel(
 // ---------------------------------------------------------------------------
 // Dynamic SMEM Opt-In & Auto-Split Selection
 // ---------------------------------------------------------------------------
-static int mladec_sm_count() { return hdlab::dsv41::min_sm_count; }
+static bool autosplit() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HDLAB_DSV41_MLA_AUTOSPLIT");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
 
-// Split-K policy (tuned on a 110-SM SM80 part, 40-layer CUDA-Graph decode):
-//   * the kernel runs 2 CTAs / SM, so num_queries * splits should fill but never exceed
-//     2 * SM_count CTAs (a spill-over wave costs far more than the extra tiles per CTA);
-//   * beyond ~10 splits (top-k + SWA) / 4 splits (SWA only) each CTA is already down to
-//     1-2 tiles and the 32 KiB / split reduce traffic starts to dominate.
+// Plan for two resident decode CTAs per SM on SM80. Both the wave size
+// and the reduction order must be independent of the calling TP rank.
+static int mladec_slots() {
+    return 2 * hdlab::dsv41::runtime_group_min_sm();
+}
+
 static int mladec_pick_splits(int num_queries, int has_extra, int requested_splits) {
     if (requested_splits > 0) return requested_splits;
-    const int slots = 2 * mladec_sm_count();
+    const int slots = mladec_slots();
     const int cap = has_extra ? 10 : 4;
     int s = slots / (num_queries > 0 ? num_queries : 1);
     if (s > cap) s = cap;
@@ -1958,7 +2264,6 @@ static int mladec_run(
     const void* extra_hot_ptr = nullptr,
     const void* extra_blk_map = nullptr,
     int extra_hot_blocks = 0, bool main_full_mx = false) {
-    // The gather computes block_size * 576 (scale-byte offset) in 32-bit integers.
     constexpr int kMaxBlockSize = 1 << 20;
     if (num_queries <= 0 || num_heads <= 0 || num_heads > (main_full_mx ? 64 : 16) ||
         main_block_size <= 0 || main_block_size > kMaxBlockSize) return -1;
@@ -2097,7 +2402,8 @@ int sm80_sparse_mla_decode_get_exact_p(void) {
 }
 
 // Bytes of scratch `sm80_sparse_mla_decode` needs for (num_queries, has_extra, num_splits).
-// Zero selects the common split count for the replicated launch plan.
+// With num_splits == 0, size scratch for the generic query-based plan. The fast
+// four-panel path separately caps splits by tile count and available scratch.
 // Returns 0 when the single-split path is used (no workspace needed).
 int64_t sm80_sparse_mla_decode_workspace_bytes(
     int num_queries,
@@ -2570,14 +2876,103 @@ extern "C" int dsv41_mla64(const uint16_t* q, const void* kv, const int* indices
         int rc = decode
             ? hdlab_mla_decode::sm80_sparse_mla_decode(q+h*512, kv, indices, offsets,
                 nullptr, nullptr, nullptr, bias, out+h*512, workspace, bytes,
-                32768, 512, 32768, 512, 64*584, 0, rows, 0, 64, 0, m, 16,
+                64 * 512, 512, 64 * 512, 512, 64LL * 584, 0, rows, 0, 64, 0, m, 16,
                 scale, 0, sink != nullptr, splits, stream)
             : hdlab_mla_prefill::hdlab_sparse_mla_prefill_h16_d512(q+h*512, kv, indices,
-                offsets, bias, out+h*512, 32768, 512, 512, 32768, 512, m, 16,
+                offsets, bias, out+h*512, 64 * 512, 512, 512, 64 * 512, 512, m, 16,
                 rows, scale, sink != nullptr, stream);
         if (rc) return rc;
     }
     return 0;
+}
+
+// Explicit test/adapter entry point. A non-null limits vector gives an
+// exclusive slot bound for each query. RHT uses the shared Page<512>
+// layout, never reinterpret the engine's FP8 window or FP4 plane as RHT.
+int dsv41_mla_prefill_explicit(const uint16_t* q, const void* kv, const int* ids,
+        const int* offsets, const float* sink, uint16_t* out, int m, int rows,
+        int heads, int stride, cudaStream_t stream, const int* pos, const float* table,
+        const int* limits, bool rht, int tile) {
+    using namespace hdlab_mla_prefill;
+    if (m<=32 || (heads!=32 && heads!=64) || (tile!=32 && tile!=64) || tile>heads ||
+        stride<heads*512 || rows<0 || !ids || !mla_out_vec16(out,stride,512) ||
+        !mla_prefill_args_ok(q,kv,rows,ids,offsets,sink,sink!=nullptr,out,stride,512,512,stride,512,m,16))
+        return -1;
+    auto launch = rht ? (tile==64 ? launch_ws<64,true> : launch_ws<32,true>)
+                      : (tile==64 ? launch_ws<64> : launch_ws<32>);
+    return launch(q,kv,ids,offsets,sink,out,m,rows,heads,stride,stream,pos,table,limits);
+}
+
+static thread_local unsigned mla_v2_count;
+unsigned dsv41_mla_v2_launches() { return mla_v2_count; }
+
+int dsv41_mla_heads(const uint16_t* q, const void* kv, const int* indices,
+                    const int* offsets, const float* sink, uint16_t* out, int m,
+                    int rows, int heads, int stride, cudaStream_t stream,
+                    const int* pos, const float* table) {
+    if (heads < 1 || heads > 64 || stride < heads * 512) return -1;
+    if (m > 32 && !(heads % 32) && rows >= 0 && indices &&
+        hdlab_mla_prefill::mla_out_vec16(out, stride, 512)) {
+        const auto* flag = std::getenv("HDLAB_DSV41_MLA_PREFILL_V2");
+        if (!flag || flag[0] != '0') {
+            const auto* tile = std::getenv("HDLAB_DSV41_MLA_PREFILL_TILE");
+            const int width = heads==64 && tile && std::atoi(tile)==64 ? 64 : 32;
+            const int rc=dsv41_mla_prefill_explicit(q,kv,indices,offsets,sink,out,m,rows,
+                heads,stride,stream,pos,table,nullptr,false,width);
+            if (!rc) ++mla_v2_count;
+            if (rc != 1) return rc; // smaller shared memory carveout: retain H16
+        }
+    }
+    for (int h = 0; h < heads; h += 16) {
+        int rc = pos && table
+            ? hdlab_mla_prefill::hdlab_sparse_mla_prefill_h16_d512_inv_rope(q + h * 512, kv, indices,
+                offsets, sink ? sink + h : nullptr, pos, table, out + h*512, stride, 512, 512, stride, 512,
+                64, m, std::min(16,heads-h), rows, 64, 1, 1.f/sqrtf(512.f), sink != nullptr, stream)
+            : hdlab_mla_prefill::hdlab_sparse_mla_prefill_h16_d512(q + h * 512, kv, indices,
+            offsets, sink ? sink + h : nullptr, out + h * 512, stride, 512, 512, stride, 512,
+            m, std::min(16, heads - h), rows, 1.f / sqrtf(512.f), sink != nullptr, stream);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+int dsv41_mla64_decode_fast(const uint16_t* q, const uint8_t* main_cache, const int* main_ids,
+                            const int* main_indptr, const uint8_t* extra_cache, const int* extra_ids,
+                            const int* extra_indptr, const float* sink, uint16_t* out, int m,
+                            int main_rows, int extra_rows, bool has_extra, const int* positions,
+                            const float* cos_sin, void* workspace, int64_t bytes, cudaStream_t stream,
+                            int extra_block_size, int heads, int stride) {
+    using namespace hdlab_mla_decode;
+    if (extra_block_size != 32 && extra_block_size != 64) return -1;
+    if (m <= 0 || m > INT32_MAX / 512 || !main_ids || main_rows <= 0 || (has_extra && extra_rows <= 0) ||
+        !positions || !cos_sin || ((uintptr_t(positions) | uintptr_t(cos_sin)) & 3u)) return -1;
+    int splits;
+    if (!autosplit()) {
+        splits = m <= 8 ? (has_extra ? 6 : 4) : mladec_pick_splits(m * 4, has_extra, 0);
+    } else if (m <= 8) {
+        // Fixed split count across m <= 8 keeps M=1 decode, M=6 Verify, and
+        // M=8 two-slot Verify bit-exact (preventing MoE router boundary flips)
+        // while halving tile depth (20/10 = 2 tiles/CTA vs 4 tiles/CTA at 6).
+        splits = has_extra ? 10 : 4;
+        while (splits > 1 && mladec_workspace_need(4 * m, splits) > bytes) --splits;
+    } else {
+        const int slots = mladec_slots();
+        // init_indptr supplies four window tiles plus sixteen optional
+        // index tiles. More splits would just repeat the same 32-row MMA.
+        const int tiles = has_extra ? 20 : 4;
+        splits = min(tiles, max(1, slots / (4 * m)));
+        while (splits > 1 && mladec_workspace_need(4 * m, splits) > bytes) --splits;
+        // Drop redundant partials when the longest CTA still takes the same
+        // number of tile iterations (including a masked last tile).
+        const int depth = (tiles + splits - 1) / splits;
+        splits = (tiles + depth - 1) / depth;
+    }
+    if (bytes < mladec_workspace_need(m * 4, splits)) return -1;
+    const MladecInvRope rope{positions, cos_sin, 64, 448, 32, 1, 1};
+    return mladec_run(q, main_cache, main_ids, main_indptr, extra_cache, extra_ids, extra_indptr,
+                      sink, out, workspace, bytes, stride, 512, stride, 512, 584, extra_block_size * 384LL,
+                      main_rows, extra_rows, 1, extra_block_size, m, heads, 1.f / sqrtf(512.f), has_extra,
+                      sink != nullptr, splits, &rope, stream, 1, nullptr, nullptr, 0, true);
 }
 
 extern "C" int dsv41_mla64_decode_fast(const uint16_t* q, const uint8_t* main_cache, const int* main_ids,
@@ -2585,16 +2980,7 @@ extern "C" int dsv41_mla64_decode_fast(const uint16_t* q, const uint8_t* main_ca
                             const int* extra_indptr, const float* sink, uint16_t* out, int m,
                             int main_rows, int extra_rows, bool has_extra, const int* positions,
                             const float* cos_sin, void* workspace, int64_t bytes, cudaStream_t stream) {
-    using namespace hdlab_mla_decode;
-    if (m <= 0 || m > INT32_MAX / 512 || !main_ids || main_rows <= 0 || (has_extra && extra_rows <= 0) ||
-        !positions || !cos_sin || ((uintptr_t(positions) | uintptr_t(cos_sin)) & 3u)) return -1;
-    // Fixed split count for m <= 8 keeps M=1 decode, M=6 Verify, and M=8 two-slot Verify bit-exact
-    // while keeping grid CTAs <= 2 * min_sm_count (8 * 4 * 6 = 192 <= 216).
-    const int splits = m <= 8 ? (has_extra ? 6 : 4) : mladec_pick_splits(m * 4, has_extra, 0);
-    if (bytes < mladec_workspace_need(m * 4, splits)) return -1;
-    const MladecInvRope rope{positions, cos_sin, 64, 448, 32, 1, 1};
-    return mladec_run(q, main_cache, main_ids, main_indptr, extra_cache, extra_ids, extra_indptr,
-                      sink, out, workspace, bytes, 32768, 512, 32768, 512, 584, 64 * 384,
-                      main_rows, extra_rows, 1, 64, m, 64, 1.f / sqrtf(512.f), has_extra,
-                      sink != nullptr, splits, &rope, stream, 1, nullptr, nullptr, 0, true);
+    return dsv41_mla64_decode_fast(q, main_cache, main_ids, main_indptr, extra_cache, extra_ids,
+                                   extra_indptr, sink, out, m, main_rows, extra_rows, has_extra,
+                                   positions, cos_sin, workspace, bytes, stream, 64);
 }

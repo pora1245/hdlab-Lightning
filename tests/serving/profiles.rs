@@ -237,3 +237,180 @@ fn deepseek_native_stride_and_verify_limits() {
     p.n_verify_cap = 0;
     assert_eq!(profile_kv(&p).unwrap().kv_tok().unwrap(), 1130);
 }
+
+#[test]
+fn deepseek_reference_profiles_and_long_drafts() {
+    use hdlab_core::launch::Launch;
+    use hdlab_worker::dspark::profile_draft_mode;
+    for (source, tp, quant, active) in [
+        (
+            include_str!("../../configs/deepseek_v41_fitq20_tp2.toml"),
+            2,
+            "fitq20",
+            64,
+        ),
+        (
+            include_str!("../../configs/deepseek_v41_mxfp4_tp4.toml"),
+            4,
+            "mxfp4_fp8",
+            32,
+        ),
+    ] {
+        let mut p = Profile::load(source).unwrap();
+        assert_eq!((p.tp, p.quant.as_str(), p.n_active), (tp, quant, active));
+        if tp == 2 {
+            assert_eq!(p.moe_balance, "column_split");
+            assert!(!p.no_learn() && !p.varlen_verify_budget);
+            assert_eq!((p.n_verify_cap, p.dead_row_tau), (0, 0.));
+            // Exercise the opt-in reference lane with the same checks as TP4.
+            p = Profile::load(
+                &source
+                    .replace("prompt_lookup = false", "prompt_lookup = true")
+                    .replace("suffix_draft = false", "suffix_draft = true")
+                    .replace("token_recycle = false", "token_recycle = true")
+                    .replace("varlen_verify_budget = false", "varlen_verify_budget = true")
+                    .replace("n_verify_cap = 0", "n_verify_cap = 8"),
+            )
+            .unwrap();
+        } else {
+            assert_eq!(p.moe_balance, "ep");
+        }
+        assert_eq!((p.n_pm, p.n_transit, p.n_verify_cap), (1, 2, 8));
+        assert_eq!(
+            (p.chunk_tokens, p.boundary, p.min_context),
+            (2048, 512, 4096)
+        );
+        assert_eq!(p.min_kv_pool_tokens(), (active as u64 + 3) * 4096);
+        assert_eq!(p.prefix_cache_mode, Some(PrefixCacheMode::VramRam));
+        assert_eq!(p.max_model_len, None);
+        assert_eq!(p.draft, "off");
+        assert!(p.prompt_lookup && p.suffix_draft && p.token_recycle);
+        assert!(p.varlen_verify_budget && p.ram_kv_offload);
+        assert_eq!(p.dead_row_tau, 0.05);
+        assert_eq!(profile_draft_mode(&p).unwrap().max_k, p.draft_max_k);
+        assert_eq!(profile_kv(&p).unwrap().kv_tok().unwrap(), 1130);
+        assert!(p.throttle(63).is_some());
+        p.max_kv_tokens = Some(1_048_576);
+        p.n_verify_cap = 8;
+        p.drafter_path = Some("/weights/draft".into());
+        for mode in ["dflash2", "eagle3"] {
+            p.draft = mode.into();
+            for depth in [15, 63] {
+                p.draft_max_k = depth;
+                let launch = Launch::Profile {
+                    profile: Box::new(p.clone()),
+                    checkpoint: Some("/weights/model".into()),
+                };
+                launch.validate(tp, active).unwrap();
+                let restored = Launch::decode(&launch.encode().unwrap()).unwrap();
+                let profile = restored.profile().unwrap();
+                assert_eq!(profile.draft_max_k, depth);
+                assert_eq!(profile.max_kv_tokens, Some(1_048_576));
+                assert_eq!(profile_kv(profile).unwrap().kv_tok().unwrap(), 1130);
+                let code = profile_draft_mode(profile).unwrap();
+                assert_eq!(
+                    (code.draft_mask, code.max_k, code.block_rows),
+                    (8, depth, depth + 1)
+                );
+                assert_eq!(
+                    profile.throttle(63).unwrap().limits.depth(1, 0, false),
+                    depth
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_copy_capacity_and_target_only_lookups() {
+    use hdlab_worker::dspark::profile_draft_mode;
+    let text = include_str!("../../configs/deepseek_v41_fitq20_tp2.toml");
+    let p = Profile::load(&format!("{text}\ncopy_verify=true\ndraft_max_k=15")).unwrap();
+    assert_eq!(p.draft, "off");
+    assert_eq!(p.draft_max_k, 15);
+    let mode = profile_draft_mode(&p).unwrap();
+    assert_eq!(
+        (mode.native_mode, mode.draft_mask, mode.block_rows),
+        ("off", 8, 64)
+    );
+    let launch = hdlab_core::launch::Launch::Profile {
+        profile: Box::new(p.clone()),
+        checkpoint: Some("/weights".into()),
+    };
+    let manifest = String::from_utf8(launch.manifest().unwrap()).unwrap();
+    for field in [
+        r#""drafter":"off""#,
+        r#""draft":"off""#,
+        r#""target_verify":true"#,
+        r#""draft_max_k":63"#,
+        r#""draft_proposal_max_k":15"#,
+    ] {
+        assert!(manifest.contains(field), "{field}");
+    }
+    assert!(!manifest.contains("drafter_path"));
+    assert_eq!(
+        p.throttle(p.verify_depth())
+            .unwrap()
+            .limits
+            .depth(1, 0, false),
+        63
+    );
+    assert_eq!(profile_kv(&p).unwrap().separate_draft, 0);
+    for bad in [
+        "relax_logit_delta=nan",
+        "draft_fuzzy_js=-0.1",
+        "relax_topk=21",
+        "dbo_min_rows=0",
+        "priority_sm_pct=101.0",
+        "moe_min_experts=0",
+        "drafter_ko=' '",
+        "cp_kv_degree=4",
+    ] {
+        assert!(Profile::load(&format!("{text}\n{bad}")).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn deepseek_primary_path_matches_kind() {
+    let text = include_str!("../../configs/deepseek_v41_fitq20_tp2.toml");
+    assert!(!Profile::load(text).unwrap().priority_chain());
+    for (kind, right, wrong) in [
+        ("dflash2", "drafter_ko", "drafter_batch"),
+        ("eagle3", "drafter_batch", "drafter_ko"),
+    ] {
+        let base = text
+            .replace("draft = \"off\"", &format!("draft = '{kind}'"))
+            .replace("n_verify_cap = 0", "n_verify_cap = 4");
+        let general = base
+            .replace("prompt_lookup = true", "prompt_lookup = false")
+            .replace("suffix_draft = true", "suffix_draft = false")
+            .replace("token_recycle = true", "token_recycle = false")
+            .replace(
+                "varlen_verify_budget = true",
+                "varlen_verify_budget = false",
+            );
+        for extra in [
+            "",
+            "green_ctx=true",
+            "drafter_ko='/ko'",
+            "green_ctx=true\ndrafter_ko='/ko'",
+        ] {
+            let p = Profile::load(&format!("{general}\ndrafter_path='/primary'\n{extra}")).unwrap();
+            assert!(!p.no_learn() && p.spec_planning());
+            assert_eq!(p.priority_chain(), kind == "dflash2" || !extra.is_empty());
+        }
+        let mismatch = format!("{base}\n{wrong}='/wrong'");
+        let err = Profile::load(&mismatch).unwrap_err().to_string();
+        assert!(err.contains(kind) && err.contains(right), "{err}");
+        let both = format!("{mismatch}\n{right}='/correct'");
+        assert_eq!(
+            Profile::load(&both).unwrap().drafter_path.as_deref(),
+            Some("/correct")
+        );
+        let explicit = format!("{both}\ndrafter_path='/primary'");
+        assert_eq!(
+            Profile::load(&explicit).unwrap().drafter_path.as_deref(),
+            Some("/primary")
+        );
+    }
+}

@@ -1,0 +1,11 @@
+[model]
+enabled = ["qwen38_fn"]
+
+[quant]
+enabled = ["fitq10"]
+
+[capabilities]
+vision = true
+drafter_binding = "dynamic"
+
+[compile_defines]

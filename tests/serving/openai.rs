@@ -167,6 +167,13 @@ async fn allowlist_and_namespace() {
     );
     let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
     assert!(!metrics.contains("secret") && metrics.contains("hdlab_tokens_total 6"));
+    let hbm: u64 = metrics
+        .lines()
+        .find_map(|line| line.strip_prefix("hdlab_hbm_bytes_total "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(hbm > 0, "{metrics}");
 }
 #[tokio::test]
 async fn accepts_proxy_and_chat_template_options() {
@@ -1810,6 +1817,87 @@ async fn checkpoint_prompt(app: &Router, tenant: &str, prefix: &str) -> Value {
 }
 
 #[tokio::test]
+async fn ram_restore_rejection_is_a_miss_but_sticky_failure_fences() {
+    // Give each mock worker its own backend behavior without mutating the
+    // environment of any concurrent gateway tests.
+    const MODE: &str = "HDLAB_MOCK_RAM_RESTORE";
+    let Ok(mode) = std::env::var(MODE) else {
+        for mode in ["single", "fatal"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ram_restore_rejection_is_a_miss_but_sticky_failure_fences",
+                ])
+                .env(MODE, mode)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{mode}");
+        }
+        return;
+    };
+    let app = Gateway::mock_with_mode(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first"],
+        1,
+        3,
+        Bounds::default(),
+        hdlab_core::planner::PrefixCacheMode::Ram,
+    )
+    .unwrap()
+    .router();
+    let before = api(&app, "/health", "", Value::Null, 200).await;
+    let a = "A".repeat(4096);
+    let first = checkpoint_prompt(&app, "first", &a).await;
+    assert_eq!(first["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    if mode == "fatal" {
+        let error = api(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":format!("{a}!"),"max_tokens":1}),
+            503,
+        )
+        .await;
+        assert_eq!(error["error"]["code"], "worker_unavailable");
+        let health = api(&app, "/health", "", Value::Null, 200).await;
+        assert_eq!(health["replicas"][0]["ready"], false);
+        return;
+    }
+
+    // Two aliases of A survive in the gateway when SAVE B evicts A in the driver.
+    let hit = checkpoint_prompt(&app, "first", &a).await;
+    assert_eq!(hit["usage"]["prompt_tokens_details"]["cached_tokens"], 4096);
+    checkpoint_prompt(&app, "first", &"B".repeat(4096)).await;
+    assert_eq!(
+        api(&app, STATS, "first", Value::Null, 200).await["ram_entries"],
+        3
+    );
+    let cold = checkpoint_prompt(&app, "first", &a).await;
+    assert_eq!(cold["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    assert_eq!(cold["usage"]["completion_tokens"], 1);
+    // Only B and the fresh save of A remain. Both old aliases were cleared.
+    assert_eq!(
+        api(&app, STATS, "first", Value::Null, 200).await["ram_entries"],
+        2
+    );
+    let warm = checkpoint_prompt(&app, "first", &a).await;
+    assert_eq!(
+        warm["usage"]["prompt_tokens_details"]["cached_tokens"],
+        4096
+    );
+    assert_eq!(warm["usage"]["completion_tokens"], 1);
+    let after = api(&app, "/health/ready", "", Value::Null, 200).await;
+    assert_eq!(
+        after["replicas"][0]["generation"],
+        before["replicas"][0]["generation"]
+    );
+    assert_eq!(after["active_requests"], 0);
+    assert_eq!(after["kv_free_ratio"], before["kv_free_ratio"]);
+    let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(metrics.contains("hdlab_faults_total 0\n"), "{metrics}");
+}
+
+#[tokio::test]
 async fn stage1_ancestor_ttl_is_tenant_local_and_pins_protect_both_ttls() {
     use std::time::{Duration, Instant};
     let gw = Gateway::mock_with_mode(
@@ -2008,4 +2096,488 @@ async fn deepseek_tp3_mock_stream_draft_and_ram_prefix() {
     );
     let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
     assert!(metrics.contains("hdlab_cache_hits_total 1\n"), "{metrics}");
+    let sampled = api(
+        &app,
+        CHAT,
+        "first",
+        json!({"model":"alias","messages":[{"role":"user","content":"hello"}],
+            "temperature":0.6,"top_p":0.95,"min_p":0.1,"repetition_penalty":1.1,
+            "frequency_penalty":0.5,"presence_penalty":-0.5,"logprobs":true,
+            "top_logprobs":2,"max_tokens":8,"thinking":false}),
+        200,
+    )
+    .await;
+    let score = &sampled["choices"][0]["logprobs"]["content"][0];
+    assert!(score["logprob"].is_number(), "{sampled}");
+    assert!(score["top_logprobs"][0]["logprob"].is_number(), "{sampled}");
+    let text = api(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":"alias","prompt":"hello","logprobs":2,"max_tokens":8,
+            "min_p":0.1,"presence_penalty":0.5,"frequency_penalty":0.2,"repetition_penalty":1.1}),
+        200,
+    )
+    .await;
+    let logs = &text["choices"][0]["logprobs"];
+    assert!(logs["token_logprobs"][0].is_number(), "{text}");
+    assert!(logs["top_logprobs"][0].is_object(), "{text}");
+}
+
+#[tokio::test]
+async fn queue_timeout_waits_for_slot_release_times_out_and_aborts_on_drain() {
+    use std::time::{Duration, Instant};
+
+    // 1. Timeout expires -> 429; slot released before timeout -> 200.
+    let gw = Gateway::mock(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first"],
+        1,
+        1,
+        Bounds::default(),
+    )
+    .unwrap();
+    gw.set_queue_timeout(Duration::from_millis(150));
+    let app = gw.clone().router();
+    let hold_req = json!({"model":MOCK_MODEL,"stream":true,"prompt":"hold slot"});
+    let held = send(&app, TEXT, "first", hold_req.clone()).await;
+    assert_eq!(held.status(), 200);
+
+    let t0 = Instant::now();
+    api(&app, TEXT, "first", json!({"model":MOCK_MODEL,"prompt":"timeout"}), 429).await;
+    assert!(t0.elapsed() >= Duration::from_millis(120));
+
+    gw.set_queue_timeout(Duration::from_secs(3));
+    let app_wait = app.clone();
+    let waiter = tokio::spawn(async move {
+        api(&app_wait, TEXT, "first", json!({"model":MOCK_MODEL,"prompt":"after release"}), 200).await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(held);
+    let body = waiter.await.unwrap();
+    assert_eq!(body["choices"][0]["text"], "after release");
+
+    // 2. Client disconnect while queued drops waiting_queue_depth back to 0.
+    let held2 = send(&app, TEXT, "first", hold_req.clone()).await;
+    assert_eq!(held2.status(), 200);
+    let app_cancel = app.clone();
+    let dropped = tokio::spawn(async move {
+        let _ = send(&app_cancel, TEXT, "first", json!({"model":MOCK_MODEL,"prompt":"cancel me"})).await;
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    dropped.abort();
+    let _ = dropped.await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+    assert!(metrics.contains("hdlab_queue_depth 0\n"), "{metrics}");
+
+    // 3. Drain while queued aborts waiting request immediately with 503.
+    let app_drain = app.clone();
+    let t_drain = Instant::now();
+    let drain_waiter = tokio::spawn(async move {
+        send(&app_drain, TEXT, "first", json!({"model":MOCK_MODEL,"prompt":"drain me"})).await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    gw.begin_drain();
+    let resp = drain_waiter.await.unwrap();
+    assert_eq!(resp.status(), 503);
+    assert!(t_drain.elapsed() < Duration::from_secs(1));
+    drop(held2);
+}
+
+#[test]
+fn queue_timeout_does_not_starve_small_blocking_pool() {
+    use std::time::Duration;
+
+    // Deliberately tiny blocking pool (4 threads) with 12 concurrent waiters:
+    // sleeping inside spawn_blocking would starve stream completion and slot release.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let gw = Gateway::mock(
+            Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+            &["first"],
+            1,
+            1,
+            Bounds::default(),
+        )
+        .unwrap();
+        gw.set_queue_timeout(Duration::from_secs(5));
+        let app = gw.router();
+        let held = send(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"stream":true,"prompt":"occupy"}),
+        )
+        .await;
+        assert_eq!(held.status(), 200);
+
+        let mut waiters = Vec::new();
+        for i in 0..12 {
+            let app_i = app.clone();
+            waiters.push(tokio::spawn(async move {
+                api(
+                    &app_i,
+                    TEXT,
+                    "first",
+                    json!({"model":MOCK_MODEL,"prompt":format!("ok_{i}")}),
+                    200,
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Consume and finish the active stream while all 12 waiters are queued.
+        let text = raw(held, 200).await;
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+        for (i, handle) in waiters.into_iter().enumerate() {
+            let out = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("waiter stalled due to blocking-pool starvation")
+                .unwrap();
+            assert_eq!(out["choices"][0]["text"], format!("ok_{i}"));
+        }
+    });
+}
+
+#[test]
+fn queue_timeout_bounds_wait_when_blocking_pool_saturated() {
+    use std::time::{Duration, Instant};
+
+    // Only 2 blocking threads, both saturated by slow/unread SSE streams whose
+    // 16-frame mpsc channels fill up. A new request with a short queue_timeout
+    // must still receive HTTP 429 within its deadline instead of hanging.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let gw = Gateway::mock(
+            Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+            &["first"],
+            2,
+            1,
+            Bounds::default(),
+        )
+        .unwrap();
+        gw.set_queue_timeout(Duration::from_millis(150));
+        let app = gw.router();
+
+        use futures::StreamExt;
+
+        // Start 2 streaming requests with >16 tokens, then poll 1 frame from each
+        // lazy SseStream so both blocking producers actually launch, fill their
+        // 16-frame mpsc channels, and saturate both blocking-pool threads.
+        let prompt = "a b c d e f g h i j k l m n o p q r s t u v w x y z";
+        let held1 = send(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"stream":true,"prompt":prompt,"max_tokens":64}),
+        )
+        .await;
+        assert_eq!(held1.status(), 200);
+        let held2 = send(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"stream":true,"prompt":prompt,"max_tokens":64}),
+        )
+        .await;
+        assert_eq!(held2.status(), 200);
+
+        let mut stream1 = held1.into_body().into_data_stream();
+        let mut stream2 = held2.into_body().into_data_stream();
+        let first1 = stream1.next().await.expect("stream1 first chunk").unwrap();
+        let first2 = stream2.next().await.expect("stream2 first chunk").unwrap();
+
+        // Confirm both blocking threads are genuinely saturated by the unread streams.
+        let mut saturated = false;
+        for _ in 0..20 {
+            let mut probe = tokio::task::spawn_blocking(|| ());
+            if tokio::time::timeout(Duration::from_millis(25), &mut probe)
+                .await
+                .is_err()
+            {
+                probe.abort();
+                saturated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saturated, "blocking pool was not saturated by slow SSE streams");
+
+        let started = Instant::now();
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            send(
+                &app,
+                TEXT,
+                "first",
+                json!({"model":MOCK_MODEL,"prompt":"must_timeout"}),
+            ),
+        )
+        .await
+        .expect("admission hung while blocking pool was saturated");
+        assert_eq!(resp.status(), 429);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "429 took too long under blocking-pool saturation: {:?}",
+            started.elapsed()
+        );
+
+        // Drain both slow streams and confirm clean recovery of FULL 2/2 capacity.
+        let drain = |first: axum::body::Bytes,
+                     mut s: axum::body::BodyDataStream| async move {
+            let mut out = first.to_vec();
+            while let Some(chunk) = s.next().await {
+                out.extend_from_slice(&chunk.unwrap());
+            }
+            String::from_utf8(out).unwrap()
+        };
+        let text1 = drain(first1, stream1).await;
+        let text2 = drain(first2, stream2).await;
+        assert!(text1.ends_with("data: [DONE]\n\n"), "{text1}");
+        assert!(text2.ends_with("data: [DONE]\n\n"), "{text2}");
+        // Verify FULL configured capacity (2/2 concurrent slots) recovered cleanly.
+        let rec1 = send(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"stream":true,"prompt":"rec_one"}),
+        )
+        .await;
+        assert_eq!(rec1.status(), 200);
+        let rec2 = send(
+            &app,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"stream":true,"prompt":"rec_two"}),
+        )
+        .await;
+        assert_eq!(rec2.status(), 200);
+        let r1 = tokio::time::timeout(Duration::from_secs(5), raw(rec1, 200))
+            .await
+            .expect("replica 1 did not recover");
+        let r2 = tokio::time::timeout(Duration::from_secs(5), raw(rec2, 200))
+            .await
+            .expect("replica 2 did not recover");
+        let join_sse = |body: &str| -> String {
+            body.lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter(|&d| d != "[DONE]")
+                .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                .filter_map(|v| v["choices"][0]["text"].as_str().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(join_sse(&r1), "rec_one");
+        assert!(r1.ends_with("data: [DONE]\n\n"), "{r1}");
+        assert_eq!(join_sse(&r2), "rec_two");
+        assert!(r2.ends_with("data: [DONE]\n\n"), "{r2}");
+    });
+}
+
+#[tokio::test]
+async fn queue_saturation_and_cancel_notification_and_multi_tool_required() {
+    use std::time::{Duration, Instant};
+
+    // 1. Saturation beyond admit_queue capacity (16 for 1-slot gateway) fails fast with 429.
+    let gw = Gateway::mock(
+        Path::new(env!("CARGO_BIN_EXE_hdlab-serve")),
+        &["first"],
+        1,
+        1,
+        Bounds::default(),
+    )
+    .unwrap();
+    gw.set_queue_timeout(Duration::from_secs(5));
+    let app = gw.clone().router();
+    let held = send(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"stream":true,"prompt":"hold"}),
+    )
+    .await;
+    assert_eq!(held.status(), 200);
+
+    let mut queued = Vec::new();
+    for i in 0..16 {
+        let app_i = app.clone();
+        queued.push(tokio::spawn(async move {
+            send(
+                &app_i,
+                TEXT,
+                "first",
+                json!({"model":MOCK_MODEL,"prompt":format!("q_{i}")}),
+            )
+            .await
+        }));
+    }
+    // Wait briefly until all 16 queue permits are held.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let metrics = raw(send(&app, "/metrics", "", Value::Null).await, 200).await;
+        if metrics.contains("hdlab_queue_depth 16\n") || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let t_over = Instant::now();
+    api(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"prompt":"overflow"}),
+        429,
+    )
+    .await;
+    assert!(
+        t_over.elapsed() < Duration::from_millis(500),
+        "queue overflow should fail fast"
+    );
+    for h in queued {
+        h.abort();
+        let _ = h.await;
+    }
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 2. Normal completion (`publish`) and cancellation (`Generation::drop`) both wake
+    // queued waiters via `admit_notify` without waiting for the 50ms polling fallback.
+    gw.set_queue_timeout(Duration::from_millis(35));
+    let held_done = send(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"stream":true,"prompt":"complete_me"}),
+    )
+    .await;
+    assert_eq!(held_done.status(), 200);
+    let app_done = app.clone();
+    let waiter_done = tokio::spawn(async move {
+        api(
+            &app_done,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":"after_publish"}),
+            200,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let finished = raw(held_done, 200).await;
+    assert!(finished.ends_with("data: [DONE]\n\n"), "{finished}");
+    let body_done = waiter_done.await.unwrap();
+    assert_eq!(body_done["choices"][0]["text"], "after_publish");
+
+    gw.set_queue_timeout(Duration::from_millis(40));
+    let held2 = send(
+        &app,
+        TEXT,
+        "first",
+        json!({"model":MOCK_MODEL,"stream":true,"prompt":"hold2"}),
+    )
+    .await;
+    assert_eq!(held2.status(), 200);
+    let app_w = app.clone();
+    let waiter = tokio::spawn(async move {
+        api(
+            &app_w,
+            TEXT,
+            "first",
+            json!({"model":MOCK_MODEL,"prompt":"woke_fast"}),
+            200,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    drop(held2);
+    let body = waiter.await.unwrap();
+    assert_eq!(body["choices"][0]["text"], "woke_fast");
+
+    // 3. Multi-tool `tool_choice: "required"` unwraps the discriminated envelope and
+    // can emit the 2nd declared tool in both buffered and streaming responses.
+    let two_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup_box",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "book_flight",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"dest": {"type": "string"}},
+                    "required": ["dest"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    ]);
+    let envelope = r#"{"name":"book_flight","arguments":{"dest":"Seoul"}}"#;
+    let buf = api(
+        &app,
+        CHAT,
+        "first",
+        json!({
+            "model": MOCK_MODEL,
+            "messages": [{"role": "user", "content": envelope}],
+            "tools": two_tools,
+            "tool_choice": "required",
+            "max_tokens": 128
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(buf["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        buf["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "book_flight"
+    );
+    let args: Value = serde_json::from_str(
+        buf["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(args, json!({"dest": "Seoul"}));
+
+    let sse = raw(
+        send(
+            &app,
+            CHAT,
+            "first",
+            json!({
+                "model": MOCK_MODEL,
+                "messages": [{"role": "user", "content": envelope}],
+                "tools": two_tools,
+                "tool_choice": "required",
+                "stream": true,
+                "max_tokens": 128
+            }),
+        )
+        .await,
+        200,
+    )
+    .await;
+    assert!(sse.contains("\"name\":\"book_flight\""), "{sse}");
+    assert!(sse.contains("Seoul"), "{sse}");
+    assert!(sse.contains("\"finish_reason\":\"tool_calls\""), "{sse}");
 }

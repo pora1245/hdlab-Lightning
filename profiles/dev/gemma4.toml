@@ -1,0 +1,11 @@
+[model]
+enabled = ["gemma4"]
+
+[quant]
+enabled = []
+
+[capabilities]
+vision = false
+drafter_binding = "off"
+
+[compile_defines]

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "quant/fitq20/fitq20_loader.hpp"
+#include "quant/fitq20/fitq20_moe.cuh"
+#include "quant/fitq20/fitq20_linear.cuh"
+#include "quant/bf16/bf16.hpp"
 #include "quant/fitq20/fitq20_sha256.hpp"
 #include "quant/fitq20/fitq20_json.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -245,7 +249,112 @@ static int test_vectors_v2_dir(const std::string& vec_root) {
     return 0;
 }
 
+// Host model of the routed projection boundary. Use FP32 at each butterfly
+// (the general host decoder's FP64 transform has different rounding).
+static int test_routed_swiglu_a8() {
+    using namespace hdlab::quant;
+    constexpr unsigned blocks = 19, width = blocks * 128;
+    Fitq20ExpertSlot expert{};
+    expert.gate.rows = width;
+    std::array<float, width> gate, up, reference;
+    std::array<uint32_t, width / 32> signs;
+    for (unsigned i = 0; i < width; ++i) {
+        gate[i] = (int(i * 233 % 4931) - 2465) / 137.f;
+        up[i] = (int(i * 137 % 4423) - 2211) / 191.f;
+    }
+    // Exact halfway inputs in both rounding directions, and clamp crossings.
+    gate[0] = 1.00390625f;
+    gate[1] = 1.01171875f;
+    up[2] = -3.0001f;
+    gate[3] = 3.0001f;
+    for (unsigned i = 0; i < signs.size(); ++i) signs[i] = 0x936a7c25u * (i + 1);
+    for (float limit : {0.f, 3.f}) for (unsigned rot : {1u, 16u, 128u})
+    for (unsigned start : {0u, 139u}) {
+        expert.active_start = start;
+        expert.active_width = start ? width - start - 77 : 0;
+        const float inv = 1.f / std::sqrt(float(rot));
+        // Unfused reference: materialize both BF16 rows, apply signs to up,
+        // round SwiGLU to BF16, then run a scalar RHT and the host A8 codec.
+        std::array<uint16_t, width> g, u;
+        for (unsigned i = 0; i < width; ++i) {
+            const bool live = !start || (i >= start && i < width - 77);
+            g[i] = to_bf16(live ? gate[i] : 0.f);
+            u[i] = to_bf16(live ? up[i] : 0.f);
+        }
+        for (unsigned i = 0; i < width; ++i) {
+            if (rot > 1 && ((signs[i / 32] >> (i % 32)) & 1)) u[i] ^= 0x8000;
+            reference[i] = from_bf16(to_bf16(clamped_swiglu_ref(from_bf16(g[i]), from_bf16(u[i]), limit)));
+        }
+        for (unsigned h = 1; h < rot; h *= 2)
+            for (unsigned i = 0; i < width; i += 2 * h)
+                for (unsigned j = i; j < i + h; ++j) {
+                    const float a = reference[j], b = reference[j + h];
+                    reference[j] = a + b;
+                    reference[j + h] = a - b;
+                }
+        for (float& x : reference) x *= inv;
+        std::array<int8_t, width> q;
+        std::array<float, blocks> scales, terms;
+        std::array<int32_t, blocks> sums;
+        quantize_a8_host(reference.data(), 1, width, 128, q.data(), scales.data(), sums.data());
+        std::array<float, 8> warps{};
+        for (unsigned b = 0; b < blocks; ++b) {
+            warps[b % 8] += scales[b] * sums[b];
+            // Tile-local computation: model the four values per lane and XOR
+            // shuffles independently of the scalar butterfly traversal.
+            std::array<float, 128> v;
+            for (unsigned j = 0; j < 128; ++j) {
+                const unsigned i = 128 * b + j;
+                float x = from_bf16(to_bf16(active_column(expert, i) ? gate[i] : 0.f));
+                float y = from_bf16(to_bf16(active_column(expert, i) ? up[i] : 0.f));
+                if (rot > 1 && (signs[b * 4 + j / 32] & (1u << (j % 32)))) y = -y;
+                if (limit > 0) {
+                    x = std::fmin(x, limit);
+                    y = std::fmin(std::fmax(y, -limit), limit);
+                }
+                v[j] = from_bf16(to_bf16((x / (1.f + std::exp(-x))) * y));
+            }
+            for (unsigned h = 1; h < rot; h *= 2) {
+                const auto prev = v;
+                for (unsigned j = 0; j < 128; ++j)
+                    v[j] = (j & h) ? prev[j ^ h] - prev[j] : prev[j] + prev[j ^ h];
+            }
+            float peak = 1e-8f;
+            for (unsigned j = 0; j < 128; ++j) {
+                v[j] *= inv;
+                CHECK(bits(v[j]) == bits(reference[128 * b + j]), "RHT value");
+                peak = std::max(peak, std::fabs(v[j]));
+            }
+            CHECK(bits(peak / 127.f) == bits(scales[b]), "block scale");
+            int sum = 0;
+            for (unsigned j = 0; j < 128; ++j) {
+                int byte = std::clamp(int(std::nearbyint(v[j] * (127.f / peak))), -127, 127);
+                CHECK(byte == q[128 * b + j], "signed A8 byte");
+                sum += byte;
+            }
+            CHECK(sum == sums[b], "block sum");
+            terms[b] = (peak / 127.f) * sum;
+        }
+        std::array<float, 8> lanes{};
+        for (unsigned lane = 0; lane < 8; ++lane)
+            for (unsigned b = lane; b < blocks; b += 8) lanes[lane] += terms[b];
+        for (unsigned off : {4u, 2u, 1u})
+            for (unsigned i = 0; i < off; ++i) lanes[i] += lanes[i + off];
+        const float even = (warps[0] + warps[4]) + (warps[2] + warps[6]);
+        const float odd = (warps[1] + warps[5]) + (warps[3] + warps[7]);
+        CHECK(bits(lanes[0]) == bits(even + odd), "row weighted sum");
+    }
+    std::cout << "PASS FITQ 2.0 routed BF16 SwiGLU, RHT128 and A8 host parity\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    int8_t q[1024]{};
+    float scales[8]{}, sums[2]{};
+    auto row = hdlab::fitq20::a8_row({q, scales, sums, 2, 512, 128, 4}, 1, 384, 0);
+    CHECK(row.b_a8 == 384 && row.num_blocks == 1 && row.xq == q + 512 && row.scales == scales + 4,
+          "whole-token A8 keeps padded expert pitch");
+    if (test_routed_swiglu_a8() != 0) return 1;
     if (test_normative_weights_sha256() != 0) return 1;
     if (test_codes_and_pad_refusals() != 0) return 1;
     std::cout << "PASS FITQ 2.0 unit checks (normative weights_sha256, 15 codes, pad refusals, v1 refusals)\n";

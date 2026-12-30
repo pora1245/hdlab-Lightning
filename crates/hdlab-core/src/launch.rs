@@ -5,11 +5,27 @@ use crate::{
     planner::{Profile, parse_kv_tokens},
     state::Execution,
 };
-use anyhow::{Result, ensure};
+// @card model_deepseek_v41_flash
+use anyhow::{Context, Result, ensure};
+// @end use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 pub const HDLAB_FEATURE_VRAM_PREFIX_CACHE: u64 = 1 << 11;
+pub const HDLAB_FEATURE_VRAM_STATE_RAM: u64 = 1 << 12;
+/// Set only when the backend retained hardware Green Contexts across all ranks.
+pub const HDLAB_FEATURE_GREEN_CTX_ACTIVE: u64 = 1 << 13;
+pub const HDLAB_FEATURE_CED_V1: u64 = 1 << 14;
 use std::path::PathBuf;
+
+// @card model_deepseek_v41_flash
+fn engram_dir(checkpoint: &str, env: Option<std::ffi::OsString>) -> PathBuf {
+    env.filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(checkpoint).with_file_name("DeepSeek-V4.1-Flash-1214-engram")
+        })
+}
+// @end
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Launch {
@@ -48,6 +64,18 @@ impl Launch {
         self.vram_prefix_cache_enabled() || self.ram_checkpoint_offload_enabled()
     }
     pub fn prefix_cache_mode(&self) -> PrefixCacheMode {
+        // @card model_deepseek_v41_flash
+        // Fast warm-up depends on the original split. External taps are not snapshotted.
+        if self.profile().is_some_and(|p| {
+            p.deepseek_v41()
+                && (p.ced_mode() == crate::prefill::CedMode::Fast
+                    || matches!(p.draft.as_str(), "dflash2" | "eagle3")
+                    || p.drafter_ko.is_some()
+                    || p.drafter_batch.is_some())
+        }) {
+            return PrefixCacheMode::Off;
+        }
+        // @end
         let mode = match self {
             Self::MockWithMode(_, m) => *m,
             _ => self
@@ -55,6 +83,12 @@ impl Launch {
                 .and_then(|p| p.prefix_cache_mode)
                 .unwrap_or_default(),
         };
+        // @card model_deepseek_v41_flash
+        // The ready handshake still checks actual driver support.
+        if self.profile().is_some_and(Profile::deepseek_v41) {
+            return mode;
+        }
+        // @end
         mode.for_topology(
             self.profile().map_or(1, |p| p.tp as usize),
             self.execution().cp_kv_degree as u8,
@@ -176,9 +210,11 @@ impl Launch {
         Ok(serde_json::from_str(data)?)
     }
     pub fn manifest(&self) -> Result<Vec<u8>> {
+        // @card capability_drafter
         self.manifest_with_dspark(false)
     }
     pub fn manifest_with_dspark(&self, skip_multi_ingest: bool) -> Result<Vec<u8>> {
+        // @end let skip_multi_ingest = false;
         let e = self.execution();
         e.validate()?;
         let p = self.profile();
@@ -198,7 +234,9 @@ impl Launch {
             "checkpoint_dir": checkpoint,
             "ple_table": p.and_then(|p| p.ple_table.as_deref()).unwrap_or("int8row"),
             "vision": p.is_some_and(|p| p.vision),
+            // @card model_deepseek_v41_flash
             "drafter": p.map_or("off", |p| if p.dspark() && !p.deepseek_v41() { "block-tap" } else { p.draft.as_str() }),
+            // @end "drafter": p.map_or("off", |p| if p.dspark() { "block-tap" } else { p.draft.as_str() }),
             "available_bytes": p.and_then(|p| p.available_bytes).unwrap_or(0),
             "exec_mode": e.exec_mode,
             "router_precision": e.router_precision,
@@ -215,24 +253,81 @@ impl Launch {
             "cp_kv_degree": e.cp_kv_degree,
             "attn_kv_shard_mode": e.attn_kv_shard_mode,
         });
+        if let Some(profile) = p.filter(|p| p.draft_cumulative_confidence_threshold > 0.) {
+            value["draft_cum_conf"] = json!(profile.draft_cumulative_confidence_threshold);
+        }
+        // @card model_gemma4
         if let Some(profile) = p.filter(|profile| profile.gemma4()) {
             value["quant"] = json!(profile.quant);
         }
+        // @end
+        // @card model_deepseek_v41_flash
         if let Some(profile) = p.filter(|profile| profile.deepseek_v41()) {
             profile.validate()?;
-            let tables = std::env::var_os("DSV41_ENGRAM_DIR")
-                .filter(|s| !s.is_empty())
+            let tables = profile
+                .engram_dir
+                .as_ref()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(checkpoint).with_file_name("DeepSeek-V4.1-Flash-1214-engram")
-                });
+                .unwrap_or_else(|| engram_dir(checkpoint, std::env::var_os("DSV41_ENGRAM_DIR")));
+            value["attn_mode"] = json!(profile.attn_mode);
+            value["moe_balance"] = json!(profile.moe_balance);
+            value["comm_mode"] = json!(profile.comm_mode);
+            value["engram_prefetch"] = json!(profile.engram_prefetch);
+            value["ram_kv_offload"] = json!(profile.ram_kv_offload);
+            value["ram_kv_budget_bytes"] = json!(profile.ram_kv_budget_bytes);
+            value["tp_fused_ar"] = json!(profile.tp_fused_ar);
+            // The native arena checks max_k against draft_max_k. A copy
+            // verifier can be wider than the learned proposal block.
+            value["draft_max_k"] = json!(profile.verify_depth());
+            value["draft_proposal_max_k"] = json!(profile.draft_max_k);
+            value["draft_verify_row_budget"] = json!(profile.draft_verify_row_budget);
+            value["prompt_lookup"] = json!(profile.prompt_lookup);
+            value["suffix_draft"] = json!(profile.suffix_draft);
+            value["token_recycle"] = json!(profile.token_recycle);
+            value["copy_verify"] = json!(profile.copy_verify);
+            value["varlen_verify_budget"] = json!(profile.varlen_verify_budget);
+            value["dead_row_tau"] = json!(profile.dead_row_tau);
+            value["drafter_ko"] = json!(profile.drafter_ko.as_deref().unwrap_or_default());
+            value["drafter_batch"] = json!(profile.drafter_batch.as_deref().unwrap_or_default());
+            value["relax_thinking_only"] = json!(profile.relax_thinking_only);
+            value["relax_topk"] = json!(profile.relax_topk);
+            value["relax_logit_delta"] = json!(profile.relax_logit_delta);
+            value["relax_auto_backoff"] = json!(profile.relax_auto_backoff);
+            value["draft_typical"] = json!(profile.draft_typical);
+            value["draft_typical_eps"] = json!(profile.draft_typical_eps);
+            value["draft_typical_alpha"] = json!(profile.draft_typical_alpha);
+            value["draft_fuzzy_js"] = json!(profile.draft_fuzzy_js);
+            value["moe_mass_threshold"] = json!(profile.moe_mass_threshold);
+            value["moe_min_experts"] = json!(profile.moe_min_experts);
+            value["moe_relative_drop"] = json!(profile.moe_relative_drop);
+            value["moe_renorm"] = json!(profile.moe_renorm);
+            value["sere_threshold"] = json!(profile.sere_threshold);
+            value["yoco_replay_tokens"] = json!(profile.yoco_replay_tokens);
+            value["prefill_version"] = json!(1);
+            value["prefill_ced_mode"] = json!(profile.ced_mode() as u32);
+            value["green_ctx"] = json!(profile.green_ctx);
+            value["priority_sm_pct"] = json!(profile.priority_sm_pct);
+            value["priority_sm_count"] = json!(profile.priority_sm_count);
+            value["dbo"] = json!(profile.dbo);
+            value["dbo_min_rows"] = json!(profile.dbo_min_rows);
             value["engram_dir"] = serde_json::to_value(tables)?;
             value["quant"] = json!(profile.quant);
             value["table_mode"] = json!(profile.table_mode);
             value["draft"] = json!(profile.draft);
-            value["draft_max_active"] = json!(profile.draft_auto_max_active);
+            value["target_verify"] = json!(profile.no_learn() || profile.draft != "off");
+            let explicit = if profile.dspark() {
+                std::env::var("HDLAB_DRAFT_MAX_ACTIVE")
+                    .ok()
+                    .map(|v| v.parse::<u32>())
+                    .transpose()
+                    .context("invalid HDLAB_DRAFT_MAX_ACTIVE")?
+            } else {
+                None
+            };
+            value["draft_max_active"] = json!(profile.draft_max_active(explicit));
             value["dspark_confidence_threshold"] = json!(profile.draft_confidence_threshold);
         }
+        // @end
         if let Some(path) = p.and_then(|p| p.drafter_path.as_ref()) {
             value["drafter_path"] = json!(path);
         }
@@ -244,6 +339,22 @@ impl Launch {
         }
         Ok(serde_json::to_vec(&value)?)
     }
+}
+
+#[test]
+fn glimmer_dflash2_manifest_maps_to_block_tap() -> Result<()> {
+    let profile = Profile::load(include_str!(
+        "../../../configs/glimmer15_bf16_dflash2_tp1_e1.toml"
+    ))?;
+    assert_eq!(profile.model, "muse-glimmer-1.5");
+    assert_eq!(profile.draft, "dflash2");
+    let launch = Launch::Profile {
+        profile: Box::new(profile),
+        checkpoint: Some("/weights/glimmer".into()),
+    };
+    let manifest: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+    assert_eq!(manifest["drafter"], "block-tap");
+    Ok(())
 }
 
 #[test]
@@ -369,6 +480,7 @@ fn qwen38_vision_manifest() -> Result<()> {
 fn deepseek_tp3_manifest() -> Result<()> {
     let source = include_str!("../../../configs/deepseek_v41_fitq_hybrid_tp3.toml");
     let mut p = Profile::load(source)?;
+    p.engram_dir = Some("/weights/DeepSeek-V4.1-Flash-1214-engram".into());
     for name in [
         "deepseek-v4.1-flash",
         "deepseek-v41-flash",
@@ -383,17 +495,24 @@ fn deepseek_tp3_manifest() -> Result<()> {
         };
         launch.validate(3, 16)?;
         let m: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+        if name == "deepseek-v4.1-flash" {
+            let fixture: serde_json::Value =
+                serde_json::from_str(include_str!("../../../tests/models/dsv41_launch.json"))?;
+            assert_eq!(m, fixture);
+        }
         assert_eq!(m["drafter"], "native-dspark");
         assert_eq!(m["draft"], "native-dspark");
-        assert_eq!(m["draft_max_active"], 1);
+        assert_eq!(m["target_verify"], true);
+        assert_eq!(m["draft_max_active"], 8);
+        assert_eq!((p.n_verify_cap, p.draft_verify_row_budget), (8, 48));
         assert_eq!(m["dspark_confidence_threshold"], 0.0);
         assert_eq!(m["table_mode"], "hybrid");
         assert!(m["engram_dir"].is_string() && m.get("drafter_path").is_none());
     }
     for (key, value) in [
-        ("tp = 3", "tp = 2"),
-        ("fitq_hybrid", "fitq10"),
-        ("max_k = 5", "max_k = 6"),
+        ("tp = 3", "tp = 5"),
+        ("fitq_hybrid", "bf16"),
+        ("max_k = 5", "max_k = 64"),
         ("hybrid\"\nvision", "page_cache\"\nvision"),
         ("native-dspark", "dspark"),
     ] {
@@ -404,6 +523,16 @@ fn deepseek_tp3_manifest() -> Result<()> {
     p.validate()
 }
 
+#[test]
+fn deepseek_engram_dir_override_or_checkpoint_fallback() {
+    let fallback = PathBuf::from("/weights/DeepSeek-V4.1-Flash-1214-engram");
+    assert_eq!(engram_dir("/weights/flash", None), fallback);
+    assert_eq!(engram_dir("/weights/flash", Some("".into())), fallback);
+    assert_eq!(
+        engram_dir("/weights/flash", Some("/engram/custom".into())),
+        PathBuf::from("/engram/custom")
+    );
+}
 
 #[test]
 fn cli_overrides_bad_env_and_mock_ignores_env() -> Result<()> {
@@ -437,3 +566,169 @@ fn cli_overrides_bad_env_and_mock_ignores_env() -> Result<()> {
     assert_eq!(launch.profile().unwrap().available_bytes, None);
     Ok(())
 }
+
+#[test]
+fn deepseek_engine_manifest_and_modes() -> Result<()> {
+    for (text, tp, quant, fixture) in [
+        (
+            include_str!("../../../configs/deepseek_v41_fitq20_tp2.toml"),
+            2,
+            "fitq20",
+            include_str!("../../../tests/models/dsv41_fitq20_tp2.json"),
+        ),
+        (
+            include_str!("../../../configs/deepseek_v41_mxfp4_tp4.toml"),
+            4,
+            "mxfp4_fp8",
+            include_str!("../../../tests/models/dsv41_mxfp4_tp4.json"),
+        ),
+    ] {
+        let mut p = Profile::load(text)?;
+        // Pin only the asset location so DSV41_ENGRAM_DIR cannot affect fixture parity.
+        p.engram_dir = Some("/weights/DeepSeek-V4.1-Flash-1214-engram".into());
+        let shipped = Launch::Profile {
+            profile: Box::new(p.clone()),
+            checkpoint: Some("/weights/flash".into()),
+        };
+        shipped.validate(tp, p.n_active)?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&shipped.manifest()?)?,
+            serde_json::from_str::<serde_json::Value>(fixture)?
+        );
+        p.engram_dir = Some("/tables".into());
+        p.ram_kv_budget_bytes = Some(8 << 30);
+        p.execution.cp_kv_degree = tp as u8;
+        for mode in [
+            PrefixCacheMode::VramRam,
+            PrefixCacheMode::Vram,
+            PrefixCacheMode::Ram,
+            PrefixCacheMode::Off,
+        ] {
+            p.prefix_cache_mode = Some(mode);
+            let launch = Launch::Profile {
+                profile: Box::new(p.clone()),
+                checkpoint: Some("/weights/flash".into()),
+            };
+            let launch = Launch::decode(&launch.encode()?)?;
+            launch.validate(tp, p.n_active)?;
+            assert_eq!(launch.prefix_cache_mode(), mode);
+            let m: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+            assert_eq!(m["quant"], quant);
+            assert_eq!(m["attn_mode"], "auto");
+            assert_eq!(m["moe_balance"], if tp == 2 { "column_split" } else { "ep" });
+            assert_eq!(m["comm_mode"], "auto");
+            assert_eq!(m["engram_dir"], "/tables");
+            assert_eq!(m["engram_prefetch"], true);
+            assert_eq!(m["ram_kv_offload"], true);
+            assert_eq!(m["ram_kv_budget_bytes"], 8u64 << 30);
+            assert_eq!(m["tp_fused_ar"], true);
+            assert_eq!(m["draft"], "off");
+            assert_eq!(m["target_verify"], tp != 2);
+            assert_eq!(m["dead_row_tau"], json!(if tp == 2 { 0.0_f32 } else { 0.05_f32 }));
+            assert_eq!(m["draft_max_k"], p.draft_max_k);
+            assert!(m.get("drafter_path").is_none() && m.get("lpm_max_skips").is_none());
+        }
+    }
+    let launch = Launch::Profile {
+        profile: Box::new(Profile::load(include_str!(
+            "../../../configs/qwen4_35b_fitq10_tp1.toml"
+        ))?),
+        checkpoint: None,
+    };
+    let m: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+    for key in [
+        "attn_mode",
+        "moe_balance",
+        "comm_mode",
+        "engram_prefetch",
+        "engram_dir",
+        "ram_kv_offload",
+        "ram_kv_budget_bytes",
+        "tp_fused_ar",
+        "draft_max_k",
+        "quant",
+    ] {
+        assert!(m.get(key).is_none(), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek_speculation_keys_are_model_scoped() -> Result<()> {
+    let keys = [
+        "target_verify",
+        "prompt_lookup",
+        "suffix_draft",
+        "token_recycle",
+        "copy_verify",
+        "varlen_verify_budget",
+        "dead_row_tau",
+        "drafter_ko",
+        "drafter_batch",
+        "relax_thinking_only",
+        "relax_topk",
+        "relax_logit_delta",
+        "relax_auto_backoff",
+        "draft_typical",
+        "draft_typical_eps",
+        "draft_typical_alpha",
+        "draft_fuzzy_js",
+        "moe_mass_threshold",
+        "moe_min_experts",
+        "moe_relative_drop",
+        "moe_renorm",
+        "sere_threshold",
+        "yoco_replay_tokens",
+        "prefill_version",
+        "prefill_ced_mode",
+        "green_ctx",
+        "priority_sm_pct",
+        "priority_sm_count",
+        "dbo",
+        "dbo_min_rows",
+        "draft_verify_row_budget",
+        "draft_proposal_max_k",
+    ];
+    for text in [
+        include_str!("../../../configs/deepseek_v41_fitq20_tp2.toml"),
+        include_str!("../../../configs/qwen4_35b_fitq10_tp1.toml"),
+    ] {
+        let profile = Profile::load(text)?;
+        let ds = profile.deepseek_v41();
+        let launch = Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: Some("/weights".into()),
+        };
+        let json: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+        for key in keys {
+            assert_eq!(json.get(key).is_some(), ds, "{key}");
+        }
+        if ds {
+            assert_eq!(json["priority_sm_pct"], 28.0);
+        }
+        assert!(json.get("spec_boundaries").is_none());
+    }
+    Ok(())
+}
+
+// @card model_deepseek_v41_flash
+// @card quant_fitq20
+// @card capability_drafter
+#[test]
+fn batch_drafter_manifest_preserves_all_lanes() -> Result<()> {
+    let text = include_str!("../../../configs/deepseek_v41_fitq20_tp2.toml");
+    let profile = Profile::load(&format!("{text}\ndrafter_batch='/eagle'"))?;
+    let launch = Launch::Profile {
+        profile: Box::new(profile),
+        checkpoint: Some("/weights".into()),
+    };
+    let m: serde_json::Value = serde_json::from_slice(&launch.manifest()?)?;
+    assert_eq!(m["drafter"], "eagle3");
+    assert_eq!(m["drafter_path"], "/eagle");
+    assert_eq!(m["draft_max_active"], 65);
+    assert_eq!(m["target_verify"], true);
+    Ok(())
+}
+// @end
+// @end
+// @end

@@ -400,7 +400,7 @@ __device__ __forceinline__ void mma_t3(Acc& d, Frag a, uint32_t b0, uint32_t b1)
 // Both loaders feed the same 2x2 warp tile, scale, rotation and store.
 template<bool OutBf16, Code C, bool Compact = false, unsigned Rows = 128>
 __device__ __forceinline__ void dense_imma_2x2(const SegTab& table, RhtRows x,
-        const uint4* weights, unsigned l2_bytes, PrefillU8Storage<3, C != Code::invalid, Rows>& s) {
+        const uint4* weights, unsigned l2_bytes, PrefillU8Storage<3, C != Code::invalid, Rows>& s, unsigned panel) {
     static_assert(Rows == 128 || (Rows == 64 && (C == Code::t3 || C == Code::t4)));
     constexpr bool Direct = C != Code::invalid;
     constexpr unsigned Stages = 3;
@@ -410,9 +410,12 @@ __device__ __forceinline__ void dense_imma_2x2(const SegTab& table, RhtRows x,
     const unsigned count = min(width, gridDim.y - band);
     const unsigned i = (blockIdx.y - band) * gridDim.x + blockIdx.x;
     const DenseBlock pos{i / count, band + i % count};
-    const unsigned token = pos.tile * Rows, rows = min(Rows, x.rows - token);
+    // Strip-mine the tile to keep only 32 accumulators per thread live.
+    const unsigned token = pos.tile * Rows + panel;
+    if (token >= x.rows) return;
+    const unsigned rows = min(32u, x.rows - token);
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
-    constexpr unsigned A = 4, B = Rows / 16;
+    constexpr unsigned A = 4, B = 2;
     const unsigned m = (warp & 1u) * A, n = (warp >> 1) * B;
     const unsigned kt = x.stride / 64;
     unsigned chunk = pos.chunk, index = 0;
@@ -621,31 +624,43 @@ __device__ __forceinline__ void dense_imma_2x2(const SegTab& table, RhtRows x,
 }
 
 template<bool OutBf16 = false>
-__global__ __launch_bounds__(128, 2)
+__global__ __launch_bounds__(128, 4)
 void dense_u8s8_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows x,
                                   const uint4* weights, const uint32_t* skip,
                                   unsigned l2_bytes = decode_device().l2_bytes) {
     if (skip && *skip) return;
     extern __shared__ PrefillU8Storage<3> pipe128[];
-    dense_imma_2x2<OutBf16, Code::invalid>(table, x, weights, l2_bytes, pipe128[0]);
+    #pragma unroll 1
+    for (unsigned panel = 0; panel < 128; panel += 32) {
+        dense_imma_2x2<OutBf16, Code::invalid>(table, x, weights, l2_bytes, pipe128[0], panel);
+        __syncthreads();
+    }
 }
 
-// T3 restores the signed MMA bias in the epilogue and spills at four CTAs on Ampere.
+// T3 restores the signed MMA bias in the epilogue.
 template<Code C, bool OutBf16, bool Compact = false>
-__global__ __launch_bounds__(128, C == Code::t4 ? 4 : 3)
+__global__ __launch_bounds__(128, 4)
 void dense_packed_imma64_2x2_kernel(const __grid_constant__ SegTab table, RhtRows x,
                                    const uint32_t* skip, unsigned l2_bytes) {
     if (skip && *skip) return;
     extern __shared__ PrefillPacked64Stage packed64[];
-    dense_imma_2x2<OutBf16, C, Compact>(table, x, nullptr, l2_bytes, packed64[0]);
+    #pragma unroll 1
+    for (unsigned panel = 0; panel < 64; panel += 32) {
+        dense_imma_2x2<OutBf16, C, Compact>(table, x, nullptr, l2_bytes, packed64[0], panel);
+        __syncthreads();
+    }
 }
 
 template<Code C, bool OutBf16, bool Compact = false>
-__global__ __launch_bounds__(128, 2)
+__global__ __launch_bounds__(128, 4)
 void dense_packed_imma128_2x2_kernel(const __grid_constant__ SegTab table, RhtRows x,
                                 const uint32_t* skip, unsigned l2_bytes) {
     if (skip && *skip) return;
     extern __shared__ PrefillPackedStage packed128[];
-    dense_imma_2x2<OutBf16, C, Compact>(table, x, nullptr, l2_bytes, packed128[0]);
+    #pragma unroll 1
+    for (unsigned panel = 0; panel < 128; panel += 32) {
+        dense_imma_2x2<OutBf16, C, Compact>(table, x, nullptr, l2_bytes, packed128[0], panel);
+        __syncthreads();
+    }
 }
 #endif

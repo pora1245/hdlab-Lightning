@@ -1,4 +1,5 @@
 #include "tiered_table_store.hpp"
+#include "lookup_pool.hpp"
 #include "core/sm80_common.hpp"
 
 #include <algorithm>
@@ -283,7 +284,21 @@ struct TieredTableStore::Impl {
     Gather gather;
     std::vector<StorageView> views;
     RowCache cache;
-    std::unique_ptr<IoUringReader> reader;
+    std::vector<std::unique_ptr<IoUringReader>> readers;
+    ReaderStats io_stats() const noexcept {
+        ReaderStats total{};
+        total.using_ring = !readers.empty();
+        for (const auto& reader : readers) {
+            const auto stats = reader->stats();
+            total.reads += stats.reads;
+            total.bytes += stats.bytes;
+            total.failures += stats.failures;
+            total.using_ring &= stats.using_ring;
+            if (stats.setup_errno) total.setup_errno = stats.setup_errno;
+            if (stats.last_errno) total.last_errno = stats.last_errno;
+        }
+        return total;
+    }
     std::vector<ReadExtent> extents;
     std::vector<Request> sorted;
     std::vector<Group> groups;
@@ -388,7 +403,22 @@ struct TieredTableStore::Impl {
             mappings[i].verify(page, ranges[i].kind == PinKind::EvictableCache);
         if (cold_parts) {
             cache.init(desc.cache_bytes, hot_stride, page, charge, options.lock_row_cache);
-            reader = std::make_unique<IoUringReader>(lease.fd, options.io_alignment, options.io_window);
+            // Separate rings own disjoint buffers. The synchronous fallback
+            // already has a pread pool, so never multiply that pool per lane.
+            auto add_reader = [&] {
+                readers.push_back(std::make_unique<IoUringReader>(
+                    lease.fd, options.io_alignment, options.io_window));
+            };
+            add_reader();
+            if (options.lookup_pool && readers.front()->stats().using_ring) {
+                while (readers.size() < options.lookup_pool->lanes()) {
+                    add_reader();
+                    if (!readers.back()->stats().using_ring) {
+                        readers.resize(1);
+                        break;
+                    }
+                }
+            }
             extents.reserve(multiply(options.max_rows, cold_parts));
         }
         if (desc.mode == TableMode::PageCache) residency.resize(ceil_div(largest, page) + 1);
@@ -630,17 +660,31 @@ struct TieredTableStore::Impl {
             groups.clear();
             extents.clear();
             bool ok = true;
-            while (next < sorted.size() && (!reader || groups.size() < cache.capacity())) {
+            while (next < sorted.size() && (readers.empty() || groups.size() < cache.capacity())) {
                 size_t begin = next++;
                 while (next < sorted.size() && sorted[next].row == sorted[begin].row) ++next;
                 duplicates += next - begin - 1;
                 groups.push_back({begin, next});
-                if (reader && !fill(groups.back(), lookup)) {
+                if (!readers.empty() && !fill(groups.back(), lookup)) {
                     ok = false;
                     break;
                 }
             }
-            if (ok && !extents.empty()) ok = reader->read(extents);
+            // Cache pinning and publication stay single-owner. Until join,
+            // each extent writes one unique (pinned slot, table part).
+            auto* pool = lookup ? options.lookup_pool : nullptr;
+            if (ok && !extents.empty()) {
+                if (pool && readers.size() > 1 && groups.size() >= LookupPool::threshold) {
+                    std::atomic<bool> failed{};
+                    pool->ranges(extents.size(), [&](unsigned lane, size_t begin, size_t end) noexcept {
+                        if (!readers[lane]->read(std::span(extents).subspan(begin, end - begin)))
+                            failed.store(true, std::memory_order_relaxed);
+                    });
+                    ok = !failed.load(std::memory_order_relaxed);
+                } else {
+                    ok = readers.front()->read(extents);
+                }
+            }
             {
                 std::lock_guard lock(mutex);
                 if (generation != gen) {
@@ -650,8 +694,16 @@ struct TieredTableStore::Impl {
             }
             // No entry becomes visible until all parts have arrived. The
             // pinned gather holds a separate copy through the decoder event.
+            // Only PageCache probes use shared mincore scratch. Every
+            // other group has immutable inputs and distinct output indices.
+            const bool parallel = pool && !file_cache && groups.size() >= LookupPool::threshold;
+            if (ok && parallel) {
+                pool->ranges(groups.size(), [&](unsigned, size_t begin, size_t end) noexcept {
+                    for (size_t i = begin; i < end; ++i) copy_group(groups[i], true);
+                });
+            }
             for (const auto& group : groups) {
-                if (ok && (lookup || file_cache)) ok = copy_group(group, lookup);
+                if (ok && !parallel && (lookup || file_cache)) ok = copy_group(group, lookup);
                 if (group.slot != none) cache.release(group.slot, ok);
             }
             if (!ok) return Status::Invalid;
@@ -686,7 +738,7 @@ TableResidency TieredTableStore::residency() const noexcept { return impl_->char
 std::span<const TableBacking> TieredTableStore::backings() const noexcept { return impl_->ranges; }
 TableStats TieredTableStore::stats() const noexcept {
     auto& p = *impl_;
-    return {p.reader ? p.reader->stats() : ReaderStats{}, p.hits.load(), p.misses.load(),
+    return {p.io_stats(), p.hits.load(), p.misses.load(),
             p.duplicates.load(), p.evictions.load(), p.prefetch_hits.load(), p.stale.load(),
             p.residency_misses.load(), p.major_faults.load()};
 }

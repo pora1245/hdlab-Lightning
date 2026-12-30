@@ -19,27 +19,9 @@
 #include <unordered_set>
 #include <vector>
 
-namespace hdlab::glimmer15::dflash2 {
+#include "glimmer15_pinned.cuh"
 
-// Fixed-size DMA storage. Lifetime is bounded by init/cleanup, including
-// partial initialization failures. The owner drains its stream before reset.
-template<class T>
-struct PinnedArray {
-    T* ptr{};
-    PinnedArray() = default;
-    PinnedArray(const PinnedArray&) = delete;
-    ~PinnedArray() { reset(); }
-    void reset() {
-        if (ptr) cudaFreeHost(ptr);
-        ptr = nullptr;
-    }
-    bool allocate(size_t n) {
-        reset();
-        return !n || cudaHostAlloc(&ptr, n * sizeof(T), cudaHostAllocDefault) == cudaSuccess;
-    }
-    T* data() { return ptr; }
-    T& operator[](size_t i) { return ptr[i]; }
-};
+namespace hdlab::glimmer15::dflash2 {
 
 inline uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1ull) & ~(a - 1ull); }
 
@@ -1837,48 +1819,79 @@ struct DFlash2Engine : DraftScratch {
                         uint32_t logit_rows, uint32_t limit, uint64_t headroom, Note note,
                         std::string* err, QueryMem query_mem, uint64_t min_free_bytes = (64ull << 20)) {
         const DraftInput device(d_block_toks, input_rows);
-        for (uint32_t len = 2; len <= limit + 1; ++len) {
+        // Priority order for tight VRAM headroom: capture single-slot (n=1) adaptive lengths
+        // first (limit+1, 16, 8, 4, 2, then remaining ascending), then multi-slot batches (n>1).
+        std::vector<uint32_t> len_order;
+        len_order.reserve(limit);
+        auto push_len = [&](uint32_t v) {
+            if (v < 2u || v > limit + 1u) return;
+            for (uint32_t x : len_order) if (x == v) return;
+            len_order.push_back(v);
+        };
+        push_len(limit + 1u);
+        push_len(16u);
+        push_len(8u);
+        push_len(4u);
+        push_len(2u);
+        for (uint32_t v = 2u; v <= limit + 1u; ++v) {
+            push_len(v);
+        }
+        // Returns: 1 = captured, 2 = low headroom / OOM (stop capturing), 0 = hard error.
+        auto capture_shape = [&](uint32_t n, uint32_t len) -> int {
+            size_t free_bytes = 0, total_bytes = 0;
+            if (!query_mem(free_bytes, total_bytes)) {
+                if (err) *err = "draft graph memory query failed";
+                return 0;
+            }
+            if (free_bytes < min_free_bytes + headroom) {
+                std::fprintf(stderr,
+                             "glimmer15: low local VRAM headroom (%.1f MiB), remaining draft shapes use eager\n",
+                             double(free_bytes) / 1048576.0);
+                return 2;
+            }
+            cudaGraph_t graph{};
+            cudaGraphExec_t exec{};
+            auto status = cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed);
+            if (status == cudaSuccess) {
+                const bool ok = run_blocks<true>(st, head, logits, logit_rows, n * len, n, {},
+                    {device.blocks, device.owners}, device.src, d_norm, d_picks, false, err, nullptr);
+                status = cudaStreamEndCapture(st, &graph);
+                if (ok && status == cudaSuccess) {
+                    note();
+                    status = cudaGraphInstantiate(&exec, graph, 0);
+                }
+                if (graph) cudaGraphDestroy(graph);
+                if (!ok && status == cudaSuccess) return 0;
+                if (status == cudaSuccess) status = cudaGraphUpload(exec, st);
+                if (status == cudaSuccess) status = cudaStreamSynchronize(st);
+            }
+            if (status != cudaSuccess) {
+                if (exec) cudaGraphExecDestroy(exec);
+                if (status == cudaErrorMemoryAllocation) {
+                    cudaGetLastError();
+                    if (err) err->clear();
+                    std::fprintf(stderr, "glimmer15: draft graph OOM, remaining shapes use eager\n");
+                    return 2;
+                }
+                if (err) *err = std::string("draft graph setup failed: ") + cudaGetErrorString(status);
+                return 0;
+            }
+            graphs.push_back({n, len, exec});
+            return 1;
+        };
+        for (uint32_t len : len_order) {
             const uint32_t cap = std::min(max_slots, batch_rows / len);
-            for (uint32_t n = 1; n <= cap; n = std::min(n * 2, cap)) {
-                size_t free_bytes = 0, total_bytes = 0;
-                if (!query_mem(free_bytes, total_bytes)) {
-                    if (err) *err = "draft graph memory query failed";
-                    return false;
-                }
-                if (free_bytes < min_free_bytes + headroom) {
-                    std::fprintf(stderr,
-                                 "glimmer15: low local VRAM headroom (%.1f MiB), remaining draft shapes use eager\n",
-                                 double(free_bytes) / 1048576.0);
-                    return true;
-                }
-                cudaGraph_t graph{};
-                cudaGraphExec_t exec{};
-                auto status = cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed);
-                if (status == cudaSuccess) {
-                    const bool ok = run_blocks<true>(st, head, logits, logit_rows, n * len, n, {},
-                        {device.blocks, device.owners}, device.src, d_norm, d_picks, false, err, nullptr);
-                    status = cudaStreamEndCapture(st, &graph);
-                    if (ok && status == cudaSuccess) {
-                        note();
-                        status = cudaGraphInstantiate(&exec, graph, 0);
-                    }
-                    if (graph) cudaGraphDestroy(graph);
-                    if (!ok && status == cudaSuccess) return false;
-                    if (status == cudaSuccess) status = cudaGraphUpload(exec, st);
-                    if (status == cudaSuccess) status = cudaStreamSynchronize(st);
-                }
-                if (status != cudaSuccess) {
-                    if (exec) cudaGraphExecDestroy(exec);
-                    if (status == cudaErrorMemoryAllocation) {
-                        cudaGetLastError();
-                        if (err) err->clear();
-                        std::fprintf(stderr, "glimmer15: draft graph OOM, remaining shapes use eager\n");
-                        return true;
-                    }
-                    if (err) *err = std::string("draft graph setup failed: ") + cudaGetErrorString(status);
-                    return false;
-                }
-                graphs.push_back({n, len, exec});
+            if (cap < 1u) continue;
+            const int rc = capture_shape(1u, len);
+            if (rc == 0) return false;
+            if (rc == 2) return true;
+        }
+        for (uint32_t len : len_order) {
+            const uint32_t cap = std::min(max_slots, batch_rows / len);
+            for (uint32_t n = 2u; n <= cap; n = std::min(n * 2u, cap)) {
+                const int rc = capture_shape(n, len);
+                if (rc == 0) return false;
+                if (rc == 2) return true;
                 if (n == cap) break;
             }
         }

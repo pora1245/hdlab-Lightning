@@ -8,7 +8,7 @@ at build time and make it discoverable by the dynamic loader at runtime.
 ```sh
 export HDLAB_BACKEND_LIB_DIR=/path/to/backend/lib
 export LD_LIBRARY_PATH="$HDLAB_BACKEND_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export CARGO_TARGET_DIR="${TMPDIR:-/tmp}/hdlab-cargo-target"
+export CARGO_TARGET_DIR=/dev/shm/hdlab-sportscar-ram/cargo-target
 cargo build --offline --locked -p hdlab-serve
 "$CARGO_TARGET_DIR/debug/hdlab-serve" \
   --profile configs/qwen38_fitq10_tp1_p1.toml --checkpoint /path/to/checkpoint \
@@ -27,8 +27,8 @@ neither set, all live requests share an unauthenticated tenant, including
 KV administration.
 
 The worker passes sealed JSON through `OpenC.manifest_fd`. The profile can
-override `ple_table` (default `int8row`) and `available_bytes` (default `0`,
-meaning use probed device memory). Probed device and rank limits still apply. A build using the
+override `ple_table` (default `int8row`) and `available_bytes` (default
+80 GiB). Probed device and rank limits still apply. A build using the
 bundled CPU fixture rejects live launches. The native loader must accept
 the JSON manifest and verify the checkpoint. Backend errors stop startup.
 
@@ -60,7 +60,7 @@ Unset `HDLAB_BACKEND_LIB_DIR` for these tests.
 Run from the checkout root with the prefetched Rust dependencies.
 
 ```sh
-export CARGO_TARGET_DIR="${TMPDIR:-/tmp}/hdlab-cargo-target"
+export CARGO_TARGET_DIR=/dev/shm/hdlab-sportscar-ram/cargo-target
 cargo test --workspace --offline --locked -- --nocapture
 bash tests/abi/abi_parity.sh
 cargo run --offline --locked -p hdlab-worker -- --self-test
@@ -83,9 +83,9 @@ exercise the request lifecycle without weights. Greedy text repeats
 the last message or prompt. For structured output the fixture proposes a
 minimal value and checks it against a tokenizer-specific llguidance mask.
 It rejects schemas for which it cannot produce a valid example. Vision
-accepts inline PNG and JPEG data URIs and uses a bounded mock RGB tile
-recipe. The three Qwen configurations are candidate plans for integration
-with a native driver and verified assets.
+accepts inline PNG, JPEG, WebP, and static GIF data URIs and uses a bounded
+mock RGB tile recipe. The three Qwen configurations are candidate plans for
+integration with a native driver and verified assets.
 
 Pass a profile to exercise the Rust control plane in the CPU fixture.
 

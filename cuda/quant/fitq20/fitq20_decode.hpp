@@ -51,6 +51,13 @@ HDLAB_HD uint32_t fine_word(const uint32_t* pw, uint32_t t, uint32_t f_bits) {
     return ((gp[1] >> 7) & 0x01010101u) | ((gp[2] >> 5) & 0x06060606u);
 }
 
+// Each byte holds at most 3*15. The masks prevent inter-byte carries
+// and expose three independent operands for IADD3 after the two products.
+HDLAB_HD uint32_t q3_nibble_sum(uint32_t a, uint32_t b) {
+    constexpr uint32_t mask = 0x0f0f0f0fu;
+    return (a & mask) + ((a >> 4) & mask) + (b & mask);
+}
+
 // Evaluate coarse 4-byte packed word for quad q (0 .. V/4 - 1) at phase ph.
 HDLAB_HD uint32_t eval_coarse_quad(ModeId mode, uint32_t state, uint32_t ph, uint32_t q) {
     const uint32_t A = state * K0(ph);
@@ -69,7 +76,7 @@ HDLAB_HD uint32_t eval_coarse_quad(ModeId mode, uint32_t state, uint32_t ph, uin
     }
     case ModeId::Q3: {
         const uint32_t Bw = state * K1(ph);
-        return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+        return q3_nibble_sum(A, Bw);
     }
     case ModeId::Q4: {
         const uint32_t Bw = state * K1(ph);

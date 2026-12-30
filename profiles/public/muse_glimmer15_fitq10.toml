@@ -1,0 +1,9 @@
+[model]
+enabled = ["muse_glimmer15"]
+
+[quant]
+enabled = ["fitq10"]
+
+[capabilities]
+vision = true
+drafter_binding = "dynamic"

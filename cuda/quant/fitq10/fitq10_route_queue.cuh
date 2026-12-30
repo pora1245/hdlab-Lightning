@@ -366,7 +366,8 @@ __device__ __forceinline__ unsigned* rs_counters(Queue* queue,unsigned slots) {
 template<unsigned experts, unsigned top_k>
 inline constexpr unsigned decode_threads = experts > 32*top_k ? experts : 32*top_k;
 
-template<unsigned experts,unsigned top_k,unsigned T,unsigned gu_chunks = 0>
+template<unsigned experts,unsigned top_k,unsigned T,unsigned gu_chunks = 0,
+         unsigned counter_bytes = lists*sizeof(uint16_t)>
 __global__ void group_decode_routes(const Route* routes,unsigned slots,Queue* queue,
                                     const ExpertDesc* table
 #if HDLAB_FAST_FMAD
@@ -375,8 +376,8 @@ __global__ void group_decode_routes(const Route* routes,unsigned slots,Queue* qu
                                     ) {
     static_assert(T == 8 || T == 16);
     static_assert(top_k >= 4 && experts <= 512 && experts%32 == 0);
-    // The projection disables split jobs when counters cannot share list storage.
-    constexpr unsigned counters = gu_chunks*sizeof(unsigned) <= lists*sizeof(uint16_t) ? gu_chunks : 0;
+    // By default counters share list storage. Wider queues supply their reserved bytes per slot.
+    constexpr unsigned counters = gu_chunks*sizeof(unsigned) <= counter_bytes ? gu_chunks : 0;
     constexpr unsigned threads = decode_threads<experts,top_k>;
     __shared__ unsigned masks[experts], starts[experts];
     __shared__ unsigned totals[threads/32], bins[32];

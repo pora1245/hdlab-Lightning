@@ -42,7 +42,7 @@ from check_spill_and_regs import parse_ptxas
 
 entries = parse_ptxas("\n".join(Path(path).read_text() for path in sys.argv[1:]))
 expected = ("acquire_ticket", "sync_phase", "scatter", "local_reduce", "pack_block64_int8",
-            "gather", "push_bank", "unpack_bank", "check_pair_merge", "check_head_merge")
+            "gather", "push_bf16", "encode_rows", "decode_rows", "push_bank", "unpack_bank", "check_pair_merge", "check_head_merge")
 if len(entries) != len(expected) or any(
     sum(name in symbol for symbol in entries) != 1 for name in expected
 ):

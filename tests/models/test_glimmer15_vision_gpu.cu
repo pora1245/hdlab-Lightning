@@ -65,8 +65,8 @@ static void check_down(cudaStream_t st, qlinear::Context ctx, const Layout& layo
     check(cudaFree(src));check(cudaFree(dst));
 }
 int main(int argc,char** argv) try {
-    auto c=Layout::open(argc>1?argv[1]:"./vision_t4/vision_t4.fitq",false);
-    std::string root=argc>2?argv[2]:"./vision_oracle";
+    auto c=Layout::open(argc>1?argv[1]:"/srv/hot/models/fitq-glimmer15/vision_t4/vision_t4.fitq",false);
+    std::string root=argc>2?argv[2]:"/srv/hot/workspaces/hdlab-lightning-phase3-handoff/vision_oracle";
     if(fitq10::init_sm80()!=DispatchStatus::Ok)throw std::runtime_error("FITQ init");
     cudaStream_t st;check(cudaStreamCreate(&st));
     qlinear::Context ctx{};

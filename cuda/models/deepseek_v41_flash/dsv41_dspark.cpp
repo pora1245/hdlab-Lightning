@@ -1,11 +1,30 @@
 #include "dsv41_dspark.hpp"
 #include "dsv41_index.hpp"
+#if HDLAB_DSV41_QUANT_FITQ20
+#include "dsv41_fitq20.hpp"
+#endif
 #include <memory>
-#include <random>
+#include <cmath>
 namespace hdlab::dsv41 {
 std::array<float, 5376> validate_mtp(const Config &c) {
     using namespace checkpoint;
     using Type = safetensors::Dtype;
+#if HDLAB_DSV41_QUANT_FITQ20
+    if (c.format == CheckpointFormat::Fitq20) {
+        auto cp = inspect_fitq20_checkpoint(c.root, true);
+        auto &t = cp.container.tensor("mtp.2.confidence_head.proj.weight");
+        cp.container.verify_tensor(t.name);
+        std::array<float, 5376> out{};
+        expect(t.kind == fitq20::Kind::Exact && t.dtype == "BF16" &&
+               t.part("data").nbytes == out.size()*2, t.name);
+        auto *data = t.part("data").ptr;
+        for (size_t i=0; i<out.size(); ++i) {
+            out[i] = std::bit_cast<float>(uint32_t(data[i*2]) << 16 | uint32_t(data[i*2+1]) << 24);
+            expect(std::isfinite(out[i]), t.name);
+        }
+        return out;
+    }
+#endif
     struct Shard {
         safetensors::MappedShard map;
         std::unordered_map<string, safetensors::TensorView> tensors;
@@ -71,134 +90,5 @@ std::array<float, 5376> validate_mtp(const Config &c) {
     }
     expect(!entries, "MTP schema");
     return out;
-}
-double exponentiate(std::span<float> values, float maximum, float temperature) {
-    double sum = 0;
-    for (auto &x : values) {
-        x = std::exp((x - maximum) / temperature);
-        sum += x;
-    }
-    return sum;
-}
-std::vector<Pair> candidates_for(std::span<const float> v, double sum, int offset, unsigned k) {
-    std::vector<Pair> pairs(v.size());
-    for (unsigned i = 0; i < v.size(); i++)
-        pairs[i] = {float(v[i] / sum), offset + i};
-    k = std::min(k, unsigned(v.size()));
-    std::partial_sort(pairs.begin(), pairs.begin() + k, pairs.end(), comm::scored_pair_before);
-    pairs.resize(k);
-    return pairs;
-}
-namespace {
-double uniform(uint64_t seed) {
-    return (std::mt19937_64(seed)() >> 11) * 0x1p-53;
-}
-constexpr Pair pad{-INFINITY, UINT32_MAX};
-struct Prefix {
-    uint64_t count{};
-    double mass{};
-};
-} // namespace
-int distributed_draw(std::span<const float> values, int rank, Sampling s, const Gather &gather) {
-    return distributed_draw(values, rank, s, PartitionPlan::uniform(), gather);
-}
-int distributed_draw(std::span<const float> values, int rank, Sampling s, const PartitionPlan &plan,
-                     const Gather &gather) {
-    auto v = plan.head[rank];
-    if (values.size() != unsigned(v.rows))
-        throw std::invalid_argument("wrong sampling shard");
-    double peak = *std::max_element(values.begin(), values.end()), all[3];
-    gather(&peak, all, 8);
-    std::vector<float> local(values.begin(), values.end());
-    double sum = exponentiate(local, std::max({all[0], all[1], all[2]}), s.temperature);
-    gather(&sum, all, 8);
-    auto k = s.count();
-    auto pairs = candidates_for(local, all[0] + all[1] + all[2], v.offset, k);
-    auto before = comm::scored_pair_before;
-    if (k <= 512) {
-        std::vector<Pair> merged(3 * k);
-        gather(pairs.data(), merged.data(), k * sizeof(Pair));
-        std::partial_sort(merged.begin(), merged.begin() + k, merged.end(), before);
-        double total = 0, mass = 0;
-        for (unsigned i = 0; i < k; i++)
-            total += merged[i].score;
-        for (unsigned i = 0; i < k; i++) {
-            mass += merged[i].score;
-            if (mass >= total * s.top_p)
-                break;
-        }
-        double u = uniform(s.seed) * mass, cdf = 0;
-        for (unsigned i = 0; i < k; i++) {
-            cdf += merged[i].score;
-            if (cdf > u)
-                return merged[i].global_id;
-        }
-        throw std::runtime_error("invalid sampling mass");
-    }
-    // Every 256th local pair bounds an interval of at most 256 candidates
-    // per rank. Exchange prefix statistics at the union of these pivots,
-    // then fetch only the intervals containing K, the nucleus cut and draw.
-    // The global ID is part of the ordering even for equal probabilities.
-    constexpr unsigned block = 256;
-    unsigned max_rows = std::max({plan.head[0].rows, plan.head[1].rows, plan.head[2].rows});
-    unsigned n = std::min(k, max_rows) / block;
-    std::vector<Pair> sample(n, pad), pivots(3 * n);
-    for (unsigned i = 0; i < pairs.size() / block; i++)
-        sample[i] = pairs[(i + 1) * block - 1];
-    gather(sample.data(), pivots.data(), n * sizeof(Pair));
-    std::sort(pivots.begin(), pivots.end(), before);
-    pivots.push_back(pad);
-    size_t length = pivots.size();
-    std::vector<Prefix> prefix(length), stats(3 * length), global(length + 1);
-    Prefix p;
-    for (size_t i = 0; i < length; i++) {
-        while (p.count < pairs.size() && !before(pivots[i], pairs[p.count])) {
-            p.mass += pairs[p.count].score;
-            ++p.count;
-        }
-        prefix[i] = p;
-    }
-    gather(prefix.data(), stats.data(), length * sizeof(Prefix));
-    for (size_t i = 0; i < length; i++)
-        for (int r = 0; r < 3; r++) {
-            auto part = stats[r * length + i];
-            global[i + 1].count += part.count;
-            global[i + 1].mass += part.mass;
-        }
-    auto locate = [&](auto reached) {
-        size_t i = 0;
-        while (i < length && !reached(global[i + 1]))
-            ++i;
-        if (i == length)
-            throw std::runtime_error("sampling cut outside vocabulary");
-        size_t start = i ? prefix[i - 1].count : 0, count = prefix[i].count - start;
-        if (count > block)
-            throw std::runtime_error("invalid sampling interval");
-        std::array<Pair, block> send;
-        send.fill(pad);
-        std::copy_n(pairs.begin() + start, count, send.begin());
-        std::array<Pair, 3 * block> merged;
-        gather(send.data(), merged.data(), sizeof(send));
-        std::sort(merged.begin(), merged.end(), before);
-        Prefix cursor = global[i];
-        Pair chosen = pad;
-        for (auto candidate : merged) {
-            if (candidate.global_id == UINT32_MAX)
-                break;
-            chosen = candidate;
-            cursor.mass += candidate.score;
-            ++cursor.count;
-            if (reached(cursor))
-                break;
-        }
-        if (chosen.global_id == UINT32_MAX)
-            throw std::runtime_error("empty sampling interval");
-        return std::pair{cursor.mass, chosen.global_id};
-    };
-    double mass = k == 129280 ? global.back().mass : locate([&](Prefix x) { return x.count >= k; }).first;
-    if (s.top_p < 1)
-        mass = locate([&](Prefix x) { return x.mass >= s.top_p * mass; }).first;
-    double u = uniform(s.seed) * mass;
-    return locate([&](Prefix x) { return x.mass > u; }).second;
 }
 } // namespace hdlab::dsv41

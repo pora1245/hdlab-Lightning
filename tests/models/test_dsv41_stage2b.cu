@@ -30,6 +30,7 @@ int main(int argc, char **argv) try {
     }
     require(prompts.size() == 5, "four prompts and long-context filler required");
     Options opts{argv[1], argv[2], hybrid_first ? hdlab::TableMode::Hybrid : hdlab::TableMode::NvmeCache};
+    opts.device_ids = {0, 1, 2};
     opts.debug_check_rank_determinism = true;
     auto start = Clock::now();
     Engine e(opts);

@@ -95,6 +95,13 @@ pub fn rank_budget(
     let residual = free
         .checked_sub(p - kv.separate_draft)
         .context("page pool exceeds rank")?;
+    // Use the backend's physical scratch size directly. Strip only the
+    // current page payload from the reported peak for the next pool probe.
+    let fixed_peak = r
+        .init_peak_bytes
+        .max(r.serve_peak_bytes)
+        .saturating_sub(r.P);
+    let pool_ceiling = free.min(usable - r.G - fixed_peak);
     Ok(RankBudget {
         w: r.W,
         f: r.F,
@@ -105,7 +112,7 @@ pub fn rank_budget(
         g: r.G,
         usable,
         residual,
-        page_limit: free / r.page_bytes,
+        page_limit: pool_ceiling / r.page_bytes,
     })
 }
 #[derive(Clone, Debug)]
@@ -540,6 +547,24 @@ impl Parked {
 
 pub const DSPARK_MAX_K: u32 = 6;
 pub const DFLASH2_MAX_K: u32 = 15;
+pub const MAX_CHUNK_TOKENS: u32 = 16384;
+pub const HYBRID_HOT_ERROR: &str = "moe_balance=hybrid_hot is not yet supported for live GPU routing (use auto, ep, sm_weighted, or column_split)";
+// @card model_deepseek_v41_flash
+pub const DEEPSEEK_MAX_K: u32 = 63;
+// @end
+
+fn auto_mode() -> String {
+    "auto".into()
+}
+fn enabled() -> bool {
+    true
+}
+fn default_lpm_max_skips() -> u32 {
+    crate::scheduler::LpmAdmissionPolicy::default().max_skips
+}
+fn default_lpm_max_wait_ms() -> u64 {
+    crate::scheduler::LpmAdmissionPolicy::default().max_wait_ms
+}
 
 fn single_slot() -> u32 {
     1
@@ -557,6 +582,7 @@ pub fn valid_draft_tree_spec(raw: &str) -> bool {
         || value == "0"
         || value.eq_ignore_ascii_case("off")
         || value.eq_ignore_ascii_case("linear")
+        || value.eq_ignore_ascii_case("auto")
         || value.eq_ignore_ascii_case("ddtree")
     {
         return true;
@@ -579,12 +605,21 @@ pub fn valid_draft_tree_spec(raw: &str) -> bool {
     branches > 0
 }
 
-fn default_draft_max_k() -> u32 {
-    DSPARK_MAX_K
+fn typical_eps() -> f32 {
+    0.09
+}
+fn typical_alpha() -> f32 {
+    0.3
+}
+fn default_priority_sm_pct() -> f32 {
+    28.0
+}
+fn dbo_rows() -> u32 {
+    32
 }
 
-fn deserialize_draft_max_k<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    Ok(u32::deserialize(d)?.clamp(1, DFLASH2_MAX_K))
+fn default_draft_max_k() -> u32 {
+    DSPARK_MAX_K
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -599,6 +634,28 @@ pub struct Profile {
     pub model: String,
     pub quant: String,
     pub tp: u32,
+    #[serde(default = "auto_mode")]
+    pub attn_mode: String,
+    #[serde(default = "auto_mode")]
+    pub moe_balance: String,
+    #[serde(default = "auto_mode")]
+    pub comm_mode: String,
+    #[serde(default = "enabled")]
+    pub engram_prefetch: bool,
+    #[serde(default)]
+    pub engram_dir: Option<String>,
+    #[serde(default)]
+    pub ram_kv_offload: bool,
+    #[serde(default)]
+    pub ram_kv_budget_bytes: Option<u64>,
+    // @card model_deepseek_v41_flash
+    #[serde(default = "enabled")]
+    pub tp_fused_ar: bool,
+    // @end
+    #[serde(default = "default_lpm_max_skips")]
+    pub lpm_max_skips: u32,
+    #[serde(default = "default_lpm_max_wait_ms")]
+    pub lpm_max_wait_ms: u64,
     pub n_active: u32,
     pub n_pm: u32,
     pub n_transit: u32,
@@ -632,23 +689,80 @@ pub struct Profile {
     #[serde(default)]
     pub long_context_tokens: Option<u64>,
     pub draft: String,
-    /// Optional DFlash-2 tree layout (e.g. "11,2,1,1", "7,2,1,1", or "linear"/"0" to disable).
+    /// Optional DFlash-2 tree layout ("auto"/"ddtree", "11,2,1,1", "4,2,1", or "linear"/"0" to disable).
     #[serde(default)]
     pub draft_tree: Option<String>,
     #[serde(default)]
     pub draft_confidence_threshold: f32,
-    #[serde(default)]
+    #[serde(default, alias = "draft_cum_conf")]
     pub draft_cumulative_confidence_threshold: f32,
-    #[serde(
-        default = "default_draft_max_k",
-        deserialize_with = "deserialize_draft_max_k"
-    )]
+    #[serde(default = "default_draft_max_k")]
     pub draft_max_k: u32,
     #[serde(default = "single_slot")]
     pub draft_auto_max_active: u32,
     /// Maximum verification rows per batch, including one per active request. Zero disables the limit.
     #[serde(default)]
     pub draft_verify_row_budget: u32,
+    #[serde(default)]
+    pub prompt_lookup: bool,
+    #[serde(default)]
+    pub suffix_draft: bool,
+    #[serde(default)]
+    pub token_recycle: bool,
+    #[serde(default)]
+    pub copy_verify: bool,
+    #[serde(default)]
+    pub varlen_verify_budget: bool,
+    /// Minimum calibrated probability of reaching a verify row. Zero disables masking.
+    #[serde(default)]
+    pub dead_row_tau: f32,
+    #[serde(default)]
+    pub drafter_ko: Option<String>,
+    #[serde(default)]
+    pub drafter_batch: Option<String>,
+    #[serde(default = "enabled")]
+    pub relax_thinking_only: bool,
+    #[serde(default)]
+    pub relax_topk: u32,
+    #[serde(default)]
+    pub relax_logit_delta: f32,
+    #[serde(default = "enabled")]
+    pub relax_auto_backoff: bool,
+    #[serde(default)]
+    pub draft_typical: bool,
+    #[serde(default = "typical_eps")]
+    pub draft_typical_eps: f32,
+    #[serde(default = "typical_alpha")]
+    pub draft_typical_alpha: f32,
+    #[serde(default)]
+    pub draft_fuzzy_js: f32,
+    #[serde(default)]
+    pub moe_mass_threshold: f32,
+    #[serde(default = "single_slot")]
+    pub moe_min_experts: u32,
+    #[serde(default)]
+    pub moe_relative_drop: f32,
+    #[serde(default)]
+    pub moe_renorm: bool,
+    #[serde(default)]
+    pub sere_threshold: f32,
+    #[serde(default)]
+    pub yoco_replay_tokens: u32,
+    #[serde(default)]
+    pub prefill_ced_mode: Option<crate::prefill::CedMode>,
+    #[serde(default)]
+    pub green_ctx: bool,
+    #[serde(default = "default_priority_sm_pct")]
+    pub priority_sm_pct: f32,
+    #[serde(default, alias = "green_priority_sms")]
+    pub priority_sm_count: u32,
+    #[serde(default)]
+    pub dbo: bool,
+    #[serde(default = "dbo_rows")]
+    pub dbo_min_rows: u32,
+    /// Bound from the checkpoint tokenizer before worker launch.
+    #[serde(default)]
+    pub spec_boundaries: crate::spec_relax::Boundaries,
     /// Cost in ordinary single-token decode steps per proposal and verification.
     #[serde(default = "default_proposal_cost")]
     pub draft_proposal_cost: f32,
@@ -750,6 +864,7 @@ pub fn parse_vram_bytes(raw: &str) -> Result<u64> {
 }
 
 impl Profile {
+    // @card internal
     pub fn deepseek_v41(&self) -> bool {
         matches!(
             self.model.as_str(),
@@ -765,29 +880,154 @@ impl Profile {
             "gemma-4-31b" | "gemma4-31b" | "gemma4" | "gemma-4-31b-it" | "gemma-4-31b-bf16"
         )
     }
+    // @end
     pub fn glimmer(&self) -> bool {
         matches!(
             self.model.as_str(),
             "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
         )
     }
+    pub fn no_learn(&self) -> bool {
+        self.prompt_lookup || self.suffix_draft || self.token_recycle || self.copy_verify
+    }
+    pub fn relax_enabled(&self) -> bool {
+        self.relax_topk > 0 || self.draft_typical || self.draft_fuzzy_js > 0.
+    }
+    pub fn spec_planning(&self) -> bool {
+        // @card model_deepseek_v41_flash
+        self.deepseek_v41()
+            && (matches!(self.draft.as_str(), "dflash2" | "eagle3")
+                || self.no_learn()
+                || self.varlen_verify_budget
+                || self.relax_enabled()
+                || self.green_ctx
+                || self.drafter_batch.is_some()
+                || self.drafter_ko.is_some())
+        // @end false
+    }
+    /// Native ingestion must keep every resident decode lane synchronized
+    /// even when this round's planner chooses only a subset for proposals.
+    pub fn draft_max_active(&self, explicit: Option<u32>) -> u32 {
+        let limit = explicit.unwrap_or(self.draft_auto_max_active);
+        if self.spec_planning() {
+            limit.max(self.n_active + self.n_pm)
+        } else {
+            limit
+        }
+    }
+    pub fn priority_chain(&self) -> bool {
+        // @card model_deepseek_v41_flash
+        self.deepseek_v41()
+            && self.n_pm > 0
+            && (self.green_ctx
+                || self.drafter_ko.is_some()
+                || self.draft == "dflash2"
+                || self.no_learn())
+        // @end false
+    }
+    pub fn verify_depth(&self) -> u32 {
+        // @card model_deepseek_v41_flash
+        if self.deepseek_v41() && self.copy_verify {
+            DEEPSEEK_MAX_K
+        } else {
+            self.draft_max_k
+        }
+        // @end self.draft_max_k
+    }
+    pub fn verify_slots(&self) -> u32 {
+        if self.no_learn() && self.n_verify_cap == 0 {
+            self.n_active.min(8)
+        } else {
+            self.n_verify_cap
+        }
+    }
     pub fn dspark(&self) -> bool {
-        matches!(
+        // @card capability_drafter
+        #[allow(unused_mut)]
+        let mut on = matches!(
             self.draft.as_str(),
             "block-tap" | "dspark" | "dflash2" | "native-dspark"
-        )
+        );
+        // @card model_deepseek_v41_flash
+        on |= self.deepseek_v41() && self.draft == "eagle3";
+        // @end
+        on
+        // @end false
     }
     pub fn load(source: &str) -> Result<Self> {
-        let mut p: Self = toml::from_str(source)?;
+        let mut p = Self::parse_for_overrides(source)?;
+        // @card capability_drafter
+        p.resolve_drafters();
+        // @end
+        p.resolve_verification();
+        p.validate()?;
+        Ok(p)
+    }
+    // @card capability_drafter
+    pub fn resolve_drafters(&mut self) {
+        // @card model_deepseek_v41_flash
+        if !self.deepseek_v41() {
+            return;
+        }
+        if self.draft == "off" && (self.drafter_ko.is_some() || self.drafter_batch.is_some()) {
+            self.draft = if self.drafter_ko.is_some() {
+                "dflash2"
+            } else {
+                "eagle3"
+            }
+            .into();
+            if self.n_verify_cap == 0 {
+                self.n_verify_cap = self.n_active.min(8);
+            }
+        }
+        if self.drafter_path.is_none() {
+            self.drafter_path = match self.draft.as_str() {
+                "dflash2" => self.drafter_ko.clone(),
+                "eagle3" => self.drafter_batch.clone(),
+                _ => None,
+            };
+        }
+        // @end
+    }
+    // @end
+    pub fn resolve_verification(&mut self) {
+        // @card model_deepseek_v41_flash
+        if self.deepseek_v41() && self.draft == "off" && !self.no_learn() {
+            self.dead_row_tau = 0.;
+        }
+        // @end
+    }
+    /// Merge CLI and environment settings before validating the effective profile.
+    pub fn parse_for_overrides(source: &str) -> Result<Self> {
+        let table: toml::Table = toml::from_str(source)?;
+        let has_tau = table.contains_key("dead_row_tau");
+        let mut p: Self = table.try_into()?;
+        // @card model_deepseek_v41_flash
+        if has_tau {
+            ensure!(p.deepseek_v41(), "dead_row_tau requires DeepSeek V4.1");
+        } else if p.deepseek_v41() {
+            // Finalize after CLI/environment switches select the verification route.
+            p.dead_row_tau = 0.05;
+        }
+        // @end ensure!(!has_tau, "dead_row_tau unsupported");
         if p.glimmer() && std::env::var("HDLAB_GLIMMER_KV_BF16").as_deref() == Ok("1") {
             p.execution.kv_format = crate::state::KvFormat::Bf16;
             p.execution.draft_kv_format = crate::state::KvFormat::Bf16;
             p.execution.v_rot_enabled = false;
         }
-        if p.draft != "dflash2" {
-            p.draft_max_k = p.draft_max_k.min(DSPARK_MAX_K);
+        // @card capability_drafter
+        // @card model_deepseek_v41_flash
+        let clamp_k = !p.deepseek_v41();
+        // @end let clamp_k = true;
+        if clamp_k {
+            let limit = if p.draft == "dflash2" {
+                DFLASH2_MAX_K
+            } else {
+                DSPARK_MAX_K
+            };
+            p.draft_max_k = p.draft_max_k.clamp(1, limit);
         }
-        p.validate()?;
+        // @end
         Ok(p)
     }
     pub fn min_kv_pool_tokens(&self) -> u64 {
@@ -799,6 +1039,106 @@ impl Profile {
     }
     pub fn validate(&self) -> Result<()> {
         self.execution.validate_for_ranks(self.tp)?;
+        // @card model_deepseek_v41_flash
+        ensure!(
+            (0.0..=1.0).contains(&self.dead_row_tau)
+                && (self.deepseek_v41() || self.dead_row_tau == 0.),
+            "dead_row_tau must be in 0..=1 and requires DeepSeek V4.1"
+        );
+        // @end ensure!(self.dead_row_tau == 0., "dead_row_tau unsupported");
+        ensure!(
+            self.relax_topk <= 20
+                && self.relax_logit_delta.is_finite()
+                && self.relax_logit_delta >= 0.,
+            "invalid relax_topk (0..=20) or relax_logit_delta"
+        );
+        for (name, v) in [
+            ("draft_typical_eps", self.draft_typical_eps),
+            ("draft_typical_alpha", self.draft_typical_alpha),
+            ("moe_mass_threshold", self.moe_mass_threshold),
+            ("moe_relative_drop", self.moe_relative_drop),
+            ("sere_threshold", self.sere_threshold),
+        ] {
+            ensure!((0.0..=1.).contains(&v), "invalid {name}, expected 0..=1");
+        }
+        ensure!(
+            (0.0..=std::f32::consts::LN_2).contains(&self.draft_fuzzy_js),
+            "invalid draft_fuzzy_js"
+        );
+        ensure!(
+            (1..=256).contains(&self.moe_min_experts),
+            "invalid moe_min_experts"
+        );
+        ensure!(
+            (0.0..=100.).contains(&self.priority_sm_pct) && self.priority_sm_count <= 1024,
+            "invalid priority SM reservation"
+        );
+        ensure!(
+            !self.green_ctx
+                || self.priority_sm_count != 0
+                || (self.priority_sm_pct > 0.0 && self.priority_sm_pct < 100.0),
+            "priority_sm_pct must be strictly between 0 and 100 when green_ctx uses a percentage"
+        );
+        // @card model_deepseek_v41_flash
+        ensure!(
+            !self.deepseek_v41()
+                || !matches!(
+                    self.draft.as_str(),
+                    "native-dspark" | "dspark" | "block-tap"
+                )
+                || (self.drafter_path.is_none()
+                    && self.drafter_ko.is_none()
+                    && self.drafter_batch.is_none()),
+            "native DSpark cannot be combined with an external drafter; set draft = \"dflash2\" or \"eagle3\""
+        );
+        // @end
+        ensure!(
+            (1..=MAX_CHUNK_TOKENS).contains(&self.dbo_min_rows),
+            "invalid dbo_min_rows"
+        );
+        ensure!(
+            self.yoco_replay_tokens <= 1_048_576,
+            "invalid yoco_replay_tokens"
+        );
+        ensure!(
+            self.yoco_replay_tokens == 0 || self.prefill_ced_mode.is_none(),
+            "legacy replay conflicts with CED mode"
+        );
+        for path in [&self.drafter_ko, &self.drafter_batch]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(!path.trim().is_empty(), "empty dual drafter path");
+        }
+        if self.no_learn()
+            || self.varlen_verify_budget
+            || self.relax_enabled()
+            || self.moe_mass_threshold != 0.
+            || self.moe_min_experts != single_slot()
+            || self.moe_relative_drop != 0.
+            || self.moe_renorm
+            || self.sere_threshold != 0.
+            || self.yoco_replay_tokens != 0
+            || self.prefill_ced_mode.is_some()
+            || self.green_ctx
+            || self.priority_sm_pct != default_priority_sm_pct()
+            || self.priority_sm_count != 0
+            || self.dbo
+            || self.dbo_min_rows != dbo_rows()
+            || self.drafter_ko.is_some()
+            || self.drafter_batch.is_some()
+        {
+            // @card model_deepseek_v41_flash
+            ensure!(
+                self.deepseek_v41(),
+                "Step 2/3 planning requires DeepSeek V4.1"
+            );
+            ensure!(
+                (1..=DEEPSEEK_MAX_K).contains(&self.draft_max_k),
+                "invalid draft depth"
+            );
+            // @end anyhow::bail!("unsupported planning option");
+        }
         ensure!(
             (0.0..=1.0).contains(&self.draft_confidence_threshold),
             "invalid draft confidence threshold"
@@ -808,8 +1148,14 @@ impl Profile {
             "invalid cumulative draft confidence threshold"
         );
         if self.draft_verify_row_budget > 0 {
+            // Native MTP shares the target arena. Switching it off can retain
+            // the profile's row budget when no verification slots are enabled.
+            // @card internal
+            let inactive_native = self.deepseek_v41() && self.n_verify_cap == 0;
+            // @end let inactive_native = false;
             ensure!(
-                self.draft != "off" && self.draft_verify_row_budget <= self.chunk_tokens,
+                (self.draft != "off" || inactive_native || self.no_learn())
+                    && self.draft_verify_row_budget <= self.chunk_tokens,
                 "invalid draft verify row budget"
             );
         }
@@ -828,13 +1174,48 @@ impl Profile {
         ensure!(self.ple_table.as_ref().is_none_or(|t| !t.is_empty()));
         self.watermarks.validate()?;
         ensure!(
-            !self.model.trim().is_empty()
-                && (matches!(self.quant.as_str(), "fitq10" | "fitq20" | "bf16" | "fractional_q4")
-                    || (self.deepseek_v41() && self.quant == "fitq_hybrid"))
+            matches!(self.attn_mode.as_str(), "auto" | "tp" | "dp"),
+            "invalid attn_mode"
         );
-        if self.quant == "fitq20" {
-            ensure!(self.glimmer(), "fitq20 profile is currently supported for muse-glimmer-1.5");
+        ensure!(self.moe_balance != "hybrid_hot", "{HYBRID_HOT_ERROR}");
+        ensure!(
+            matches!(
+                self.moe_balance.as_str(),
+                "auto" | "ep" | "sm_weighted" | "column_split"
+            ),
+            "invalid moe_balance"
+        );
+        ensure!(
+            matches!(
+                self.comm_mode.as_str(),
+                "auto" | "direct" | "staged" | "push" | "ce_ring" | "host_mailbox"
+            ),
+            "invalid comm_mode"
+        );
+        ensure!(
+            self.engram_dir
+                .as_ref()
+                .is_none_or(|s| !s.trim().is_empty()),
+            "empty engram_dir"
+        );
+        ensure!(!self.model.trim().is_empty());
+        #[allow(unused_mut)]
+        let mut valid_quant = matches!(self.quant.as_str(), "bf16" | "fractional_q4");
+        // @card quant_fitq10
+        valid_quant |= self.quant == "fitq10";
+        // @end
+        // @card quant_fitq20
+        valid_quant |= self.glimmer() && self.quant == "fitq20";
+        // @end
+        // @card model_deepseek_v41_flash
+        if self.deepseek_v41() {
+            valid_quant = matches!(
+                self.quant.as_str(),
+                "auto" | "fitq20" | "mxfp4_fp8" | "mxfp4" | "fitq_hybrid" | "fitq10"
+            );
         }
+        // @end
+        ensure!(valid_quant, "invalid quant for model");
         ensure!(self.graph_count <= 2);
         let (active, unused) = self.graph_rows.split_at(self.graph_count as usize);
         ensure!(unused.iter().all(|&rows| rows == 0));
@@ -855,11 +1236,11 @@ impl Profile {
                     .is_some()
                 && self.n_transit > 0
                 && self.min_context > 0
-                && self.chunk_tokens > 0
+                && (1..=MAX_CHUNK_TOKENS).contains(&self.chunk_tokens)
                 && self.chunk_tokens.is_multiple_of(64)
         );
         ensure!(
-            matches!(self.boundary, 512 | 1024 | 2048 | 4096 | 8192)
+            matches!(self.boundary, 512 | 1024 | 2048 | 4096 | 8192 | 16384)
                 && matches!(
                     self.table_mode.as_str(),
                     "ram" | "hybrid" | "nvme-cache" | "page_cache"
@@ -868,14 +1249,17 @@ impl Profile {
         ensure!(
             (self.dspark() || matches!(self.draft.as_str(), "off" | "external-mtp"))
                 && self.n_verify_cap <= self.n_active
-                && (self.draft != "off" || self.n_verify_cap == 0)
+                && (self.draft != "off" || self.n_verify_cap == 0 || self.no_learn())
         );
         if let Some(path) = &self.vision_path {
+            // @card internal
             ensure!(self.model == "qwen38-fn" && self.vision && !path.trim().is_empty());
+            // @end let _ = path; anyhow::bail!("vision_path unavailable in this pack");
         }
         if let Some(path) = &self.drafter_path {
             ensure!(self.draft != "off" && !path.trim().is_empty());
         }
+        // @card internal
         if self.gemma4() {
             ensure!(
                 self.quant == "bf16"
@@ -892,27 +1276,41 @@ impl Profile {
                     && self.tp == 1
             );
         }
+        // @end
+        // @card model_deepseek_v41_flash
         if self.deepseek_v41() {
             ensure!(
-                self.quant == "fitq_hybrid"
-                    && self.tp == 3
+                (1..=4).contains(&self.tp)
                     && !self.vision
-                    && self.graph_count == 0
-                    && self.execution.cp_kv_degree == 1
-                    && self.n_active <= 16
-                    && self.n_pm <= 1
-                    && self.chunk_tokens <= 3072
+                    && (self.graph_count < 2 || self.graph_rows[0] < self.graph_rows[1])
+                    && self.n_active <= 128
+                    && self.n_pm <= 8
                     && self.execution.kv_format == crate::state::KvFormat::RhtInt8Kv
-                    && matches!(self.table_mode.as_str(), "hybrid" | "nvme-cache" | "ram")
-                    && self.drafter_path.is_none()
-                    && (self.draft == "off"
-                        || (self.draft == "native-dspark"
-                            && (1..=5).contains(&self.draft_max_k)
-                            && self.n_verify_cap > 0
-                            && self.draft_auto_max_active <= 16)),
+                    && matches!(self.table_mode.as_str(), "hybrid" | "nvme-cache" | "ram"),
                 "invalid DeepSeek V4.1 profile"
             );
+            if self.draft != "off" {
+                if self.drafter_path.is_none() {
+                    match self.draft.as_str() {
+                        "dflash2" => anyhow::bail!("dflash2 requires drafter_path or drafter_ko"),
+                        "eagle3" => anyhow::bail!("eagle3 requires drafter_path or drafter_batch"),
+                        _ => {}
+                    }
+                }
+                ensure!(
+                    self.dspark()
+                        && self.n_verify_cap > 0
+                        && (1..=DEEPSEEK_MAX_K).contains(&self.draft_max_k),
+                    "invalid DeepSeek V4.1 draft mode, depth or verification capacity"
+                );
+                ensure!(
+                    self.draft == "native-dspark" || self.drafter_path.is_some(),
+                    "external DeepSeek V4.1 drafter requires drafter_path"
+                );
+            }
         } else if self.draft == "dflash2" {
+        // @end if self.draft == "dflash2" {
+            ensure!((1..=DFLASH2_MAX_K).contains(&self.draft_max_k));
             ensure!(matches!(
                 self.model.as_str(),
                 "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
@@ -926,6 +1324,7 @@ impl Profile {
                 self.execution.draft_kv_format,
                 crate::state::KvFormat::RhtInt8Kv | crate::state::KvFormat::Bf16
             ));
+        // @card internal
         } else if self.dspark() {
             ensure!(self.draft_max_k <= DSPARK_MAX_K);
             ensure!(
@@ -936,6 +1335,7 @@ impl Profile {
             );
             ensure!(self.drafter_path.is_some(), "DSpark requires drafter_path");
             ensure!(self.execution.draft_kv_format == crate::state::KvFormat::RhtInt8Kv);
+        // @end } else { ensure!(self.draft == "off");
         }
         if let Some(step) = self.prefix_cache_step {
             ensure!(
@@ -969,11 +1369,12 @@ impl Profile {
                 "invalid draft_tree specification {spec:?}"
             );
             let s = spec.trim();
-            let is_linear = s == "0"
+            let allowed_without_dflash2 = s == "0"
                 || s.eq_ignore_ascii_case("off")
-                || s.eq_ignore_ascii_case("linear");
+                || s.eq_ignore_ascii_case("linear")
+                || s.eq_ignore_ascii_case("auto");
             ensure!(
-                is_linear || self.draft == "dflash2",
+                allowed_without_dflash2 || self.draft == "dflash2",
                 "non-linear draft_tree {spec:?} is only supported when draft = 'dflash2'"
             );
         }
@@ -992,31 +1393,39 @@ impl Profile {
         } else if self.quant == "fitq10" || self.quant == "fitq_hybrid" {
             ensure!(cfg!(feature = "quant-fitq10"));
         } else {
-            ensure!(self.gemma4() || cfg!(feature = "quant-fitq10") || cfg!(feature = "quant-fitq20"));
+            // @card internal
+            // The original DeepSeek MXFP4/FP8 path needs no FITQ decoder.
+            ensure!(
+                self.gemma4()
+                    || self.deepseek_v41()
+                    || cfg!(feature = "quant-fitq10")
+                    || cfg!(feature = "quant-fitq20")
+            );
+            // @end ensure!(cfg!(feature = "quant-fitq10") || cfg!(feature = "quant-fitq20"));
         }
         ensure!(!self.vision || cfg!(feature = "capability-vision"));
-        ensure!(self.draft == "off" || cfg!(feature = "capability-drafter"));
+        ensure!((self.draft == "off" && !self.no_learn()) || cfg!(feature = "capability-drafter"));
         Ok(())
     }
     pub fn throttle(&self, max_k: u32) -> Option<ConfidenceThrottle> {
-        if self.draft == "off" || self.n_verify_cap == 0 {
+        if (self.draft == "off" && !self.no_learn()) || self.verify_slots() == 0 {
             return None;
         }
-        let max_k = if self.dspark() {
-            max_k.min(self.draft_max_k)
+        let max_k = if self.dspark() || self.no_learn() {
+            max_k.min(self.verify_depth())
         } else {
             max_k
         };
         Some(ConfidenceThrottle {
             limits: Throttle {
                 max_k,
-                shadows: self.n_verify_cap,
-                saturation: if self.dspark() {
+                shadows: self.verify_slots(),
+                saturation: if self.dspark() || self.no_learn() {
                     self.n_active.max(2)
                 } else {
                     self.n_active
                 },
-                node_budget: self.n_verify_cap.saturating_mul(max_k.saturating_add(1)),
+                node_budget: self.verify_slots().saturating_mul(max_k.saturating_add(1)),
             },
             min_confidence: 0.5,
         })
@@ -1171,6 +1580,8 @@ mod draft_tests {
     fn dspark_profile_defaults_and_limits() -> Result<()> {
         let source = include_str!("../../../configs/qwen38_fitq10_tp1_c1_dspark.toml");
         let p = Profile::load(source)?;
+        assert_eq!(p.draft, "dspark");
+        assert!(p.drafter_path.is_some());
         assert_eq!(p.draft_cumulative_confidence_threshold, 0.0);
         let cumulative = Profile::load(&format!(
             "{source}\ndraft_cumulative_confidence_threshold = 0.20"
@@ -1232,6 +1643,41 @@ fn profile_checkpoint_ttl_fields_optional_and_parsed() -> Result<()> {
     let p_off = Profile::load(&disabled)?;
     assert_eq!(p_off.checkpoint_idle_ttl_secs, Some(0));
     assert_eq!(p_off.checkpoint_ancestor_ttl_secs, Some(0));
+    Ok(())
+}
+
+#[test]
+fn deepseek_v41_slot_and_chunk_bounds() -> Result<()> {
+    for source in [
+        include_str!("../../../configs/deepseek_v41_fitq20_tp2.toml"),
+        include_str!("../../../configs/deepseek_v41_fitq_hybrid_tp3.toml"),
+    ] {
+        let base = Profile::load(source)?;
+        for slots in [34, 128] {
+            let mut p = base.clone();
+            p.n_active = slots;
+            if p.graph_count == 2 {
+                p.graph_rows[1] = p.graph_rows[1].min(slots);
+            }
+            p.validate()?;
+        }
+        for slots in [0, 129] {
+            let mut p = base.clone();
+            p.n_active = slots;
+            assert!(p.validate().is_err(), "expected invalid slots {slots}");
+        }
+        let mut p = base.clone();
+        p.chunk_tokens = 8192;
+        p.validate()?;
+        for chunk_tokens in [0, 8193] {
+            let mut p = base.clone();
+            p.chunk_tokens = chunk_tokens;
+            assert!(
+                p.validate().is_err(),
+                "expected invalid chunk_tokens {chunk_tokens}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1342,8 +1788,13 @@ fn profile_accepts_draft_tree_and_max_kv_tokens() -> Result<()> {
     assert_eq!(p.draft_tree.as_deref(), Some("11,2,1,1"));
     assert_eq!(p.max_kv_tokens, Some(270336));
     assert!(Profile::load(&format!("{base}\ndraft_tree = \"Linear\"\n")).is_ok());
+    assert!(Profile::load(&format!("{base}\ndraft_tree = \"auto\"\n")).is_ok());
+    assert!(Profile::load(&format!("{base}\ndraft_tree = \"AUTO\"\n")).is_ok());
     assert!(Profile::load(&format!("{base}\ndraft_tree = \"ddtree\"\n")).is_ok());
     assert!(Profile::load(&format!("{base}\ndraft_tree = \"DDTree\"\n")).is_ok());
+    let non_dflash = include_str!("../../../configs/qwen38_fitq10_tp1_c1_dspark.toml");
+    assert!(Profile::load(&format!("{non_dflash}\ndraft_tree = \"auto\"\n")).is_ok());
+    assert!(Profile::load(&format!("{non_dflash}\ndraft_tree = \"ddtree\"\n")).is_err());
     assert!(Profile::load(&format!("{base}\ndraft_tree = \"10,6\"\n")).is_err());
     assert!(Profile::load(&format!("{base}\nmax_kv_tokens = 4096\n")).is_err());
     let coexist = Profile::load(include_str!("../../../configs/glimmer15_fitq10_dflash2_24gb_coexist.toml"))?;
@@ -1460,6 +1911,247 @@ fn choose_with_cap_below_tail_pages_rejects_and_exact_tail_succeeds() -> Result<
 }
 
 #[test]
+fn deepseek_engine_defaults_and_limits() -> Result<()> {
+    let legacy = include_str!("../../../configs/deepseek_v41_fitq_hybrid_tp3.toml");
+    let mut p = Profile::load(legacy)?;
+    assert_eq!((p.tp, p.n_active, p.draft_max_k), (3, 16, 5));
+    assert_eq!(
+        (&*p.attn_mode, &*p.moe_balance, &*p.comm_mode),
+        ("auto", "auto", "auto")
+    );
+    assert!(p.engram_prefetch && p.tp_fused_ar && !p.ram_kv_offload);
+    assert_eq!(
+        (
+            p.engram_dir.as_deref(),
+            p.ram_kv_budget_bytes,
+            p.max_model_len
+        ),
+        (None, None, None)
+    );
+    assert_eq!((p.lpm_max_skips, p.lpm_max_wait_ms), (4, 500));
+    p.n_active = 128;
+    p.n_pm = 8;
+    p.chunk_tokens = MAX_CHUNK_TOKENS + 64;
+    assert!(p.validate().is_err());
+    p.chunk_tokens = MAX_CHUNK_TOKENS;
+    p.moe_balance = "hybrid_hot".into();
+    assert_eq!(p.validate().unwrap_err().to_string(), HYBRID_HOT_ERROR);
+    p.moe_balance = "auto".into();
+    p.draft_auto_max_active = 128;
+    for tp in 1..=4 {
+        p.tp = tp;
+        for cp in [1, 2, 3, 4] {
+            p.execution.cp_kv_degree = cp;
+            assert_eq!(p.validate().is_ok(), cp != 3 && u32::from(cp) <= tp);
+        }
+    }
+    for quant in [
+        "auto",
+        "fitq20",
+        "mxfp4_fp8",
+        "mxfp4",
+        "fitq_hybrid",
+        "fitq10",
+    ] {
+        p.quant = quant.into();
+        p.validate()?;
+    }
+    for (key, value) in [
+        ("tp = 3", "tp = 0"),
+        ("n_active = 16", "n_active = 129"),
+        ("n_pm = 1", "n_pm = 9"),
+        ("chunk_tokens = 512", "chunk_tokens = 16385"),
+        ("chunk_tokens = 512", "chunk_tokens = 16448"),
+        ("draft_max_k = 5", "draft_max_k = 0"),
+        ("draft_max_k = 5", "draft_max_k = 64"),
+        ("native-dspark", "external-mtp"),
+    ] {
+        assert!(
+            Profile::load(&legacy.replace(key, value)).is_err(),
+            "{value}"
+        );
+    }
+    for invalid in [
+        "attn_mode = 'bad'",
+        "moe_balance = 'bad'",
+        "comm_mode = 'bad'",
+        "engram_dir = ' '",
+        "ram_kv_budget_bytes = -1",
+        "lpm_max_skips = -1",
+        "lpm_max_wait_ms = -1",
+    ] {
+        assert!(
+            Profile::load(&format!("{legacy}\n{invalid}")).is_err(),
+            "{invalid}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek_drafter_depth_is_model_specific() -> Result<()> {
+    let base = include_str!("../../../configs/deepseek_v41_fitq_hybrid_tp3.toml");
+    for mode in ["native-dspark", "dflash2", "eagle3"] {
+        let mut source = base.replace("native-dspark", mode);
+        if mode != "native-dspark" {
+            assert!(Profile::load(&source).is_err());
+            source.push_str("\ndrafter_path = '/draft'");
+        }
+        for depth in [1, 6, 15, 63] {
+            let source = source.replace("draft_max_k = 5", &format!("draft_max_k = {depth}"));
+            let p = Profile::load(&source)?;
+            assert!(p.dspark());
+            assert_eq!(p.draft_max_k, depth);
+            assert_eq!(p.throttle(63).unwrap().limits.max_k, depth);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek_native_dspark_rejects_external_drafters() {
+    let native = include_str!("../../../configs/deepseek_v41_fitq_hybrid_tp3.toml");
+    for mode in ["native-dspark", "dspark", "block-tap"] {
+        let source = native.replace("native-dspark", mode);
+        assert_eq!(Profile::load(&source).is_ok(), mode == "native-dspark");
+        for option in ["drafter_path", "drafter_ko", "drafter_batch"] {
+            let error = Profile::load(&format!("{source}\n{option}='/draft'")).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("native DSpark cannot be combined"),
+                "{mode} with {option}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deepseek_dead_row_defaults_and_overrides() -> Result<()> {
+    let native = include_str!("../../../configs/deepseek_v41_fitq_hybrid_tp3.toml");
+    assert_eq!(Profile::load(native)?.dead_row_tau, 0.05);
+    let tuned = Profile::load(&format!("{native}\ndead_row_tau=0.0\ndraft_cum_conf=0.4"))?;
+    assert_eq!(tuned.dead_row_tau, 0.);
+    assert_eq!(tuned.draft_cumulative_confidence_threshold, 0.4);
+    for bad in ["nan", "inf", "-0.01", "1.1"] {
+        assert!(Profile::load(&format!("{native}\ndead_row_tau={bad}")).is_err());
+    }
+    let off = native
+        .replace("native-dspark", "off")
+        .replace("n_verify_cap = 8", "n_verify_cap = 0");
+    assert_eq!(Profile::load(&off)?.dead_row_tau, 0.);
+    for role in ["drafter_ko", "drafter_batch"] {
+        let p = Profile::load(&format!("{off}\n{role}='/draft'"))?;
+        assert_eq!((p.n_verify_cap, p.dead_row_tau), (8, 0.05));
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek_routing_validation() -> Result<()> {
+    let native = include_str!("../../../configs/deepseek_v41_fitq_hybrid_tp3.toml");
+    let mut p = Profile::load(native)?;
+    for count in [32, 40, 48] {
+        let profile = Profile::load(&format!("{native}\ngreen_ctx=true\ngreen_priority_sms={count}"))?;
+        assert_eq!(profile.priority_sm_count, count);
+    }
+    p.green_ctx = true;
+    assert_eq!(p.priority_sm_pct, 28.);
+    for pct in [0., 100., 0.5, 1., 28., 99.] {
+        p.priority_sm_pct = pct;
+        assert_eq!(p.validate().is_ok(), pct > 0. && pct < 100.);
+    }
+    p.priority_sm_pct = 0.;
+    p.priority_sm_count = 8;
+    p.validate()?;
+    let base = include_str!("../../../configs/qwen4_35b_fitq10_tp1.toml");
+    for option in [
+        "dead_row_tau=0.0",
+        "dead_row_tau=0.05",
+        "moe_mass_threshold=0.8",
+        "moe_min_experts=2",
+        "moe_relative_drop=0.1",
+        "moe_renorm=true",
+        "sere_threshold=0.9",
+        "yoco_replay_tokens=512",
+        "green_ctx=true",
+        "priority_sm_pct=30.0",
+        "priority_sm_count=8",
+        "dbo=true",
+        "dbo_min_rows=64",
+    ] {
+        assert!(
+            Profile::load(&format!("{base}\n{option}")).is_err(),
+            "{option}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn planning_keeps_all_lanes_synchronized() -> Result<()> {
+    let text = include_str!("../../../configs/deepseek_v41_fitq20_tp2.toml");
+    let p = Profile::load(text)?;
+    assert!(!p.no_learn() && !p.varlen_verify_budget);
+    assert_eq!(p.n_verify_cap, 0);
+    assert_eq!((p.graph_count, p.graph_rows), (2, [1, 64]));
+    assert!(Profile::load(&text.replace("[1, 64]", "[64, 1]")).is_err());
+    assert_eq!(p.draft_max_active(None), 1);
+    let p = Profile::load(&text.replace("prompt_lookup = false", "prompt_lookup = true"))?;
+    assert_eq!(p.draft_max_active(None), 65);
+    assert_eq!(p.draft_max_active(Some(1)), 65);
+    assert_eq!(p.draft_max_active(Some(64)), 65);
+    Ok(())
+}
+
+#[test]
+fn scratch_reclamation_funds_pages_and_slots_after_replication() {
+    let device = DeviceC {
+        available_bytes: 24 * GIB,
+        total_bytes: 24 * GIB,
+        ..Default::default()
+    };
+    let budget = |f, extra, active| {
+        let rank = RankCapsC {
+            W: 16 * GIB + extra,
+            F: f,
+            S_slot: 4 << 20,
+            state_align: 256,
+            page_tokens: 64,
+            page_bytes: 1130 * 64,
+            page_align: 128,
+            kv_bytes_per_token: 1130,
+            usable_bytes: device.available_bytes,
+            init_peak_bytes: 16 * GIB + extra + f + (512 << 20),
+            ..Default::default()
+        };
+        rank_budget(
+            Slots {
+                n_active: active,
+                n_transit: 2,
+                ..Default::default()
+            },
+            Kv {
+                target: 1130,
+                ..Default::default()
+            },
+            device.total_bytes,
+            &device,
+            &rank,
+        )
+        .unwrap()
+    };
+    let old = budget(4_476_370_952, 0, 32);
+    let new = budget(1_146_293_768, 237 << 20, 64);
+    assert_eq!(
+        new.page_limit,
+        (new.usable - new.w - new.f - (512 << 20)) / (1130 * 64)
+    );
+    assert!(new.page_limit * 64 > old.page_limit * 64 + 2_000_000);
+}
+
+
+#[test]
 fn planner_shortfall_and_query_errors_report_diagnostics() -> Result<()> {
     let devices = [DeviceC {
         rank: 0,
@@ -1547,5 +2239,27 @@ fn planner_shortfall_and_query_errors_report_diagnostics() -> Result<()> {
             && backend_err.contains("simulated driver mismatch"),
         "{backend_err}"
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn bundled_configs_match_build_features() -> Result<()> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let profile = Profile::load(&text)
+            .with_context(|| format!("failed to load {}", path.display()))?;
+        profile
+            .validate_build()
+            .with_context(|| format!("{} failed validate_build()", path.display()))?;
+        checked += 1;
+    }
+    ensure!(checked > 0, "no bundled configs found in {}", dir.display());
     Ok(())
 }

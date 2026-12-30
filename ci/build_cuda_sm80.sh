@@ -34,15 +34,15 @@ case ${HDLAB_FAST_FMAD-0} in
 esac
 flags=(-gencode=arch=compute_80,code=sm_80 -std=c++20 --fmad="$fmad" --ftz=false -Xptxas=-v -Xcompiler -fPIC
        -Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract="$contract",-pthread -O2
-       -Iinclude -Icuda -DHDLAB_HAS_CUDA=1 -DHDLAB_FAST_FMAD="${HDLAB_FAST_FMAD-0}" -UHDLAB_ENABLE_HW_FP8_KV)
+       -Iinclude -Icuda -DHDLAB_HAS_CUDA=1 -DHDLAB_FAST_FMAD="${HDLAB_FAST_FMAD-0}")
 features=(-DHDLAB_ENABLE_MODEL_QWEN38=1 -DHDLAB_ENABLE_MODEL_QWEN4_35B=1 -DHDLAB_ENABLE_QUANT_FITQ10=1
-          -DHDLAB_ENABLE_VISION=1 -DHDLAB_ENABLE_DRAFTER=1 -DHDLAB_ENABLE_GGUF_CODECS=1
+          -DHDLAB_ENABLE_VISION=1 -DHDLAB_ENABLE_DRAFTER=1
           -DHDLAB_QWEN38_LINK_BATCH=1)
 
-# Match the active CMake modules, including the drafter's row codecs alone.
+# Match the selected Qwen CMake modules.
 shopt -s nullglob
 sources=(cuda/{core,comm,dma,table_store}/*.{cpp,cu}
-         cuda/quant/{common,bf16,fitq10}/*.{cpp,cu} cuda/quant/gguf/gguf_codecs.cpp
+         cuda/quant/{common,bf16,fitq10}/*.{cpp,cu}
          cuda/models/registry.cpp cuda/models/qwen38_fn/*.{cpp,cu}
          cuda/capabilities/{vision,drafter}/*.{cpp,cu} cuda/abi/abi_shim.cpp)
 objects=()

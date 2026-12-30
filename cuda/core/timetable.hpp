@@ -1,9 +1,10 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include "platform_os.hpp"
 
 // Installed once by the worker before opening the driver or starting loader
-// threads. All names and details must be string literals (deferred formatting).
+// threads. The callback must copy strings before returning.
 namespace timetable {
 using Sink = void (*)(const char*,uint64_t,uint64_t,uint64_t,uint32_t,const char*);
 inline Sink sink{};
@@ -17,16 +18,15 @@ struct Context {
 inline thread_local Context current{};
 
 struct Span {
-    const char* name;
-    const char* detail;
+    std::string name, detail;
     uint64_t start;
     Context ctx;
     explicit Span(const char* label,const char* info="",Context c=sink ? current : Context{})
-        : name(label), detail(info), start(sink && (c.step || label[0]=='c') ? now() : 0), ctx(c) {}
+        : name(sink ? label : ""), detail(sink ? info : ""), start(sink && (c.step || label[0]=='c') ? now() : 0), ctx(c) {}
     uint64_t end() {
         if (start) {
             const auto stop = now();
-            sink(name,start,stop,ctx.step,ctx.rows,detail);
+            sink(name.c_str(),start,stop,ctx.step,ctx.rows,detail.c_str());
             start = 0;
             return stop;
         }

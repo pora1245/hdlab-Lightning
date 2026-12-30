@@ -1,4 +1,24 @@
-# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.92.2`)
+# HDLab Lightning — Benchmarks & Verification History (`v0.87` – `v0.93.0`)
+
+## `v0.93.0` — Modular Model-Card Builds, HF Model-Scoped Engine Packs, Forced Tool-Call Fix & Admission/Windows Hardening
+
+Key upgrades since `v0.92.2`:
+- **Modular model-card build system (`tools/build.py` + `profiles/`):** compiles only the selected model, quantization format, vision, and drafter capabilities (`--profile public/muse_glimmer15_fitq10`, `public/muse_glimmer15_fitq20`, or `dev/*`; optional `--no-vision` drops all 14 Rust image codec crates and `--drafter off` drops speculative decoding), shrinking `libhdlab_backend.so` from `60.7 MB` (`dev/all`) down to `8.3–9.4 MB` (`FITQ 1.0`) or `15.5–18.1 MB` (`FITQ 2.0`) with `0` excluded symbols/strings, `0` `cuBLAS` imports, and `0` register spills (details in [`MODULAR_BUILD_GUIDE.md`](MODULAR_BUILD_GUIDE.md) and [`MODULAR_BUILD_MATRIX.md`](MODULAR_BUILD_MATRIX.md)).
+- **Unpacked Hugging Face `engine/` packs:** both `Muse-Glimmer-1.5-30B` checkpoint repositories now bundle an unpacked, model-scoped `engine/` folder exported via `--export-sources` (`171` files / `3.29 MB` for `FITQ 1.0`; `188` files / `3.17 MB` for `FITQ 2.0`, `0` unrelated models/formats) so users and AI assistants can build locally without cloning the full multi-model repository.
+- **Muse Glimmer 1.5 forced `tool_choice` fix (#5):** single-function forced `tool_choice` (`{"type":"function",...}` or single-tool `"required"`) now constrains generation strictly to the function JSON arguments object, and multi-tool `"required"` uses a grammar-constrained `{"name", "arguments"}` schema instead of leaking the function name into argument values.
+- **Windows `quant_fitq20` DLL link & adaptive `DFlash-2` CUDA graph priority (#6):** fixes missing `quant_fitq20` linkage in native Windows `hdlab_backend.dll` builds and prioritizes adaptive `DFlash-2` CUDA graph capture cleanly.
+- **`--queue-timeout` admission wait & `HDLAB_MAX_TOOLS` (#7):** bounds queue and blocking-pool start waits with a two-way synchronous `Handoff<T>` and cancellation/shutdown-safe slot reclamation (without aborting in-flight prefill after slot reservation), and adds configurable `HDLAB_MAX_TOOLS` (`1..=2048`, default `256`).
+- **DeepSeek V4.1 pure-engine baseline:** integrates Wave 21 `deepseek_v41_flash` engine improvements (`DP M16`, `BF16` mHC, weighted decode slots, modular compile guards for DCP/drafter/MXFP/FITQ20).
+
+### Verified Host CI & Standalone Hugging Face `engine/` Pack Builds (`sm_80`, CUDA 13.0, CPU-only Container)
+
+| Verification Target | Result | Measured Details |
+|---|---|---|
+| Full workspace host CI (`.github/workflows/ci.yml`) | **pass** | `check_features_sync` (`--self-test` + sync), `test_modular_cards` (`5/5`), `check_tier2_isolation` (`51` files), `check_spill_and_regs` (`11` pass / `67` reject), `ci/test_native.sh`, `cargo test --workspace --locked` (**`464 / 464` pass**, `0` ignored, `0` warnings) |
+| HF `FITQ 1.0` standalone `engine/` (`public/muse_glimmer15_fitq10`) | **pass** | `171` files (`3.29 MB`, `0` leaks, `manifest=ok`), `15` TUs, `libhdlab_backend.so` **`9.38 MB`** (`cuBLAS=0`, `symbols=[]`, `strings=[]`), `hdlab-serve`/`hdlab-worker --self-test` & `--audit-dir` pass |
+| HF `FITQ 2.0` standalone `engine/` (`public/muse_glimmer15_fitq20`) | **pass** | `188` files (`3.17 MB`, `0` leaks, `manifest=ok`), `16` TUs, `libhdlab_backend.so` **`18.11 MB`** (`cuBLAS=0`, `symbols=[]`, `strings=[]`), `hdlab-serve`/`hdlab-worker --self-test` & `--audit-dir` pass |
+
+---
 
 ## `v0.92.2` — 8 GB Planner Diagnostics, Windows State-Slot Recycling, and Muse Glimmer 1.5 Reasoning & Effort Fixes
 

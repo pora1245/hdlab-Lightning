@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
+#include <fstream>
 #include <latch>
 #include <thread>
 
@@ -139,9 +140,106 @@ static void rust_launch() {
     assert(!hdlab_backend_shutdown(&g).code && live == 0);
 }
 
-int main() {
+int main(int argc, char** argv) {
     errors();
     rust_launch();
+    assert(parsed.attn_mode == "auto" && parsed.moe_balance == "auto" && parsed.comm_mode == "auto");
+    assert(parsed.dead_row_tau == 0);
+    assert(parsed.engram_prefetch && !parsed.ram_kv_offload && parsed.tp_fused_ar);
+    assert(!parsed.ram_kv_budget_bytes && parsed.draft_max_k == 5);
+    for (int i = 1; i < argc; ++i) {
+        std::ifstream file(argv[i]);
+        assert(file);
+        auto shipped = probe(6, std::string(std::istreambuf_iterator<char>(file), {}));
+        assert(parsed.model == "deepseek-v4.1-flash" && parsed.dead_row_tau == .05f);
+        assert(parsed.target_verify && parsed.ram_kv_offload && parsed.drafter_mode == "off");
+        assert(!hdlab_backend_shutdown(&shipped).code);
+    }
+    for (auto bad : {R"({"draft_cum_conf":-0.01})", R"({"draft_cum_conf":1.01})",
+                     R"({"dead_row_tau":-0.01})", R"({"dead_row_tau":1.01})", R"({"dead_row_tau":"0.5"})",
+                     R"({"green_ctx":1})", R"({"relax_topk":1.5})", R"({"drafter_ko":true})",
+                     R"({"sere_threshold":"0.8"})", R"({"priority_sm_pct":NaN})",
+                     R"({"draft_proposal_max_k":-1})", R"({"target_verify":true,"target_verfy":true})"})
+        probe(6, bad, 1);
+    auto options = probe(6, R"({
+    "target_verify": true,
+    "prompt_lookup": true,
+    "suffix_draft": true,
+    "token_recycle": true,
+    "copy_verify": true,
+    "varlen_verify_budget": true,
+    "relax_thinking_only": false,
+    "relax_auto_backoff": false,
+    "draft_typical": true,
+    "moe_renorm": true,
+    "green_ctx": true,
+    "dbo": true,
+    "draft_verify_row_budget": 7,
+    "draft_proposal_max_k": 7,
+    "relax_topk": 7,
+    "moe_min_experts": 7,
+    "prefill_version": 1, "prefill_ced_mode": 0,
+    "yoco_replay_tokens": 7,
+    "priority_sm_count": 7,
+    "dbo_min_rows": 7,
+    "relax_logit_delta": 0.125,
+    "draft_typical_eps": 0.125,
+    "draft_typical_alpha": 0.125,
+    "draft_fuzzy_js": 0.125,
+    "moe_mass_threshold": 0.125,
+    "moe_relative_drop": 0.125,
+    "sere_threshold": 0.125,
+    "dead_row_tau": 0.375,
+    "draft_cum_conf": 0.25,
+    "priority_sm_pct": 0.125,
+    "drafter_ko": "/drafter_ko",
+    "drafter_batch": "/drafter_batch"
+})");
+    assert(parsed.target_verify == true);
+    assert(parsed.prompt_lookup == true);
+    assert(parsed.suffix_draft == true);
+    assert(parsed.token_recycle == true);
+    assert(parsed.copy_verify == true);
+    assert(parsed.varlen_verify_budget == true);
+    assert(parsed.relax_thinking_only == false);
+    assert(parsed.relax_auto_backoff == false);
+    assert(parsed.draft_typical == true);
+    assert(parsed.moe_renorm == true);
+    assert(parsed.green_ctx == true);
+    assert(parsed.dbo == true);
+    assert(parsed.draft_verify_row_budget == 7);
+    assert(parsed.draft_proposal_max_k == 7);
+    assert(parsed.relax_topk == 7);
+    assert(parsed.moe_min_experts == 7);
+    assert(parsed.prefill_version == 1 && !parsed.prefill_ced_mode);
+    assert(parsed.yoco_replay_tokens == 7);
+    assert(parsed.priority_sm_count == 7);
+    assert(parsed.dbo_min_rows == 7);
+    assert(parsed.relax_logit_delta == 0.125);
+    assert(parsed.draft_typical_eps == 0.125);
+    assert(parsed.draft_typical_alpha == 0.125);
+    assert(parsed.draft_fuzzy_js == 0.125);
+    assert(parsed.moe_mass_threshold == 0.125);
+    assert(parsed.moe_relative_drop == 0.125);
+    assert(parsed.sere_threshold == 0.125 && parsed.dead_row_tau == 0.375f);
+    assert(parsed.draft_cum_conf == 0.25f);
+    assert(parsed.priority_sm_pct == 0.125);
+    assert(parsed.drafter_ko == "/drafter_ko");
+    assert(parsed.drafter_batch == "/drafter_batch");
+    assert(!hdlab_backend_shutdown(&options).code);
+    auto deepseek = probe(6, R"({
+        "model":"deepseek-v4.1-flash", "quant":"fitq20", "table_mode":"hybrid",
+        "engram_dir":"tables", "draft":"dflash2", "drafter":"dflash2",
+        "draft_max_active":32, "dspark_confidence_threshold":0.25,
+        "attn_mode":"dp", "moe_balance":"sm_weighted", "comm_mode":"host_mailbox",
+        "engram_prefetch":false, "ram_kv_offload":true, "ram_kv_budget_bytes":8589934592,
+        "tp_fused_ar":false, "draft_max_k":15
+    })");
+    assert(parsed.attn_mode == "dp" && parsed.moe_balance == "sm_weighted" &&
+           parsed.comm_mode == "host_mailbox" && parsed.ple_table_path == "tables");
+    assert(!parsed.engram_prefetch && parsed.ram_kv_offload && !parsed.tp_fused_ar &&
+           parsed.ram_kv_budget_bytes == 8589934592ull && parsed.draft_max_k == 15);
+    assert(!hdlab_backend_shutdown(&deepseek).code);
     auto a = probe(7, R"({
         "model":"first", "checkpoint_dir":"/dir/with spaces", "ple_table_path":"a\/b",
         "drafter_path":"c\\d", "vision_path":"v\u0023", "exec_mode":"fast",

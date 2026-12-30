@@ -1,12 +1,7 @@
-#include <filesystem>
 #include "models/deepseek_v41_flash/dsv41_dspark.hpp"
 #include <cassert>
-#include <barrier>
-#include <thread>
-#include <cstring>
+#include <cmath>
 #include <cstdio>
-#include <numeric>
-#include <random>
 #include <set>
 #include <stdexcept>
 using namespace hdlab::dsv41;
@@ -49,12 +44,12 @@ void checkpoint_test(const char *path) {
 void partitions() {
     int owners[128]{}, offset = 0;
     for (int r = 0; r < 3; r++) {
-        auto v = shard(r);
+        auto v = uniform_shard(r, 3, vocab / 128, 128);
         assert(v.offset == offset && v.rows % 128 == 0 && v.rows == (r == 2 ? 43008 : 43136));
         offset += v.rows;
         int local = 0;
         for (int e = 0; e < 128; e++) {
-            int id = expert_local(r, e);
+            int id = expert_local(uniform_shard(r, 3, 128, 1), e);
             if (e / 43 == r) {
                 assert(id == local++);
                 owners[e]++;
@@ -154,13 +149,14 @@ void markov() {
             full[t] = base(t) + dot;
         }
         ref = std::max_element(full.begin(), full.end()) - full.begin();
-        Pair best{-INFINITY, UINT32_MAX};
+        hdlab::comm::ScoredPair best{-INFINITY, UINT32_MAX};
         for (int r = 2; r >= 0; r--) {
-            auto v = shard(r);
+            auto v = uniform_shard(r, 3, vocab / 128, 128);
             std::vector<float> local(v.rows);
             for (int j = 0; j < v.rows; j++)
                 local[j] = base(j + v.offset) + weight(j + v.offset, prev % 256);
-            auto winner = candidates_for(local, 1, v.offset, 1).front();
+            auto it = std::max_element(local.begin(), local.end());
+            hdlab::comm::ScoredPair winner{*it, unsigned(v.offset + (it - local.begin()))};
             if (hdlab::comm::scored_pair_before(winner, best))
                 best = winner;
         }
@@ -169,94 +165,74 @@ void markov() {
     }
     puts("5 sequential Markov draws vs full 129280 logits, cross-shard lowest-ID ties passed");
 }
-void sampling() {
-    std::vector<Sampling> cases{Sampling{.01f, 1, 0, 42},     Sampling{50, .95f, 0, 71},
-                                Sampling{.8f, .95f, 100, 13}, Sampling{1, 1, 1, 17},
-                                Sampling{2, .73f, 514, 0},    Sampling{1, 1, 90000, 832},
-                                Sampling{1, .95f, 0, 99}};
-    for (unsigned k : {0, 1, 16, 512, 1000, 50000, 129280})
-        for (float p : {.1f, .9f, 1.f})
-            for (int seed : {42, 99})
-                cases.push_back({1, p, k, unsigned(seed)});
-    for (auto s : cases) {
-        std::vector<float> x(vocab);
-        for (int t = 0; t < vocab; t++)
-            x[t] = s.seed == 99 ? 0.f : float(t % 719) * .03125f;
-        auto local = x;
-        float maximum = -INFINITY;
-        for (int r = 0; r < 3; r++) {
-            auto v = shard(r);
-            maximum = std::max(
-                maximum, *std::max_element(local.begin() + v.offset, local.begin() + v.offset + v.rows));
-        }
-        double sum = 0;
-        for (int r = 0; r < 3; r++) {
-            auto v = shard(r);
-            sum += exponentiate(std::span(local).subspan(v.offset, v.rows), maximum, s.temperature);
-        }
-        std::vector<Pair> merged;
-        for (int r = 2; r >= 0; r--) {
-            auto v = shard(r);
-            auto pairs = candidates_for(std::span(local).subspan(v.offset, v.rows), sum, v.offset, s.count());
-            merged.insert(merged.end(), pairs.begin(), pairs.end());
-        }
-        auto draw = [&](const PartitionPlan &plan) {
-            std::barrier sync(3);
-            std::array<std::vector<std::byte>, 3> data;
-            std::thread ranks[3];
-            int results[3]{};
-            for (int r = 0; r < 3; r++)
-                ranks[r] = std::thread([&, r] {
-                    auto v = plan.head[r];
-                    results[r] = distributed_draw(
-                        std::span(x).subspan(v.offset, v.rows), r, s, plan,
-                        [&](auto src, auto dst, size_t bytes) {
-                            assert(bytes <= 8960);
-                            data[r].resize(bytes);
-                            std::memcpy(data[r].data(), src, bytes);
-                            sync.arrive_and_wait();
-                            for (int j = 0; j < 3; j++) {
-                                assert(data[j].size() == bytes);
-                                std::memcpy(static_cast<std::byte *>(dst) + j * bytes, data[j].data(), bytes);
-                            }
-                            sync.arrive_and_wait();
-                        });
-                });
-            for (auto &thread : ranks)
-                thread.join();
-            int actual = results[0];
-            assert(results[1] == actual && results[2] == actual);
-            return actual;
-        };
-        int actual = draw(PartitionPlan::uniform());
-        for (auto sms : {std::array{128, 110, 108}, std::array{110, 128, 108}, std::array{108, 110, 128}})
-            assert(draw(PartitionPlan::asymmetric(sms)) == actual);
-        std::partial_sort(merged.begin(), merged.begin() + s.count(), merged.end(),
-                          hdlab::comm::scored_pair_before);
-        // Independent dense softmax, stable sort, then truncate and invert the CDF.
-        float peak = *std::max_element(x.begin(), x.end());
-        double z = 0;
-        for (auto &value : x) {
-            value = std::exp((value - peak) / s.temperature);
-            z += value;
-        }
-        for (auto &value : x)
-            value = float(value / z);
-        std::vector<int> ids(vocab);
-        std::iota(ids.begin(), ids.end(), 0);
-        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return x[a] > x[b]; });
-        ids.resize(s.count());
-        std::vector<double> cdf;
-        for (unsigned j = 0; j < ids.size(); j++) {
-            assert(merged[j].global_id == unsigned(ids[j]) && merged[j].score == x[ids[j]]);
-            cdf.push_back((j ? cdf.back() : 0) + x[ids[j]]);
-        }
-        auto mass = *std::lower_bound(cdf.begin(), cdf.end(), s.top_p * cdf.back());
-        double u = (std::mt19937_64(s.seed)() >> 11) * 0x1p-53;
-        assert(actual == ids[std::upper_bound(cdf.begin(), cdf.end(), mass * u) - cdf.begin()]);
+void proposal_binding() {
+    Sampling s{};
+    s.temperature = .8f;
+    s.slot_generation = 17;
+    s.proposal_generation = 9;
+    s.seed = 23;
+    s.offset = 31;
+    ProposalBinding q{4, 120, 42, 3, 17, 9, 23, 31, {3, 5, 8}};
+    int input[]{42, 3, 5, 8, 9};
+    auto prefix = std::span(input).first(4);
+    assert(q.matches(4, 120, prefix, s));
+    assert(q.matches(4, 120, prefix.first(2), s));
+    assert(!q.matches(4, 120, prefix.first(1), s));
+    assert(!q.matches(4, 120, input, s));
+    assert(!q.matches(1, 120, prefix, s));
+    assert(!q.matches(4, 121, prefix, s));
+    for (auto field : {&Sampling::slot_generation, &Sampling::proposal_generation,
+                       &Sampling::seed, &Sampling::offset}) {
+        auto changed = s;
+        ++(changed.*field);
+        assert(!q.matches(4, 120, prefix, changed));
     }
-    puts("3-rank FP32 probabilities, candidate IDs and draws match dense reference (high/low T, top-k, "
-         "nucleus, ties)");
+    for (int &token : prefix) {
+        ++token;
+        assert(!q.matches(4, 120, prefix, s));
+        --token;
+    }
+    s.temperature = 0;
+    assert(!q.matches(4, 120, prefix, s));
+}
+void sampling() {
+    using namespace hdlab;
+    static_assert(sampler_bytes(17, 262144) < 120ull << 20);
+    Sampling s{};
+    assert(!s.parallel());
+    s.frequency_penalty = 1;
+    assert(s.parallel());
+    s.presence_penalty = .25f;
+    s.repetition_penalty = 2;
+    s.logprobs_k = 2;
+    s.seed = 73;
+    s.offset = 42;
+    float logits[]{6, 4, 3, 100};
+    unsigned mask = 7;
+    // One committed zero, then anchor 1, draft 2, draft 0.
+    unsigned counts[]{1, 0, 0, 0, 1, 2, 0};
+    Logprob top[2]{};
+    Candidate scratch[4]{};
+    auto draw = [&](unsigned j) {
+        SampleInput in{logits, 4, counts, {&mask, 1}, {}, s.params(j), j + 1};
+        SampleOutput out{};
+        assert(sample_token(in, {scratch, 4, top, 2}, out) == SampleStatus::Ok);
+        assert(out.chosen.token < 3 && out.top_count <= 2 && std::isfinite(out.chosen.logprob));
+        return out;
+    };
+    auto first = draw(0);
+    assert(first.chosen.token == 2 && first.next_rng_offset == 42 && first.top_count == 2);
+    assert(top[0].token == 2 && top[1].token == 0 && top[0].logprob == first.chosen.logprob);
+    assert(draw(1).chosen.token == 0);
+    assert(draw(2).chosen.token == 0);
+    s.temperature = .6f;
+    s.top_p = .95f;
+    s.min_p = .9f;
+    auto stochastic = draw(0);
+    assert(stochastic.chosen.token == 2 && stochastic.top_count == 1 && stochastic.next_rng_offset == 43);
+    assert(draw(1).next_rng_offset == 44);
+    printf("Verify penalties, masks, min_p, logprobs and RNG offsets passed, workspace %zu bytes\n",
+           sampler_bytes(17, 262144));
 }
 } // namespace
 int main(int argc, char **argv) {
@@ -264,8 +240,15 @@ int main(int argc, char **argv) {
     mask();
     rollback();
     markov();
+    proposal_binding();
     sampling();
-    const char *ckpt = argc > 1 ? argv[1] : "./deepseek-v41-flash-fitq";
-    if (argc > 1 || std::filesystem::exists(std::filesystem::path(ckpt) / "config.json"))
-        checkpoint_test(ckpt);
+    for (int tp = 1; tp <= max_tp; ++tp) {
+        auto plan = PartitionPlan::uniform(tp);
+        int total = 0;
+        for (int rank = 0; rank < tp; ++rank)
+            total += draft_shard(plan, rank, tp).rows;
+        assert(total == vocab);
+    }
+    const char *root = argc > 1 ? argv[1] : std::getenv("HDLAB_DSV41_HOST_FIXTURE");
+    if (root) checkpoint_test(root);
 }

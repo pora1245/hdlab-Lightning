@@ -2,6 +2,7 @@
 // Clean-room SM80+ MXFP8 linear kernels (Marlin unrepack/dequant + single-launch decode GEMM).
 
 #include "dsv41_plan.hpp"
+#include "dsv41_ops.hpp"
 #include "core/bf16_tc_gemm.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -728,7 +729,7 @@ static int bounded_splits(void* workspace, int requested, int k_units, size_t ti
 }
 
 static bool asymmetric_sm_partition(int sm) {
-    return sm == 108 || sm == 110 || sm == 126 || sm == 128;
+    return sm > 0;
 }
 
 struct WaveConfig {
@@ -886,7 +887,8 @@ __device__ __forceinline__ void reduce_partials(
 
 template <int BM, int BN, int WARPS_M, int WARPS_N, int WARPS_K, int STAGES, int MIN_BLKS,
           bool K_ALIGNED, int FIXED_K = 0, int FIXED_N = 0, int BK = 64, bool CHECK_SCALE_TILE = false>
-__global__ __launch_bounds__(WARPS_M * WARPS_N * WARPS_K * 32, MIN_BLKS)
+__global__ __launch_bounds__(WARPS_M * WARPS_N * WARPS_K * 32,
+    (MIN_BLKS * WARPS_M * WARPS_N * WARPS_K >= 16 ? MIN_BLKS : 16 / (WARPS_M * WARPS_N * WARPS_K)))
 void mxfp8_decode_gemm_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint4* __restrict__ B_marlin,
@@ -1366,7 +1368,7 @@ void mxfp8_decode_gemm_kernel(
 }
 
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int WARPS_K, int STAGES, int MIN_BLKS,
+template <int RequestedRows, int BN, int WARPS_M, int WARPS_N, int WARPS_K, int STAGES, int MIN_BLKS,
           int FIXED_K = 0, int FIXED_N = 0, int BK = 64, bool CHECK_SCALE_TILE = false>
 static int launch_mxfp8_decode(
     const void* a_bf16,
@@ -1382,6 +1384,9 @@ static int launch_mxfp8_decode(
     int padded_k,
     int split_k,
     cudaStream_t stream, WaveConfig config = {}, int min_k_tiles = 0, int w_stride_n = 0) {
+    // Bound live fragments per warp. Plan grid and workspace with the same
+    // row count, including fixed-K variants and partially filled final tiles.
+    constexpr int BM = RequestedRows > 32 * WARPS_M ? 32 * WARPS_M : RequestedRows;
     if constexpr (FIXED_K != 0) {
         if (size_k != FIXED_K || padded_k != FIXED_K || size_n != FIXED_N || padded_n != FIXED_N ||
             split_k != 1 || size_m > 192) return -3;
@@ -1435,7 +1440,19 @@ static int launch_mxfp8_decode(
 // A Marlin K16 tile already contains the two B registers of every MMA
 // lane. Load the words into their consuming warps; only output fragments
 // cross warp boundaries. Each warp visits a disjoint set of K32 groups.
-template <int MT, int HALVES, int WK, bool SHORT_M>
+template <bool STREAM>
+__device__ __forceinline__ uint4 projection_weight(const uint4* ptr) {
+    if constexpr (!STREAM) return __ldg(ptr);
+    uint4 value;
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+        : "l"(ptr), "l"(policy));
+    return value;
+}
+
+template <int MT, int HALVES, int WK, bool SHORT_M, bool STREAM = false>
 __global__ void __launch_bounds__(32 * WK)
 direct_decode(const __nv_bfloat16 *__restrict__ a, const uint4 *__restrict__ w,
                   const uint32_t *__restrict__ scales, const __nv_bfloat16 *__restrict__ bias,
@@ -1492,7 +1509,8 @@ direct_decode(const __nv_bfloat16 *__restrict__ a, const uint4 *__restrict__ w,
         for (int h = 0; h < HALVES; ++h) {
             const uint32_t sw = __ldg(scale_ptr + h);
             uint32_t ev[4] = {sw & 255, (sw >> 16) & 255, (sw >> 8) & 255, sw >> 24};
-            const uint4 v0 = __ldg(weight_ptr + h), v1 = __ldg(weight_ptr + pn + h);
+            const uint4 v0 = projection_weight<STREAM>(weight_ptr + h);
+            const uint4 v1 = projection_weight<STREAM>(weight_ptr + pn + h);
             const uint32_t words[2][4] = {{v0.x, v0.y, v0.z, v0.w}, {v1.x, v1.y, v1.z, v1.w}};
             const bool hi = sc_word_has_hi(sw);
 #pragma unroll
@@ -1529,9 +1547,12 @@ direct_decode(const __nv_bfloat16 *__restrict__ a, const uint4 *__restrict__ w,
     __syncthreads();
     float2 *scratch =
         splits > 1 ? reinterpret_cast<float2 *>(partials) + (size_t)tile * splits * (TILE_FLOATS / 2) : nullptr;
+    auto output_row = [&](int plane) {
+        return m0 + 16 * (plane / (ROW_PAIRS * 4 * HALVES)) + 8 * (plane % ROW_PAIRS) + q;
+    };
     auto store = [&](int plane, float2 v) {
         const int f = plane / ROW_PAIRS;
-        const int row = m0 + 16 * (f / (4 * HALVES)) + 8 * (plane % ROW_PAIRS) + q;
+        const int row = output_row(plane);
         const int col = n0 + 8 * (f % (4 * HALVES)) + 2 * t;
         if (row < m && col < n) {
             if (bias) {
@@ -1543,6 +1564,10 @@ direct_decode(const __nv_bfloat16 *__restrict__ a, const uint4 *__restrict__ w,
         }
     };
     for (int p = wk; p < FRAGMENTS * ROW_PAIRS; p += WK) {
+        if constexpr (STREAM) {
+            // Skip padded M rows on both sides of the split workspace.
+            if (output_row(p) >= m) continue;
+        }
         float2 v = red[0][p][lane];
 #pragma unroll
         for (int other = 1; other < WK; ++other) {
@@ -1560,7 +1585,14 @@ direct_decode(const __nv_bfloat16 *__restrict__ a, const uint4 *__restrict__ w,
     if (!retire_tile(counters + tile, splits))
         return;
     for (int p = wk; p < FRAGMENTS * ROW_PAIRS; p += WK) {
+        if constexpr (STREAM) {
+            // Skip padded M rows on both sides of the split workspace.
+            if (output_row(p) >= m) continue;
+        }
         float2 sum = {};
+        // Issue several independent partial loads before consuming them.
+        constexpr int batch = STREAM ? 4 : 1;
+#pragma unroll batch
         for (int z = 0; z < splits; ++z) {
             float2 v;
             asm volatile("ld.global.cg.v2.f32 {%0,%1}, [%2];"
@@ -1574,7 +1606,7 @@ direct_decode(const __nv_bfloat16 *__restrict__ a, const uint4 *__restrict__ w,
     }
 }
 
-template <int MT, int HALVES, int WK, bool SHORT_M = false>
+template <int MT, int HALVES, int WK, bool SHORT_M = false, bool STREAM = false>
 int launch_direct(const void *a, const void *w, const void *s, const void *bias, void *c, void *ws, int m,
                   int n, int k, int pn, int pk, int splits, cudaStream_t stream, WaveConfig config = {}) {
     if (k != pk)
@@ -1584,13 +1616,19 @@ int launch_direct(const void *a, const void *w, const void *s, const void *bias,
     const size_t tiles = static_cast<size_t>(mb) * nb;
     splits = bounded_splits(ws, splits, k / 32, tiles, BM * BN, m, pn);
     if (splits > 1 && config.tune) {
-        const int wave = resident_wave<direct_decode<MT, HALVES, WK, SHORT_M>>(config.sm, 32 * WK, 0);
+        const int wave = resident_wave<direct_decode<MT, HALVES, WK, SHORT_M, STREAM>>(config.sm, 32 * WK, 0);
         splits = trim_split_tail(splits, tiles, k / 32, wave);
+    }
+    if constexpr (STREAM) {
+        // Only split tiles use counters. Scratch belongs to the stream and
+        // may contain arbitrary data from the previous projection.
+        if (splits > 1 && cudaMemsetAsync(ws, 0, tiles * sizeof(unsigned), stream) != cudaSuccess)
+            return -3;
     }
     float *partials =
         splits > 1 ? reinterpret_cast<float *>(static_cast<char *>(ws) + MAX_COUNTER_BYTES) : nullptr;
     const dim3 grid(nb, mb, splits);
-    direct_decode<MT, HALVES, WK, SHORT_M><<<grid, 32 * WK, 0, stream>>>(
+    direct_decode<MT, HALVES, WK, SHORT_M, STREAM><<<grid, 32 * WK, 0, stream>>>(
         static_cast<const __nv_bfloat16 *>(a), static_cast<const uint4 *>(w),
         static_cast<const uint32_t *>(s), static_cast<const __nv_bfloat16 *>(bias),
         static_cast<__nv_bfloat16 *>(c), static_cast<unsigned *>(ws), partials, m, n, k, pn, splits);
@@ -1879,7 +1917,7 @@ static const DecodePlan* small_sm_range_plan(int m, int n, int k) {
 
 static const DecodePlan* tuned_plan(int m, int n, int k, int sm_count) {
     if (m <= 0 || m > 224) return nullptr;
-    if (sm_count == 108 || sm_count == 110) {
+    if (sm_count < 120) {
         if (const DecodePlan* plan = small_sm_range_plan(m, n, k)) return plan;
     }
     for (const auto& shape : tuned_shapes) {
@@ -2028,7 +2066,7 @@ static int decode_gemm_impl(
     if (local_sm <= 0) return -3;
     // A replicated projection can feed indexer top-k or the drafter. Use one
     // common launch plan across ranks when asymmetric tuning is requested.
-    const int sm = replicated ? hdlab::dsv41::min_sm_count : local_sm;
+    const int sm = replicated ? hdlab::dsv41::runtime_group_min_sm() : local_sm;
     // Scratch can have held another operation, including a BF16 dequant.
     if (workspace && cudaMemsetAsync(workspace, 0, MAX_COUNTER_BYTES, stream) != cudaSuccess)
         return -3;
@@ -2183,6 +2221,30 @@ static int linear_impl(const __nv_bfloat16* x, const void* w, const void* scales
         full_n < n || offset < 0 || offset > full_n - n || ((offset|n|k|full_n)%64)) return -1;
     if (m <= 192) {
         if (scratch && bytes < sm80_mxfp8_decode_workspace_bytes(m,n)) return -1;
+        if (m <= 16 && n == full_n && hdlab::dsv41::fast_projection() &&
+            !((uintptr_t(x) | uintptr_t(y) | uintptr_t(scales)) & 3) && !(uintptr_t(w) & 15)) {
+            int dev;
+            if (cudaGetDevice(&dev) != cudaSuccess) return -3;
+            const int sm = replicated ? hdlab::dsv41::runtime_group_min_sm() : hdlab::dsv41::device_sms(dev);
+            if (!sm) return -3;
+            // Consume both Marlin halves in registers. Avoid staging a full
+            // M16 tile and synchronizing every K64 for short projections.
+            auto run = [&](auto short_rows) {
+                constexpr bool half = decltype(short_rows)::value;
+                constexpr auto kernel = direct_decode<1, 2, 4, half, true>;
+                // Both SM80 variants use 80 registers/thread at 128 threads/CTA.
+                // Pin the six-CTA wave too, so a local occupancy query or its
+                // fallback cannot change a replicated reduction.
+                const int wave = replicated ? 6 * sm : resident_wave<kernel>(sm, 128, 0);
+                const int tiles = n / 64;
+                const int target = wave ? wave : 2 * sm;
+                // At least two K32 groups per warp to amortize retirement.
+                int splits = max(1, min(target / tiles, k / (32 * 4 * 2)));
+                return launch_direct<1, 2, 4, half, true>(x, w, scales, nullptr, y, scratch,
+                                                          m, n, k, n, k, splits, stream);
+            };
+            return m <= 8 ? run(std::true_type{}) : run(std::false_type{});
+        }
         return decode_gemm_impl(x, static_cast<const uint8_t*>(w) + size_t(offset)*16,
                                 static_cast<const uint8_t*>(scales) + offset, nullptr, y,
                                 scratch, m, n, k, n, k, full_n, stream, replicated);
@@ -2197,7 +2259,7 @@ static int linear_impl(const __nv_bfloat16* x, const void* w, const void* scales
 extern "C" int dsv41_linear(const __nv_bfloat16* x, const void* w, const void* scales,
                             __nv_bfloat16* y, int m, int n, int k, int offset, int full_n,
                             void* scratch, size_t bytes, cudaStream_t stream) {
-    return linear_impl(x,w,scales,y,m,n,k,offset,full_n,scratch,bytes,hdlab::dsv41::min_sm_count,true,stream);
+    return linear_impl(x,w,scales,y,m,n,k,offset,full_n,scratch,bytes,hdlab::dsv41::runtime_group_min_sm(),true,stream);
 }
 
 extern "C" int dsv41_linear_sharded(const __nv_bfloat16* x, const void* w, const void* scales,

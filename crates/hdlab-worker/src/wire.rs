@@ -201,12 +201,16 @@ impl ChainReply {
             len: 1,
         }
     }
+    // @card capability_drafter
     pub fn proposed_count(&self) -> u32 {
         self.data[0].into()
     }
+    // @end
+    // @card capability_drafter
     pub fn proposed(&mut self, n: u32) {
         self.data[0] = n as u8;
     }
+    // @end #[cfg(test)] pub fn proposed(&mut self, n: u32) { self.data[0] = n as u8; }
     pub fn bytes(&self) -> &[u8] {
         &self.data[..self.len]
     }
@@ -386,10 +390,12 @@ impl ImageSpan {
     }
 }
 
+// @card capability_vision
 #[cfg(windows)]
 use crate::win32::MappedRegion;
 #[cfg(not(windows))]
 use memmap2::Mmap as MappedRegion;
+// @end
 
 #[cfg(windows)]
 static IMAGE_PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -542,14 +548,18 @@ impl Images {
         slot: u32,
         d: &hdlab_sys::SlotStepDescC,
     ) {
+        // @card internal
         let mut delta = 0i64;
+        // @end
         for &[start, n, t, h, w, id, off, len] in &self.spans {
+            // @card internal
             // Qwen keeps the incoming delta until the last row of the image.
             // Every frame includes earlier grids, even after a prefix restore.
             let qwen = len == n * 4 * 1536 * 2;
             if qwen && d.committed_pos + u64::from(d.row_count) >= u64::from(start + n) {
                 delta += i64::from(h.max(w) / 2) - i64::from(n);
             }
+            // @end
             let lo = d.committed_pos.max(start.into());
             let hi = (d.committed_pos + u64::from(d.row_count)).min(u64::from(start + n));
             if lo >= hi {
@@ -573,24 +583,30 @@ impl Images {
                     grid_h: h,
                     grid_w: w,
                     encoding: 1,
+                    // @card internal
                     hidden: if qwen { 2560 } else { 6656 },
+                    // @end hidden: 6656,
                     image_id: u64::from(id),
                     // Qwen uses the lease for the merged row offset.
                     // Glimmer lease tag, occupied-tail bit and optional
                     // one-based first page of the continuation buffer.
                     data: hdlab_sys::BufferC {
+                        // @card internal
                         lease: if qwen {
                             lo - u64::from(start)
                         } else {
                             0x474c_4d52_0000_0000 | u64::from(self.lease)
                         },
+                        // @end lease: 0x474c_4d52_0000_0000 | u64::from(self.lease),
                         ..Default::default()
                     },
+                    // @card internal
                     rope_delta: if qwen {
                         delta
                     } else {
                         (lo - u64::from(start)) as i64
                     },
+                    // @end rope_delta: (lo - u64::from(start)) as i64,
                     ..Default::default()
                 },
             });
@@ -610,10 +626,12 @@ fn sealed_image_prefill() -> Result<()> {
             .map(|n| n.parse())
             .collect::<std::result::Result<Vec<u32>, _>>()?;
         let images = Images::parse(&mut words)?;
+        // @card internal
         assert_restored_suffix(&images, words == [248056; 2]);
         if words == [248056; 2] {
             return qwen38_partial_and_restored_image_spans(&images);
         }
+        // @end assert_restored_suffix(&images);
         assert_eq!(words, [200092; 2]);
         let mut input = Vec::new();
         images.append(
@@ -660,6 +678,7 @@ fn sealed_image_prefill() -> Result<()> {
         Ok(())
     };
     send(stage.frame(&[200092; 2], true, 12))?;
+    // @card internal
     let qwen = Staging::new(
         &[(4, [1, 4, 6]), (14, [1, 6, 4])].map(|(first_token, grid)| ImageSpan {
             first_token,
@@ -670,8 +689,10 @@ fn sealed_image_prefill() -> Result<()> {
         }),
     )?;
     send(qwen.frame(&[248056; 2], false, 0))
+    // @end Ok(())
 }
 
+// @card internal
 #[cfg(all(test, any(target_os = "linux", windows)))]
 fn qwen38_partial_and_restored_image_spans(images: &Images) -> Result<()> {
     for (pos, rows, offset, count, delta) in [
@@ -702,13 +723,16 @@ fn qwen38_partial_and_restored_image_spans(images: &Images) -> Result<()> {
     }
     Ok(())
 }
+// @end
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
+// @card internal
 fn assert_restored_suffix(images: &Images, qwen: bool) {
     // Compare absolute rows and offsets in a cold frame with the suffix
     // after restoring a partially consumed image. Earlier Qwen grids still
     // contribute to the final position delta.
     let end = if qwen { 22 } else { 76 };
+// @end fn assert_restored_suffix(images: &Images) { let end = 76;
     let rows = |start: u64| {
         let mut spans = Vec::new();
         images.append(
@@ -723,11 +747,13 @@ fn assert_restored_suffix(images: &Images, qwen: bool) {
         let mut result = Vec::new();
         for span in spans {
             let m = span.meta;
+            // @card internal
             let (offset, delta) = if qwen {
                 (m.data.lease, m.rope_delta)
             } else {
                 (m.rope_delta as u64, 0)
             };
+            // @end let (offset, delta) = (m.rope_delta as u64, 0);
             for row in 0..u64::from(m.token_count) {
                 result.push((
                     start + u64::from(m.first_row) + row,
@@ -741,7 +767,9 @@ fn assert_restored_suffix(images: &Images, qwen: bool) {
         result
     };
     let cold = rows(0);
+    // @card internal
     let cuts = if qwen { [6, 10, 17] } else { [30, 64, 74] };
+    // @end let cuts = [30, 64, 74];
     for cut in cuts {
         let suffix = cold
             .iter()

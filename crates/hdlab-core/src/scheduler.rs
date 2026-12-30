@@ -214,6 +214,21 @@ impl KvAdmission {
         self.free -= count as u64;
         Ok(Some(pages))
     }
+    /// A shared VRAM prefix retains its original root even when the new
+    /// sequence would have started on a different KV rank.
+    pub fn reserve_cached_prefix(
+        &mut self,
+        id: u64,
+        prompt: u64,
+        output: u64,
+        shared: &[u64],
+    ) -> Result<bool> {
+        let root = self
+            .layout
+            .page_owner_rank(shared.first().copied().unwrap_or(id));
+        self.reserve_vram_restored(id, prompt, output, shared, None, root)
+    }
+
     /// On success ownership of an optional preallocated private tail transfers to the lease.
     pub fn reserve_vram_restored(
         &mut self,
@@ -466,51 +481,230 @@ pub struct Work {
     pub position: u64,
     pub queued_at: u64,
 }
+/// Ordinary prefills compete by restored prefix length until either FIFO guard fires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LpmAdmissionPolicy {
+    pub max_skips: u32,
+    pub max_wait_ms: u64,
+}
+impl Default for LpmAdmissionPolicy {
+    fn default() -> Self {
+        Self {
+            max_skips: 4,
+            max_wait_ms: 500,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct QueuedWork {
+    work: Work,
+    prefix_hit_tokens: u64,
+    cache_skips: u32,
+}
+
+impl LpmAdmissionPolicy {
+    // The queue is stable and ordered by enqueue time, in microseconds.
+    fn select(self, queue: &VecDeque<QueuedWork>, now: u64) -> usize {
+        let mut best = 0;
+        for (i, entry) in queue.iter().enumerate() {
+            if entry.cache_skips >= self.max_skips
+                || now.saturating_sub(entry.work.queued_at) / 1000 >= self.max_wait_ms
+            {
+                return i;
+            }
+            if entry.prefix_hit_tokens > queue[best].prefix_hit_tokens {
+                best = i;
+            }
+        }
+        best
+    }
+}
+
 #[derive(Debug)]
 pub struct Scheduler {
-    decode: VecDeque<Work>,
-    prefill: VecDeque<Work>,
-    pm: VecDeque<Work>,
+    decode: VecDeque<QueuedWork>,
+    prefill: VecDeque<QueuedWork>,
+    pm: VecDeque<QueuedWork>,
+    admission: LpmAdmissionPolicy,
     phase: u8,
     chunk: u32,
     deadline_us: u64,
-    chunk_us: u64,
+    decode_us: Option<u64>,
+    last_prefill: Option<(u32, u64)>,
+    prefill_fixed_us: Option<u64>,
+    // Marginal cost per 64 rows above the fixed pass cost.
+    quantum_us: Option<u64>,
+    yield_to_decode: bool,
     boundary: u64,
 }
 impl Scheduler {
-    pub fn new(chunk: u32, deadline_us: u64, chunk_us: u64, boundary: u64) -> Result<Self> {
+    pub fn new(chunk: u32, deadline_us: u64, quantum_us: u64, boundary: u64) -> Result<Self> {
+        ensure!(quantum_us > 0);
+        let mut scheduler = Self::adaptive(chunk, deadline_us, boundary)?;
+        scheduler.quantum_us = Some(quantum_us);
+        Ok(scheduler)
+    }
+
+    pub fn adaptive(chunk: u32, deadline_us: u64, boundary: u64) -> Result<Self> {
         ensure!(
             chunk >= 64
                 && chunk.is_multiple_of(64)
-                && chunk_us > 0
-                && matches!(boundary, 512 | 1024 | 2048 | 4096 | 8192)
+                && (boundary == u64::from(chunk)
+                    || matches!(boundary, 512 | 1024 | 2048 | 4096 | 8192 | 16384))
         );
         Ok(Self {
             decode: VecDeque::new(),
             prefill: VecDeque::new(),
             pm: VecDeque::new(),
+            admission: LpmAdmissionPolicy::default(),
             phase: 0,
             chunk,
             deadline_us,
-            chunk_us,
+            decode_us: None,
+            last_prefill: None,
+            prefill_fixed_us: None,
+            quantum_us: None,
+            yield_to_decode: false,
             boundary,
         })
     }
+    fn ewma(previous: Option<u64>, sample: u64) -> u64 {
+        match previous {
+            None => sample,
+            Some(old) => ((3 * u128::from(old) + u128::from(sample)).div_ceil(4)) as u64,
+        }
+    }
+
+    /// Use decode time only until two prefill sizes establish eager pass overhead.
+    pub fn observe_decode(&mut self, elapsed_us: u64) {
+        if elapsed_us != 0 {
+            self.decode_us = Some(Self::ewma(self.decode_us, elapsed_us));
+        }
+    }
+
+    /// Measure the whole pass, including all slots. Tiny final tails have
+    /// mostly fixed overhead and would distort the cost of a full page.
+    pub fn observe_prefill(&mut self, rows: u32, elapsed_us: u64) {
+        // A split prompt can already be overdue when execution returns.
+        // Give ready decodes one turn before honoring another deadline.
+        self.yield_to_decode = true;
+        if rows < 64 || elapsed_us == 0 {
+            return;
+        }
+        let previous = self.last_prefill.replace((rows, elapsed_us));
+        let cap = elapsed_us - elapsed_us.div_ceil(8);
+        let slope = if let Some((prev_rows, prev_us)) =
+            previous.filter(|&(r, t)| rows.abs_diff(r) >= 128 && rows.cmp(&r) == elapsed_us.cmp(&t))
+        {
+            let sample = (u128::from(elapsed_us.abs_diff(prev_us)) * 64)
+                .div_ceil(u128::from(rows.abs_diff(prev_rows))) as u64;
+            let variable = u128::from(sample) * u128::from(rows) / 64;
+            let fixed = u128::from(elapsed_us).saturating_sub(variable) as u64;
+            // Initialize both coefficients together on the first secant.
+            // The provisional slope assumed a different (decode) intercept.
+            if self.prefill_fixed_us.is_none() {
+                self.quantum_us = None;
+            }
+            self.prefill_fixed_us = Some(Self::ewma(self.prefill_fixed_us, fixed.min(cap)));
+            sample
+        } else {
+            let fixed = self
+                .prefill_fixed_us
+                .or(self.decode_us)
+                .unwrap_or(0)
+                .min(cap);
+            if self.prefill_fixed_us.is_some_and(|old| elapsed_us < old) {
+                self.prefill_fixed_us = Some(Self::ewma(
+                    self.prefill_fixed_us,
+                    elapsed_us - elapsed_us.div_ceil(4),
+                ));
+            }
+            (u128::from(elapsed_us - fixed) * 64).div_ceil(u128::from(rows)) as u64
+        };
+        self.quantum_us = Some(Self::ewma(self.quantum_us, slope));
+    }
+
+    /// Active streams include those between decode commands. One stall
+    /// affects them concurrently, so they share the same wall-clock limit.
+    pub fn prefill_budget(&self, active_decodes: usize, slack_us: u64) -> u32 {
+        if active_decodes == 0 {
+            return self.chunk;
+        }
+        let Some(slope) = self.quantum_us else {
+            return ((self.chunk / 2).clamp(256, 1024) / 64 * 64).min(self.chunk);
+        };
+        let fixed = self.prefill_fixed_us.or(self.decode_us).unwrap_or(0);
+        let marginal_budget = slack_us.saturating_sub(fixed);
+        let quanta = if marginal_budget == 0 {
+            1
+        } else {
+            marginal_budget.saturating_add(slope / 2) / slope
+        };
+        let mut budget = quanta.clamp(1, u64::from(self.chunk / 64)) as u32 * 64;
+        let b_rows = (self.boundary.min(u64::from(self.chunk)) as u32) / 64 * 64;
+        if budget < b_rows && b_rows >= 128 {
+            let est_half = fixed.saturating_add(
+                (u128::from(slope) * u128::from(b_rows / 2) / 64).min(u128::from(u64::MAX)) as u64,
+            );
+            let est_boundary = fixed.saturating_add(
+                (u128::from(slope) * u128::from(b_rows) / 64).min(u128::from(u64::MAX)) as u64,
+            );
+            // Avoid splitting a >=1024 boundary when half of it already uses >=80% of
+            // slack and the full boundary fits within 1.4x slack. Keep 512-row boundaries
+            // strictly within slack so fast 512-row TP3 prefills always split cleanly to 256.
+            if self.boundary != 512
+                && est_half >= slack_us.saturating_mul(4) / 5
+                && est_boundary <= slack_us.saturating_mul(7) / 5
+            {
+                budget = b_rows;
+            } else {
+                // Prefer equal page-aligned passes over a short final pass.
+                let parts = b_rows.div_ceil(budget);
+                if parts >= 2 {
+                    let even = (b_rows / parts) / 64 * 64;
+                    if even >= 64 && b_rows % even == 0 {
+                        budget = even;
+                    }
+                }
+            }
+        }
+        budget
+    }
+
+    pub fn with_admission_policy(mut self, policy: LpmAdmissionPolicy) -> Self {
+        self.admission = policy;
+        self
+    }
+
     pub fn push(&mut self, w: Work) -> Result<()> {
+        self.push_with_prefix(w, 0)
+    }
+
+    /// Only the first prefill following a cache restore receives a hit.
+    /// Requeued chunks and ordinary prompt progress do not count as cache hits.
+    pub fn push_with_prefix(&mut self, w: Work, prefix_hit_tokens: u64) -> Result<()> {
         ensure!(w.remaining > 0 && w.position.checked_add(u64::from(w.remaining)).is_some());
+        let entry = QueuedWork {
+            work: w,
+            prefix_hit_tokens,
+            cache_skips: 0,
+        };
         match w.lane {
-            Lane::Decode => self.decode.push_back(w),
-            Lane::Priority | Lane::PriorityPrefill => self.pm.push_back(w),
+            Lane::Decode => self.decode.push_back(entry),
+            Lane::Priority | Lane::PriorityPrefill => self.pm.push_back(entry),
             Lane::Prefill => {
-                let i = self.prefill.partition_point(|p| p.queued_at <= w.queued_at);
-                self.prefill.insert(i, w)
+                let i = self
+                    .prefill
+                    .partition_point(|p| p.work.queued_at <= w.queued_at);
+                self.prefill.insert(i, entry)
             }
         }
         Ok(())
     }
     pub fn cancel(&mut self, id: u64) {
         for q in [&mut self.pm, &mut self.prefill, &mut self.decode] {
-            q.retain(|w| w.id != id)
+            q.retain(|w| w.work.id != id)
         }
     }
     pub fn depth(&self) -> usize {
@@ -529,12 +723,34 @@ impl Scheduler {
         slots: usize,
         prefill_rows: u32,
     ) -> Vec<Work> {
-        let overdue = self
-            .prefill
-            .front()
-            .is_some_and(|w| now.saturating_sub(w.queued_at) >= self.deadline_us);
+        let budget = if self.decode.is_empty() {
+            prefill_rows
+        } else {
+            prefill_rows.min(self.prefill_budget(self.decode.len(), slack_us))
+        };
+        self.take_batch(now, slots, budget, prefill_rows.min(self.chunk))
+    }
+
+    /// Use the worker's live stream count even during gaps in the decode queue.
+    pub fn next_active_batch(
+        &mut self,
+        now: u64,
+        slack_us: u64,
+        slots: usize,
+        active_decodes: usize,
+    ) -> Vec<Work> {
+        let budget = self.prefill_budget(active_decodes.max(self.decode.len()), slack_us);
+        self.take_batch(now, slots, budget, self.chunk)
+    }
+
+    fn take_batch(&mut self, now: u64, slots: usize, prefill_rows: u32, limit: u32) -> Vec<Work> {
+        let overdue = !self.yield_to_decode
+            && self
+                .prefill
+                .front()
+                .is_some_and(|w| now.saturating_sub(w.work.queued_at) >= self.deadline_us);
         let prefill = if let Some(pm) = self.pm.front() {
-            pm.lane.is_prefill()
+            pm.work.lane.is_prefill()
         } else if !self.prefill.is_empty() && (overdue || self.decode.is_empty() || self.phase == 2)
         {
             self.phase = 0;
@@ -547,10 +763,25 @@ impl Scheduler {
             };
             false
         };
+        self.yield_to_decode = false;
         let mut budget = if prefill { prefill_rows } else { u32::MAX };
-        if prefill && !self.decode.is_empty() {
-            let quanta = (slack_us / self.chunk_us).max(1);
-            budget = budget.min(quanta.min(u64::from(u32::MAX / 64)) as u32 * 64);
+        // Pay for up to three extra quanta only if the entire ready queue
+        // fits the slots and row cap. Per-prompt boundaries still apply below.
+        if prefill && budget >= 512 && budget < limit {
+            let ceiling = budget.saturating_add(192).min(limit);
+            let ready = self
+                .pm
+                .iter()
+                .take_while(|w| w.work.lane.is_prefill())
+                .chain(&self.prefill)
+                .map(|entry| entry.work);
+            let total = ready.enumerate().try_fold(0u32, |sum, (i, w)| {
+                let rows = sum.checked_add(w.remaining)?;
+                (i < slots && rows <= ceiling).then_some(rows)
+            });
+            if let Some(rows) = total {
+                budget = budget.max(rows);
+            }
         }
         let mut batch = Vec::new();
         let mut deferred = Vec::new();
@@ -561,7 +792,13 @@ impl Scheduler {
         };
         for queue in [&mut self.pm, ordinary] {
             while batch.len() < slots && budget > 0 {
-                let Some(w) = queue.front() else { break };
+                let Some(front) = queue.front() else { break };
+                let index = if front.work.lane == Lane::Prefill {
+                    self.admission.select(queue, now)
+                } else {
+                    0
+                };
+                let w = queue[index].work;
                 if w.lane.is_prefill() != prefill {
                     break;
                 }
@@ -582,7 +819,13 @@ impl Scheduler {
                 } else {
                     1
                 };
-                let w = queue.pop_front().unwrap();
+                // Charge only actual bypasses, after checking the row budget.
+                let selected = queue.remove(index).unwrap();
+                for waiting in queue.iter_mut().take(index) {
+                    if waiting.prefix_hit_tokens < selected.prefix_hit_tokens {
+                        waiting.cache_skips = waiting.cache_skips.saturating_add(1);
+                    }
+                }
                 budget -= count;
                 batch.push(Work {
                     remaining: count,
@@ -770,5 +1013,424 @@ fn recycled_lowest_first() -> Result<()> {
     assert_eq!(kv.alloc_exclusive_pages(4, 0)?.unwrap(), [0, 2, 4, 6]);
     assert!(kv.vision_cache_pages(3, 9)?.is_empty());
     assert_eq!(kv.vision_cache_pages(3, 10)?, [7, 8, 9]);
+    Ok(())
+}
+
+#[test]
+fn prefill_calibration_and_stream_gaps() -> Result<()> {
+    let mut scheduler = Scheduler::adaptive(512, 10_000, 4096)?;
+    assert_eq!(scheduler.prefill_budget(2, 45_000), 256);
+    scheduler.observe_prefill(512, 165_000);
+    scheduler.observe_prefill(1, 90_000);
+    assert_eq!(scheduler.prefill_budget(2, 45_000), 128);
+    assert_eq!(scheduler.prefill_budget(1, 10_000), 64);
+    scheduler.push(Work {
+        id: 1,
+        lane: Lane::Prefill,
+        remaining: 1024,
+        position: 0,
+        queued_at: 0,
+    })?;
+    // The decode queue can be empty between consecutive token requests.
+    assert_eq!(
+        scheduler.next_active_batch(0, 45_000, 2, 2)[0].remaining,
+        128
+    );
+    assert_eq!(
+        scheduler.next_active_batch(1, 45_000, 2, 0)[0].remaining,
+        512
+    );
+    Ok(())
+}
+
+#[test]
+fn calibrated_passes_alternate_even_when_execution_exceeds_deadline() -> Result<()> {
+    let mut scheduler = Scheduler::adaptive(512, 10_000, 4096)?;
+    scheduler.observe_prefill(512, 160_000);
+    for (id, lane) in [(1, Lane::Decode), (2, Lane::Prefill)] {
+        scheduler.push(Work {
+            id,
+            lane,
+            remaining: 4096,
+            position: 0,
+            queued_at: 0,
+        })?;
+    }
+    for step in 1..=8 {
+        let work = scheduler.next(40_000 * step, 45_000).unwrap();
+        if step % 2 == 1 {
+            assert_eq!(work.lane, Lane::Decode);
+        } else {
+            assert_eq!(work.remaining, 128);
+            scheduler.observe_prefill(work.remaining, 40_000);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_prefill_scales_up_and_tracks_cost_changes() -> Result<()> {
+    let mut scheduler = Scheduler::adaptive(512, 10_000, 4096)?;
+    scheduler.observe_prefill(512, 32_000);
+    assert_eq!(scheduler.prefill_budget(2, 45_000), 512);
+    assert_eq!(scheduler.prefill_budget(2, 19_999), 256);
+    scheduler.observe_prefill(128, 40_000);
+    assert_eq!(scheduler.prefill_budget(2, 45_000), 256);
+    assert_eq!(scheduler.prefill_budget(2, u64::MAX), 512);
+    Ok(())
+}
+
+#[test]
+fn affine_calibration_caps_fixed_cost_and_ignores_empty_samples() -> Result<()> {
+    let mut scheduler = Scheduler::adaptive(128, 10_000, 4096)?;
+    assert_eq!(scheduler.prefill_budget(1, 95_000), 128);
+    scheduler.observe_decode(0);
+    assert_eq!(scheduler.decode_us, None);
+    scheduler.observe_decode(40_000);
+    scheduler.observe_decode(0);
+    scheduler.observe_decode(60_000);
+    assert_eq!(scheduler.decode_us, Some(45_000));
+    scheduler.observe_prefill(64, 40_001);
+    scheduler.observe_prefill(63, 100_000);
+    scheduler.observe_prefill(128, 0);
+    assert_eq!(scheduler.quantum_us, Some(5_001));
+    assert_eq!(scheduler.prefill_budget(1, 39_287), 64);
+    assert_eq!(scheduler.prefill_budget(1, 39_288), 128);
+    Ok(())
+}
+
+#[test]
+fn prefill_fit_tracks_cost_drops_without_following_decode() -> Result<()> {
+    let mut scheduler = Scheduler::adaptive(4096, 10_000, 4096)?;
+    scheduler.observe_prefill(384, 102_200);
+    scheduler.observe_prefill(1024, 159_200);
+    scheduler.observe_decode(100_000);
+    assert_eq!(scheduler.prefill_budget(1, 130_000), 704);
+    scheduler.observe_prefill(1024, 32_000);
+    assert_eq!(scheduler.prefill_fixed_us, Some(57_000));
+    assert_eq!(scheduler.quantum_us, Some(4_338));
+    scheduler.observe_prefill(512, 24_000);
+    assert_eq!(scheduler.prefill_fixed_us, Some(46_750));
+    assert_eq!(scheduler.quantum_us, Some(3_504));
+    Ok(())
+}
+
+#[cfg(test)]
+fn drain_mixed_prompt(
+    scheduler: &mut Scheduler,
+    decode_us: u64,
+    prefill_us: impl Fn(u32) -> u64,
+    expected_chunks: &[u32],
+    steady_rows: u32,
+) -> Result<(u64, u64, u64)> {
+    for (id, lane, remaining) in [
+        (1, Lane::Decode, 160),
+        (2, Lane::Decode, 160),
+        (3, Lane::Prefill, expected_chunks.iter().sum()),
+    ] {
+        scheduler.push(Work {
+            id,
+            lane,
+            remaining,
+            position: 0,
+            queued_at: 0,
+        })?;
+    }
+    let mut now = 0;
+    let mut last_decode = 0;
+    let mut gaps = Vec::new();
+    let mut chunks = Vec::new();
+    let mut ttft = 0;
+    while scheduler.depth() > 0 {
+        let budget = scheduler.prefill_budget(2, 130_000);
+        assert!(budget > 64);
+        let batch = scheduler.next_active_batch(now, 130_000, 2, 2);
+        if batch[0].lane == Lane::Decode {
+            assert_eq!(batch.len(), 2);
+            scheduler.observe_decode(decode_us);
+            now += decode_us;
+            gaps.push(now - last_decode);
+            last_decode = now;
+        } else {
+            assert_eq!(batch.len(), 1);
+            if chunks.len() >= 2 {
+                assert_eq!(budget, steady_rows);
+            }
+            let rows = batch[0].remaining;
+            let elapsed = prefill_us(rows);
+            scheduler.observe_prefill(rows, elapsed);
+            now += elapsed;
+            chunks.push(rows);
+            ttft = now;
+        }
+    }
+    assert_eq!(chunks, expected_chunks);
+    assert_eq!(gaps.len(), 160);
+    gaps.sort_unstable();
+    let p95 = gaps[151];
+    let max = gaps[159];
+    let steady = scheduler.prefill_budget(2, 130_000);
+    assert_eq!(steady, steady_rows);
+    eprintln!("chunks={chunks:?} steady={steady} ttft={ttft}us p95={p95}us max={max}us");
+    Ok((ttft, p95, max))
+}
+
+#[test]
+fn deepseek_v4_1_tp3_mixed_prefill() -> Result<()> {
+    let cost = |rows: u32| 35_000 + 16_000 * u64::from(rows) / 64;
+    for history in [&[][..], &[64], &[512], &[64, 512], &[512, 64]] {
+        for deadline in [10_000, u64::MAX] {
+            let mut scheduler = Scheduler::adaptive(512, deadline, 512)?;
+            assert_eq!(scheduler.prefill_budget(1, 130_000), 256);
+            for &rows in history {
+                scheduler.observe_decode(30_000);
+                scheduler.observe_prefill(rows, cost(rows));
+            }
+            eprintln!("history={history:?} deadline={deadline}");
+            let (ttft, p95, max) =
+                drain_mixed_prompt(&mut scheduler, 30_000, cost, &[256; 16], 256)?;
+            assert_eq!(scheduler.prefill_budget(1, 130_000), 256);
+            assert_eq!(scheduler.prefill_budget(1, 95_000), 256);
+            assert!(max <= 135_000);
+            assert_eq!(p95, 129_000);
+            if deadline == u64::MAX {
+                // Without deadlines, strict D,D,P pays for two decodes per pass.
+                assert_eq!(ttft, 16 * (99_000 + 2 * 30_000));
+            } else {
+                assert!(ttft <= 2_150_000);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn qwen_cost(rows: u32) -> u64 {
+    68_000 + 5_700 * u64::from(rows) / 64
+}
+
+#[test]
+fn qwen3_8_single_gpu_mixed_prefill() -> Result<()> {
+    for warm in [false, true] {
+        let mut scheduler = Scheduler::adaptive(4096, 10_000, 1024)?;
+        assert_eq!(scheduler.prefill_budget(1, 130_000), 1024);
+        if warm {
+            scheduler.observe_decode(15_500);
+            for rows in [1024, 384] {
+                scheduler.observe_prefill(rows, qwen_cost(rows));
+            }
+        }
+        let chunks: &[u32] = if warm {
+            &[1024, 1024, 1024, 1024, 4]
+        } else {
+            // The second pass supplies the other anchor for the affine fit.
+            &[1024, 512, 512, 1024, 1024, 4]
+        };
+        let (ttft, p95, max) = drain_mixed_prompt(&mut scheduler, 15_500, qwen_cost, chunks, 1024)?;
+        assert_eq!(scheduler.prefill_fixed_us, Some(68_000));
+        assert_eq!(scheduler.quantum_us, Some(5_700));
+        assert_eq!(scheduler.prefill_budget(1, 130_000), 1024);
+        assert!(ttft <= 950_000);
+        assert!(p95 <= 25_000);
+        assert!(max <= 185_000);
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen3_8_eight_stream_warm_mixed_keeps_1024_snap() -> Result<()> {
+    // Recorded E1 A5_warm_8 envelope: 8-row decode ~21 ms, learned fixed ~58.6 ms,
+    // 1024-row prefill ~172 ms (~7.1 ms/64). Must stay snapped to 1024 at 130 ms slack.
+    let mut scheduler = Scheduler::adaptive(4096, 10_000, 1024)?;
+    scheduler.observe_decode(21_100);
+    scheduler.observe_prefill(384, 101_200);
+    scheduler.observe_prefill(1024, 172_200);
+    assert_eq!(scheduler.prefill_budget(8, 130_000), 1024);
+    Ok(())
+}
+
+#[test]
+fn deepseek_v4_1_tp3_optimized_mixed_prefill_stays_256_at_82ms() -> Result<()> {
+    // Optimized TP3 curve: 512 rows ~131 ms, 256 rows ~80 ms.
+    let cost = |rows: u32| 30_000 + 12_600 * u64::from(rows) / 64;
+    for decode_us in [10_000, 20_000, 35_000] {
+        let mut scheduler = Scheduler::adaptive(512, 10_000, 512)?;
+        scheduler.observe_decode(decode_us);
+        scheduler.observe_prefill(64, cost(64));
+        scheduler.observe_prefill(512, cost(512));
+        assert_eq!(scheduler.prefill_budget(2, 82_000), 256);
+    }
+    // Replay the recorded Arm B noisy secant (512->131ms, 87->77.67ms => fixed ~67ms)
+    // and verify every single chunk across a 4K prompt stays 256 (never 64 or 512).
+    let mut replay = Scheduler::adaptive(512, 10_000, 512)?;
+    replay.observe_decode(35_000);
+    replay.observe_prefill(512, 131_000);
+    replay.observe_prefill(426, 118_750);
+    replay.observe_prefill(87, 77_670);
+    let mut chunks = Vec::new();
+    for _ in 0..16 {
+        let b = replay.prefill_budget(2, 82_000);
+        assert!(b <= 256, "never snaps to 512, got {b}");
+        chunks.push(b);
+        replay.observe_prefill(b, cost(b));
+    }
+    assert_eq!(chunks.last(), Some(&256));
+    assert!(
+        chunks.iter().skip(2).all(|&b| b == 256),
+        "chunks={chunks:?}"
+    );
+    // Even if EWMA drifts to fixed=55.5ms, slope=6.5ms/64 (512 est=107.5ms),
+    // disabling the 1.4x snap at boundary=512 keeps budget at 256 (never 512).
+    let mut drifted = Scheduler::adaptive(512, 10_000, 512)?;
+    drifted.observe_prefill(64, 62_000);
+    drifted.observe_prefill(512, 107_500);
+    assert_eq!(drifted.prefill_budget(2, 82_000), 256);
+    Ok(())
+}
+
+#[test]
+fn mixed_prefill_burst_absorbs_only_small_tails() -> Result<()> {
+    for (chunk, budget, total, expected) in [
+        (4096, 1024, 890, 890),
+        (4096, 704, 890, 890),
+        (4096, 704, 818, 818),
+        (4096, 704, 896, 896),
+        (4096, 704, 897, 704),
+        (512, 256, 512, 256),
+    ] {
+        let mut scheduler = Scheduler::adaptive(chunk, 10_000, 4096)?;
+        scheduler.observe_decode(15_500);
+        if budget == 704 {
+            for rows in [1024, 384] {
+                scheduler.observe_prefill(rows, qwen_cost(rows));
+            }
+        } else if chunk == 512 {
+            scheduler.observe_prefill(64, 51_000);
+            scheduler.observe_prefill(512, 163_000);
+        }
+        assert_eq!(scheduler.prefill_budget(1, 130_000), budget);
+        for id in 0..31 {
+            scheduler.push(Work {
+                id,
+                lane: Lane::Prefill,
+                remaining: total / 31 + u32::from(id < u64::from(total % 31)),
+                position: 0,
+                queued_at: 0,
+            })?;
+        }
+        let batch = scheduler.next_active_batch(0, 130_000, 32, 1);
+        let rows = batch.iter().map(|w| w.remaining).sum::<u32>();
+        if total == expected {
+            assert_eq!(rows, total);
+            assert_eq!(scheduler.depth(), 0);
+        } else {
+            assert!(rows <= expected);
+            assert!(scheduler.depth() > 0);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod lpm_tests {
+    use super::*;
+
+    fn request(id: u64, queued_at: u64) -> Work {
+        Work {
+            id,
+            lane: Lane::Prefill,
+            remaining: 64,
+            position: 0,
+            queued_at,
+        }
+    }
+
+    #[test]
+    fn longest_prefix_then_fifo_with_skip_guard() -> Result<()> {
+        let mut s =
+            Scheduler::adaptive(512, 10_000, 512)?.with_admission_policy(LpmAdmissionPolicy {
+                max_skips: 2,
+                max_wait_ms: 500,
+            });
+        for (id, hit) in [(1, 0), (2, 64), (3, 512), (4, 512), (5, 256)] {
+            s.push_with_prefix(request(id, id), hit)?;
+        }
+        assert!(s.next_batch(10, 100, 1, 32).is_empty());
+        assert!(s.prefill.iter().all(|w| w.cache_skips == 0));
+        let batch = s.next_batch(10, 100, 5, 512);
+        assert_eq!(
+            batch.iter().map(|w| w.id).collect::<Vec<_>>(),
+            [3, 4, 1, 2, 5]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn elapsed_guard_uses_milliseconds_and_preserves_priority() -> Result<()> {
+        for (now, expected) in [(500_099, 2), (500_100, 1)] {
+            let mut s = Scheduler::adaptive(512, 10_000, 512)?;
+            s.push_with_prefix(request(2, 200), 512)?;
+            s.push(request(1, 100))?;
+            s.push(Work {
+                lane: Lane::PriorityPrefill,
+                ..request(3, 300)
+            })?;
+            assert_eq!(s.next(now, 100).unwrap().id, 3);
+            assert_eq!(s.next(now, 100).unwrap().id, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_cancel_and_fifo_override() -> Result<()> {
+        let mut s = Scheduler::adaptive(64, 10_000, 512)?;
+        s.push(request(1, 0))?;
+        s.push_with_prefix(
+            Work {
+                remaining: 128,
+                ..request(2, 1)
+            },
+            1024,
+        )?;
+        s.push_with_prefix(request(3, 2), 2048)?;
+        s.cancel(3);
+        assert_eq!(s.next(10, 100).unwrap().id, 2);
+        assert_eq!(s.prefill[0].cache_skips, 1);
+        assert_eq!(s.next(11, 100).unwrap().id, 1);
+        assert_eq!(s.next(12, 100).unwrap().id, 2);
+        for (max_skips, max_wait_ms) in [(0, 500), (4, 0)] {
+            let mut s =
+                Scheduler::adaptive(64, 10_000, 512)?.with_admission_policy(LpmAdmissionPolicy {
+                    max_skips,
+                    max_wait_ms,
+                });
+            s.push(request(4, 0))?;
+            s.push_with_prefix(request(5, 1), 64)?;
+            assert_eq!(s.next(1, 100).unwrap().id, 4);
+            s.cancel(5);
+            assert_eq!(s.depth(), 0);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn cached_prefix_retains_split_kv_owner() -> Result<()> {
+    for cp_kv_degree in [2, 4] {
+        let execution = crate::state::Execution {
+            cp_kv_degree,
+            ..Default::default()
+        };
+        let header = BundleHeader::new(1, 1, 4, execution);
+        let mut kv = KvAdmission::for_layout(128, Default::default(), header)?;
+        assert!(kv.reserve(3, 256, 64)?);
+        let prefix = kv.page_ids(3)?[..3].to_vec();
+        assert!(kv.reserve_cached_prefix(4, 257, 64, &prefix)?);
+        assert_eq!(kv.bundle_header(4)?.root_parity(), 3 % cp_kv_degree);
+        kv.bundle_header(4)?.validate_pages(kv.page_ids(4)?)?;
+        kv.release(3);
+        kv.release(4);
+        assert_eq!(kv.free_pages(), 128);
+    }
     Ok(())
 }

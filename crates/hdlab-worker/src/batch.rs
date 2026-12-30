@@ -16,7 +16,9 @@ pub(super) enum Delivery {
 }
 
 pub(super) struct Input {
+    // @card capability_vision
     pub images: Option<std::sync::Arc<crate::wire::Images>>,
+    // @end
     pub delivery: Delivery,
     pub lora_pack: u32,
     pub desc: SlotStepDescC,
@@ -24,15 +26,29 @@ pub(super) struct Input {
     pub mask: Vec<u32>,
     pub use_cached_mask: bool,
     pub depth: u32,
+    // @card capability_drafter
     pub tree_roots: u32,
     pub min_confidence: f32,
     pub min_cumulative_confidence: f32,
+    // @end
     pub eos: Vec<u32>,
+    // @card capability_drafter
     pub probabilistic: bool,
+    // @end
     pub chain_reply: bool,
 }
 
+// @card capability_drafter
+// A batched proposal can honor a different remaining-token cap per slot.
+// Serial dispatch still requires every request to use CHAIN framing.
+pub(super) fn draft_cap(inputs: &[Input], batched: bool) -> u32 {
+    let depths = inputs.iter().map(|i| i.depth);
+    if batched { depths.max() } else { depths.min() }.unwrap_or(0)
+}
+// @end
+
 impl Input {
+    // @card capability_drafter
     pub(super) fn configure_draft(&mut self, batched: bool, exact: bool, with_lora: bool) {
         // The row ABI packs the adapter slot and scale in thousandths.
         let active = self.lora_pack & 0xffff != 0 && self.lora_pack >> 16 != 0;
@@ -71,9 +87,12 @@ impl Input {
         self.min_confidence > 0.0 || self.min_cumulative_confidence > 0.0
     }
 
+    // @end
     pub fn new(desc: SlotStepDescC) -> Self {
         Self {
+            // @card capability_vision
             images: None,
+            // @end
             delivery: Delivery::Normal,
             lora_pack: 0,
             desc,
@@ -81,11 +100,15 @@ impl Input {
             mask: Vec::new(),
             use_cached_mask: false,
             depth: 0,
+            // @card capability_drafter
             tree_roots: 0,
             min_confidence: 0.0,
             min_cumulative_confidence: 0.0,
+            // @end
             eos: Vec::new(),
+            // @card capability_drafter
             probabilistic: false,
+            // @end
             chain_reply: false,
         }
     }
@@ -107,7 +130,9 @@ impl Coordinator<'_> {
         let mut masks: Vec<&[u32]> = Vec::new();
         let mut tail = Vec::new();
         let mut history = Vec::new();
+        // @card capability_vision
         let mut vision = Vec::new();
+        // @end let vision = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             let mut d = input.desc;
             let slot = d.slot_id as usize;
@@ -155,9 +180,11 @@ impl Coordinator<'_> {
             };
             d.token_count = ids.len() as u32 - d.token_offset;
             d.row_count = d.token_count;
+            // @card capability_vision
             if let Some(images) = &input.images {
                 images.append(&mut vision, index as u32, &d);
             }
+            // @end
             for i in 0..d.row_count {
                 let position = d.committed_pos + u64::from(i);
                 ensure!(position < CONTEXT);
@@ -193,6 +220,16 @@ impl Coordinator<'_> {
             slots.push(d);
         }
 
+        // Unreferenced input suffix, never rows, history or committed KV.
+        // Only a single-slot DSV41 exact prefill can consume this hint.
+        if self.paired_prefill && kind == 1 && count == 1
+            && let Some(next) = self.pending.get(&slots[0].seq_id)
+            && next.ids.len() <= rows.len()
+        {
+            for &id in &next.ids {
+                ids.push(i32::try_from(id)?);
+            }
+        }
         let draws = if kind == 2 { count } else { 0 };
         let mut results = vec![SlotResultC::default(); count];
         let mut tokens = vec![TokenResultC::default(); draws];
@@ -265,6 +302,10 @@ impl Coordinator<'_> {
             }
             if matches!(d.op, 1 | 2) {
                 self.dspark_ring_stale[slot] = false;
+            } else if kind == 2 && count > 1 && self.dspark_skip_multi_ingest {
+                // Only an actual multi-slot decode skipped ingest. An empty
+                // proposal followed by a singleton decode keeps the ring live.
+                self.dspark_ring_stale[slot] = true;
             }
             let abort = d.op == 2;
             d.op = 0;
@@ -278,6 +319,7 @@ impl Coordinator<'_> {
     }
 }
 
+// @card capability_drafter
 impl Coordinator<'_> {
     /// A proposal reads the pending root without publishing a page. The
     /// verifier uses the same cut, sampler and history for every target row.
@@ -326,7 +368,7 @@ impl Coordinator<'_> {
             .saturating_sub(input.desc.committed_pos)
             .saturating_sub(1);
         self.slots[slot] = Some(next);
-        ep.record_step(false, 1, rows, false);
+        ep.record_verify(1, rows, false);
         Ok(Some((reply, accepted as u32)))
     }
 }
@@ -576,7 +618,7 @@ type ChainReplies = Vec<(u64, crate::wire::ChainReply)>;
 impl Coordinator<'_> {
     pub(super) fn verify_chains_batched(
         &mut self,
-        ep: &Endpoint,
+        ep: &mut Endpoint,
         inputs: &mut [Input],
         depth: u32,
     ) -> Result<(ChainReplies, u32)> {
@@ -595,11 +637,38 @@ impl Coordinator<'_> {
             let rows = step.rows.len();
             let counts = self.gens.run(&mut self.backend.group, step, out)?;
             if verify {
-                ep.record_step(false, width, rows, false);
+                ep.record_verify(width, rows, false);
             }
             Ok(counts)
         })?;
-        pending.finish(inputs, |fallback| self.execute(ep, 2, fallback))
+        let finished = pending.finish(inputs, |fallback| self.execute(ep, 2, fallback))?;
+        // Grammar-constrained TOKENs and outstanding PIPE credits keep their
+        // original delivery protocol even when sharing a pass with CHAINs.
+        if !finished.plain.is_empty() {
+            let mut replies = ep.replies();
+            let mut data = [0; 16 + 20 * 8];
+            for (input, draw) in finished.plain {
+                let id = input.desc.seq_id;
+                let op = match input.delivery {
+                    Delivery::Normal => crate::TOKEN,
+                    Delivery::Ahead => {
+                        ensure!(self.held.insert(id, (input, draw)).is_none());
+                        continue;
+                    }
+                    Delivery::Initial | Delivery::Credited => {
+                        let op = if input.delivery == Delivery::Initial {
+                            crate::PIPE
+                        } else {
+                            crate::CREDIT
+                        };
+                        self.continue_decode(input, &draw)?;
+                        op
+                    }
+                };
+                replies.push(id, op, crate::wire::result(&draw, &mut data)?)?;
+            }
+        }
+        Ok((finished.chains, finished.accepted))
     }
 }
 
@@ -619,32 +688,52 @@ struct BatchReplies {
     accepted: u32,
 }
 
+struct FinishedBatch {
+    chains: ChainReplies,
+    plain: Vec<(Input, Draw)>,
+    accepted: u32,
+}
+
 impl BatchReplies {
     fn finish(
         mut self,
         inputs: &mut [Input],
         decode: impl FnOnce(&[Input]) -> Result<Vec<Draw>>,
-    ) -> Result<(ChainReplies, u32)> {
+    ) -> Result<FinishedBatch> {
+        let mut plain = Vec::new();
         if !self.fallback.is_empty() {
             // Dispatch consumes this pass. Move the requests without copying vocabulary masks.
             let fallback: Vec<_> = self
                 .fallback
                 .iter()
                 .map(|&i| {
-                    let desc = inputs[i].desc;
-                    std::mem::replace(&mut inputs[i], Input::new(desc))
+                    let mut placeholder = Input::new(inputs[i].desc);
+                    placeholder.chain_reply = inputs[i].chain_reply;
+                    std::mem::replace(&mut inputs[i], placeholder)
                 })
                 .collect();
             let draws = decode(&fallback)?;
             ensure!(draws.len() == fallback.len());
-            for (i, draw) in self.fallback.into_iter().zip(draws) {
+            for ((i, input), draw) in self.fallback.into_iter().zip(fallback).zip(draws) {
+                if !input.chain_reply {
+                    plain.push((input, draw));
+                    continue;
+                }
                 self.replies[i].1.push(
                     &draw,
                     draw.top.iter().map(|&(id, score)| (id, score as f32)),
                 )?;
             }
         }
-        Ok((self.replies, self.accepted))
+        if !plain.is_empty() {
+            let mut framing = inputs.iter();
+            self.replies.retain(|_| framing.next().unwrap().chain_reply);
+        }
+        Ok(FinishedBatch {
+            chains: self.replies,
+            plain,
+            accepted: self.accepted,
+        })
     }
 }
 
@@ -662,9 +751,9 @@ impl DraftBatch<'_> {
         depth: u32,
         mut run: impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
     ) -> Result<BatchReplies> {
-        use crate::dspark::{CHAIN_ROWS, DFLASH2_MAX_K};
+        use crate::dspark::DFLASH2_MAX_K;
         ensure!(inputs.len() <= self.slots.len() && (1..=DFLASH2_MAX_K).contains(&depth));
-        ensure!(self.slot_cap > 0 && self.row_cap >= CHAIN_ROWS as usize);
+        ensure!(self.slot_cap > 0 && self.row_cap > depth as usize);
         let mut output = BatchReplies {
             replies: inputs
                 .iter()
@@ -690,14 +779,18 @@ impl DraftBatch<'_> {
         run: &mut impl FnMut(Step<'_>, Output<'_>) -> Result<(usize, usize, usize)>,
     ) -> Result<Vec<Proposal>> {
         let mut verify = Vec::with_capacity(inputs.len());
-        for (chunk_index, chunk) in inputs.chunks(self.row_cap).enumerate() {
+        let (eligible, fallback): (Vec<_>, Vec<_>) =
+            (0..inputs.len()).partition(|&i| inputs[i].depth > 0);
+        output.fallback = fallback;
+        for chunk in eligible.chunks(self.row_cap) {
             crate::timetable::plan();
             let width = chunk.len();
             let mut slots = Vec::with_capacity(width);
             let mut stops = Vec::new();
             let mut ids = Vec::with_capacity(width);
             let mut rows = Vec::with_capacity(width);
-            for (s, input) in chunk.iter().enumerate() {
+            for (s, &index) in chunk.iter().enumerate() {
+                let input = &inputs[index];
                 let mut d = input.desc;
                 if !input.eos.contains(&self.tails[d.slot_id as usize].eos()) {
                     d.sampler.stop_flags = 0;
@@ -708,7 +801,7 @@ impl DraftBatch<'_> {
                 d.token_count = 1;
                 d.page_start = 0;
                 d.page_count = 0;
-                d.draft_k = if input.depth > 0 { depth.min(input.depth) } else { depth };
+                d.draft_k = depth.min(input.depth);
                 d.verify_kind = input.tree_roots;
                 d.valid_tail_tokens = d
                     .committed_pos
@@ -754,7 +847,7 @@ impl DraftBatch<'_> {
             ensure!(count == width && n <= tokens.len() && k == 0);
             let mut used = 0;
             for (s, r) in results.into_iter().enumerate() {
-                let index = chunk_index * self.row_cap + s;
+                let index = chunk[s];
                 let input = &inputs[index];
                 let mut d = slots[s];
                 let end = used + r.token_count as usize;
@@ -833,7 +926,7 @@ impl DraftBatch<'_> {
 
         // Keep empty prefixes as anchor rows unless the whole batch can decode directly.
         if verify.iter().all(|p| p.candidates.is_empty()) {
-            output.fallback.extend(0..inputs.len());
+            output.fallback = (0..inputs.len()).collect();
             verify.clear();
         }
         Ok(verify)
@@ -1004,6 +1097,173 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_dspark_batches_independent_cuts_and_partial_eligibility() -> Result<()> {
+        let profile = hdlab_core::planner::Profile::load(include_str!(
+            "../../../configs/deepseek_v41_fitq_hybrid_tp3.toml"
+        ))?;
+        for depths in [
+            vec![5; 2],
+            vec![5; 4],
+            vec![5; 8],
+            vec![5, 0, 1, 2, 0, 3, 4, 5],
+        ] {
+            let width = depths.len();
+            let mut inputs: Vec<_> = depths
+                .iter()
+                .enumerate()
+                .map(|(i, &depth)| {
+                    let mut input = Input::new(SlotStepDescC {
+                        slot_id: (width - 1 - i) as u32,
+                        seq_id: 100 + i as u64,
+                        committed_pos: 63 + i as u64,
+                        slot_generation: 7,
+                        ..Default::default()
+                    });
+                    input.chain_reply = depth > 0 || i != 1;
+                    input.depth = depth;
+                    input.ids.push(10 + i as u32);
+                    input.desc.sampler.temperature = 1.;
+                    input.desc.sampler.rng_offset = 200 + i as u64;
+                    if depth == 0 {
+                        input.mask = vec![1, 2];
+                    }
+                    input
+                })
+                .collect();
+            assert_eq!(draft_cap(&inputs, true), 5);
+            assert_eq!(draft_cap(&inputs, false), *depths.iter().min().unwrap());
+            let pages: Vec<_> = (0..width).map(|i| vec![i as u64, 10 + i as u64]).collect();
+            let mut slots = vec![None; width];
+            let mut tails = vec![crate::profile::Tail::default(); width];
+            for tail in &mut tails {
+                tail.deepseek = true;
+            }
+            let mut calls = Vec::new();
+            let eligible = depths.iter().filter(|&&d| d > 0).count();
+            let accepted = |i: usize| (i as u32 % 6).min(depths[i]);
+            let pending = DraftBatch {
+                vocab: 64,
+                slot_cap: profile.n_verify_cap as usize,
+                row_cap: profile.draft_verify_row_budget as usize,
+                pages: &pages,
+                cached_mask: &[],
+                slots: &mut slots,
+                tails: &mut tails,
+            }
+            .run_chains_batched(&inputs, profile.draft_max_k, |step, out| {
+                calls.push(step.kind);
+                assert_eq!(step.draft_strategy, 8);
+                assert_eq!(step.slots.len(), eligible);
+                let propose = step.kind == 3;
+                let mut n = 0;
+                let mut row = 0;
+                for (s, d) in step.slots.iter().enumerate() {
+                    let i = (d.seq_id - 100) as usize;
+                    assert!(depths[i] > 0);
+                    assert_eq!(d.draft_k, depths[i]);
+                    assert_eq!(d.row_start, row);
+                    assert_eq!(d.row_count, if propose { 1 } else { 1 + depths[i] });
+                    for j in 0..d.row_count {
+                        let r = step.rows[(row + j) as usize];
+                        assert_eq!(r.slot_index, s as u32);
+                        assert_eq!(r.position, 63 + i as u64 + u64::from(j));
+                    }
+                    let r = &mut out.slots[s];
+                    r.token_start = n as u32;
+                    r.new_committed_pos = d.committed_pos;
+                    r.next_rng_offset = d.sampler.rng_offset;
+                    if propose {
+                        r.token_count = d.draft_k;
+                    } else {
+                        r.accepted_count = accepted(i);
+                        r.token_count = r.accepted_count + 1;
+                        r.new_committed_pos += u64::from(r.token_count);
+                        r.rollback_token_cursor = r.new_committed_pos;
+                        r.state_restore_cursor = r.new_committed_pos;
+                        r.next_rng_offset += u64::from(r.token_count);
+                        r.pending_index = r.token_start + r.accepted_count;
+                    }
+                    for j in 0..r.token_count {
+                        let t = &mut out.tokens[n];
+                        t.source_row = if propose { row } else { row + j };
+                        t.flags = if propose {
+                            4
+                        } else if j < accepted(i) {
+                            1
+                        } else {
+                            2
+                        };
+                        t.token_id = if t.flags == 2 { 50 } else { 20 + j as i32 };
+                        t.rng_offset = d.sampler.rng_offset + u64::from(j + 1);
+                        n += 1;
+                    }
+                    row += d.row_count;
+                }
+                assert_eq!(row as usize, step.rows.len());
+                Ok((eligible, n, 0))
+            })?;
+            assert_eq!(calls, [3, 4]);
+            let FinishedBatch {
+                chains: replies,
+                accepted: total,
+                plain,
+            } = pending.finish(&mut inputs, |fallback| {
+                assert_eq!(fallback.len(), width - eligible);
+                Ok(fallback
+                    .iter()
+                    .map(|input| {
+                        assert_eq!(input.mask, [1, 2]);
+                        Draw {
+                            token: 50,
+                            logprob: 0.,
+                            next_offset: input.desc.sampler.rng_offset + 1,
+                            top: vec![],
+                        }
+                    })
+                    .collect())
+            })?;
+            assert_eq!(total, (0..width).map(accepted).sum::<u32>());
+            assert_eq!(plain.len(), usize::from(width != eligible));
+            if let Some((input, draw)) = plain.first() {
+                assert_eq!((input.desc.seq_id, draw.token), (101, 50));
+                assert_eq!(input.mask, [1, 2]);
+            }
+            assert_eq!(replies.len() + plain.len(), width);
+            for (id, reply) in &replies {
+                let i = (*id - 100) as usize;
+                assert!(inputs[i].chain_reply);
+                assert_eq!(reply.proposed_count(), depths[i]);
+                let draws = crate::wire::chain_draws(reply.bytes(), 64, depths[i])?;
+                assert_eq!(draws.len(), accepted(i) as usize + 1);
+                assert_eq!(draws.last().unwrap().token, 50);
+                let slot = width - 1 - i;
+                if depths[i] == 0 {
+                    assert!(slots[slot].is_none());
+                    continue;
+                }
+                let mut d = slots[slot].unwrap();
+                let cut = 63 + i as u64 + draws.len() as u64;
+                assert_eq!(
+                    (
+                        d.committed_pos,
+                        d.rollback_token_cursor,
+                        d.state_restore_cursor
+                    ),
+                    (cut, cut, cut)
+                );
+                assert_eq!(d.sampler.rng_offset, 200 + i as u64 + draws.len() as u64);
+                let last = if accepted(i) == 0 {
+                    10 + i as i32
+                } else {
+                    19 + accepted(i) as i32
+                };
+                assert_eq!(tails[slot].apply(&mut d).last(), Some(&last));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn batched_dflash_commits_and_fallbacks_in_request_order() -> Result<()> {
         // The second case hits the slot cap (6+6+6 would fit), then the row
         // cap (6+16). Exercise mixed and all-empty prefixes under both policies.
@@ -1025,6 +1285,8 @@ mod tests {
                         committed_pos: 60,
                         ..Default::default()
                     });
+                    input.depth = 15;
+                    input.chain_reply = true;
                     input.lora_pack = if i == 0 { 0 } else { i | ((700 + i) << 16) };
                     input.desc.sampler.temperature = 1.0;
                     input.desc.sampler.rng_offset = 30;
@@ -1193,7 +1455,11 @@ mod tests {
             assert_eq!(proposals, 1);
             assert_eq!(chunks, expected);
             let mut calls = 0;
-            let (replies, total) = pending.finish(&mut inputs, |fallback| {
+            let FinishedBatch {
+                chains: replies,
+                accepted: total,
+                plain,
+            } = pending.finish(&mut inputs, |fallback| {
                 calls += 1;
                 assert_eq!(
                     fallback.iter().map(|f| f.desc.seq_id).collect::<Vec<_>>(),
@@ -1209,6 +1475,7 @@ mod tests {
                     })
                     .collect())
             })?;
+            assert!(plain.is_empty());
             assert_eq!(calls, usize::from(all_empty));
             assert_eq!(total, accepted.iter().sum::<u32>());
             assert_eq!(replies.len(), 4);
@@ -1689,3 +1956,4 @@ mod tests {
         Ok(())
     }
 }
+// @end

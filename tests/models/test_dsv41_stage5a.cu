@@ -205,10 +205,11 @@ std::array<long long, 3> usage() {
 }
 void tp3(const char *root, const char *tables) {
     // Isolate the original partitioning and quantization deltas.
-    for (auto key : {"HDLAB_DSV41_HOST_EMBED", "HDLAB_DSV41_CUDA_GRAPH", "HDLAB_DSV41_ATTN_SP",
+    for (auto key : {"HDLAB_DSV41_HOST_EMBED", "HDLAB_DSV41_CUDA_GRAPH",
                      "HDLAB_DSV41_FUSED_PATH"})
         require(!setenv(key, "0", 1), "disable stage 5B");
     Options options{root, tables, hdlab::TableMode::NvmeCache};
+    options.device_ids = {0, 1, 2};
     options.enable_dspark = true;
     options.debug_check_rank_determinism = true;
     options.rows = 512;
@@ -274,7 +275,7 @@ int main(int argc, char **argv) try {
     if (mode == "--kernel")
         kernel(root);
     else
-        tp3(root, argc > 3 ? argv[3] : "./deepseek-v41-flash-engram");
+        tp3(root, argc > 3 ? argv[3] : "/srv/work/models/DeepSeek-V4.1-Flash-1214-engram");
     return 0;
 } catch (const std::exception &e) {
     fprintf(stderr, "%s\n", e.what());

@@ -5,9 +5,6 @@
 #if HDLAB_ENABLE_QUANT_FITQ10
 #include "quant/fitq10/fitq10_decode.hpp"
 #endif
-#if HDLAB_ENABLE_GGUF_CODECS
-#include "quant/gguf/gguf_codecs.hpp"
-#endif
 
 namespace hdlab::quant::detail {
 using F = QuantFormatId;
@@ -17,9 +14,6 @@ template<F Format>
 constexpr bool enabled = Format == F::Bf16 || Format == F::Exact || Format == F::Fp8E4M3
 #if HDLAB_ENABLE_QUANT_FITQ10
     || Format == F::FitqPacked || Format == F::PackedRow || Format == F::Plain8 || Format == F::Int8Row
-#endif
-#if HDLAB_ENABLE_GGUF_CODECS
-    || Format == F::GgufCompat
 #endif
     ;
 
@@ -54,16 +48,6 @@ inline Status validate(const WeightView& w) {
              (w.scales.dtype == Dtype::F16 || w.scales.dtype == Dtype::E8M0) &&
              valid_storage(w.scales, n, ceil_div(k, 64) * item_bytes(w.scales.dtype));
         break;
-#if HDLAB_ENABLE_GGUF_CODECS
-    case F::GgufCompat: {
-        const auto type = gguf::Type(w.code);
-        const auto len = gguf::elements(type);
-        if (!gguf::block_bytes(type)) return Status::Unsupported;
-        ok = dtype == Dtype::U8 && k % len == 0 &&
-             valid_storage(w.data, n, uint64_t(k / len) * gguf::block_bytes(type));
-        break;
-    }
-#endif
     default: return Status::Unsupported;
     }
     return ok && w.input_rotation == 1 && w.output_rotation == 1 &&
@@ -77,9 +61,6 @@ HDLAB_HD float weight_at(const WeightView& w, uint32_t r, uint32_t c) {
         return fitq10::rotated<Format>(w, r, c);
 #endif
     const uint8_t* row = static_cast<const uint8_t*>(w.data.data) + r * w.data.stride_bytes;
-#if HDLAB_ENABLE_GGUF_CODECS
-    if constexpr (Format == F::GgufCompat) return gguf::value<gguf::Type(Code)>(row, c);
-#endif
     if constexpr (Format == F::Fp8E4M3) {
         const auto* p = static_cast<const uint8_t*>(w.scales.data) + r * w.scales.stride_bytes;
         const float s = w.scales.dtype == Dtype::F16 ? from_fp16(load16(p + (c / 64) * 2))

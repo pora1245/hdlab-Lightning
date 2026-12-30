@@ -34,10 +34,16 @@ struct RoutedRhtTile {
 template<unsigned K>
 inline constexpr unsigned warp_tile = K%5 == 0 ? K/5 : 0;
 
+// An odd number of 256-value stripes bounds valid rotations to 256.
+// Keep both halves in registers and reduce the scale across the row.
+template<unsigned K>
+inline constexpr bool warp_pair = K%512 == 256 && K <= 8192;
+
 template<class Shape,bool Down>
 __host__ __device__ constexpr unsigned rht_hq_threads() {
     constexpr unsigned K = Down ? Shape::expert_width : Shape::hidden;
     if constexpr (warp_tile<K> == 128 || warp_tile<K> == 512) return 160u;
+    if constexpr (warp_pair<K>) return K/8;
     return 128u;
 }
 
@@ -127,9 +133,11 @@ template<class Shape,bool Down,bool Bf16>
 __device__ __forceinline__ void quantize_entry(MatrixView x,const ExpertDesc* table,const Route* routes,RhtRows out) {
     constexpr unsigned K = Down ? Shape::expert_width : Shape::hidden, width = Down ? Shape::hidden : Shape::expert_width;
     if constexpr (K < 64 || width < M_CTA || K % 64 || width % M_CTA) return;
-    else if constexpr (warp_tile<K> == 128) {
-        __shared__ float maxima[5];
-        __shared__ int sums[5];
+    else if constexpr (warp_tile<K> == 128 || warp_pair<K>) {
+        constexpr bool pair = warp_tile<K> != 128;
+        constexpr unsigned warps = pair ? K/256 : 5;
+        __shared__ float maxima[warps];
+        __shared__ int sums[warps];
         const unsigned token = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
         const auto& w = Down ? table[routes[token].expert].down : table[0].gate_up;
         const unsigned rot = w.rot_in;
@@ -138,21 +146,35 @@ __device__ __forceinline__ void quantize_entry(MatrixView x,const ExpertDesc* ta
         const auto* src4 = aligned_f32
             ? reinterpret_cast<const float4*>(static_cast<const uint8_t*>(x.data) + uint64_t(token) * x.stride_bytes)
             : nullptr;
-        const float4 v0 = rht_warp128(rht_load_signed4<Bf16>(x, src4, token, tid, signs), lane, rot);
-        float m = rht_amax4(v0);
-        m = rht_warp_amax(m);
-        if (!lane) maxima[warp] = m;
-        __syncthreads();
-        m = fmaxf(fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3])), maxima[4]);
+        const unsigned base = pair ? warp*64 + lane : tid;
+        const unsigned rot_half = pair ? min(rot,128u) : rot;
+        float4 v0 = rht_warp128(rht_load_signed4<Bf16>(x, src4, token, base, signs), lane, rot_half);
+        float4 v1{};
+        float m;
+        if constexpr (pair) {
+            v1 = rht_warp128(rht_load_signed4<Bf16>(x, src4, token, base+32, signs), lane, rot_half);
+            if (rot > 128) {
+                const float4 lo = v0;
+                v0 = rht_add4(lo,v1);
+                v1 = rht_sub4(lo,v1);
+            }
+            m = rht_decode_max(fmaxf(rht_amax4(v0),rht_amax4(v1)),maxima,warps);
+        } else {
+            m = rht_warp_amax(rht_amax4(v0));
+            if (!lane) maxima[warp] = m;
+            __syncthreads();
+            m = fmaxf(fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3])), maxima[4]);
+        }
         int sum = 0;
         auto* dst4 = reinterpret_cast<uint32_t*>(out.xq + uint64_t(token) * out.stride);
-        __stcs(dst4 + tid, rht_pack4(v0, m, sum));
+        __stcs(dst4 + base, rht_pack4(v0, m, sum));
+        if constexpr (pair) __stcs(dst4 + base + 32, rht_pack4(v1, m, sum));
         if (K + tid < out.stride) out.xq[uint64_t(token) * out.stride + K + tid] = 0;
         sum = __reduce_add_sync(0xffffffffu, sum);
         if (!lane) sums[warp] = sum;
         __syncthreads();
         if (!warp) {
-            sum = __reduce_add_sync(0xffffffffu, lane < 5 ? sums[lane] : 0);
+            sum = __reduce_add_sync(0xffffffffu, lane < warps ? sums[lane] : 0);
             if (!lane) {
                 out.xamax[token] = m;
                 out.xsum[token] = sum;
@@ -235,7 +257,7 @@ __device__ __forceinline__ void quantize_entry(MatrixView x,const ExpertDesc* ta
 }
 
 template<class Shape,bool Down,bool Bf16 = false>
-__global__ __launch_bounds__(rht_hq_threads<Shape,Down>(), 6)
+__global__ __launch_bounds__(rht_hq_threads<Shape,Down>(), (rht_hq_threads<Shape,Down>() > 320 ? 2 : 6))
 void rht_hq(MatrixView x,const ExpertDesc* table,const Route* routes,RhtRows out) {
     if constexpr (Down) if (routes[blockIdx.x].expert >= Shape::local_experts) return;
     quantize_entry<Shape,Down,Bf16>(x,table,routes,out);

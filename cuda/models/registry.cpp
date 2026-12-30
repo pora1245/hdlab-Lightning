@@ -1,6 +1,10 @@
 #include "registry.hpp"
-#if HDLAB_ENABLE_MODEL_DEEPSEEK_V41 && HDLAB_ENABLE_QUANT_FITQ10 && defined(__linux__) && defined(HDLAB_HAS_CUDA)
-#define HDLAB_TP3_DRIVER 1
+#include "abi/mock_driver.hpp"
+#if HDLAB_ENABLE_MODEL_GLM53
+#include "glm53_flash/glm53_driver.hpp"
+#endif
+#if HDLAB_ENABLE_MODEL_DEEPSEEK_V41 && defined(__linux__) && defined(HDLAB_HAS_CUDA)
+#define HDLAB_DSV41_DRIVER 1
 namespace hdlab::dsv41 {
 std::unique_ptr<abi::IBackendDriver> make_driver(std::string_view, const abi::ManifestSpec*);
 }
@@ -30,7 +34,10 @@ std::unique_ptr<abi::IBackendDriver> make_driver(std::string_view model) {
 std::unique_ptr<abi::IBackendDriver> make_driver([[maybe_unused]] std::string_view model,
                                                  ExecMode mode) {
     if (mode > ExecMode::Fast) return {};
-#if HDLAB_TP3_DRIVER
+#if HDLAB_ENABLE_MODEL_GLM53
+    if (model == glm53::model_name) return glm53::make_driver(nullptr, mode);
+#endif
+#if HDLAB_DSV41_DRIVER
     if (auto driver = dsv41::make_driver(model,nullptr)) return driver;
 #endif
 #if HDLAB_ENABLE_MODEL_QWEN4_35B
@@ -53,8 +60,15 @@ std::unique_ptr<abi::IBackendDriver> make_driver([[maybe_unused]] std::string_vi
 }
 
 namespace hdlab::abi {
-std::unique_ptr<IBackendDriver> create_driver_from_manifest([[maybe_unused]] const ManifestSpec& spec) {
-#if HDLAB_TP3_DRIVER
+std::unique_ptr<IBackendDriver> create_driver_from_manifest(const ManifestSpec& spec) {
+    // Only the explicit, checkpoint-free smoke test uses the host fixture.
+    if (spec.mock && spec.model == "mock" && spec.checkpoint_dir.empty())
+        return std::make_unique<MockDriver>();
+#if HDLAB_ENABLE_MODEL_GLM53
+    if (spec.model == glm53::model_name)
+        return glm53::make_driver(&spec, spec.exec_mode == "fast" ? ExecMode::Fast : ExecMode::Strict);
+#endif
+#if HDLAB_DSV41_DRIVER
     if (auto driver = dsv41::make_driver(spec.model,&spec)) return driver;
 #endif
 #if HDLAB_ENABLE_MODEL_QWEN4_35B

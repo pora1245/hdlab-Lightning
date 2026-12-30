@@ -2931,7 +2931,6 @@ Status init_sm80() {
     (void)qsa_norm_rope_fuse();
     (void)prefill::fwht_interleave(); // Cache the environment before sealing.
     (void)prefill::h128_half2();
-    (void)prefill::grouped_down_128t_fast();
     (void)prefill::dense_128t_fast();
     (void)sm80::dense_out_bf16_fast();
     (void)c1_fast();

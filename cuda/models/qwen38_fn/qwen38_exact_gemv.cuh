@@ -793,13 +793,13 @@ __global__ void exact_pack_mlp_kernel(const float4* x,const uint2* router,uint2*
 // columns (two independent 32-column planes for the precise router).
 // Gate and up occupy matching halves of the weight tile.
 template<unsigned K,bool Router = false,bool Direct = false,unsigned Stages = 3>
-__global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
+__global__ __launch_bounds__(128,4) void exact_prefill_tile_kernel(
         const __grid_constant__ Exact op,unsigned count,const uint8_t* up = nullptr) {
     static_assert(Stages == 2 || Stages == 3);
     static_assert(K == 640 || K == 2560 || (Direct && !K));
     static_assert(!Direct || (!Router && (K == 2560 || !K)));
     constexpr bool fused = !Router && !Direct && K == 2560;
-    constexpr unsigned tokens = Router || (Direct && K) ? 64 : 128;
+    constexpr unsigned tokens = 64, strips = fused ? 4 : 2;
     constexpr unsigned limbs = Router ? 2 : 1, groups = tokens/32;
     // Keep the trip count opaque to ptxas. With a constant limit it can
     // expand all 80 steps even with the CUDA loop unroll pragma.
@@ -816,12 +816,12 @@ __global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
     static_assert(sizeof(sm) <= 48*1024);
     const unsigned tid = threadIdx.x, lane = tid%32, warp = tid/32;
     const auto tile = prefill_layout::grouped_tile(blockIdx.x,blockIdx.y,gridDim.x,gridDim.y);
-    const unsigned m = tile.col*(fused ? 64 : 128), n = tile.row*tokens;
-    const unsigned wm = warp/2*(fused ? 32 : 64), wn = warp%2*(tokens/2);
+    const unsigned m = tile.col*64, n = tile.row*tokens;
+    const unsigned wm = warp/2*32, wn = warp%2*(tokens/2);
     const unsigned r = tid/4, c = tid%4, dst = 4*exact_chunk_swz(r,c);
     auto stage = [&](unsigned slot,unsigned step) {
 #pragma unroll
-        for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned i = 0; i < strips; ++i) {
             const auto* w = fused && i >= 2 ? up : op.w.raw;
             const unsigned row = m+r+32*(fused ? i%2 : i);
             exact_copy16(&sm.pipe.a[slot][r+32*i][dst],w+2*(uint64_t(row)*cols+32*step+8*c));
@@ -850,8 +850,8 @@ __global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
                 make_uint2(exact_pair({v.x,v.y}),exact_pair({v.z,v.w}));
         }
     };
-    uint4 a[2][4], b[2][limbs][groups];
-    float acc[limbs][4][2*groups][4]{};
+    uint4 a[2][strips], b[2][limbs][groups];
+    float acc[limbs][strips][2*groups][4]{};
     const unsigned aw = Direct ? 0u : exact_matrix_offset(wm+lane%16,lane/16);
     const unsigned bx = Direct ? 0u : exact_matrix_offset(wn+lane%8+8*(lane/16),(lane/8)%2);
     auto fragments = [&](unsigned h,unsigned slot,unsigned xs) {
@@ -859,7 +859,7 @@ __global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
             const unsigned ar = wm+lane%16, ac = 4*exact_chunk_swz(ar,h*2+lane/16);
             const unsigned br = wn+lane%8+8*(lane/16), bc = 4*exact_chunk_swz(br,h*2+(lane/8)%2);
 #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
+            for (unsigned i = 0; i < strips; ++i) {
                 auto& v = a[h][i];
                 const unsigned row = ar+(fused ? 16*(i%2)+64*(i/2) : i*16);
                 exact_ldmatrix_x4(v.x,v.y,v.z,v.w,&sm.pipe.a[slot][row][ac]);
@@ -875,7 +875,7 @@ __global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
         } else {
             const unsigned ac = aw^(8*h), bc = bx^(8*h);
 #pragma unroll
-            for (unsigned i = 0; i < 4; ++i) {
+            for (unsigned i = 0; i < strips; ++i) {
                 auto& v = a[h][i];
                 const unsigned row = fused ? 16*(i%2)+64*(i/2) : i*16;
                 exact_ldmatrix_x4(v.x,v.y,v.z,v.w,reinterpret_cast<const uint32_t*>(&sm.pipe.a[slot])+ac+16*row);
@@ -897,7 +897,7 @@ __global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
             for (unsigned j = 0; j < groups; ++j) {
                 const auto v = b[h][l][j];
 #pragma unroll
-                for (unsigned i = 0; i < 4; ++i) {
+                for (unsigned i = 0; i < strips; ++i) {
                     const auto u = a[h][i];
                     auto& d = acc[l][i][2*j];
                     auto& e = acc[l][i][2*j+1];
@@ -919,8 +919,9 @@ __global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
         if (step+Stages-1 < steps) stage(cur ? cur-1 : Stages-1,step+Stages-1);
         else if constexpr (!Direct) asm volatile("cp.async.commit_group;" ::: "memory");
         if constexpr (Direct) if (step+1 < steps) pack(step+1);
-        fragments(1,cur,Direct ? step%2 : cur);
         compute(0);
+        fragments(1,cur,Direct ? step%2 : cur);
+        compute(1);
         cur = cur+1 == Stages ? 0 : cur+1;
         if (step+1 < steps) {
             if (Direct && step+Stages-1 >= steps)
@@ -930,11 +931,10 @@ __global__ __launch_bounds__(128,2) void exact_prefill_tile_kernel(
             __syncthreads();
             fragments(0,cur,Direct ? (step+1)%2 : cur);
         }
-        compute(1);
     }
     __syncthreads();
 #pragma unroll
-    for (unsigned i = 0; i < (fused ? 2u : 4u); ++i) {
+    for (unsigned i = 0; i < 2; ++i) {
 #pragma unroll
         for (unsigned j = 0; j < groups/2; ++j) {
 #pragma unroll

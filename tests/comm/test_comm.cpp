@@ -62,6 +62,36 @@ ProbeTable inventory(uint32_t ranks) {
     return t;
 }
 
+void test_adaptive_probe() {
+    CHECK(!min_sm_count({}) && !all_p2p_connected({}) && !needs_host_mailbox({}));
+    constexpr unsigned sms[]{128, 126, 110, 108};
+    for (unsigned n : {1, 2, 3, 4}) {
+        auto t = inventory(n);
+        for (unsigned r = 0; r < n; ++r) {
+            t.devices[r].sm_count = sms[r];
+            t.l2_bytes[r] = (40 + r) << 20;
+        }
+        CHECK(min_sm_count(t) == sms[n - 1]);
+        std::swap(t.devices[0].sm_count, t.devices[n - 1].sm_count);
+        CHECK(min_sm_count(t) == sms[n - 1]);
+        CHECK(all_p2p_connected(t) && !needs_host_mailbox(t));
+        CHECK(validate_topology_with_fallback(t, true) == ProbeStatus::Ok);
+        if (n == 1) continue;
+        t.devices[1].peer_mask &= ~1u;
+        CHECK(!all_p2p_connected(t) && needs_host_mailbox(t));
+        CHECK(validate_topology_with_fallback(t, false) == ProbeStatus::Asymmetric);
+        CHECK(validate_topology_with_fallback(t, true) == ProbeStatus::Ok);
+        t.devices[0].peer_mask &= ~2u;
+        t.host_mailbox_fallback = true;
+        CHECK(validate_topology(t) == ProbeStatus::Unsupported);
+        MockPeers mock;
+        CHECK(enable_peers(t, mock) == ProbeStatus::Ok && !mock.calls);
+        t.devices[n - 1].sm_count = 0;
+        CHECK(validate_topology_with_fallback(t, true) == ProbeStatus::Invalid);
+        CHECK(!min_sm_count(t));
+    }
+}
+
 void test_probe() {
     MockPeers peers;
     auto t = inventory(4);
@@ -151,7 +181,8 @@ void test_planning() {
     CHECK(!plan_collective({tp4, {}, UINT32_MAX, UINT32_MAX}, layout));
     CHECK(!plan_collective({static_cast<Topology>(5), {}, 1, 1}, layout));
     CHECK(plan_collective({tp2, direct, 64, 128}, layout));
-    CHECK(layout.stride == 64 * 128 * 2 && layout.bytes == sizeof(detail::Header) + 2 * layout.stride);
+    // Two banks and one staging slot per source, including TP2.
+    CHECK(layout.stride == 64 * 128 * 2 && layout.bytes == sizeof(detail::Header) + 4 * layout.stride);
     CHECK(plan_collective({tp2, lossless, 64, 128}, layout));
     CHECK(layout.stride == 64 * 128 * 4);
     CHECK(plan_collective({tp2, compressed, 64, 65}, layout));
@@ -179,20 +210,33 @@ struct Group {
     uint32_t n;
     Layout layout;
     ProbeTable table;
-    std::vector<Unit> storage[max_ranks];
+    std::vector<Unit> storage[max_ranks], mail[max_ranks];
     RankBuffers buffers[max_ranks]{};
     Transport ranks[max_ranks];
 
-    explicit Group(Config config, uint64_t first = 0, Tp2Mode other = Tp2Mode::Unset)
+    explicit Group(Config config, uint64_t first = 0, Tp2Mode other = Tp2Mode::Unset,
+                   bool missing_links = false)
         : c(config), n(static_cast<uint32_t>(config.topology)), table(inventory(n)) {
         CHECK(plan_collective(c, layout) && layout.bytes % sizeof(Unit) == 0);
         MockPeers mock;
-        CHECK(enable_peers(table, mock) == ProbeStatus::Ok);
+        if (missing_links) {
+            table.devices[0].peer_mask &= ~2u;
+            table.devices[1].peer_mask &= ~1u;
+        } else {
+            CHECK(enable_peers(table, mock) == ProbeStatus::Ok);
+        }
         for (uint32_t r = 0; r < n; ++r) {
             auto& mem = storage[r];
             mem.resize(layout.bytes / sizeof(Unit) + 2);
             std::memset(mem.data(), 0x5a, mem.size() * sizeof(Unit));
             buffers[r] = {mem.data() + 1, layout.bytes};
+            if (missing_links || c.comm_mode == CommMode::HostMailbox) {
+                const auto bytes = host_mailbox_size(layout);
+                mail[r].resize(bytes / sizeof(Unit) + 2);
+                std::memset(mail[r].data(), 0x5a, bytes + 2 * sizeof(Unit));
+                buffers[r].host_mailbox = mail[r].data() + 1;
+                buffers[r].host_mailbox_bytes = bytes;
+            }
             CHECK(initialize_rank(c, buffers[r], epoch, first));
         }
         for (uint32_t r = 0; r < n; ++r) {
@@ -209,11 +253,25 @@ struct Group {
         for (uint32_t r = 0; r < n; ++r) {
             for (auto byte : storage[r].front().bytes) CHECK(byte == 0x5a);
             for (auto byte : storage[r].back().bytes) CHECK(byte == 0x5a);
+            if (!mail[r].empty()) {
+                for (auto byte : mail[r].front().bytes) CHECK(byte == 0x5a);
+                for (auto byte : mail[r].back().bytes) CHECK(byte == 0x5a);
+            }
         }
     }
 
     detail::Header& header(uint32_t r) { return *static_cast<detail::Header*>(buffers[r].data); }
     DeviceSequence& seq(uint32_t r) { return header(r).seq; }
+    Path submitted(uint32_t r, uint64_t s) {
+        return c.local_mailbox ? header(r).mail.path : header(r).tickets[s & 1].path;
+    }
+    uint64_t offer(uint32_t src, uint64_t s) {
+        const auto dst = (src + 1) % n;
+        return c.local_mailbox ? header(dst).mail.from(dst, src).offer : header(src).tickets[s & 1].offer;
+    }
+    uint64_t& ack_to_zero(uint32_t src, unsigned bank) {
+        return c.local_mailbox ? header(0).mail.from(0, src).done[bank] : seq(src).done[bank];
+    }
     const unsigned char* bank(uint32_t r, uint64_t seq) {
         return static_cast<unsigned char*>(buffers[r].data) +
                sizeof(detail::Header) + (seq & 1) * layout.stride;
@@ -274,7 +332,7 @@ void test_reject() {
     CHECK(!rank.enqueue(op, data, seq, nullptr));
     op.columns = 0;
     CHECK(!rank.enqueue(op, data, seq, nullptr));
-    CHECK(!seq->collective_seq && !seq->error && !g.header(0).tickets[0].offer);
+    CHECK(!seq->collective_seq && !seq->error && !g.offer(0, 0));
 }
 
 void test_codec() {
@@ -355,8 +413,15 @@ void compare(Group& group, Collective op, Path path) {
         CHECK(!seq.error && seq.group_epoch == op.group_epoch);
         CHECK(header.bank == bank && seq.collective_seq == op.collective_seq + 1);
         CHECK(seq.ready[bank] == op.collective_seq + 1 && seq.done[bank] == seq.ready[bank]);
-        CHECK(header.tickets[bank].offer == seq.ready[bank]);
-        CHECK((header.tickets[bank].sums == seq.ready[bank]) == (path == Path::SplitFloat));
+        CHECK(group.offer(r, op.collective_seq) == seq.ready[bank]);
+        const auto sums = group.c.local_mailbox ? header.mail.sums : header.tickets[bank].sums;
+        CHECK((sums == seq.ready[bank]) == (path == Path::SplitFloat));
+        if (group.c.local_mailbox) {
+            for (uint32_t j = 0; j < group.n - 1; ++j) {
+                const auto& box = header.mail.peers[j];
+                CHECK(box.offer == seq.ready[bank] && box.ready == box.offer && box.done[bank] == box.offer);
+            }
+        }
         const auto* payload = reinterpret_cast<const unsigned char*>(&header) +
                               sizeof(header) + bank * group.layout.stride;
         if (path == Path::BlockInt8) {
@@ -388,6 +453,280 @@ void compare(Group& group, Collective op, Path path) {
         CHECK(output[0][2 * op.columns] == 1.f);
 }
 
+void test_selector() {
+    CHECK(parse_comm_mode(nullptr) == CommMode::Auto);
+    CHECK(parse_comm_mode("unknown") == CommMode::Auto);
+    CHECK(parse_comm_mode("DIRECT") == CommMode::Direct);
+    CHECK(parse_comm_mode("staged") == CommMode::Staged);
+    CHECK(parse_comm_mode("Push") == CommMode::Push);
+    CHECK(parse_comm_mode("ce-ring") == CommMode::CeRing);
+    CHECK(parse_comm_mode("host_mailbox") == CommMode::HostMailbox);
+    for (const char* bad : {"", "-1", "1x", "18446744073709551616"})
+        CHECK(detail::ring_threshold(bad) == 262144);
+#ifndef _WIN32
+    CHECK(!setenv("HDLAB_COMM_MODE", "CeRing", 1));
+    CHECK(!setenv("HDLAB_COMM_CE_RING_MIN_BYTES", "256", 1));
+    Config snapshot;
+    CHECK(!unsetenv("HDLAB_COMM_MODE") && !unsetenv("HDLAB_COMM_CE_RING_MIN_BYTES"));
+    CHECK(snapshot.comm_mode == CommMode::CeRing && snapshot.ce_ring_min_bytes == 256);
+#endif
+    Config c{tp4, {}, 256, 256};
+    CHECK(c.comm_mode == CommMode::Auto && c.ce_ring_min_bytes == 262144);
+    Collective op{epoch, 0, 1, 256, 256};
+    CHECK(path_for(c, op) == Path::BlockInt8 && transfer_path_for(c, op) == Path::CeRing);
+    --op.rows;
+    CHECK(transfer_path_for(c, op) == Path::BlockInt8);
+    c.allow_bf16_override = true;
+    op.precision = CollectivePrecision::Bf16;
+    c.comm_mode = CommMode::Direct;
+    CHECK(transfer_path_for(c, op) == Path::Bf16);
+    c.comm_mode = CommMode::Staged;
+    CHECK(transfer_path_for(c, op) == Path::Bf16Staged);
+    c.comm_mode = CommMode::Push;
+    CHECK(transfer_path_for(c, op) == Path::Bf16Push);
+    c.comm_mode = CommMode::HostMailbox;
+    CHECK(transfer_path_for(c, op) == Path::HostMailbox);
+    op.columns = 0;
+    CHECK(transfer_path_for(c, op) == Path::Invalid);
+    CHECK(transfer_path_for({}, op) == Path::Local);
+}
+
+void test_transfers() {
+    for (auto topology : {tp2, Topology::Tp3BlockInt8, tp4}) {
+        for (auto mode : {direct, compressed, lossless}) {
+            if (topology != tp2 && mode == lossless) continue;
+            Config c{topology, topology == tp2 ? mode : Tp2Mode::Unset, 9, 129};
+            c.allow_bf16_override = topology != tp2;
+            const auto precision = mode == direct ? CollectivePrecision::Bf16 :
+                                   mode == compressed ? CollectivePrecision::BlockInt8 :
+                                                        CollectivePrecision::FullFloat;
+            for (auto policy : {CommMode::Direct, CommMode::Staged, CommMode::Push,
+                                CommMode::CeRing, CommMode::HostMailbox, CommMode::Auto}) {
+                const bool fallback = policy == CommMode::Auto;
+                c.comm_mode = policy;
+                c.ce_ring_min_bytes = 0;
+                constexpr auto first = (1ull << 34) + 3;
+                Group g(c, first, Tp2Mode::Unset, fallback);
+                auto ref = c;
+                ref.comm_mode = CommMode::Auto;
+                ref.ce_ring_min_bytes = UINT64_MAX;
+                Group baseline(ref, first);
+                uint64_t seq = first;
+                for (uint32_t cols : {1, 2, 3, 4, 5, 15, 16, 17, 63, 64, 65, 129}) {
+                    const Collective op{epoch, seq, 7, cols < 16 ? 1u : 9u, cols, true, precision};
+                    auto data = inputs(op, g.n), expected = data;
+                    Ops ops;
+                    ops.fill(op);
+                    baseline.run(expected, ops, true);
+                    g.run(data, ops, true);
+                    for (unsigned r = 0; r < g.n; ++r) {
+                        CHECK(!std::memcmp(data[r].data(), expected[r].data(),
+                                           data[r].size() * sizeof(float)));
+                        CHECK(g.seq(r).collective_seq == seq + 1 && !g.seq(r).error);
+                        CHECK(g.seq(r).done[seq & 1] == seq + 1);
+                        if (fallback || policy == CommMode::HostMailbox) {
+                            auto& h = *static_cast<detail::Header*>(g.buffers[r].host_mailbox);
+                            CHECK((c.local_mailbox ? h.mail.path : h.tickets[seq & 1].path) ==
+                                  Path::HostMailbox);
+                            CHECK(h.seq.done[seq & 1] == seq + 1 && !h.seq.error);
+                            CHECK(g.bank(r, seq)[0] == 0x5a);
+                        } else {
+                            CHECK(g.submitted(r, seq) == transfer_path_for(c, op));
+                        }
+                    }
+                    ++seq;
+                }
+            }
+        }
+    }
+    std::puts("TP2/3/4 transfers passed for direct, staged, push, ring and mapped host paths");
+}
+
+void test_ring_reuse() {
+    for (auto topology : {tp2, Topology::Tp3BlockInt8, tp4}) {
+        Config c{topology, compressed, 1, 257};
+        c.ce_ring_min_bytes = 32;
+        Group g(c);
+        g.parallel([&](uint32_t r) {
+            for (uint64_t seq = 0; seq < 128; ++seq) {
+                const auto cols = seq % 3 ? 257u : 7u;
+                const Collective op{epoch, seq, 7, 1, cols};
+                float values[258];
+                std::fill_n(values, cols, 127.f * (r + 1 + seq % 5));
+                values[cols] = -17;
+                CHECK(g.ranks[r].enqueue(op, values, &g.seq(r), nullptr));
+                CHECK(g.submitted(r, seq) == (cols == 7 ? Path::BlockInt8 : Path::CeRing));
+                const float sum = 127.f * (g.n * (g.n + 1) / 2 + g.n * (seq % 5));
+                for (unsigned j = 0; j < cols; ++j) CHECK(values[j] == sum);
+                CHECK(values[cols] == -17 && !g.seq(r).error);
+            }
+        });
+    }
+}
+
+void test_slices() {
+    for (auto topology : {tp2, Topology::Tp3BlockInt8, tp4}) {
+        for (auto mode : {CommMode::Auto, CommMode::CeRing, CommMode::HostMailbox}) {
+            Config c{topology, topology == tp2 ? lossless : Tp2Mode::Unset, 65, 129};
+            c.comm_mode = mode;
+            c.ce_ring_min_bytes = 20000;
+            c.allow_bf16_override = true;
+            Group g(c, 7);
+            Group lane(c), main(c);
+            for (unsigned r = 0; r < main.n; ++r) main.ranks[r].set_slice_lane(lane.ranks[r]);
+            uint64_t seq = 7, paired = 0;
+            for (auto rows : {1u, 2u, 3u, 9u, 64u, 65u}) {
+                const Collective op{epoch, seq, 12, rows, 129, true,
+                    topology != tp2 && rows % 2 ? CollectivePrecision::Bf16 : CollectivePrecision::Default};
+                auto data = inputs(op, g.n), expected = data;
+                Group baseline(c, seq);
+                Ops ops;
+                ops.fill(op);
+                baseline.run(expected, ops, true);
+                if (rows >= 64) {
+                    auto two = data;
+                    auto split = op;
+                    split.collective_seq = paired;
+                    main.parallel([&](unsigned r) {
+                        CHECK(main.ranks[r].enqueue_slices(split, two[r].data(), 2, &main.seq(r), &main, &lane));
+                        CHECK(two[r] == expected[r] && main.seq(r).collective_seq == paired + 1);
+                        CHECK(lane.seq(r).collective_seq == paired + 1 && !lane.seq(r).error);
+                    });
+                    ++paired;
+                }
+                const unsigned slices = rows == 9 ? 1 : 2;
+                const auto next = seq + (slices == 2 && rows > 1 ? 2 : 1);
+                g.parallel([&](uint32_t r) {
+                    auto& rank = g.ranks[r];
+                    CHECK(rank.enqueue_slices(op, data[r].data(), slices, &g.seq(r), nullptr));
+                    CHECK(!std::memcmp(data[r].data(), expected[r].data(), data[r].size() * sizeof(float)));
+                    CHECK(g.seq(r).collective_seq == next && !g.seq(r).error);
+                    CHECK(g.seq(r).done[seq & 1] == seq + 1);
+                    CHECK(g.seq(r).done[(next - 1) & 1] == next);
+                });
+                seq = next;
+            }
+            float data[2]{};
+            Collective op{epoch, seq, 0, 2, 1};
+            for (auto bad : {0u, 3u})
+                CHECK(!g.ranks[0].enqueue_slices(op, data, bad, &g.seq(0), nullptr));
+            op.collective_seq = UINT64_MAX - 1;
+            CHECK(!g.ranks[0].enqueue_slices(op, data, 2, &g.seq(0), nullptr));
+            CHECK(g.seq(0).collective_seq == seq);
+        }
+    }
+    std::puts("two row slices passed for odd/even rows, single-row fallback and both banks");
+}
+
+void test_transfer_errors() {
+    for (auto mode : {CommMode::CeRing, CommMode::HostMailbox}) {
+        Config c{tp4, {}, 9, 65};
+        c.comm_mode = mode;
+        const Collective op{epoch, 0, 9, 9, 65};
+        for (auto value : {std::numeric_limits<float>::quiet_NaN(),
+                           std::numeric_limits<float>::infinity(), 0x1p127f}) {
+            Group g(c);
+            auto data = inputs(op, g.n);
+            for (auto& row : data) row[64] = value;
+            Ops ops;
+            ops.fill(op);
+            g.run(data, ops, false);
+            for (unsigned r = 0; r < g.n; ++r) CHECK(g.seq(r).error && !g.seq(r).done[0]);
+            g.run(data, ops, false);
+        }
+        Group g(c);
+        Ops ops;
+        ops.fill(op);
+        ++ops[2].group_epoch;
+        auto data = inputs(op, g.n);
+        g.run(data, ops, false);
+        for (unsigned r = 0; r < g.n; ++r) CHECK(g.seq(r).error);
+    }
+    Config c{tp2, direct, 2, 5};
+    Group no_mail(c);
+    c.comm_mode = CommMode::HostMailbox;
+    Transport t;
+    CHECK(!t.bind(c, no_mail.table, 0, {no_mail.buffers, 2}));
+    Group g(c);
+    --g.buffers[0].host_mailbox_bytes;
+    CHECK(!initialize_rank(c, g.buffers[0], epoch));
+    CHECK(!t.bind(c, g.table, 0, {g.buffers, 2}));
+    ++g.buffers[0].host_mailbox_bytes;
+    g.buffers[1].host_mailbox = g.buffers[0].host_mailbox;
+    CHECK(!t.bind(c, g.table, 0, {g.buffers, 2}));
+}
+
+void test_fused_ring() {
+    using namespace fused;
+    constexpr uint64_t width = 9;
+    for (auto topology : {tp2, Topology::Tp3BlockInt8, tp4}) {
+        Group group({topology, direct, 1, width});
+        alignas(8) uint16_t inbox[max_ranks][4 * max_ranks * width]{};
+        FusedRingHeader flags[max_ranks]{};
+        FusedRingView views[max_ranks]{};
+        uint32_t abort_flag = 0;
+        for (uint32_t r = 0; r < group.n; ++r) {
+            flags[r].epoch = epoch;
+            auto& v = views[r];
+            v.count = group.n;
+            v.rank = r;
+            v.stride = width;
+            v.epoch = epoch;
+            v.polls = group.c.polls;
+            v.abort_flag = &abort_flag;
+            for (uint32_t dst = 0; dst < group.n; ++dst) {
+                v.peer_inboxes[dst] = inbox[dst];
+                v.peer_flags[dst] = &flags[dst];
+            }
+        }
+        constexpr uint64_t first = (1ull << 35) + 3;
+        auto value = [](uint32_t r, uint64_t k, uint64_t seq) {
+            const float ordered[]{0x1p26f, 1.f, -0x1p26f, 1.f};
+            return k ? float(k + r * 3 + seq % 31) / 7.f : ordered[r];
+        };
+        group.parallel([&](uint32_t r) {
+            const auto& v = views[r];
+            for (uint64_t seq = first; seq < first + 37; ++seq) {
+                CHECK(ring_slot(seq) == seq % 4);
+                float row[width], out[width];
+                for (uint64_t k = 0; k < width; ++k) row[k] = value(r, k, seq);
+                CHECK(push_bf16_vec4_to_peers(v, seq, 0, row));
+                CHECK(push_bf16_vec4_to_peers(v, seq, 4, row + 4));
+                CHECK(push_bf16_scalar_to_peers(v, seq, 8, row[8]));
+                CHECK(arrive_and_wait_peers(v, seq));
+                CHECK(ordered_reduce_bf16_row(v, seq, 0, width, out));
+                for (uint64_t k = 0; k < width; ++k) {
+                    auto expected = reference_bf16(value(0, k, seq));
+                    for (uint32_t src = 1; src < group.n; ++src)
+                        expected += reference_bf16(value(src, k, seq));
+                    CHECK(std::bit_cast<uint32_t>(out[k]) == std::bit_cast<uint32_t>(expected));
+                }
+            }
+        });
+        CHECK(!abort_flag);
+        auto& v = views[0];
+        v.polls = 8;
+        CHECK(!arrive_and_wait_peers(v, first + 37) && abort_flag);
+        CHECK(!push_bf16_scalar_to_peers(views[1], first + 37, 0, 1.f));
+        abort_flag = 0;
+        CHECK(!push_bf16_scalar_to_peers(v, 0, 0, std::numeric_limits<float>::quiet_NaN()));
+        CHECK(abort_flag);
+        abort_flag = 0;
+        float bad[]{0.f, 1.f, 2.f, std::numeric_limits<float>::infinity()};
+        CHECK(!push_bf16_vec4_to_peers(v, 0, 0, bad) && abort_flag);
+        abort_flag = 0;
+        inbox[0][width] = 0x7fc0;
+        float out;
+        CHECK(!ordered_reduce_bf16_row(v, 0, 0, 1, &out) && abort_flag);
+        abort_flag = 0;
+        ++flags[1].epoch;
+        CHECK(!arrive_and_wait_peers(v, first + 38) && abort_flag);
+        abort_flag = 0;
+        CHECK(!push_bf16_vec4_to_peers(v, 1, width - 3, bad) && abort_flag);
+    }
+    std::puts("four-slot fused ring passed for TP2/3/4 wrap, exact source order, timeout and NaN");
+}
+
 void test_relative_gather() {
     Config c{Topology::Tp3BlockInt8, direct, 2048, 5120};
     c.allow_bf16_override = true;
@@ -409,9 +748,8 @@ void test_relative_gather() {
                 Collective op{epoch, offset, 5, 8, width};
                 CHECK(g.ranks[r].hdlab_comm_allgather_bytes(op, send, recv, &g.seq(r), nullptr));
                 auto seq = base + offset;
-                auto& ticket = g.header(r).tickets[seq & 1];
-                CHECK(ticket.path == (offset ? Path::AllGatherStaged : Path::AllGather));
-                CHECK(ticket.op.collective_seq == seq && g.seq(r).done[seq & 1] == seq + 1);
+                CHECK(g.submitted(r, seq) == (offset ? Path::AllGatherStaged : Path::AllGather));
+                CHECK(g.seq(r).collective_seq == seq + 1 && g.seq(r).done[seq & 1] == seq + 1);
                 for (size_t i = 0; i < recv.size(); ++i)
                     CHECK(recv[i] == std::byte(base + i / send.size() + offset));
             }
@@ -427,6 +765,142 @@ void test_relative_gather() {
     float x = 1;
     CHECK(!overflow.ranks[0].enqueue({epoch, 1, 7, 1, 1}, &x, &overflow.seq(0), nullptr));
     CHECK(overflow.seq(0).error);
+}
+
+void test_push() {
+    for (const char* bad : {"", "-1", "0", "6x", " 8", "2147483648", "999999999999"})
+        CHECK(detail::crossover(bad) == 6);
+    CHECK(detail::crossover(nullptr) == 6 && detail::crossover("9") == 9);
+    CHECK(detail::default_enabled(nullptr) && !detail::default_enabled("0") && detail::default_enabled("1"));
+    CHECK(!detail::opt_in_enabled(nullptr) && !detail::opt_in_enabled("0") &&
+          !detail::opt_in_enabled("bad") && detail::opt_in_enabled("1"));
+    for (auto topology : {Topology::Tp3BlockInt8, tp4}) {
+        Config c{topology, {}, 25, 65};
+        c.allow_bf16_override = true;
+        Group g(c);
+        uint64_t seq = 0;
+        for (uint32_t rows : {1, 3, 4, 5, 6, 8, 9, 24, 25}) {
+            for (auto precision : {CollectivePrecision::Bf16, CollectivePrecision::BlockInt8}) {
+                const bool bf = precision == CollectivePrecision::Bf16;
+                const bool staged = bf ? rows >= bf16_staged_min_rows : !c.peer_push || rows < 4 || rows > 24;
+                const auto path = bf ? (staged ? Path::Bf16Staged : Path::Bf16) : Path::BlockInt8;
+                compare(g, {epoch, seq, 1, rows, 65, true, precision}, path);
+                for (uint32_t r = 0; r < g.n; ++r) {
+                    const auto ticket = g.submitted(r, seq);
+                    CHECK(uses_staging(g.n, ticket) == staged);
+                    CHECK(ticket == (staged ? path : !bf ? Path::BlockInt8Push :
+                                     c.peer_push ? Path::Bf16Push : Path::Bf16));
+                }
+                ++seq;
+            }
+        }
+        // A reader and a writer must reject each other's ticket before
+        // touching the receive slots, even with identical logical precision.
+        c.staged_min_rows = 9;
+        Group mismatch(c);
+        c.peer_push = !c.peer_push;
+        Transport other;
+        CHECK(other.bind(c, mismatch.table, 0, {mismatch.buffers, mismatch.n}));
+        const Collective op{epoch, 0, 1, 4, 65, false, CollectivePrecision::Bf16};
+        auto values = inputs(op, mismatch.n);
+        const auto original = values;
+        mismatch.parallel([&](uint32_t r) {
+            auto& rank = r ? mismatch.ranks[r] : other;
+            CHECK(!rank.enqueue(op, values[r].data(), &mismatch.seq(r), nullptr));
+        });
+        CHECK(values == original);
+        for (uint32_t r = 0; r < mismatch.n; ++r)
+            CHECK(mismatch.seq(r).error && !mismatch.seq(r).ready[0]);
+    }
+}
+
+void test_compressed_gather() {
+    double worst = 0;
+    for (auto topology : {Topology::Tp1Local, tp2, Topology::Tp3BlockInt8, tp4}) {
+        Config c{topology, direct, 17, 2048};
+        c.allgather_bytes_per_row = 4096;
+        Group g(c);
+        uint64_t seq = 0;
+        for (uint32_t cols : {1, 31, 32, 33, 129, 2048}) {
+            Collective op{epoch, seq, 1, 17, cols, true};
+            detail::Batch batch{};
+            batch.op = op;
+            batch.path = Path::AllGatherInt8;
+            CHECK(batch.staging_bytes() == op.rows * (cols + 2 * ((cols + 31) / 32)));
+            const size_t n = size_t(op.rows) * cols;
+            std::vector<uint16_t> input(n * g.n);
+            for (size_t i = 0; i < input.size(); ++i) {
+                const float x = i % n < cols ? 0.f : float(int(i * 37 % 251) - 125) / 11.f;
+                input[i] = detail::bf16(x);
+            }
+            std::vector<uint16_t> output[max_ranks];
+            for (uint32_t r = 0; r < g.n; ++r) output[r].resize(input.size() + 1, 0xabcd);
+            const auto send = std::span(input).first(n);
+            auto& t = g.ranks[0];
+            CHECK(!t.hdlab_comm_allgather_bf16_int8(op, send, input, &g.seq(0), nullptr));
+            CHECK(!t.hdlab_comm_allgather_bf16_int8(op, send.first(n - 1), output[0], &g.seq(0), nullptr));
+            CHECK(!t.hdlab_comm_allgather_bf16_int8(op, send, std::span(output[0]).first(input.size() - 1),
+                                                   &g.seq(0), nullptr));
+            g.parallel([&](uint32_t r) {
+                CHECK(g.ranks[r].hdlab_comm_allgather_bf16_int8(op, std::span(input).subspan(r * n, n),
+                                                                output[r], &g.seq(r), nullptr));
+                CHECK(g.seq(r).done[seq & 1] == seq + 1 && output[r].back() == 0xabcd);
+            });
+            double error = 0, norm = 0;
+            for (size_t i = 0; i < input.size(); ++i) {
+                const double ref = detail::widen(input[i]);
+                const double diff = detail::widen(output[0][i]) - ref;
+                error += diff * diff;
+                norm += ref * ref;
+                if (!ref) CHECK(!diff);
+            }
+            for (uint32_t r = 1; r < g.n; ++r) CHECK(output[r] == output[0]);
+            CHECK(std::sqrt(error / norm) < 1e-2);
+            worst = std::max(worst, std::sqrt(error / norm));
+            ++seq;
+        }
+    }
+    std::printf("BF16 INT8 AllGather worst rel_l2 = %.6f\n", worst);
+}
+
+void test_compressed_edges() {
+    for (auto topology : {tp2, Topology::Tp3BlockInt8}) {
+        Config c{topology, direct, 1, 4};
+        c.allgather_bytes_per_row = 8;
+        Group g(c);
+        Collective op{epoch, 0, 1, 1, 4};
+        const uint16_t tiny[]{1, 0x8001, 0, 1};
+        uint16_t out[4 * max_ranks]{};
+        auto& t = g.ranks[0];
+        auto* workspace = static_cast<uint16_t*>(g.buffers[1].data);
+        CHECK(!t.hdlab_comm_allgather_bf16_int8(op, {workspace, 4}, out, &g.seq(0), nullptr));
+        CHECK(!t.hdlab_comm_allgather_bf16_int8(op, tiny, {workspace, 4 * g.n}, &g.seq(0), nullptr));
+        auto empty = op;
+        empty.rows = 0;
+        CHECK(!t.hdlab_comm_allgather_bf16_int8(empty, {}, out, &g.seq(0), nullptr));
+        CHECK(!g.seq(0).error && !g.seq(0).collective_seq);
+        g.parallel([&](uint32_t r) {
+            uint16_t recv[4 * max_ranks]{};
+            CHECK(g.ranks[r].hdlab_comm_allgather_bf16_int8(op, tiny, recv, &g.seq(r), nullptr));
+            for (unsigned i = 0; i < 4 * g.n; ++i) CHECK(recv[i] == tiny[i % 4]);
+        });
+        for (uint16_t bad : {0x7fc1, 0x7f80, 0xff80}) {
+            Group invalid(c);
+            invalid.parallel([&](uint32_t r) {
+                uint16_t send[]{0, 1, 0, 0}, recv[4 * max_ranks]{};
+                if (r == 1) send[3] = bad;
+                CHECK(!invalid.ranks[r].hdlab_comm_allgather_bf16_int8(
+                    op, send, recv, &invalid.seq(r), nullptr));
+            });
+            for (uint32_t r = 0; r < invalid.n; ++r) {
+                CHECK(invalid.seq(r).error && !invalid.seq(r).done[0]);
+                auto next = op;
+                next.collective_seq = invalid.seq(r).collective_seq;
+                CHECK(!invalid.ranks[r].hdlab_comm_allgather_bf16_int8(
+                    next, tiny, out, &invalid.seq(r), nullptr));
+            }
+        }
+    }
 }
 
 void test_precision_and_allgather() {
@@ -466,16 +940,9 @@ void test_precision_and_allgather() {
             CHECK(g.seq(r).done[0] == 1);
         });
         if (g.n >= 3) {
-            compare(g, {epoch, 1, 2, 3, 65, false, CollectivePrecision::Bf16}, Path::Bf16);
+            compare(g, {epoch, 1, 2, 3, 65, false, CollectivePrecision::Bf16},
+                    3 < bf16_staged_min_rows ? Path::Bf16 : Path::Bf16Staged);
             compare(g, {epoch, 2, 3, 3, 65, false, CollectivePrecision::BlockInt8}, Path::BlockInt8);
-            c.max_rows = 9;
-            Group staged(c);
-            compare(staged, {epoch, 0, 1, bf16_staged_min_rows - 1, 65, true, CollectivePrecision::Bf16},
-                    Path::Bf16);
-            compare(staged, {epoch, 1, 2, bf16_staged_min_rows, 65, false, CollectivePrecision::Bf16},
-                    Path::Bf16Staged);
-            compare(staged, {epoch, 2, 3, 8, 65, false, CollectivePrecision::Bf16}, Path::Bf16Staged);
-            compare(staged, {epoch, 3, 4, 9, 65, true, CollectivePrecision::Bf16}, Path::Bf16Staged);
         }
     }
 }
@@ -556,10 +1023,10 @@ Config exchanges(uint32_t rows, uint32_t stride, uint32_t heads, uint32_t dim) {
 void test_exchange_plan() {
     Layout layout;
     CHECK(plan_collective(exchanges(32, 512, 0, 0), layout));
-    CHECK(layout.stride == 128 * 1024 && layout.bytes == sizeof(detail::Header) + 2 * layout.stride);
+    CHECK(layout.stride == 128 * 1024 && layout.bytes == sizeof(detail::Header) + 4 * layout.stride);
     CHECK(plan_collective(exchanges(32, 512, 64, 512), layout));
     CHECK(layout.stride == 32 * 32 * (512 + 1) * sizeof(float));
-    CHECK(layout.bytes == sizeof(detail::Header) + 2 * layout.stride);
+    CHECK(layout.bytes == sizeof(detail::Header) + 4 * layout.stride);
     CHECK(!plan_collective(exchanges(UINT32_MAX, UINT32_MAX, 0, 0), layout));
     CHECK(!plan_collective(exchanges(UINT32_MAX, 0, UINT32_MAX - 1, UINT32_MAX), layout));
     CHECK(!plan_collective(exchanges(1, 0, 3, 5), layout));
@@ -588,8 +1055,134 @@ void test_exchange_plan() {
             op, {2, PartialType::Float32, x, z, &out, &lse}, nullptr, nullptr));
         CHECK(received == 99 && dst[0].score == -3 && dst[0].global_id == 9);
         CHECK(out == -4 && lse == -7 && x[0] == 7 && x[1] == 8);
-        if (topology == tp2) CHECK(!g.seq(0).collective_seq && !g.header(0).tickets[0].offer);
+        if (topology == tp2) CHECK(!g.seq(0).collective_seq && !g.offer(0, 0));
     }
+}
+
+double reference_lse(const std::vector<ScoredPair>& sorted) {
+    const double peak = sorted.front().score;
+    double sum = 0;
+    for (const auto pair : sorted) sum += std::exp(double(pair.score) - peak);
+    return peak + std::log(sum);
+}
+
+void test_sharded_topk_lse() {
+    constexpr uint32_t rows = 3, vocab = 137;
+    constexpr float target = 0.95f;
+    static_assert(alignof(ShardedTopkLse) == 8 && ShardedTopkLse::capacity == 64);
+    for (uint32_t count = 1; count <= max_ranks; ++count) {
+        std::vector<ScoredPair> full[rows], local[max_ranks][rows];
+        float lse[max_ranks][rows]{};
+        for (uint32_t row = 0; row < rows; ++row) {
+            for (uint32_t rank = 0; rank < count; ++rank) {
+                auto& shard = local[rank][row];
+                for (uint32_t j = 0; j < vocab; ++j) {
+                    const auto id = rank * vocab + j;
+                    // Sharp last-rank peak, flat ties, interleaved negative logits.
+                    const float score = row == 0 ? (id == count * vocab - 2 ? 15.f : -2.f)
+                                      : row == 1 ? 3.f : -10.f - float(id * 47 % 541) * 0.041f;
+                    shard.push_back({score, id});
+                    full[row].push_back({score, id});
+                }
+                std::sort(shard.begin(), shard.end(), scored_pair_before);
+                lse[rank][row] = static_cast<float>(reference_lse(shard));
+            }
+            std::sort(full[row].begin(), full[row].end(), scored_pair_before);
+        }
+        for (bool mailbox : {false, true}) {
+            Config c{static_cast<Topology>(count), direct, rows, 4};
+            c.shard_degree = count;
+            c.topk_stride = 64;
+            c.local_mailbox = mailbox;
+            Group g(c);
+            if (count > 1) CHECK(g.layout.stride >= rows * 65 * sizeof(uint64_t));
+            g.parallel([&](uint32_t rank) {
+                uint64_t seq = 0;
+                for (uint32_t k : {64u, 1u, 7u, 64u}) {
+                    std::vector<ScoredPair> send, recv(count * rows * k);
+                    std::vector<float> recv_lse(count * rows);
+                    for (auto& shard : local[rank])
+                        send.insert(send.end(), shard.begin(), shard.begin() + k);
+                    const Collective op{epoch, seq, 23, rows, k};
+                    CHECK(g.ranks[rank].hdlab_comm_allgather_topk_lse(
+                        op, send, lse[rank], recv, recv_lse, k,
+                        count == 1 ? nullptr : &g.seq(rank), nullptr));
+                    if (count > 1) {
+                        ++seq;
+                        CHECK(g.seq(rank).collective_seq == seq);
+                    }
+                    if (count > 2) {
+                        std::vector<ScoredPair> peers((count - 1) * send.size());
+                        uint64_t received = 0;
+                        CHECK(g.ranks[rank].hdlab_comm_exchange_topk_pairs(
+                            {epoch, seq, 24, rows, k}, send, peers, &received, &g.seq(rank), nullptr));
+                        ++seq;
+                        CHECK(received == peers.size() && g.seq(rank).collective_seq == seq);
+                        for (uint32_t src = 0; src < count; ++src) {
+                            if (src == rank) continue;
+                            const auto offset = (src - (src > rank)) * send.size();
+                            CHECK(!std::memcmp(&peers[offset], &recv[src * send.size()],
+                                               send.size() * sizeof(ScoredPair)));
+                        }
+                    }
+                    for (uint32_t row = 0; row < rows; ++row) {
+                        for (uint32_t src = 0; src < count; ++src) {
+                            const auto index = src * rows + row;
+                            CHECK(recv_lse[index] == lse[src][row]);
+                            CHECK(!std::memcmp(&recv[index * k], local[src][row].data(), k * sizeof(ScoredPair)));
+                        }
+                        ShardedTopkLse out;
+                        CHECK(merge_sharded_topk_lse(recv.data(), recv_lse.data(), count, k,
+                                                     target, out, rows, row));
+                        const auto& ref = full[row];
+                        const double log_z = reference_lse(ref);
+                        CHECK(out.size == k && out.max_logit == ref.front().score);
+                        CHECK(out.pairs[0].global_id == ref.front().global_id);
+                        CHECK(std::abs(out.lse - log_z) < 2.e-6);
+                        CHECK(std::abs(out.sum_exp / std::exp(log_z - out.max_logit) - 1.) < 2.e-6);
+                        double mass = 0.;
+                        for (uint32_t i = 0; i < k; ++i) {
+                            const double prob = std::exp(ref[i].score - log_z);
+                            CHECK(out.pairs[i].global_id == ref[i].global_id && out.pairs[i].score == ref[i].score);
+                            CHECK(std::abs(out.probabilities[i] - prob) < 2.e-6 * prob);
+                            mass += prob;
+                        }
+                        CHECK(std::abs(out.tail_mass_bound - (1. - mass)) < 3.e-6);
+                        CHECK(out.needs_full_vocab_fallback == (mass < target));
+                        if (row < 2) CHECK(out.needs_full_vocab_fallback == (row == 1));
+                    }
+                }
+            });
+        }
+    }
+    std::puts("Top-K and LSE exchange passed for 1 to 4 ranks");
+}
+
+void test_sharded_topk_edges() {
+    ShardedTopkLse out;
+    ScoredPair pairs[]{{-INFINITY, 2}, {1000.f, 5}};
+    float lse[]{-INFINITY, 1000.f};
+    CHECK(merge_sharded_topk_lse(pairs, lse, 2, 1, 1.f, out));
+    CHECK(out.pairs[0].global_id == 5 && out.probabilities[0] == 1 && !out.needs_full_vocab_fallback);
+    CHECK(!merge_sharded_topk_lse(pairs, lse, 1, 1, 1.f, out));
+    CHECK(out.needs_full_vocab_fallback && out.size == 0);
+    CHECK(!merge_sharded_topk_lse(pairs, lse, 5, 1, 1.f, out));
+    CHECK(!merge_sharded_topk_lse(pairs, lse, 2, 65, 1.f, out));
+    CHECK(!merge_sharded_topk_lse(pairs, lse, 2, 1, NAN, out));
+    CHECK(!merge_sharded_topk_lse(pairs, lse, 2, 1, 1.f, out, 1, 1));
+    Config c{tp4, {}, 1, 4};
+    c.shard_degree = 4;
+    c.topk_stride = 65;
+    Group g(c);
+    ScoredPair src[65]{}, dst[4 * 65]{};
+    float z[4]{};
+    auto run = [&](uint32_t k, std::span<ScoredPair> result, std::span<float> logs) {
+        return g.ranks[0].hdlab_comm_allgather_topk_lse(
+            {epoch, 0, 0, 1, k}, {src, k}, {lse, 1}, result, logs, k, &g.seq(0), nullptr);
+    };
+    CHECK(!run(0, dst, z) && !run(65, dst, z));
+    CHECK(!run(1, src, z) && !run(2, {dst, 7}, z) && !run(2, dst, {z, 3}));
+    CHECK(!g.seq(0).collective_seq && !g.seq(0).error);
 }
 
 void test_topk_pairs() {
@@ -829,7 +1422,7 @@ void test_exchange_reject() {
         CHECK(!rank.hdlab_comm_exchange_head_partials_lse(shape, args, seq, nullptr));
         CHECK(!rank.hdlab_comm_exchange_topk_pairs(shape, {}, recv, &n, seq, nullptr));
     }
-    CHECK(!seq->error && !seq->collective_seq && !g.header(0).tickets[0].offer);
+    CHECK(!seq->error && !seq->collective_seq && !g.offer(0, 0));
 
     // Both ranks must reject before either writes the other rank's bank.
     for (unsigned change = 0; change < 5; ++change) {
@@ -866,19 +1459,54 @@ void test_exchange_reject() {
     c.polls = 8;
     for (uint64_t s : {2, 3}) {
         Group stalled(c, s);
-        stalled.seq(1).done[s & 1] = 0;
+        stalled.ack_to_zero(1, s & 1) = 0;
         const Collective next{epoch, s, 70, 1, 2};
         CHECK(!stalled.ranks[0].hdlab_comm_exchange_topk_pairs(
             next, {pairs, 2}, recv, &n, &stalled.seq(0), nullptr));
         CHECK(stalled.seq(0).error && stalled.seq(1).error);
-        CHECK(!stalled.header(0).tickets[s & 1].offer && stalled.seq(0).collective_seq == s);
+        CHECK(!stalled.offer(0, s) && stalled.seq(0).collective_seq == s);
     }
     std::puts("exchange rejection: bounds, aliasing, peer capacity, path, shape and stale banks passed");
 }
 
+// Simulate a peer with no usable remote flags. Only local arrivals can
+// advance this rank. Check the reciprocal posted flags at every phase.
+void test_local_polling() {
+    Config c{tp2, lossless, 64, 1, 8};
+    if (!c.local_mailbox) return;
+    Group g(c, 3);
+    detail::Batch b{};
+    b.slots[0] = &g.header(0);
+    b.slots[1] = &g.header(1);
+    b.op = {epoch, 3, 9, 64, 1, true};
+    b.stride = g.layout.stride;
+    b.count = 2;
+    b.polls = c.polls;
+    b.mode = lossless;
+    b.path = Path::SplitFloat;
+    b.local_mailbox = true;
+    auto& local = g.header(0).mail;
+    auto& peer = g.header(1).mail;
+    auto& in = local.from(0, 1);
+    auto& out = peer.from(1, 0);
+    g.seq(1).ready[1] = g.seq(1).done[1] = UINT64_MAX;
+    in.ticket = detail::pack_ticket(b, 1);
+    in.offer = 4;
+    CHECK(detail::begin(b) && out.offer == 4);
+    in.ready = 4;
+    CHECK(detail::barrier(b, detail::Phase::Ready) && out.ready == 4);
+    local.sums = 4;
+    CHECK(detail::barrier(b, detail::Phase::Sums) && peer.sums == 4);
+    // Missing Done must trigger a permanent group fence.
+    CHECK(!detail::barrier(b, detail::Phase::Done) && out.done[1] == 4);
+    CHECK(g.seq(0).error && g.seq(1).error);
+    in.done[1] = 4;
+    CHECK(!detail::barrier(b, detail::Phase::Done));
+}
+
 void test_fencing() {
     const Collective op{epoch, 0, 21, 4, 65, true};
-    for (int change = 0; change < 7; ++change) {
+    for (int change = 0; change < 8; ++change) {
         Group g({tp2, lossless, 8, 128}, 0, change == 6 ? direct : Tp2Mode::Unset);
         Ops ops;
         ops.fill(op);
@@ -889,6 +1517,7 @@ void test_fencing() {
         case 3: ++ops[1].group_epoch; break;
         case 4: ++ops[1].collective_seq; break;
         case 5: ops[1].prefill = false; break;
+        case 7: ops[1].precision = CollectivePrecision::FullFloat; break;
         }
         auto data = inputs(op, 2);
         const auto old = data;
@@ -901,15 +1530,15 @@ void test_fencing() {
         Group g({tp4, {}, 4, 65, 8}, first);
         auto current = op;
         current.collective_seq = first;
-        if (first == 2) g.seq(3).done[0] = 0; // stalled reader of bank zero
-        if (first == 3) g.seq(2).done[1] = 4; // future acknowledgement
+        if (first == 2) g.ack_to_zero(3, 0) = 0; // stalled reader of bank zero
+        if (first == 3) g.ack_to_zero(2, 1) = 4; // future acknowledgement
         auto data = inputs(op, 4);
         const auto old = data;
         CHECK(!g.ranks[0].enqueue(current, data[0].data(), g.buffers[0].sequence(), nullptr));
         for (uint32_t r = 0; r < 4; ++r) {
             CHECK(g.seq(r).error && g.seq(r).collective_seq == first);
             CHECK(!g.seq(r).ready[first & 1]);
-            if (first) CHECK(!g.header(r).tickets[first & 1].offer);
+            if (first) CHECK(!g.offer(r, first));
         }
         Ops ops;
         ops.fill(current);
@@ -919,9 +1548,21 @@ void test_fencing() {
     // All peers agree on the operation, then stall before publishing ready.
     Group stalled({tp4, {}, 4, 65, 8});
     for (uint32_t r = 1; r < 4; ++r) {
+        const auto path = transfer_path_for(stalled.c, op);
+        if (stalled.c.local_mailbox) {
+            detail::Batch b{};
+            b.op = op;
+            b.path = path;
+            b.count = stalled.n;
+            b.stride = stalled.layout.stride;
+            auto& box = stalled.header(0).mail.from(0, r);
+            box.ticket = detail::pack_ticket(b, r);
+            box.offer = 1;
+            continue;
+        }
         auto& t = stalled.header(r).tickets[0];
         t.op = op;
-        t.path = Path::BlockInt8;
+        t.path = path;
         t.rank = r;
         t.count = stalled.n;
         t.stride = stalled.layout.stride;
@@ -952,7 +1593,22 @@ void test_fencing() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 4) {
+        CHECK(bf16_staged_min_rows == std::strtoul(argv[1], nullptr, 10));
+        CHECK(Config{}.peer_push == (argv[2][0] == '1'));
+        CHECK(Config{}.local_mailbox == (argv[3][0] == '1'));
+    }
+    test_adaptive_probe();
+    test_selector();
+    test_transfers();
+    test_ring_reuse();
+    test_slices();
+    test_transfer_errors();
+    test_fused_ring();
+    test_push();
+    test_compressed_gather();
+    test_compressed_edges();
     test_probe();
     test_planning();
     test_reject();
@@ -964,9 +1620,12 @@ int main() {
     test_back_to_back();
     test_exchange_plan();
     test_topk_pairs();
+    test_sharded_topk_lse();
+    test_sharded_topk_edges();
     test_head_partials_lse();
     test_exchange_sequences();
     test_exchange_reject();
+    test_local_polling();
     test_fencing();
     std::puts("comm host tests passed");
 }

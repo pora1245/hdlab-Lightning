@@ -2,11 +2,77 @@
 use anyhow::{Context, Result, bail, ensure};
 use hdlab_core::{
     launch::{Launch, PrefixCacheMode},
-    planner::{Profile, parse_kv_tokens, parse_vram_bytes},
+    planner::{
+        // @card model_deepseek_v41_flash
+        DEEPSEEK_MAX_K,
+        // @end
+        DFLASH2_MAX_K, HYBRID_HOT_ERROR, MAX_CHUNK_TOKENS, Profile, parse_kv_tokens,
+        parse_vram_bytes,
+    },
     state::{ExecMode, Execution, KvFormat},
 };
 use hdlab_serve::{Gateway, vision::Bounds};
 use std::{path::PathBuf, time::Duration};
+
+fn parse_switch(name: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "yes" | "true" => Ok(true),
+        "0" | "off" | "no" | "false" => Ok(false),
+        _ => bail!("invalid {name} boolean {value:?}"),
+    }
+}
+
+const SPEC_SWITCHES: &[&str] = &[
+    "prompt-lookup",
+    "suffix-draft",
+    "token-recycle",
+    "copy-verify",
+    "varlen-verify-budget",
+    "relax-thinking-only",
+    "relax-auto-backoff",
+    "draft-typical",
+    "moe-renorm",
+    "green-ctx",
+    "dbo",
+];
+const TUNING_VALUES: &[&str] = &[
+    "ced-mode",
+    "n-verify-cap",
+    "table-mode",
+    "dead-row-tau",
+    "draft-cum-conf",
+    "draft-proposal-cost",
+    "draft-verify-cost",
+    "draft-min-accept-ema",
+];
+const SPEC_VALUES: &[&str] = &[
+    "drafter-ko",
+    "drafter-batch",
+    "relax-topk",
+    "relax-logit-delta",
+    "draft-typical-eps",
+    "draft-typical-alpha",
+    "draft-fuzzy-js",
+    "moe-mass-threshold",
+    "moe-min-experts",
+    "moe-relative-drop",
+    "sere-threshold",
+    "yoco-replay-tokens",
+    "priority-sm-pct",
+    "priority-sm-count",
+    "dbo-min-rows",
+    "cp-kv-degree",
+];
+
+fn spec_number<T: std::str::FromStr>(flag: &str, raw: &str) -> Result<T> {
+    raw.parse().map_err(|_| anyhow::anyhow!("invalid --{flag} value {raw:?}"))
+}
+
+fn spec_switch(flag: &str) -> Option<(&str, &'static str)> {
+    let flag = flag.strip_prefix("--")?;
+    let (key, val) = flag.strip_prefix("no-").map_or((flag, "1"), |k| (k, "0"));
+    SPEC_SWITCHES.contains(&key).then_some((key, val))
+}
 
 struct Options {
     loras: Vec<String>,
@@ -19,12 +85,15 @@ struct Options {
 }
 impl Options {
     fn usage() -> &'static str {
+        concat!(
         "\
 Usage: hdlab-serve --profile FILE --checkpoint DIR [OPTIONS]
 
 Core & Sizing:
   --profile FILE                     Model profile TOML
   --checkpoint DIR                   Model checkpoint directory
+  --tp N                             Tensor-parallel ranks (1..=4, HDLAB_TP)
+  --quant MODE                       Quantization (HDLAB_QUANT)
   --max-vram SIZE                    GPU VRAM cap (e.g. 8g, 16g, 7190m, or max; alias: --vram)
   --context SIZE                     Total shared KV pool cap (e.g. 64k, 128k, 256k, 512k, 1m, or max; aliases: --ctx, --max-kv-tokens)
   --max-model-len SIZE               Per-request max context cap (e.g. 32k, 128k, 256k, 512k, 1m, or max; alias: --max-req-ctx)
@@ -41,19 +110,74 @@ Core & Sizing:
   --host-embed / --no-host-embed     Keep BF16 embedding table in host RAM vs GPU VRAM
   --graph / --no-graph               Enable or disable CUDA Graph decode & draft capture
 
-Speculative Decoding (Drafter):
-  --drafter DIR                      Drafter checkpoint directory (enables DFlash-2 on Glimmer)
-  --no-draft                         Disable speculative decoding
-  --draft-k N|auto                   Fixed draft depth (1..=15) or auto GPU-adaptive depth
-  --draft-tree SPEC                  Draft tree layout (auto, ddtree, 4,2,1, 7,2,1,1, 11,2,1,1, linear)
-  --draft-max-active N               Max active requests for drafting (0 = bypass, 1..=256)
-  --draft-auto-gate / --no-draft-auto-gate  Enable/disable adaptive draft auto-gating
-  --draft-verify-row-budget N        Max verification rows per batch (0 = unlimited)
-  --draft-confidence F               Per-token draft confidence cutoff (0.0..=1.0)
-  --draft-temp-scale F               Drafter sampling temperature scale (> 0.0)
-  --draft-host-codebook / --no-draft-host-codebook  Keep DFlash-2 codebooks in host RAM vs GPU VRAM
+",
+        // @card model_deepseek_v41_flash
+        "DeepSeek V4.1 Engine:\n\
+  --attn-mode MODE                   auto | tp | dp (HDLAB_ATTN_MODE)\n\
+  --moe-balance MODE                 auto | ep | sm_weighted | column_split (HDLAB_MOE_BALANCE)\n\
+  --comm-mode MODE                   auto | direct | staged | push | ce_ring | host_mailbox (HDLAB_COMM_MODE)\n\
+  --engram-dir PATH                  Engram tables directory (DSV41_ENGRAM_DIR)\n\
+  --engram-prefetch / --no-engram-prefetch  Prefetch tables (HDLAB_ENGRAM_PREFETCH)\n\
+  --ram-kv-offload / --no-ram-kv-offload    Offload KV to RAM (HDLAB_RAM_KV_OFFLOAD)\n\
+  --ram-kv-budget SIZE               RAM KV offload budget, e.g. 8g (HDLAB_RAM_KV_BUDGET)\n\
+  --tp-fused-ar / --no-tp-fused-ar   Fused tensor-parallel all-reduce (HDLAB_TP_FUSED_AR)\n\n",
+        // @end
+        // @card capability_drafter
+        "Speculative Decoding (Drafter):\n\
+  --drafter DIR|omit                 Drafter checkpoint directory or omit learned weights\n\
+  --no-draft                         Disable speculative decoding\n\
+  --draft-k N|auto                   Fixed draft depth or auto GPU-adaptive depth\n\
+  --draft-tree SPEC                  Draft tree layout (auto, ddtree, 4,2,1, 7,2,1,1, 11,2,1,1, linear)\n\
+  --draft-max-active N               Max active requests for drafting (0 = bypass, 1..=256)\n\
+  --draft-auto-gate / --no-draft-auto-gate  Enable/disable adaptive draft auto-gating\n\
+  --draft-verify-row-budget N        Max verify rows (0 = automatic for variable depth)\n\
+  --draft-cum-conf F                 Cumulative draft confidence cutoff (0.0..=1.0)\n\
+  --draft-proposal-cost F            Proposal cost in decode steps\n\
+  --draft-verify-cost F              Verification cost in decode steps\n\
+  --draft-min-accept-ema F           Override minimum mean accepted tokens\n\
+  --draft-confidence F               Per-token draft confidence cutoff (0.0..=1.0)\n\
+  --draft-temp-scale F               Drafter sampling temperature scale (> 0.0)\n\
+  --draft-host-codebook / --no-draft-host-codebook  Keep drafter codebooks in host RAM vs GPU VRAM\n",
+        // @end
+        // @card model_deepseek_v41_flash
+        "DeepSeek V4.1 speculation and execution (HDLAB_ + uppercase option with underscores)\n\
+  --prompt-lookup / --no-prompt-lookup\n\
+  --suffix-draft / --no-suffix-draft\n\
+  --token-recycle / --no-token-recycle\n\
+  --copy-verify / --no-copy-verify   Exact copy buckets of 31 or 63 tokens\n\
+  --varlen-verify-budget / --no-varlen-verify-budget\n\
+  --drafter-ko DIR                   Solo/priority DFlash-2\n\
+  --drafter-batch DIR                Batched EAGLE-3\n\
+  --relax-thinking-only / --no-relax-thinking-only\n\
+  --relax-topk N                     Target alternatives (0 disables, maximum 20)\n\
+  --relax-logit-delta F              Maximum gap to best logit\n\
+  --relax-auto-backoff / --no-relax-auto-backoff\n\
+  --draft-typical / --no-draft-typical\n\
+  --draft-typical-eps F              Typical posterior probability cap\n\
+  --draft-typical-alpha F            Typical posterior entropy scale\n\
+  --draft-fuzzy-js F                 JS divergence limit (0 disables)\n\
+  --moe-mass-threshold F             Expert probability mass\n\
+  --moe-min-experts N                Minimum retained experts\n\
+  --moe-relative-drop F              Relative expert weight cutoff\n\
+  --moe-renorm / --no-moe-renorm\n\
+  --sere-threshold F                 SERE threshold\n\
+  --ced-mode off|exact|fast          DeepSeek prefill (default exact)\n\
+  --yoco-replay-tokens N             Replay length\n\
+  --green-ctx / --no-green-ctx       Priority GPU context\n\
+  --priority-sm-pct F                Priority SM share in percent\n\
+  --priority-sm-count N              Priority SM count (alias --green-priority-sms)\n\
+  --dbo / --no-dbo                   Dual batch overlap\n\
+  --dbo-min-rows N                   Minimum overlap batch\n\
+  --cp-kv-degree N                   KV degree (1, 2 or 4)\n\
+  --n-verify-cap N                   Concurrent verification slots (at most --slots)\n\
+  --table-mode MODE                  ram | hybrid | nvme-cache\n\
+  --dead-row-tau F                   DeepSeek verify survival cutoff (0 disables, default 0.05)\n",
+        // @end
+        "\n
 
 Prefix Cache & Offload:
+  --lpm-max-skips N                  FIFO priority after N bypasses (HDLAB_LPM_MAX_SKIPS, default 4)
+  --lpm-max-wait-ms MS               FIFO priority after MS waiting (HDLAB_LPM_MAX_WAIT_MS, default 500)
   --prefix-cache MODE                Prefix cache mode (off | vram | vram+ram | ram)
   --prefix-cache-budget SIZE         Host RAM prefix-cache budget (e.g. 8g, 16g, 0 to disable)
   --prefix-cache-step TOKENS         Intermediate VRAM checkpoint cadence (0/off or >= 64)
@@ -80,6 +204,7 @@ Generation & Sampling Defaults (used when request omits field):
   --default-top-k N                  Fallback top_k (default: 0)
   --default-repetition-penalty F     Fallback repetition_penalty (> 0.0, default: 1.0)
   --max-stops N                      Max stop strings per request (1..=64, default: 4)
+  --max-tools N                      Max tool declarations per request (1..=2048, default: 256)
 
 Server, Security & Timeouts:
   --listen ADDR                      Bind address (default: 127.0.0.1:8080 or HDLAB_LISTEN)
@@ -87,7 +212,7 @@ Server, Security & Timeouts:
   --api-key KEY                      Bearer API key (repeatable; or HDLAB_API_KEY / HDLAB_API_KEYS)
   --cors-origin ORIGIN               CORS Access-Control-Allow-Origin (*, off, or explicit origin)
   --max-body-mib N                   Max HTTP JSON body size in MiB (1..=2048, default: 64)
-  --queue-timeout SECS               Slot admission wait timeout in seconds (0..=3600, default: 2)
+  --queue-timeout SECS               Slot admission wait timeout in seconds (0..=3600, default: 0)
   --worker-timeout SECS              Live worker RPC timeout in seconds (5..=86400, default: 120)
   --boot-timeout SECS                Worker startup timeout in seconds (5..=86400, default: 900)
   --load-threads N                   Checkpoint loader CPU threads (1..=256)
@@ -95,14 +220,29 @@ Server, Security & Timeouts:
   --mock                             Run offline mock worker (requires --api-key)
   --self-test                        Run two-replica mock smoke test
   -h, --help                         Show this help message"
+        )
     }
     fn wants_help(args: &[String]) -> bool {
         let mut iter = args.iter();
         while let Some(flag) = iter.next() {
             match flag.as_str() {
                 "-h" | "--help" => return true,
+                f if f
+                    .strip_prefix("--")
+                    .is_some_and(|s| SPEC_VALUES.contains(&s) || TUNING_VALUES.contains(&s) || s == "green-priority-sms") =>
+                {
+                    let _ = iter.next();
+                }
                 "--mock"
                 | "--self-test"
+                | "--engram-prefetch"
+                | "--no-engram-prefetch"
+                | "--ram-kv-offload"
+                | "--no-ram-kv-offload"
+                // @card model_deepseek_v41_flash
+                | "--tp-fused-ar"
+                | "--no-tp-fused-ar"
+                // @end
                 | "--no-draft"
                 | "--no-vision"
                 | "--host-embed"
@@ -116,6 +256,15 @@ Server, Security & Timeouts:
                 | "--draft-host-codebook"
                 | "--no-draft-host-codebook" => {}
                 "--lora"
+                | "--tp"
+                | "--quant"
+                | "--attn-mode"
+                | "--moe-balance"
+                | "--comm-mode"
+                | "--engram-dir"
+                | "--ram-kv-budget"
+                | "--lpm-max-skips"
+                | "--lpm-max-wait-ms"
                 | "--profile"
                 | "--checkpoint"
                 | "--context"
@@ -161,6 +310,7 @@ Server, Security & Timeouts:
                 | "--default-top-k"
                 | "--default-repetition-penalty"
                 | "--max-stops"
+                | "--max-tools"
                 | "--listen"
                 | "--model"
                 | "--api-key"
@@ -179,6 +329,22 @@ Server, Security & Timeouts:
         false
     }
     fn parse(args: &[String]) -> Result<Self> {
+        Self::parse_with_engine_env(args, |name| std::env::var(name).ok())
+    }
+
+    fn parse_with_engine_env(
+        args: &[String],
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        Self::parse_with_env(args, env, |name| std::env::var(name).ok())
+    }
+
+    fn parse_with_env(
+        args: &[String],
+        env: impl Fn(&str) -> Option<String>,
+        spec_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let mut engine = std::collections::HashMap::new();
         let mut loras = Vec::new();
         let mut mock = false;
         let mut profile = None;
@@ -195,6 +361,7 @@ Server, Security & Timeouts:
         let mut min_free_kv_pct_long_ctx: Option<u8> = None;
         let mut long_context_tokens: Option<u64> = None;
         let mut drafter: Option<Option<String>> = None;
+        let mut no_draft = false;
         let mut draft_k: Option<Option<u32>> = None;
         let mut draft_tree: Option<Option<String>> = None;
         let mut draft_max_active: Option<u32> = None;
@@ -218,13 +385,31 @@ Server, Security & Timeouts:
         let mut env_overrides: Vec<(&'static str, Option<String>)> = Vec::new();
         let mut args = args.iter();
         while let Some(flag) = args.next() {
+            if let Some((name, value)) = spec_switch(flag) {
+                engine.insert(name, value);
+                continue;
+            }
             match flag.as_str() {
+                "--engram-prefetch"
+                | "--no-engram-prefetch"
+                | "--ram-kv-offload"
+                | "--no-ram-kv-offload"
+                // @card model_deepseek_v41_flash
+                | "--tp-fused-ar"
+                | "--no-tp-fused-ar"
+                // @end
+                => {
+                    let name = flag.trim_start_matches("--");
+                    let (name, value) = name.strip_prefix("no-").map_or((name, "1"), |s| (s, "0"));
+                    engine.insert(name, value);
+                    continue;
+                }
                 "--mock" => {
                     mock = true;
                     continue;
                 }
                 "--no-draft" => {
-                    drafter = Some(None);
+                    no_draft = true;
                     continue;
                 }
                 "--no-vision" => {
@@ -277,11 +462,25 @@ Server, Security & Timeouts:
                 .next()
                 .with_context(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
+                f if f
+                    .strip_prefix("--")
+                    .is_some_and(|s| SPEC_VALUES.contains(&s) || TUNING_VALUES.contains(&s) || s == "green-priority-sms") =>
+                {
+                    engine.insert(if f == "--green-priority-sms" { "priority-sm-count" } else { &f[2..] }, value.as_str());
+                }
+                "--tp" | "--quant" | "--attn-mode" | "--moe-balance" | "--comm-mode"
+                | "--engram-dir" | "--ram-kv-budget" | "--lpm-max-skips" | "--lpm-max-wait-ms" => {
+                    engine.insert(flag.trim_start_matches("--"), value.as_str());
+                }
                 "--lora" => {
                     ensure!(!value.contains(','));
                     loras.push(value.clone())
                 }
-                "--profile" => profile = Some(Profile::load(&std::fs::read_to_string(value)?)?),
+                "--profile" => {
+                    profile = Some(Profile::parse_for_overrides(&std::fs::read_to_string(
+                        value,
+                    )?)?)
+                }
                 "--checkpoint" => checkpoint = Some(PathBuf::from(value)),
                 "--context" | "--ctx" | "--max-kv-tokens" => {
                     context = Some(parse_kv_tokens(value)?);
@@ -325,7 +524,7 @@ Server, Security & Timeouts:
                         .parse()
                         .with_context(|| format!("invalid --chunk-tokens {value:?}"))?;
                     ensure!(
-                        (64..=16_384).contains(&n) && n.is_multiple_of(64),
+                        (64..=MAX_CHUNK_TOKENS).contains(&n) && n.is_multiple_of(64),
                         "--chunk-tokens must be a multiple of 64 in 64..=16384"
                     );
                     chunk_tokens = Some(n);
@@ -366,7 +565,7 @@ Server, Security & Timeouts:
                 }
                 "--drafter" => {
                     ensure!(!value.trim().is_empty(), "empty --drafter path");
-                    drafter = Some(Some(value.clone()));
+                    drafter = Some((value != "omit").then(|| value.clone()));
                 }
                 "--draft-k" => {
                     let v = value.trim();
@@ -376,7 +575,9 @@ Server, Security & Timeouts:
                         let k: u32 = v
                             .parse()
                             .with_context(|| format!("invalid --draft-k {value:?}"))?;
-                        ensure!((1..=15).contains(&k), "--draft-k must be 1..=15 or auto");
+                        // @card model_deepseek_v41_flash
+                        ensure!((1..=DEEPSEEK_MAX_K).contains(&k), "invalid --draft-k");
+                        // @end ensure!((1..=DFLASH2_MAX_K).contains(&k), "invalid --draft-k");
                         draft_k = Some(Some(k));
                     }
                 }
@@ -402,7 +603,6 @@ Server, Security & Timeouts:
                         .parse()
                         .with_context(|| format!("invalid --draft-verify-row-budget {value:?}"))?;
                     draft_verify_row_budget = Some(n);
-                    env_overrides.push(("HDLAB_DRAFT_VERIFY_ROW_BUDGET", Some(n.to_string())));
                 }
                 "--draft-confidence" => {
                     let c: f32 = value
@@ -524,6 +724,14 @@ Server, Security & Timeouts:
                         .with_context(|| format!("invalid --max-stops {value:?}"))?;
                     ensure!((1..=64).contains(&n), "--max-stops must be 1..=64");
                     env_overrides.push(("HDLAB_MAX_STOP_SEQUENCES", Some(n.to_string())));
+                }
+                "--max-tools" => {
+                    let n: usize = value
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("invalid --max-tools {value:?}"))?;
+                    ensure!((1..=2048).contains(&n), "--max-tools must be 1..=2048");
+                    env_overrides.push(("HDLAB_MAX_TOOLS", Some(n.to_string())));
                 }
                 "--default-max-tokens" => {
                     let n: u32 = value
@@ -683,6 +891,7 @@ Server, Security & Timeouts:
         ensure!(
             !mock
                 || (context.is_none()
+                    && engine.is_empty()
                     && max_model_len.is_none()
                     && max_vram.is_none()
                     && slots.is_none()
@@ -706,6 +915,193 @@ Server, Security & Timeouts:
             "empty API key"
         );
         let mut launch = if let Some(mut profile) = profile {
+            // Resolve the winning source before parsing it, so an invalid shadowed
+            // environment variable cannot override an explicit CLI value.
+            let setting = |flag: &str, key: &str| {
+                engine
+                    .get(flag)
+                    .map(|s| s.to_string())
+                    .or_else(|| env(key).filter(|s| !s.trim().is_empty()))
+            };
+            let spec_setting = |flag: &str, key: &str| {
+                engine
+                    .get(flag)
+                    .map(|s| s.to_string())
+                    .or_else(|| spec_env(key).filter(|s| !s.trim().is_empty()))
+            };
+            if no_draft {
+                drafter = Some(None);
+            }
+            let mut verify_cap = None;
+            let had_history_draft = profile.no_learn();
+            for &flag in SPEC_SWITCHES.iter().chain(SPEC_VALUES).chain(TUNING_VALUES) {
+                if no_draft
+                    && (flag.starts_with("draft")
+                        || flag.starts_with("relax")
+                        || matches!(
+                            flag,
+                            "prompt-lookup"
+                                | "suffix-draft"
+                                | "token-recycle"
+                                | "copy-verify"
+                                | "varlen-verify-budget"
+                                | "dead-row-tau"
+                                | "n-verify-cap"
+                        ))
+                {
+                    continue;
+                }
+                let key = format!("HDLAB_{}", flag.replace('-', "_").to_ascii_uppercase());
+                // @card model_deepseek_v41_flash
+                let key = match flag {
+                    "ced-mode" => "HDLAB_DSV41_CED_MODE".to_owned(),
+                    _ => key,
+                };
+                // @end
+                let Some(raw) = spec_setting(flag, &key).or_else(|| match flag {
+                    "ced-mode" => spec_env("HDLAB_PREFILL_CED_MODE"),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let raw = raw.trim();
+                match flag {
+                    "prompt-lookup" => profile.prompt_lookup = parse_switch(&key, raw)?,
+                    "suffix-draft" => profile.suffix_draft = parse_switch(&key, raw)?,
+                    "token-recycle" => profile.token_recycle = parse_switch(&key, raw)?,
+                    "copy-verify" => profile.copy_verify = parse_switch(&key, raw)?,
+                    "varlen-verify-budget" => {
+                        profile.varlen_verify_budget = parse_switch(&key, raw)?
+                    }
+                    "n-verify-cap" => verify_cap = Some(spec_number(flag, raw)?),
+                    "table-mode" => {
+                        ensure!(
+                            matches!(raw, "ram" | "hybrid" | "nvme-cache"),
+                            "invalid --table-mode"
+                        );
+                        profile.table_mode = raw.to_owned();
+                    }
+                    // @card model_deepseek_v41_flash
+                    "dead-row-tau" => {
+                        ensure!(
+                            profile.deepseek_v41(),
+                            "dead_row_tau requires DeepSeek V4.1"
+                        );
+                        profile.dead_row_tau = spec_number(flag, raw)?;
+                        anyhow::ensure!((0.0..=1.0).contains(&profile.dead_row_tau), "invalid dead-row-tau");
+                    }
+                    // @end "dead-row-tau" => bail!("dead_row_tau unsupported"),
+                    "draft-cum-conf" => {
+                        profile.draft_cumulative_confidence_threshold = spec_number(flag, raw)?;
+                        // The older worker override must not shadow the resolved setting.
+                        env_overrides.push(("HDLAB_DRAFT_CONF_CUM", None));
+                    }
+                    "draft-proposal-cost" => {
+                        profile.draft_proposal_cost = spec_number(flag, raw)?;
+                        env_overrides.push(("HDLAB_DRAFT_PROPOSAL_COST", Some(raw.to_owned())));
+                    }
+                    "draft-verify-cost" => {
+                        profile.draft_verify_cost = spec_number(flag, raw)?;
+                        env_overrides.push(("HDLAB_DRAFT_VERIFY_COST", Some(raw.to_owned())));
+                    }
+                    "draft-min-accept-ema" => {
+                        profile.draft_min_accept_ema = Some(spec_number(flag, raw)?)
+                    }
+                    "drafter-ko" => profile.drafter_ko = Some(raw.to_owned()),
+                    "drafter-batch" => profile.drafter_batch = Some(raw.to_owned()),
+                    "relax-thinking-only" => profile.relax_thinking_only = parse_switch(&key, raw)?,
+                    "relax-topk" => profile.relax_topk = spec_number(flag, raw)?,
+                    "relax-logit-delta" => profile.relax_logit_delta = spec_number(flag, raw)?,
+                    "relax-auto-backoff" => profile.relax_auto_backoff = parse_switch(&key, raw)?,
+                    "draft-typical" => profile.draft_typical = parse_switch(&key, raw)?,
+                    "draft-typical-eps" => profile.draft_typical_eps = spec_number(flag, raw)?,
+                    "draft-typical-alpha" => profile.draft_typical_alpha = spec_number(flag, raw)?,
+                    "draft-fuzzy-js" => profile.draft_fuzzy_js = spec_number(flag, raw)?,
+                    "moe-mass-threshold" => profile.moe_mass_threshold = spec_number(flag, raw)?,
+                    "moe-min-experts" => profile.moe_min_experts = spec_number(flag, raw)?,
+                    "moe-relative-drop" => profile.moe_relative_drop = spec_number(flag, raw)?,
+                    "moe-renorm" => profile.moe_renorm = parse_switch(&key, raw)?,
+                    "sere-threshold" => profile.sere_threshold = spec_number(flag, raw)?,
+                    "ced-mode" => {
+                        profile.prefill_ced_mode = Some(match raw {
+                            "off" => hdlab_core::prefill::CedMode::Off,
+                            "exact" => hdlab_core::prefill::CedMode::Exact,
+                            "fast" => hdlab_core::prefill::CedMode::Fast,
+                            _ => bail!("invalid CED mode"),
+                        })
+                    }
+                    "yoco-replay-tokens" => profile.yoco_replay_tokens = spec_number(flag, raw)?,
+                    "green-ctx" => profile.green_ctx = parse_switch(&key, raw)?,
+                    "priority-sm-pct" => profile.priority_sm_pct = spec_number(flag, raw)?,
+                    "priority-sm-count" => {
+                        profile.priority_sm_count = spec_number(flag, raw)?
+                    }
+                    "dbo" => profile.dbo = parse_switch(&key, raw)?,
+                    "dbo-min-rows" => profile.dbo_min_rows = spec_number(flag, raw)?,
+                    "cp-kv-degree" => profile.execution.cp_kv_degree = spec_number(flag, raw)?,
+                    _ => unreachable!(),
+                }
+            }
+            if no_draft {
+                draft_k = None;
+                draft_max_active = None;
+                draft_confidence = None;
+                draft_verify_row_budget = None;
+                draft_tree = None;
+            // @card model_deepseek_v41_flash
+            } else if profile.deepseek_v41()
+                && draft_verify_row_budget.is_none()
+                && let Some(raw) =
+                    spec_setting("draft-verify-row-budget", "HDLAB_DRAFT_VERIFY_ROW_BUDGET")
+            {
+                draft_verify_row_budget = Some(
+                    raw.trim()
+                        .parse()
+                        .context("invalid HDLAB_DRAFT_VERIFY_ROW_BUDGET")?,
+                );
+            // @end
+            }
+            if let Some(raw) = setting("tp", "HDLAB_TP") {
+                profile.tp = raw.trim().parse().context("invalid --tp or HDLAB_TP")?;
+                ensure!((1..=4).contains(&profile.tp), "--tp must be 1..=4");
+            }
+            if let Some(raw) = setting("quant", "HDLAB_QUANT") {
+                profile.quant = raw.trim().to_ascii_lowercase();
+            }
+            if let Some(raw) = setting("attn-mode", "HDLAB_ATTN_MODE") {
+                profile.attn_mode = raw.trim().to_ascii_lowercase();
+            }
+            if let Some(raw) = setting("moe-balance", "HDLAB_MOE_BALANCE") {
+                profile.moe_balance = raw.trim().to_ascii_lowercase();
+                ensure!(profile.moe_balance != "hybrid_hot", "{HYBRID_HOT_ERROR}");
+            }
+            // @card model_deepseek_v41_flash
+            if let Some(raw) = setting("comm-mode", "HDLAB_COMM_MODE") {
+                profile.comm_mode = raw.trim().to_ascii_lowercase();
+            }
+            if let Some(raw) = setting("engram-dir", "DSV41_ENGRAM_DIR") {
+                profile.engram_dir = Some(raw);
+            }
+            if let Some(raw) = setting("engram-prefetch", "HDLAB_ENGRAM_PREFETCH") {
+                profile.engram_prefetch = parse_switch("HDLAB_ENGRAM_PREFETCH", &raw)?;
+            }
+            if let Some(raw) = setting("ram-kv-offload", "HDLAB_RAM_KV_OFFLOAD") {
+                profile.ram_kv_offload = parse_switch("HDLAB_RAM_KV_OFFLOAD", &raw)?;
+            }
+            if let Some(raw) = setting("ram-kv-budget", "HDLAB_RAM_KV_BUDGET") {
+                profile.ram_kv_budget_bytes = Some(parse_vram_bytes(&raw)?);
+            }
+            if let Some(raw) = setting("tp-fused-ar", "HDLAB_TP_FUSED_AR") {
+                profile.tp_fused_ar = parse_switch("HDLAB_TP_FUSED_AR", &raw)?;
+            }
+            // @end
+            if let Some(raw) = setting("lpm-max-skips", "HDLAB_LPM_MAX_SKIPS") {
+                profile.lpm_max_skips = raw.trim().parse().context("invalid --lpm-max-skips")?;
+            }
+            if let Some(raw) = setting("lpm-max-wait-ms", "HDLAB_LPM_MAX_WAIT_MS") {
+                profile.lpm_max_wait_ms =
+                    raw.trim().parse().context("invalid --lpm-max-wait-ms")?;
+            }
             if let Some(mode) = mode {
                 profile.execution.exec_mode = mode;
             }
@@ -766,41 +1162,97 @@ Server, Security & Timeouts:
             }
             if let Some(n) = slots {
                 profile.n_active = n;
+                // @card model_deepseek_v41_flash
+                if profile.deepseek_v41() && profile.graph_count == 2 {
+                    profile.graph_rows[1] = profile.graph_rows[1].min(n);
+                    if profile.graph_rows[0] == profile.graph_rows[1] {
+                        profile.graph_count = 1;
+                        profile.graph_rows[1] = 0;
+                    }
+                }
+                // @end
                 profile.n_verify_cap = profile.n_verify_cap.min(n);
                 profile.draft_auto_max_active = profile.draft_auto_max_active.min(n);
                 env_overrides.push(("HDLAB_SLOTS_EXPLICIT", Some("1".into())));
             }
+            // @card capability_drafter
+            if drafter.is_none() {
+                profile.resolve_drafters();
+            }
+            // @end
             if let Some(choice) = drafter {
                 match choice {
                     None => {
                         profile.draft = "off".into();
+                        profile.drafter_ko = None;
+                        profile.drafter_batch = None;
                         profile.drafter_path = None;
                         profile.draft_tree = None;
-                        profile.n_verify_cap = 0;
-                        profile.draft_verify_row_budget = 0;
+                        if no_draft {
+                            profile.prompt_lookup = false;
+                            profile.suffix_draft = false;
+                            profile.token_recycle = false;
+                            profile.copy_verify = false;
+                            profile.varlen_verify_budget = false;
+                            profile.draft_confidence_threshold = 0.;
+                            profile.draft_cumulative_confidence_threshold = 0.;
+                            profile.relax_topk = 0;
+                            profile.relax_logit_delta = 0.;
+                            profile.relax_thinking_only = false;
+                            profile.relax_auto_backoff = false;
+                            profile.draft_typical = false;
+                            profile.draft_fuzzy_js = 0.;
+                        }
+                        if !profile.no_learn() {
+                            profile.n_verify_cap = 0;
+                            profile.draft_verify_row_budget = 0;
+                        }
                         env_overrides.push(("HDLAB_GLIMMER_DRAFT_DIR", None));
                     }
                     Some(dir) => {
-                        if profile.draft == "off" && profile.glimmer() {
+                        // @card capability_drafter
+                        #[allow(unused_mut)]
+                        let mut auto_dflash = profile.glimmer();
+                        // @card model_deepseek_v41_flash
+                        auto_dflash |= profile.deepseek_v41();
+                        // @end
+                        if profile.draft == "off" && auto_dflash {
                             profile.draft = "dflash2".into();
                             if profile.n_verify_cap == 0 {
-                                profile.n_verify_cap = profile.n_active.min(4);
+                                profile.n_verify_cap = profile.n_active.min(8);
                             }
                         }
+                        // @end
                         profile.drafter_path = Some(dir.clone());
-                        env_overrides.push(("HDLAB_GLIMMER_DRAFT_DIR", Some(dir)));
+                        if profile.glimmer() {
+                            env_overrides.push(("HDLAB_GLIMMER_DRAFT_DIR", Some(dir)));
+                        }
                     }
                 }
             }
+            if let Some(cap) = verify_cap {
+                profile.n_verify_cap = cap;
+            } else if had_history_draft && profile.draft == "off" && !profile.no_learn() {
+                profile.n_verify_cap = 0;
+            }
+            profile.resolve_verification();
             if let Some(k_choice) = draft_k {
                 match k_choice {
                     None => {
-                        if profile.draft == "dflash2" {
-                            profile.draft_max_k = 15;
+                        // @card capability_drafter
+                        if profile.draft == "dflash2" && profile.glimmer() {
+                            profile.draft_max_k = DFLASH2_MAX_K;
                         }
+                        // @end
                         env_overrides.push(("HDLAB_DRAFT_K_OVERRIDE", None));
                     }
                     Some(k) => {
+                        // @card model_deepseek_v41_flash
+                        ensure!(
+                            profile.deepseek_v41() || k <= DFLASH2_MAX_K,
+                            "invalid --draft-k for model"
+                        );
+                        // @end ensure!(k <= DFLASH2_MAX_K, "invalid --draft-k for model");
                         profile.draft_max_k = k;
                         env_overrides.push(("HDLAB_DRAFT_K_OVERRIDE", Some(k.to_string())));
                     }
@@ -818,12 +1270,25 @@ Server, Security & Timeouts:
                     }
                 }
             }
+            if profile.spec_planning() && profile.dspark() && draft_max_active.is_none() {
+                draft_max_active = spec_env("HDLAB_DRAFT_MAX_ACTIVE")
+                    .map(|s| s.parse::<u32>())
+                    .transpose()
+                    .context("invalid HDLAB_DRAFT_MAX_ACTIVE")?;
+            }
             if let Some(max_active) = draft_max_active {
-                profile.draft_auto_max_active = max_active.min(profile.n_active);
+                // The native backend also reads this variable after the manifest.
+                let max_active = profile.draft_max_active(Some(max_active));
+                profile.draft_auto_max_active = if profile.spec_planning() {
+                    max_active
+                } else {
+                    max_active.min(profile.n_active)
+                };
                 env_overrides.push(("HDLAB_DRAFT_MAX_ACTIVE", Some(max_active.to_string())));
             }
             if let Some(rows) = draft_verify_row_budget {
                 profile.draft_verify_row_budget = rows;
+                env_overrides.push(("HDLAB_DRAFT_VERIFY_ROW_BUDGET", Some(rows.to_string())));
             }
             if let Some(conf) = draft_confidence {
                 profile.draft_confidence_threshold = conf;
@@ -858,13 +1323,29 @@ Server, Security & Timeouts:
             }
             if let Some(on) = host_embed {
                 let flag = if on { "1" } else { "0" }.to_string();
-                env_overrides.push(("HDLAB_GLIMMER_HOST_EMBED", Some(flag)));
+                env_overrides.push(("HDLAB_GLIMMER_HOST_EMBED", Some(flag.clone())));
+                // @card model_deepseek_v41_flash
+                env_overrides.push(("HDLAB_DSV41_HOST_EMBED", Some(flag)));
+                // @end
             }
+            // @card model_deepseek_v41_flash
+            if profile.deepseek_v41()
+                && (graph == Some(false) || profile.execution.exec_mode != ExecMode::Fast)
+            {
+                profile.graph_count = 0;
+                profile.graph_rows = [0, 0];
+            }
+            // @end
             if let Some(on) = graph {
                 let flag = if on { "1" } else { "0" }.to_string();
                 env_overrides.push(("HDLAB_GLIMMER_GRAPH", Some(flag.clone())));
                 env_overrides.push(("HDLAB_GLIMMER_DRAFT_GRAPH", Some(flag.clone())));
+                // @card model_gemma4
                 env_overrides.push(("HDLAB_GEMMA4_GRAPH", Some(flag.clone())));
+                // @end
+                // @card model_deepseek_v41_flash
+                env_overrides.push(("HDLAB_DSV41_CUDA_GRAPH", Some(flag)));
+                // @end
             }
             ensure!(
                 !profile.dspark() || checkpoint.is_some(),
@@ -994,9 +1475,317 @@ fn main() -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(unused_imports)]
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    // @card model_deepseek_v41_flash
+    // @card quant_fitq20
+    #[allow(dead_code)]
+    const TP2: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../configs/deepseek_v41_fitq20_tp2.toml"
+    );
+    // @end
+    // @end
+
+    // @card model_deepseek_v41_flash
+    // @card quant_fitq20
+    // @card quant_fitq10
+    #[test]
+    fn engine_options_precedence_and_help() -> Result<()> {
+        let base = [
+            "--profile",
+            TP2,
+            "--checkpoint",
+            "/weights",
+            "--context",
+            "1m",
+        ]
+        .map(String::from);
+        let toml = Options::parse_with_engine_env(&base, |_| None)?;
+        let p = toml.launch.profile().unwrap();
+        assert_eq!(
+            (p.tp, p.quant.as_str(), p.moe_balance.as_str()),
+            (2, "fitq20", "column_split")
+        );
+        assert_eq!((p.lpm_max_skips, p.lpm_max_wait_ms), (4, 500));
+        assert_eq!((p.max_model_len, p.max_kv_tokens), (None, Some(1_048_576)));
+        for mode in ["auto", "sm_weighted", "column_split"] {
+            let mut args = base.to_vec();
+            args.extend(["--moe-balance".into(), mode.into()]);
+            let options = Options::parse_with_engine_env(&args, |_| None)?;
+            let manifest: Value = serde_json::from_slice(&options.launch.manifest()?)?;
+            assert_eq!(manifest["moe_balance"], mode);
+        }
+        let env = |name: &str| {
+            Some(
+                match name {
+                    "HDLAB_TP" => "4",
+                    "HDLAB_QUANT" => "mxfp4_fp8",
+                    "HDLAB_ATTN_MODE" => "dp",
+                    "HDLAB_MOE_BALANCE" => "column_split",
+                    "HDLAB_COMM_MODE" => "host_mailbox",
+                    "DSV41_ENGRAM_DIR" => "/env",
+                    "HDLAB_ENGRAM_PREFETCH" => "false",
+                    "HDLAB_RAM_KV_OFFLOAD" => "0",
+                    "HDLAB_RAM_KV_BUDGET" => "2g",
+                    "HDLAB_TP_FUSED_AR" => "no",
+                    "HDLAB_LPM_MAX_SKIPS" => "8",
+                    "HDLAB_LPM_MAX_WAIT_MS" => "1000",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        };
+        for (flag, value, valid) in [
+            ("--moe-balance", "hybrid_hot", false),
+            ("--chunk-tokens", "4096", true),
+            ("--chunk-tokens", "8192", true),
+            ("--chunk-tokens", "16384", true),
+            ("--chunk-tokens", "16448", false),
+        ] {
+            let mut args = base.to_vec();
+            args.extend([flag.into(), value.into()]);
+            assert_eq!(Options::parse_with_engine_env(&args, |_| None).is_ok(), valid);
+        }
+        let from_env = Options::parse_with_engine_env(&base, env)?;
+        let p = from_env.launch.profile().unwrap();
+        assert_eq!((p.tp, p.quant.as_str()), (4, "mxfp4_fp8"));
+        assert_eq!(
+            (&*p.attn_mode, &*p.moe_balance, &*p.comm_mode),
+            ("dp", "column_split", "host_mailbox")
+        );
+        assert_eq!(p.engram_dir.as_deref(), Some("/env"));
+        assert!(!p.engram_prefetch && !p.ram_kv_offload && !p.tp_fused_ar);
+        assert_eq!(p.ram_kv_budget_bytes, Some(2 << 30));
+        assert_eq!((p.lpm_max_skips, p.lpm_max_wait_ms), (8, 1000));
+        let mut args = base.to_vec();
+        let flags = [
+            "--tp",
+            "3",
+            "--quant",
+            "fitq_hybrid",
+            "--attn-mode",
+            "tp",
+            "--moe-balance",
+            "ep",
+            "--comm-mode",
+            "ce_ring",
+            "--engram-dir",
+            "/cli",
+            "--engram-prefetch",
+            "--ram-kv-offload",
+            "--ram-kv-budget",
+            "512m",
+            "--tp-fused-ar",
+            "--lpm-max-skips",
+            "0",
+            "--lpm-max-wait-ms",
+            "7",
+        ];
+        for flag in flags.iter().filter(|f| f.starts_with("--")) {
+            assert!(Options::usage().contains(flag));
+        }
+        args.extend(flags.map(String::from));
+        for o in [
+            Options::parse_with_engine_env(&args, env)?,
+            Options::parse_with_engine_env(&args, |_| Some("bad".into()))?,
+        ] {
+            let p = o.launch.profile().unwrap();
+            assert_eq!((p.tp, p.quant.as_str()), (3, "fitq_hybrid"));
+            assert_eq!(
+                (&*p.attn_mode, &*p.moe_balance, &*p.comm_mode),
+                ("tp", "ep", "ce_ring")
+            );
+            assert!(p.engram_prefetch && p.ram_kv_offload && p.tp_fused_ar);
+            assert_eq!(p.ram_kv_budget_bytes, Some(512 << 20));
+            assert_eq!((p.lpm_max_skips, p.lpm_max_wait_ms), (0, 7));
+            let m: Value = serde_json::from_slice(&o.launch.manifest()?)?;
+            assert_eq!(m["engram_dir"], "/cli");
+        }
+        assert!(!Options::wants_help(
+            &["--engram-dir", "--help"].map(String::from)
+        ));
+        for flag in [
+            "--no-engram-prefetch",
+            "--no-ram-kv-offload",
+            "--no-tp-fused-ar",
+        ] {
+            assert!(Options::wants_help(&[flag, "--help"].map(String::from)));
+            args.push(flag.into());
+        }
+        let o = Options::parse_with_engine_env(&args, |_| None)?;
+        let p = o.launch.profile().unwrap();
+        assert!(!p.engram_prefetch && !p.ram_kv_offload && !p.tp_fused_ar);
+        Ok(())
+    }
+    // @end
+    // @end
+    // @end
+
+    // @card model_deepseek_v41_flash
+    // @card quant_fitq20
+    // @card capability_drafter
+    #[test]
+    fn deepseek_cli_draft_and_invalid_options() -> Result<()> {
+        let parse = |extra: &[&str]| {
+            let mut args = ["--profile", TP2, "--checkpoint", "/target"]
+                .map(String::from)
+                .to_vec();
+            args.extend(extra.iter().map(|s| s.to_string()));
+            Options::parse_with_engine_env(&args, |_| None)
+        };
+        for (slots, bounds) in [("1", [1, 0]), ("7", [1, 7]), ("34", [1, 34]), ("64", [1, 64])] {
+            let o = parse(&["--slots", slots])?;
+            assert_eq!(o.launch.profile().unwrap().graph_rows, bounds);
+        }
+        let off = parse(&["--no-graph"])?;
+        assert_eq!(off.launch.profile().unwrap().graph_count, 0);
+        let tuned = parse(&["--prompt-lookup", "--dead-row-tau", "0.125"])?;
+        let m: Value = serde_json::from_slice(&tuned.launch.manifest()?)?;
+        assert_eq!(m["dead_row_tau"], 0.125);
+        let disabled = parse(&[
+            "--no-prompt-lookup",
+            "--no-suffix-draft",
+            "--no-token-recycle",
+        ])?;
+        let p = disabled.launch.profile().unwrap();
+        assert_eq!((p.n_verify_cap, p.dead_row_tau), (0, 0.));
+        let o = parse(&["--drafter", "omit"])?;
+        let p = o.launch.profile().unwrap();
+        assert_eq!(p.draft, "off");
+        assert!(p.drafter_path.is_none());
+        let o = parse(&["--drafter", "omit", "--prompt-lookup", "--copy-verify"])?;
+        let m: Value = serde_json::from_slice(&o.launch.manifest()?)?;
+        assert_eq!(m["drafter"], "off");
+        assert_eq!(m["target_verify"], true);
+        assert!(o.launch.profile().unwrap().verify_slots() > 0);
+        let o = parse(&["--drafter", "/draft", "--draft-k", "63"])?;
+        let m: Value = serde_json::from_slice(&o.launch.manifest()?)?;
+        assert_eq!(m["draft"], "dflash2");
+        assert_eq!(m["draft_max_k"], 63);
+        assert_eq!(m["drafter_path"], "/draft");
+        for bad in [
+            ["--dead-row-tau", "1.1"],
+            ["--n-verify-cap", "65"],
+            ["--table-mode", "page_cache"],
+            ["--draft-cum-conf", "-0.1"],
+            ["--draft-proposal-cost", "NaN"],
+            ["--draft-verify-cost", "-1"],
+            ["--draft-min-accept-ema", "inf"],
+            ["--draft-k", "64"],
+            ["--tp", "5"],
+            ["--quant", "q4"],
+            ["--attn-mode", "bad"],
+            ["--comm-mode", "bad"],
+            ["--moe-balance", "bad"],
+            ["--engram-dir", " "],
+            ["--ram-kv-budget", "bad"],
+            ["--lpm-max-skips", "-1"],
+            ["--lpm-max-wait-ms", "-1"],
+            ["--slots", "129"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+        Ok(())
+    }
+    // @end
+    // @end
+    // @end
+
+    #[test]
+    fn deepseek_fitq20_tp2_launch() -> Result<()> {
+        let mut args = [
+            "--profile",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../configs/deepseek_v41_fitq20_tp2.toml"
+            ),
+            "--checkpoint",
+            "/weights/flash",
+            "--no-draft",
+            "--tp",
+            "2",
+        ]
+        .map(String::from);
+        let launch = Options::parse(&args)?.launch;
+        let profile = launch.profile().unwrap();
+        assert_eq!((profile.tp, profile.n_verify_cap), (2, 0));
+        assert_eq!(launch.prefix_cache_mode(), PrefixCacheMode::VramRam);
+        let manifest: Value = serde_json::from_slice(&launch.manifest()?)?;
+        assert_eq!(manifest["quant"], "fitq20");
+        assert_eq!(manifest["drafter"], "off");
+        assert_eq!(manifest["draft"], "off");
+        assert!(manifest["engram_dir"].is_string());
+        assert!(manifest.get("mock").is_none());
+        *args.last_mut().unwrap() = "5".into();
+        assert!(Options::parse(&args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn engram_dir_cli_help_and_worker_env_propagation() -> Result<()> {
+        assert!(Options::usage().contains("--engram-dir PATH"));
+        assert!(!Options::wants_help(&["--engram-dir", "--help"].map(String::from)));
+        assert!(Options::wants_help(
+            &["--engram-dir", "/weights/engram", "--help"].map(String::from)
+        ));
+        let profile = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../configs/deepseek_v41_fitq20_tp2.toml"
+        );
+        let opts = Options::parse(
+            &[
+                "--profile",
+                profile,
+                "--checkpoint",
+                "/weights/flash",
+                "--tp",
+                "2",
+                "--slots",
+                "34",
+                "--chunk-tokens",
+                "8192",
+                "--load-threads",
+                "24",
+                "--engram-dir",
+                "/weights/engram",
+            ]
+            .map(String::from),
+        )?;
+        let profile_opts = opts.launch.profile().unwrap();
+        assert_eq!(profile_opts.engram_dir.as_deref(), Some("/weights/engram"));
+        assert_eq!((profile_opts.n_active, profile_opts.chunk_tokens), (34, 8192));
+        let manifest: Value = serde_json::from_slice(&opts.launch.manifest()?)?;
+        assert_eq!(manifest["engram_dir"], "/weights/engram");
+        // Exercise the inherited worker environment without mutating parallel tests.
+        if std::env::var_os("TEST_DSV41_CHILD").is_some() {
+            assert_eq!(std::env::var("HDLAB_LOAD_THREADS")?, "24");
+            return Ok(());
+        }
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child.args(["--exact", "tests::engram_dir_cli_help_and_worker_env_propagation"]);
+        for (key, value) in &opts.env_overrides {
+            if let Some(value) = value {
+                child.env(key, value);
+            }
+        }
+        assert!(child.env("TEST_DSV41_CHILD", "1").status()?.success());
+        let absent = Options::parse(
+            &["--profile", profile, "--checkpoint", "/weights/flash"].map(String::from),
+        )?;
+        assert_eq!(absent.launch.profile().unwrap().engram_dir, None);
+        for bad in [
+            vec!["--profile", profile, "--checkpoint", "/weights/flash", "--engram-dir", " "],
+            vec!["--profile", profile, "--checkpoint", "/weights/flash", "--engram-dir"],
+        ] {
+            let bad: Vec<String> = bad.into_iter().map(String::from).collect();
+            assert!(Options::parse(&bad).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn dspark_manifest_and_depth() -> Result<()> {
@@ -1225,6 +2014,7 @@ mod tests {
                 "--max-vision-pixels", "4194304",
                 "--max-images", "32",
                 "--max-stops", "16",
+                "--max-tools", "512",
                 "--host-embed",
                 "--graph",
                 "--default-max-tokens", "16384",
@@ -1280,6 +2070,7 @@ mod tests {
             ("HDLAB_DEFAULT_REPETITION_PENALTY", Some("1.05")),
             ("HDLAB_MAX_IMAGES", Some("32")),
             ("HDLAB_MAX_STOP_SEQUENCES", Some("16")),
+            ("HDLAB_MAX_TOOLS", Some("512")),
             ("HDLAB_CORS_ORIGIN", Some("https://example.com")),
             ("HDLAB_MAX_BODY_MIB", Some("256")),
             ("HDLAB_QUEUE_TIMEOUT_SECS", Some("30")),
@@ -1362,3 +2153,387 @@ mod tests {
         Ok(())
     }
 }
+
+#[test]
+fn ced_precedence_and_legacy_conflict() -> Result<()> {
+    use hdlab_core::prefill::CedMode;
+    let mut args = [
+        "--profile",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../configs/deepseek_v41_fitq20_tp2.toml"
+        ),
+        "--checkpoint",
+        "/weights",
+    ]
+    .map(String::from)
+    .to_vec();
+    let opts = Options::parse_with_env(&args, |_| None, |_| None)?;
+    let p = opts.launch.profile().unwrap();
+    assert_eq!(p.ced_mode(), CedMode::Exact);
+    let env = |name: &str| match name {
+        "HDLAB_DSV41_CED_MODE" => Some("fast".into()),
+        _ => None,
+    };
+    let opts = Options::parse_with_env(&args, |_| None, env)?;
+    let p = opts.launch.profile().unwrap();
+    assert_eq!(p.ced_mode(), CedMode::Fast);
+    assert_eq!(opts.launch.prefix_cache_mode(), PrefixCacheMode::Off);
+    args.extend(["--ced-mode", "off"].map(String::from));
+    let opts = Options::parse_with_env(&args, |_| None, env)?;
+    let p = opts.launch.profile().unwrap();
+    assert_eq!(p.ced_mode(), CedMode::Off);
+    args.extend(["--yoco-replay-tokens", "512"].map(String::from));
+    assert!(Options::parse_with_env(&args, |_| None, env).is_err());
+    Ok(())
+}
+
+#[test]
+fn spec_flags_env_toml_and_defaults() -> Result<()> {
+    use serde_json::Value;
+    let mut args = [
+        "--profile",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../configs/deepseek_v41_fitq_hybrid_tp3.toml"
+        ),
+        "--checkpoint",
+        "/weights",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let defaults = Options::parse_with_env(&args, |_| None, |_| None)?;
+    let p = defaults.launch.profile().unwrap();
+    assert!(!p.prompt_lookup && p.relax_auto_backoff && p.relax_thinking_only);
+    assert_eq!(p.draft_verify_row_budget, 48);
+    let env = |name: &str| {
+        Some(
+            match name {
+                "HDLAB_PROMPT_LOOKUP" => "on",
+                "HDLAB_RELAX_AUTO_BACKOFF" => "no",
+                "HDLAB_DRAFT_VERIFY_ROW_BUDGET" => "256",
+                "HDLAB_RELAX_TOPK" => "3",
+                "HDLAB_DRAFTER_BATCH" => "/env",
+                "HDLAB_CP_KV_DEGREE" => "2",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    };
+    assert!(Options::parse_with_env(&args, |_| None, env).is_err());
+    args[1] = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../configs/deepseek_v41_fitq20_tp2.toml"
+    )
+    .into();
+    args.extend(["--drafter", "/general", "--draft-k", "5"].map(str::to_owned));
+    let options = Options::parse_with_env(&args, |_| None, env)?;
+    let p = options.launch.profile().unwrap();
+    assert!(p.prompt_lookup && !p.relax_auto_backoff);
+    assert_eq!(
+        (
+            p.draft_verify_row_budget,
+            p.relax_topk,
+            p.execution.cp_kv_degree
+        ),
+        (256, 3, 2)
+    );
+    assert_eq!(p.drafter_batch.as_deref(), Some("/env"));
+    for &key in SPEC_SWITCHES.iter().chain(SPEC_VALUES) {
+        assert!(Options::usage().contains(&format!("--{key}")), "{key}");
+    }
+    args.extend(
+        [
+            "--no-prompt-lookup",
+            "--suffix-draft",
+            "--token-recycle",
+            "--copy-verify",
+            "--varlen-verify-budget",
+            "--draft-verify-row-budget",
+            "320",
+            "--drafter-ko",
+            "/ko",
+            "--drafter-batch",
+            "/batch",
+            "--no-relax-thinking-only",
+            "--relax-topk",
+            "4",
+            "--relax-logit-delta",
+            "0.5",
+            "--relax-auto-backoff",
+            "--draft-typical",
+            "--draft-typical-eps",
+            "0.12",
+            "--draft-typical-alpha",
+            "0.25",
+            "--draft-fuzzy-js",
+            "0.05",
+            "--moe-mass-threshold",
+            "0.95",
+            "--moe-min-experts",
+            "2",
+            "--moe-relative-drop",
+            "0.1",
+            "--moe-renorm",
+            "--sere-threshold",
+            "0.8",
+            "--yoco-replay-tokens",
+            "32",
+            "--green-ctx",
+            "--priority-sm-pct",
+            "25",
+            "--priority-sm-count",
+            "16",
+            "--dbo",
+            "--dbo-min-rows",
+            "64",
+            "--cp-kv-degree",
+            "1",
+        ]
+        .map(str::to_owned),
+    );
+    let options = Options::parse_with_env(
+        &args,
+        |_| None,
+        |name| {
+            if name == "HDLAB_RELAX_TOPK" {
+                Some("bad".into())
+            } else {
+                env(name)
+            }
+        },
+    )?;
+    let m: Value = serde_json::from_slice(&options.launch.manifest()?)?;
+    for &s in SPEC_SWITCHES {
+        assert_eq!(
+            m[s.replace('-', "_")],
+            !matches!(s, "prompt-lookup" | "relax-thinking-only"),
+            "{s}"
+        );
+    }
+    for &s in SPEC_VALUES {
+        let pos = args.iter().position(|x| x == &format!("--{s}")).unwrap();
+        let v = &m[s.replace('-', "_")];
+        if let Some(n) = v.as_f64() {
+            assert!((n - args[pos + 1].parse::<f64>()?).abs() < 1e-6, "{s}");
+        } else {
+            assert_eq!(v, &args[pos + 1]);
+        }
+    }
+    let pos = args.iter().position(|s| s == "--priority-sm-count").unwrap();
+    args[pos] = "--green-priority-sms".into();
+    for count in [32, 40, 48] {
+        args[pos + 1] = count.to_string();
+        let alias = Options::parse_with_env(&args, |_| None, env)?;
+        assert_eq!(alias.launch.profile().unwrap().priority_sm_count, count);
+    }
+    assert_eq!(m["draft_verify_row_budget"], 320);
+    assert_eq!(m["draft_max_k"], 63);
+    assert_eq!(m["draft_proposal_max_k"], 5);
+    Ok(())
+}
+
+#[test]
+fn verify_budget_env_and_no_draft_are_scoped() -> Result<()> {
+    let parse = |file: &str, flags: &[&str]| {
+        let path = format!("{}/../../configs/{file}.toml", env!("CARGO_MANIFEST_DIR"));
+        let args = ["--profile", &path, "--checkpoint", "/weights"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        Options::parse_with_env(
+            &args,
+            |_| None,
+            |key| match key {
+                "HDLAB_DRAFT_VERIFY_ROW_BUDGET" => Some("128".into()),
+                "HDLAB_SUFFIX_DRAFT" | "HDLAB_TOKEN_RECYCLE" if flags.contains(&"--no-draft") => {
+                    Some("1".into())
+                }
+                _ => None,
+            },
+        )
+    };
+    for (explicit, expected) in [("1", 65), ("96", 96)] {
+        let args = [
+            "--profile",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../configs/deepseek_v41_fitq20_tp2.toml"
+            ),
+            "--checkpoint",
+            "/weights",
+            "--drafter-batch",
+            "/batch",
+        ]
+        .map(str::to_owned);
+        let options = Options::parse_with_env(
+            &args,
+            |_| None,
+            |key| (key == "HDLAB_DRAFT_MAX_ACTIVE").then(|| explicit.to_owned()),
+        )?;
+        assert_eq!(
+            options.launch.profile().unwrap().draft_auto_max_active,
+            expected
+        );
+        assert!(
+            options
+                .env_overrides
+                .contains(&("HDLAB_DRAFT_MAX_ACTIVE", Some(expected.to_string())))
+        );
+    }
+    let history = parse(
+        "deepseek_v41_fitq20_tp2",
+        &["--drafter", "omit", "--suffix-draft"],
+    )?;
+    let p = history.launch.profile().unwrap();
+    assert_eq!(p.draft, "off");
+    assert!(p.no_learn());
+    assert_eq!(p.draft_verify_row_budget, 128);
+    for (file, rows) in [
+        ("glimmer15_fitq20_dflash2_tp1_auto", 64),
+        ("qwen4_35b_fitq10_tp1", 0),
+        ("gemma4_31b_bf16_tp1", 0),
+        ("deepseek_v41_fitq20_tp2", 128),
+        ("deepseek_v41_mxfp4_tp4", 128),
+    ] {
+        let options = parse(file, &[])?;
+        assert_eq!(
+            options.launch.profile().unwrap().draft_verify_row_budget,
+            rows
+        );
+        let off = parse(
+            file,
+            &[
+                "--no-draft",
+                "--prompt-lookup",
+                "--copy-verify",
+                "--varlen-verify-budget",
+                "--relax-topk",
+                "4",
+                "--draft-typical",
+                "--draft-fuzzy-js",
+                "0.1",
+                "--drafter-batch",
+                "/batch",
+                "--draft-verify-row-budget",
+                "96",
+            ],
+        )?;
+        let p = off.launch.profile().unwrap();
+        assert_eq!(p.draft, "off");
+        assert!(!p.no_learn() && !p.varlen_verify_budget && !p.relax_enabled());
+        assert_eq!((p.verify_slots(), p.draft_verify_row_budget), (0, 0));
+        assert_eq!((p.n_verify_cap, p.dead_row_tau), (0, 0.));
+        assert!(p.drafter_batch.is_none() && p.throttle(63).is_none());
+        if p.deepseek_v41() {
+            let m: serde_json::Value = serde_json::from_slice(&off.launch.manifest()?)?;
+            for key in [
+                "target_verify",
+                "prompt_lookup",
+                "suffix_draft",
+                "token_recycle",
+                "copy_verify",
+                "varlen_verify_budget",
+                "draft_typical",
+                "relax_thinking_only",
+                "relax_auto_backoff",
+            ] {
+                assert_eq!(m[key], false, "{file}: {key}");
+            }
+            assert_eq!(m["drafter"], "off");
+            assert_eq!(m["draft"], "off");
+            assert_eq!(m["relax_topk"], 0);
+            assert_eq!(m["draft_fuzzy_js"], 0.);
+            assert_eq!(m["dead_row_tau"], 0.);
+            assert_eq!(m["ram_kv_offload"], true);
+            assert_eq!(m["engram_prefetch"], true);
+            assert_eq!(m["tp_fused_ar"], true);
+        }
+    }
+    Ok(())
+}
+
+// @card model_deepseek_v41_flash
+// @card quant_fitq20
+// @card capability_drafter
+#[test]
+fn tuning_overrides_follow_source_precedence() -> Result<()> {
+    let mut args = [
+        "--profile",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../configs/deepseek_v41_fitq20_tp2.toml"
+        ),
+        "--checkpoint",
+        "/weights",
+        "--drafter-ko",
+        "/ko",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let settings = [
+        ("n-verify-cap", "3", "5"),
+        ("table-mode", "ram", "nvme-cache"),
+        ("dead-row-tau", "0.1", "0"),
+        ("draft-cum-conf", "0.15", "0.25"),
+        ("draft-proposal-cost", "1.5", "0.5"),
+        ("draft-verify-cost", "1.75", "1.25"),
+        ("draft-min-accept-ema", "2", "3"),
+    ];
+    let env = |name: &str| {
+        settings.iter().find_map(|(flag, value, _)| {
+            (name == format!("HDLAB_{}", flag.replace('-', "_").to_ascii_uppercase()))
+                .then(|| value.to_string())
+        })
+    };
+    let options = Options::parse_with_env(&args, |_| None, env)?;
+    let p = options.launch.profile().unwrap();
+    assert_eq!((p.n_verify_cap, p.table_mode.as_str()), (3, "ram"));
+    assert_eq!(
+        (p.dead_row_tau, p.draft_cumulative_confidence_threshold),
+        (0.1, 0.15)
+    );
+    assert_eq!(
+        (
+            p.draft_proposal_cost,
+            p.draft_verify_cost,
+            p.draft_min_accept_ema
+        ),
+        (1.5, 1.75, Some(2.))
+    );
+    for (flag, _, value) in settings {
+        assert!(Options::usage().contains(&format!("--{flag}")));
+        args.extend([format!("--{flag}"), value.to_owned()]);
+    }
+    let options = Options::parse_with_env(&args, |_| None, |key| env(key).map(|_| "bad".into()))?;
+    let p = options.launch.profile().unwrap();
+    assert_eq!((p.n_verify_cap, p.table_mode.as_str()), (5, "nvme-cache"));
+    assert_eq!(
+        (p.dead_row_tau, p.draft_cumulative_confidence_threshold),
+        (0., 0.25)
+    );
+    assert_eq!(
+        (
+            p.draft_proposal_cost,
+            p.draft_verify_cost,
+            p.draft_min_accept_ema
+        ),
+        (0.5, 1.25, Some(3.))
+    );
+    let m: serde_json::Value = serde_json::from_slice(&options.launch.manifest()?)?;
+    assert_eq!(m["draft_cum_conf"], 0.25);
+    assert_eq!(m["dead_row_tau"], 0.);
+    args.push("--no-draft".into());
+    let off = Options::parse_with_env(&args, |_| None, env)?;
+    let p = off.launch.profile().unwrap();
+    assert_eq!(
+        (p.draft.as_str(), p.dead_row_tau, p.n_verify_cap),
+        ("off", 0., 0)
+    );
+    assert!(!p.no_learn() && !p.varlen_verify_budget);
+    Ok(())
+}
+// @end
+// @end
+// @end

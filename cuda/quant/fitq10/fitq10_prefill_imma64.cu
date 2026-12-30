@@ -1055,14 +1055,6 @@ void grouped(const ExpertDesc* experts, Bucket bucket, RhtRows rows, MatrixView 
 }
 
 #if HDLAB_FAST_FMAD
-bool grouped_down_128t_fast() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("HDLAB_GROUPED_DOWN_128T");
-        return !v || v[0] != '0' || v[1] != 0;
-    }();
-    return enabled;
-}
-
 template<Code C>
 struct alignas(16) DownTile128 {
     static constexpr unsigned Words = bank_words<C>();
@@ -1319,7 +1311,6 @@ bool configure_code() {
         configure_max_smem(gp(&grouped<C, true, 128, false, true>), sizeof(GateTile<C, 128>)) &&
         configure_max_smem(gp(&grouped<C, true, 128, true, true>), sizeof(GateTile<C, 128>)) &&
         configure_max_smem(gp(&grouped_gate128<C, true>), sizeof(GateTile<C, 128, true>)) &&
-        configure_max_smem(gp(&grouped_down128_4x1<C>), sizeof(DownTile128<C>)) &&
         configure_max_smem(gp(&grouped<C, false, 128, true>), sizeof(DownTile<C, 128>)) &&
         configure_max_smem(gp(&grouped<C, true, 128, true>), sizeof(GateTile<C, 128>)) &&
 #endif
@@ -1438,14 +1429,8 @@ void routed(const ExpertDesc* experts, Bucket bucket, unsigned cap, RhtRows rows
                 return;
             }
             if (bucket.fast_fwht && h128_half2()) {
-                if (grouped_down_128t_fast())
-#if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
-                    grouped_down128_4x1<C><<<panel_grid, 128, sizeof(DownTile128<C>), stream>>>(experts, bucket, rows, output);
-#else
-                    grouped_down128_4x1<C><<<grid, 128, sizeof(DownTile128<C>), stream>>>(experts, bucket, rows, output);
-#endif
-                else
-                    grouped<C, false, 128, true><<<grid, 256, sizeof(DownTile<C, 128>), stream>>>(experts, bucket, rows, output);
+                // Distribute the same output tile over eight warps to bound the accumulator footprint.
+                grouped<C, false, 128, true><<<grid, 256, sizeof(DownTile<C, 128>), stream>>>(experts, bucket, rows, output);
                 return;
             }
 #endif

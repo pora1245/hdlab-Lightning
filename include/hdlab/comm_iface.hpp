@@ -9,6 +9,11 @@
 namespace hdlab {
 
 enum class Topology : uint32_t { Tp1Local = 1, Tp2Selector = 2, Tp3BlockInt8 = 3, Tp4BlockInt8 = 4 };
+enum class CommMode : uint32_t {
+    Auto = 0, Direct = 1, Staged = 2, Push = 3, CeRing = 4, HostMailbox = 5
+};
+CommMode parse_comm_mode(const char*);
+
 enum class Tp2Mode : uint32_t {
     Unset, Bf16DirectP2P, LosslessReduceScatterAllGather, CompressedInt8
 };
@@ -113,6 +118,15 @@ public:
     // Publish ready, read all ranks in order (including self), then publish done.
     virtual bool enqueue(const Collective&, void* values, DeviceSequence* device,
                          void* stream) = 0;
+    bool enqueue_sliced(const Collective& op, float* values, uint32_t slices,
+                        DeviceSequence* device, void* primary_stream, void* aux_stream = nullptr) {
+        return enqueue_slices(op, values, slices, device, primary_stream, aux_stream);
+    }
+protected:
+    virtual bool enqueue_slices(const Collective& op, float* values, uint32_t slices,
+                                DeviceSequence* device, void* primary, void*) {
+        return slices == 1 && enqueue(op, values, device, primary);
+    }
 };
 
 } // namespace hdlab

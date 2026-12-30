@@ -1,5 +1,10 @@
 #pragma once
 #include "quant/bf16/bf16.hpp"
+#if HDLAB_ENABLE_QUANT_FITQ10
+// Preserve the existing header order for the shared Qwen CUDA translation unit.
+#include "core/platform_os.hpp"
+#include "quant/fitq10/canonical_json.hpp"
+#endif
 #include "quant/safetensors/safetensors.hpp"
 #include <array>
 #include <cmath>

@@ -1,3 +1,4 @@
+#include "epilogue/mhc_sinkhorn.cuh"
 // SPDX-License-Identifier: Apache-2.0
 // HDLAB Clean-Room SM80+ Fused mHC CUDA Kernels (Prefill & Decode)
 //
@@ -12,36 +13,21 @@
 //      (High-M prefill M > 192 uses BF16 TensorCore GEMM.)
 //   3. hdlab_mhc_sinkhorn:
 //      Register-resident 20-iteration Sinkhorn-Knopp + sigmoid pre/post mix.
-//   4. hdlab_mhc_mix_gemm_sinkhorn_fused (general M <= 512):
-//      Split-K mix GEMM whose last-arriving CTA per token tile reduces the
-//      split partials in fixed order and runs the register-resident Sinkhorn,
-//      writing pre/post/comb directly (one launch instead of two; bit-identical
-//      to hdlab_mhc_mix_gemm_splitk + hdlab_mhc_sinkhorn_24).
-//   5. hdlab_mhc_fused_small_m (M <= 16):
-//      Whole sublayer-boundary chain in one launch: post-mapping + bf16
-//      residual writeback + delayed pre-mix collapse + mix GEMM partials over
-//      hidden chunks, then the last-arriving CTA runs the split reduction,
-//      Sinkhorn and the collapse RMSNorm.  With flags=1 the Sinkhorn is left
-//      to hdlab_mhc_fused_small_m_sinkhorn, which the caller can defer to a
-//      side stream (off the critical path, like the Triton "ar" mode).
-//
-// General fused mix launches and graph replays on a device must execute in order.
-
+//   4. HDLAB_DSV41_FAST_MHC=0 restores the fused FP32 mix kernels.
+//      The default uses BF16 MMA partials and a per-token tail.
+//      The small-M tail overlaps Sinkhorn with RMSNorm, or leaves the
+//      former to the caller when the deferred flag is set.
 
 #include "dsv41_plan.hpp"
+#include "dsv41_mhc_plan.hpp"
+#include "dsv41_ops.hpp"
 #include "core/bf16_tc_gemm.cuh"
 #include <cuda_bf16.h>
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
-#include <atomic>
-#include <cstdlib>
-#include <cstring>
-#include <map>
-#include <mutex>
-#include <new>
 #include <type_traits>
-#include <utility>
 
 namespace {
 
@@ -53,25 +39,18 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float block_reduce_sum_256(float v, float* smem_warp) {
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
-    v = warp_reduce_sum(v);
-    if (lane == 0) smem_warp[wid] = v;
-    __syncthreads();
-    float sum = (threadIdx.x < 8) ? smem_warp[threadIdx.x] : 0.0f;
-    if (wid == 0) {
-        sum = warp_reduce_sum(sum);
-        if (lane == 0) smem_warp[0] = sum;
-    }
-    __syncthreads();
-    return smem_warp[0];
+__device__ __forceinline__ float mhc_mad(float x, float y, float z) {
+#if HDLAB_FAST_FMAD
+    return fmaf(x, y, z);
+#else
+    return x * y + z;
+#endif
 }
 
 // One block (256 threads) per token. Each thread processes H/256 elements in
 // uint4 (8x bf16) vectors. For H=5120: 5120/8 = 640 uint4s -> 2.5 uint4/thread.
 // Dynamic shared memory holds collapsed[H] as bf16 (10 KiB for H=5120).
-// The vector stride and block_reduce_sum_256 require exactly 256 threads.
+// The vector stride and warp reductions require exactly 256 threads.
 // One CTA owns a row. Each lane reads all four vectors for its disjoint
 // eight-column slice before writing it. Allow res_ptr == res_out_ptr.
 template <bool DO_POST, bool HAS_PRE_MIX, bool HAS_NORM, class Input = __nv_bfloat16>
@@ -180,17 +159,17 @@ __global__ void __launch_bounds__(256) mhc_post_collapse_rmsnorm_kernel(
                 float2 fx = __bfloat1622float2(bx[k]);
                 // Match the reference BF16 rounding point
                 __nv_bfloat162 t0 = __float22bfloat162_rn(make_float2(
-                    c00 * f0.x + c10 * f1.x + c20 * f2.x + c30 * f3.x + p0 * fx.x,
-                    c00 * f0.y + c10 * f1.y + c20 * f2.y + c30 * f3.y + p0 * fx.y));
+                    mhc_mad(p0, fx.x, mhc_mad(c30, f3.x, mhc_mad(c20, f2.x, mhc_mad(c10, f1.x, c00 * f0.x)))),
+                    mhc_mad(p0, fx.y, mhc_mad(c30, f3.y, mhc_mad(c20, f2.y, mhc_mad(c10, f1.y, c00 * f0.y))))));
                 __nv_bfloat162 t1 = __float22bfloat162_rn(make_float2(
-                    c01 * f0.x + c11 * f1.x + c21 * f2.x + c31 * f3.x + p1 * fx.x,
-                    c01 * f0.y + c11 * f1.y + c21 * f2.y + c31 * f3.y + p1 * fx.y));
+                    mhc_mad(p1, fx.x, mhc_mad(c31, f3.x, mhc_mad(c21, f2.x, mhc_mad(c11, f1.x, c01 * f0.x)))),
+                    mhc_mad(p1, fx.y, mhc_mad(c31, f3.y, mhc_mad(c21, f2.y, mhc_mad(c11, f1.y, c01 * f0.y))))));
                 __nv_bfloat162 t2 = __float22bfloat162_rn(make_float2(
-                    c02 * f0.x + c12 * f1.x + c22 * f2.x + c32 * f3.x + p2 * fx.x,
-                    c02 * f0.y + c12 * f1.y + c22 * f2.y + c32 * f3.y + p2 * fx.y));
+                    mhc_mad(p2, fx.x, mhc_mad(c32, f3.x, mhc_mad(c22, f2.x, mhc_mad(c12, f1.x, c02 * f0.x)))),
+                    mhc_mad(p2, fx.y, mhc_mad(c32, f3.y, mhc_mad(c22, f2.y, mhc_mad(c12, f1.y, c02 * f0.y))))));
                 __nv_bfloat162 t3 = __float22bfloat162_rn(make_float2(
-                    c03 * f0.x + c13 * f1.x + c23 * f2.x + c33 * f3.x + p3 * fx.x,
-                    c03 * f0.y + c13 * f1.y + c23 * f2.y + c33 * f3.y + p3 * fx.y));
+                    mhc_mad(p3, fx.x, mhc_mad(c33, f3.x, mhc_mad(c23, f2.x, mhc_mad(c13, f1.x, c03 * f0.x)))),
+                    mhc_mad(p3, fx.y, mhc_mad(c33, f3.y, mhc_mad(c23, f2.y, mhc_mad(c13, f1.y, c03 * f0.y))))));
                 bo0[k] = t0;
                 bo1[k] = t1;
                 bo2[k] = t2;
@@ -216,8 +195,8 @@ __global__ void __launch_bounds__(256) mhc_post_collapse_rmsnorm_kernel(
             __nv_bfloat162 col_bf16;
             if constexpr (HAS_PRE_MIX) {
                 col_bf16 = __float22bfloat162_rn(make_float2(
-                    q0 * n0x + q1 * n1x + q2 * n2x + q3 * n3x,
-                    q0 * n0y + q1 * n1y + q2 * n2y + q3 * n3y));
+                    mhc_mad(q3, n3x, mhc_mad(q2, n2x, mhc_mad(q1, n1x, q0 * n0x))),
+                    mhc_mad(q3, n3y, mhc_mad(q2, n2y, mhc_mad(q1, n1y, q0 * n0y)))));
             } else {
                 col_bf16 = DO_POST ? bo0[k] : b0[k];
             }
@@ -241,13 +220,21 @@ __global__ void __launch_bounds__(256) mhc_post_collapse_rmsnorm_kernel(
         }
     }
 
-    float total_res_sq = block_reduce_sum_256(res_sq, s_warp_a);
-    if (threadIdx.x == 0) {
-        inv_rms_ptr[t] = rsqrtf(total_res_sq / (float)(4 * H) + rms_eps);
+    // Reduce both statistics across warps with a single block barrier.
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    res_sq = warp_reduce_sum(res_sq);
+    if constexpr (HAS_NORM) col_sq = warp_reduce_sum(col_sq);
+    if (!lane) {
+        s_warp_a[warp] = res_sq;
+        if constexpr (HAS_NORM) s_warp_b[warp] = col_sq;
     }
-
+    __syncthreads();
+    if (!warp) {
+        float sum = warp_reduce_sum(lane < 8 ? s_warp_a[lane] : 0.f);
+        if (!lane) inv_rms_ptr[t] = rsqrtf(sum / (float)(4 * H) + rms_eps);
+    }
     if constexpr (HAS_NORM) {
-        float total_col_sq = block_reduce_sum_256(col_sq, s_warp_b);
+        float total_col_sq = warp_reduce_sum(lane < 8 ? s_warp_b[lane] : 0.f);
         float inv_col = rsqrtf(total_col_sq / (float)H + norm_eps);
         const uint4* nw_v = reinterpret_cast<const uint4*>(norm_w_ptr);
         for (int vi = threadIdx.x; vi < vec_n; vi += 256) {
@@ -275,8 +262,7 @@ __global__ void __launch_bounds__(256) mhc_post_collapse_rmsnorm_kernel(
 // Grid: (num_splits, num_m_tiles), block = 256 threads (8 warps).
 // Each warp computes 3 output rows (8 * 3 = 24 outputs) for up to BM=8 tokens,
 // reading fn once per m-tile and keeping it hot in L2 across splits.
-// Shared by the standalone split-K kernel and the fused split-K + Sinkhorn
-// kernel so both produce bit-identical partials.
+// Also serves the non-K16 fallback in the fused API.
 template <int BM>
 __device__ __forceinline__ void mhc_mix_splitk_tile(
     const __nv_bfloat16* __restrict__ res_flat,  // [M, K_flat]
@@ -513,6 +499,90 @@ __device__ __forceinline__ int atom_add_acq_rel_gpu(int* p, int v) {
     return old;
 }
 
+// Each warp consumes K16 at a time. Four adjacent lanes read eight
+// consecutive FP32 weights per channel. Pack to BF16 in registers, keeping
+// the original weight ABI and FP32 accumulators without a conversion cache.
+struct MixFragment {
+    float acc[3][4];
+
+    template<class Coefficient>
+    __device__ __forceinline__ void step(const __nv_bfloat16* x, int stride, int rows,
+                                         const Coefficient* fn, int K) {
+        const int lane = threadIdx.x % 32, r = lane / 4, k = 2 * (lane % 4);
+        auto row = [&](int t) {
+            return reinterpret_cast<const unsigned*>(x + size_t(min(t, rows - 1)) * stride + k);
+        };
+        uint4 a = make_uint4(row(r)[0], row(r + 8)[0], row(r)[4], row(r + 8)[4]);
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const auto* src = fn + size_t(8 * j + r) * K + k;
+            uint2 packed;
+            if constexpr (sizeof(Coefficient) == 2) {
+                const auto* b = reinterpret_cast<const unsigned*>(src);
+                packed = make_uint2(b[0], b[4]);
+            } else {
+                const auto* b = reinterpret_cast<const float2*>(src);
+                auto pairs = reinterpret_cast<__nv_bfloat162*>(&packed);
+                pairs[0] = __float22bfloat162_rn(b[0]);
+                pairs[1] = __float22bfloat162_rn(b[4]);
+            }
+            hdlab::bf16_tc::detail::mma(acc[j], a, packed.x, packed.y);
+        }
+    }
+
+    __device__ __forceinline__ void store(float* partial, int rows, int pitch) {
+        __shared__ float2 red[8][3][2][32];
+        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+                red[warp][j][h][lane] = make_float2(acc[j][2*h], acc[j][2*h+1]);
+        __syncthreads();
+        const int t = lane / 4 + (warp % 2) * 8;
+        if (warp < 6 && t < rows) {
+            float2 v = {};
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                float2 p = red[w][warp / 2][warp % 2][lane];
+                v.x += p.x;
+                v.y += p.y;
+            }
+            float* dst = partial + t * pitch + (warp / 2) * 8 + (lane % 4) * 2;
+            dst[0] = v.x;
+            dst[1] = v.y;
+        }
+    }
+};
+
+template<class Coefficient>
+__global__ void __launch_bounds__(256) mhc_mix_tc_partial(
+    const __nv_bfloat16* res, const Coefficient* fn, float* ws, int M, int K) {
+    const int base = blockIdx.y * 16, rows = min(M - base, 16);
+    MixFragment mix{};
+    for (int k = (blockIdx.x * 8 + threadIdx.x / 32) * 16; k < K; k += gridDim.x * 128)
+        mix.step(res + size_t(base) * K + k, K, rows, fn + k, K);
+    mix.store(ws + (size_t(blockIdx.x) * M + base) * 24, rows, 24);
+}
+
+constexpr int kSmallMaxM = 16;
+constexpr int kSmallHC = 64;
+constexpr int kSmallWs = 26;  // 24 mix + sq + csq
+
+__device__ __forceinline__ void cp_async_ca16(void* smem, const void* gmem) {
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem));
+}
+
+bool fast_mhc() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HDLAB_DSV41_FAST_MHC");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+namespace legacy {
 // Fused split-K mix GEMM + split reduction + Sinkhorn.  Every CTA writes its
 // split partial exactly as mhc_mix_gemm_splitk_kernel does; the last CTA to
 // arrive for a token tile then sums the partials in split order 0..S-1 (the
@@ -528,7 +598,6 @@ __global__ void __launch_bounds__(256) mhc_mix_gemm_sinkhorn_kernel(
     const float* __restrict__ fn_ptr,            // [24, K_flat]
     float* __restrict__ partial_ptr,             // [num_splits, M, 24]
     const float* __restrict__ inv_rms_ptr,       // [M]
-    int32_t* __restrict__ tickets,               // one arrival count per token tile
     const float* __restrict__ hc_scale,          // [3]
     const float* __restrict__ hc_base,           // [24]
     float* __restrict__ pre_out,                 // [M, 4]
@@ -556,10 +625,10 @@ __global__ void __launch_bounds__(256) mhc_mix_gemm_sinkhorn_kernel(
     // Publish this split's partials, then take a ticket for the token tile.
     __syncthreads();
     if (threadIdx.x == 0) {
-        int prev = atom_add_acq_rel_gpu(&tickets[blockIdx.y], 1);
-        int last = (prev == num_splits - 1) ? 1 : 0;
-        if (last) atomicExch(&tickets[blockIdx.y], 0);
-        s_last = last;
+        // The tile owns its output. Its first pre value is scratch until
+        // the final arrival, which overwrites it after the block barrier.
+        auto* ticket = reinterpret_cast<int*>(pre_out + size_t(m_base) * 4);
+        s_last = atom_add_acq_rel_gpu(ticket, 1) == num_splits - 1;
     }
     __syncthreads();
     if (!s_last) return;
@@ -616,16 +685,8 @@ __global__ void __launch_bounds__(256) mhc_mix_gemm_sinkhorn_kernel(
 // Only the final arrival continues. It reduces fixed-order stripes, runs
 // the optional Sinkhorn, and normalizes the collapsed input.
 // ---------------------------------------------------------------------------
-constexpr int kSmallMaxM = 16;
-constexpr int kSmallHC = 64;   // hidden positions per CTA (32 lanes x bf16x2)
-constexpr int kSmallWs = 26;   // per (cta, token): 24 mix + sq + csq
 constexpr int kSmallRedParts = 8;
 constexpr int kSmallMaxCols = 64;  // columns reduced per shared-memory batch
-
-__device__ __forceinline__ void cp_async_ca16(void* smem, const void* gmem) {
-    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem));
-}
 
 // Sum of src[g * gstride] over g = part, part + 8, ... < G (one of 8
 // interleaved stripes): loads are issued 16 at a time (one L2 round trip),
@@ -964,6 +1025,220 @@ __global__ void __launch_bounds__(256) mhc_small_m_sinkhorn_kernel(
                                  hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
     }
 }
+}  // namespace legacy
+
+template <bool DO_POST, int HC>
+__global__ void __launch_bounds__(256) mhc_small_m_fused_kernel(
+    const __nv_bfloat16* __restrict__ x_ptr,     // [M, H] (unused if !DO_POST)
+    const __nv_bfloat16* __restrict__ res_ptr,   // [M, 4, H]
+    const float* __restrict__ post_ptr,          // [M, 4] (unused if !DO_POST)
+    const float* __restrict__ comb_ptr,          // [M, 16] (unused if !DO_POST)
+    const float* __restrict__ pre_ptr,           // [M, 4]  delayed pre mix
+    const float* __restrict__ fn_ptr,            // [24, 4H]
+    __nv_bfloat16* __restrict__ res_out_ptr,     // [M, 4, H] (unused if !DO_POST)
+    __nv_bfloat16* layer_in_ptr,                 // [M, H] col scratch, normalized in place
+    float* ws, int M, int H) {
+    __shared__ __align__(16) __nv_bfloat16 input[kSmallMaxM][5][HC];
+    __shared__ float s_coef[kSmallMaxM][24];
+    const int tid = threadIdx.x, lane = tid % 32, wid = tid / 32;
+    const int g = blockIdx.x, hb = g * HC;
+    const size_t K4 = (size_t)4 * H;
+
+    // Stage residual (and x) rows for all tokens: 16B per cp.async.
+    {
+        constexpr int kRows = DO_POST ? 5 : 4;
+        const int n_chunks = M * kRows * (HC / 8);
+        for (int i = tid; i < n_chunks; i += blockDim.x) {
+            constexpr int chunks = HC / 8;
+            const int t = i / (kRows * chunks);
+            const int rem = i - t * (kRows * chunks);
+            const int r = rem / chunks;
+            const int ch = rem % chunks;
+            const __nv_bfloat16* src = (r < 4) ? res_ptr + ((size_t)t * 4 + r) * H + hb + ch * 8
+                                               : x_ptr + (size_t)t * H + hb + ch * 8;
+            cp_async_ca16(&input[t][r][ch * 8], src);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+    for (int i = tid; i < M * 24; i += blockDim.x) {
+        const int t = i / 24;
+        const int c = i - t * 24;
+        float v;
+        if (c < 4) v = DO_POST ? post_ptr[t * 4 + c] : 0.0f;
+        else if (c < 20) v = DO_POST ? comb_ptr[t * 16 + (c - 4)] : 0.0f;
+        else v = pre_ptr[t * 4 + (c - 20)];
+        s_coef[t][c] = v;
+    }
+
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
+    __syncthreads();
+
+    // ---- 1a. post mapping / collapse / sums: one warp per token, lane = h pair
+    for (int t = wid; t < M; t += 8) {
+        if (lane >= HC / 2) continue;
+        const int h0 = hb + 2 * lane;
+        float2 n[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            n[j] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&input[t][j][2 * lane]));
+        }
+        const float* cf = s_coef[t];
+        if constexpr (DO_POST) {
+            const float2 xv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&input[t][4][2 * lane]));
+            const float2 r[4] = {n[0], n[1], n[2], n[3]};
+            __nv_bfloat16* ot = res_out_ptr + (size_t)t * K4 + h0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                // comb[i, j] = cf[4 + 4i + j]; output stream j sums over input stream i.
+                const float pj = cf[j];
+                const float c0 = cf[4 + j], c1 = cf[8 + j], c2 = cf[12 + j], c3 = cf[16 + j];
+                const float vx = __fmaf_rn(c3, r[3].x, __fmaf_rn(c2, r[2].x, __fmaf_rn(c1, r[1].x,
+                                 __fmaf_rn(pj, xv.x, __fmul_rn(c0, r[0].x)))));
+                const float vy = __fmaf_rn(c3, r[3].y, __fmaf_rn(c2, r[2].y, __fmaf_rn(c1, r[1].y,
+                                 __fmaf_rn(pj, xv.y, __fmul_rn(c0, r[0].y)))));
+                const __nv_bfloat162 nb = __float22bfloat162_rn(make_float2(vx, vy));
+                *reinterpret_cast<__nv_bfloat162*>(ot + (size_t)j * H) = nb;
+                *reinterpret_cast<__nv_bfloat162*>(&input[t][j][2 * lane]) = nb;
+                n[j] = __bfloat1622float2(nb);
+            }
+        }
+        const float q0 = cf[20], q1 = cf[21], q2 = cf[22], q3 = cf[23];
+        const __nv_bfloat162 cb = __float22bfloat162_rn(make_float2(
+            __fmaf_rn(q3, n[3].x, __fmaf_rn(q2, n[2].x, __fmaf_rn(q1, n[1].x, __fmul_rn(q0, n[0].x)))),
+            __fmaf_rn(q3, n[3].y, __fmaf_rn(q2, n[2].y, __fmaf_rn(q1, n[1].y, __fmul_rn(q0, n[0].y))))));
+        *reinterpret_cast<__nv_bfloat162*>(layer_in_ptr + (size_t)t * H + h0) = cb;
+        const float2 cfv = __bfloat1622float2(cb);
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sq += n[j].x * n[j].x + n[j].y * n[j].y;
+        float csq = cfv.x * cfv.x + cfv.y * cfv.y;
+        constexpr unsigned active = HC == 64 ? 0xffffffffu : 0xffffu;
+#pragma unroll
+        for (int d = HC / 4; d; d >>= 1) {
+            sq += __shfl_xor_sync(active, sq, d);
+            csq += __shfl_xor_sync(active, csq, d);
+        }
+        if (lane == 0) {
+            float* wt = ws + ((size_t)g * M + t) * kSmallWs;
+            wt[24] = sq;
+            wt[25] = csq;
+        }
+    }
+    __syncthreads();
+    MixFragment mix{};
+    const int j = wid / 2, kh = (wid % 2) * (HC / 2);
+#pragma unroll
+    for (int i = 0; i < HC / 2; i += 16)
+        mix.step(&input[0][j][kh + i], 5 * HC, M,
+                 fn_ptr + size_t(j) * H + hb + kh + i, 4 * H);
+    mix.store(ws + size_t(g) * M * kSmallWs, M, kSmallWs);
+}
+
+using hdlab::epilogue::sinkhorn_warp;
+
+// One token uses just the first MMA row. Partition the 24 coefficients
+// into three independent planes while preserving MixFragment's K order.
+// The last CTA reduces the same eight warp subtotals as mhc_finish and
+// runs the existing register Sinkhorn, without another launch.
+__global__ void mhc_mix_one(const __nv_bfloat16* x, const __nv_bfloat16* fn, int k,
+        float* ws, unsigned* ticket, const float* inv, const float* scale, const float* base,
+        float* pre, float* post, float* comb, float pre_eps, float eps, float alpha, int iters) {
+    const unsigned lane=threadIdx.x%32, warp=threadIdx.x/32;
+    const unsigned col=8*blockIdx.y, splits=gridDim.x;
+    float acc[4]{};
+    for (int off=(blockIdx.x*8+warp)*16; off<k; off+=splits*128) {
+        const auto* a=reinterpret_cast<const unsigned*>(x+off+2*(lane%4));
+        const auto* b=reinterpret_cast<const unsigned*>(fn+(col+lane/4)*k+off+2*(lane%4));
+        const uint4 av=make_uint4(a[0],a[0],a[4],a[4]);
+        hdlab::bf16_tc::detail::mma(acc,av,b[0],b[4]);
+    }
+    __shared__ float part[8][24];
+    if (lane<4) {
+        part[warp][lane*2]=acc[0];
+        part[warp][lane*2+1]=acc[1];
+    }
+    __syncthreads();
+    if (threadIdx.x<8) {
+        float sum=0;
+#pragma unroll
+        for (unsigned w=0; w<8; ++w) sum+=part[w][lane];
+        ws[24*blockIdx.x+col+lane]=sum;
+    }
+    __syncthreads();
+    __shared__ unsigned last;
+    if (!threadIdx.x) {
+        cuda::atomic_ref<unsigned,cuda::thread_scope_device> count(*ticket);
+        last=count.fetch_add(1,cuda::memory_order_acq_rel)==splits*gridDim.y-1;
+        if (last) count.store(0,cuda::memory_order_release);
+    }
+    __syncthreads();
+    if (!last) return;
+    if (lane<24) {
+        float sum=0;
+        for (unsigned s=warp; s<splits; s+=8) sum+=ws[24*s+lane];
+        part[warp][lane]=sum;
+    }
+    __syncthreads();
+    if (warp) return;
+    if (lane<24) {
+        float sum=0;
+#pragma unroll
+        for (unsigned w=0; w<8; ++w) sum+=part[w][lane];
+        part[0][lane]=sum;
+    }
+    __syncwarp();
+    sinkhorn_warp(part[0],*inv,scale,base,pre,post,comb,pre_eps,eps,alpha,iters);
+}
+
+// Stream ordering publishes all partials. Warp zero handles the matrix
+// while the other warps normalize this token. The deferred-only launch
+// ignores column 25, which is undefined for the split-norm API.
+template <bool SMALL, bool NORM, bool SK>
+__global__ void __launch_bounds__(256) mhc_finish(
+    const float* ws, int M, int H, int splits, const float* inv_in,
+    const float* scale, const float* base, float* pre, float* post, float* comb, float* inv_out,
+    __nv_bfloat16* layer, const __nv_bfloat16* norm, float rms_eps, float norm_eps,
+    float pre_eps, float eps, float alpha, int iters) {
+    constexpr int pitch = SMALL ? kSmallWs : 24;
+    __shared__ float part[8][32];
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    float sum = 0.f;
+    if (lane < pitch && (SK || lane == 25) && (NORM || lane != 25)) {
+        const float* src = ws + (size_t(t) * pitch + lane);
+        const size_t stride = size_t(M) * pitch;
+#pragma unroll 8
+        for (int g = warp; g < splits; g += 8) sum += src[g * stride];
+    }
+    part[warp][lane] = sum;
+    __syncthreads();
+    if (!warp) {
+        float v = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) v += part[w][lane];
+        part[0][lane] = v;
+    }
+    __syncthreads();
+    if (SK && !warp) {
+        float inv = SMALL ? rsqrtf(part[0][24] / (4.f * H) + rms_eps) : inv_in[t];
+        if (!lane && inv_out) inv_out[t] = inv;
+        sinkhorn_warp(part[0], inv, scale, base, pre + t*4, post + t*4, comb + t*16,
+                      pre_eps, eps, alpha, iters);
+        return;
+    }
+    if constexpr (NORM) {
+        float inv = rsqrtf(part[0][25] / H + norm_eps);
+        auto values = reinterpret_cast<uint4*>(layer + size_t(t) * H);
+        auto weights = reinterpret_cast<const uint4*>(norm);
+        for (int i = tid - (SK ? 32 : 0); i < H / 8; i += SK ? 224 : 256) {
+            uint4 v = values[i], w = weights[i];
+            auto x = reinterpret_cast<__nv_bfloat16*>(&v);
+            auto y = reinterpret_cast<const __nv_bfloat16*>(&w);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) x[k] = __float2bfloat16_rn(float(x[k]) * inv * float(y[k]));
+            values[i] = v;
+        }
+    }
+}
 
 __global__ void fp32_to_bf16_vec4_kernel(
     const float* __restrict__ src,
@@ -984,109 +1259,20 @@ __global__ void fp32_to_bf16_vec4_kernel(
     }
 }
 
-// fn is immutable and its address belongs to one weight for the worker lifetime.
-// Disable the cache for workers that replace or update weights at the same address.
-struct MhcDevice {
-    std::mutex mutex;
-    std::map<std::pair<uintptr_t, size_t>, __nv_bfloat16*> weights;
-};
-
-constexpr int kMaxDevices = 64;
-MhcDevice mhc_devices[kMaxDevices];
-std::atomic<int32_t*> g_mhc_tickets[kMaxDevices]{};
-std::atomic<int*> small_norm_tickets[kMaxDevices]{};
-
-// Called with the device lock held and the CUDA device selected.
-bool init_tickets(std::atomic<int*>& tickets, size_t bytes, cudaStream_t stream) {
-    if (tickets.load(std::memory_order_acquire)) return true;
-    cudaStreamCaptureStatus status;
-    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone)
-        return false;
-    int* tmp = nullptr;
-    if (cudaMalloc(&tmp, bytes) != cudaSuccess) return false;
-    if (cudaMemsetAsync(tmp, 0, bytes, stream) != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
-        cudaFree(tmp);
-        return false;
-    }
-    tickets.store(tmp, std::memory_order_release);
-    return true;
-}
-
-bool init_mhc_tickets(int dev, cudaStream_t stream) {
-    return init_tickets(g_mhc_tickets[dev], kMixMaxTiles * sizeof(int32_t), stream);
-}
-
-bool init_fused_tickets(int dev) {
-    return init_mhc_tickets(dev, nullptr) &&
-           init_tickets(small_norm_tickets[dev], kSmallMaxM * sizeof(int32_t), nullptr);
-}
-
-__nv_bfloat16* get_fn_bf16(MhcDevice& device, const void* fn, size_t numel,
-                            __nv_bfloat16* scratch, cudaStream_t stream, bool capturing) {
-    static const bool cache_enabled = [] {
-        const char* value = std::getenv("HDLAB_MHC_FN_BF16_CACHE");
-        return !value || std::strcmp(value, "0") != 0;
-    }();
-    const auto key = std::make_pair(reinterpret_cast<uintptr_t>(fn), numel);
-    __nv_bfloat16* buffer = nullptr;
-    if (cache_enabled) {
-        auto it = device.weights.find(key);
-        if (it != device.weights.end()) return it->second;
-        if (!capturing) {
-            cudaError_t err = cudaMalloc(&buffer, numel * sizeof(*buffer));
-            if (err == cudaErrorMemoryAllocation) {
-                cudaGetLastError();  // Scratch can still serve this GEMM.
-            } else if (err != cudaSuccess) {
-                return nullptr;
-            }
-        }
-    }
-
-    auto* dst = buffer ? buffer : scratch;
-    if (!dst) return nullptr;
-    int blocks = static_cast<int>((numel / 4 + 255) / 256);
-    fp32_to_bf16_vec4_kernel<<<blocks, 256, 0, stream>>>(static_cast<const float*>(fn), dst, numel);
-    cudaError_t err = cudaGetLastError();
-    if (!buffer) return err == cudaSuccess ? dst : nullptr;
-
-    // Publish only a completed conversion. Warm hits on any stream (including
-    // graph capture streams) then need neither an event wait nor another launch.
-    if (err == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess) {
-        try {
-            device.weights.emplace(key, buffer);
-            return buffer;
-        } catch (const std::bad_alloc&) {
-            // The C ABI reports failure through the return value.
-        }
-    }
-    cudaFree(buffer);
-    return nullptr;
-}
-
 }  // namespace
 
 extern "C" {
 
+// No device-global buffers. Warm the only per-device state before capture.
 int hdlab_mhc_init(int dev) {
-    if (dev < 0 || dev >= kMaxDevices) return -1;
-    int prev = 0;
-    if (cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(dev) != cudaSuccess) return -1;
-    auto& device = mhc_devices[dev];
-    std::lock_guard<std::mutex> lock(device.mutex);
-    bool ready = init_fused_tickets(dev);
-    return cudaSetDevice(prev) == cudaSuccess && ready ? 0 : -2;
+    return hdlab::dsv41::device_sms(dev) > 0 ? 0 : -1;
 }
 
 int hdlab_mhc_fused_init(int dev) {
-    if (dev < 0 || dev >= kMaxDevices) return -1;
-    int prev = 0;
-    if (cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(dev) != cudaSuccess) return -1;
-    std::lock_guard<std::mutex> lock(mhc_devices[dev].mutex);
-    bool ready = init_fused_tickets(dev);
-    return cudaSetDevice(prev) == cudaSuccess && ready ? 0 : -2;
+    return hdlab_mhc_init(dev);
 }
 
-// FP32 output tensor-core GEMM using the cached BF16 fn or caller-provided scratch.
+// FP32 output tensor-core GEMM using caller scratch or in-register conversion.
 int hdlab_mhc_mix_gemm_tc(
     const void* res_flat,     // [M, K_flat] row-major bf16
     const void* fn_fp32,      // [24, K_flat] row-major fp32
@@ -1102,18 +1288,19 @@ int hdlab_mhc_mix_gemm_tc(
         (reinterpret_cast<uintptr_t>(fn_bf16_scratch) & 7) != 0)
         return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    int dev = 0;
-    cudaStreamCaptureStatus status;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices ||
-        cudaStreamIsCapturing(stream, &status) != cudaSuccess || status == cudaStreamCaptureStatusInvalidated)
-        return -2;
-    bool capturing = status == cudaStreamCaptureStatusActive;
-    auto& device = mhc_devices[dev];
-    std::lock_guard<std::mutex> lock(device.mutex);
-    auto* fn_bf16 = get_fn_bf16(device, fn_fp32, size_t{24} * K_flat,
-                                static_cast<__nv_bfloat16*>(fn_bf16_scratch), stream, capturing);
-    if (!fn_bf16) return -2;
-    return hdlab::bf16_tc::launch_gemm(stream, hdlab::dsv41::min_sm_count, fn_bf16,
+    auto fn_bf16 = static_cast<__nv_bfloat16*>(fn_bf16_scratch);
+    if (!fn_bf16) {
+        if (K_flat % 16 || (uintptr_t(res_flat) & 3) || M > 65535 * 16) return -1;
+        mhc_mix_tc_partial<<<dim3(1, (M + 15) / 16), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(res_flat), static_cast<const float*>(fn_fp32),
+            static_cast<float*>(mixes_fp32_out), M, K_flat);
+        return cudaGetLastError() == cudaSuccess ? 0 : -2;
+    }
+    const size_t numel = size_t{24} * K_flat;
+    fp32_to_bf16_vec4_kernel<<<(numel + 1023) / 1024, 256, 0, stream>>>(
+        static_cast<const float*>(fn_fp32), fn_bf16, numel);
+    if (cudaGetLastError() != cudaSuccess) return -2;
+    return hdlab::bf16_tc::launch_gemm(stream, hdlab::dsv41::runtime_group_min_sm(), fn_bf16,
         static_cast<const __nv_bfloat16*>(res_flat), M, 24, K_flat,
         static_cast<float*>(mixes_fp32_out)) ? 0 : -4;
 }
@@ -1273,13 +1460,21 @@ int hdlab_mhc_sinkhorn_24(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
-// Fused split-K mix GEMM + fixed-order split reduction + Sinkhorn (one launch).
-// Same arguments and bit-identical outputs as hdlab_mhc_mix_gemm_splitk
-// followed by hdlab_mhc_sinkhorn_24 on the same partial buffer.
+// Reduce partials and compute the gates and Sinkhorn in the same tail.
 // partial_ws: [num_splits, M, 24] fp32 scratch (contents undefined on return).
 // Returns 0, -1 (bad arguments), or -2 (CUDA error).
+int hdlab_mhc_mix_decode_one(const void* x, const void* fn, int k, void* ws, unsigned* ticket,
+        const float* inv, const float* scale, const float* base, float* pre, float* post, float* comb,
+        unsigned splits, float pre_eps, float eps, float alpha, int iters, void* stream) {
+    if (!ticket || !splits || k<=0 || k%16) return -1;
+    mhc_mix_one<<<dim3(splits,3),256,0,static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(x),static_cast<const __nv_bfloat16*>(fn),k,
+        static_cast<float*>(ws),ticket,inv,scale,base,pre,post,comb,pre_eps,eps,alpha,iters);
+    return cudaGetLastError()==cudaSuccess ? 0 : -2;
+}
+
 int hdlab_mhc_mix_gemm_sinkhorn_fused(
-    const void* res_flat,
+    const void* res_flat, bool packed_fn,
     const void* fn_ptr,
     void* partial_ws,
     const void* inv_rms_ptr,
@@ -1308,37 +1503,57 @@ int hdlab_mhc_mix_gemm_sinkhorn_fused(
           reinterpret_cast<uintptr_t>(comb_out)) & 3) != 0)
         return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return -2;
-    auto* tickets = g_mhc_tickets[dev].load(std::memory_order_acquire);
-    if (!tickets) {
-        std::lock_guard<std::mutex> lock(mhc_devices[dev].mutex);
-        if (!init_mhc_tickets(dev, stream)) return -2;
-        tickets = g_mhc_tickets[dev].load(std::memory_order_acquire);
+    if (packed_fn && (!fast_mhc() || K_flat % 16)) return -1;
+    if (!fast_mhc()) {
+        // Reset per-tile tickets on every replay, without device-global state.
+        if (cudaMemsetAsync(pre_out, 0, size_t(M) * 4 * sizeof(float), stream) != cudaSuccess) return -2;
+        dim3 grid(num_splits, (M + 7) / 8);
+        legacy::mhc_mix_gemm_sinkhorn_kernel<8><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(res_flat),
+            reinterpret_cast<const float*>(fn_ptr),
+            reinterpret_cast<float*>(partial_ws),
+            reinterpret_cast<const float*>(inv_rms_ptr),
+            reinterpret_cast<const float*>(hc_scale),
+            reinterpret_cast<const float*>(hc_base),
+            reinterpret_cast<float*>(pre_out),
+            reinterpret_cast<float*>(post_out),
+            reinterpret_cast<float*>(comb_out),
+            M, K_flat, num_splits, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
     }
-    dim3 grid(num_splits, (M + 7) / 8);
-    mhc_mix_gemm_sinkhorn_kernel<8><<<grid, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(res_flat),
-        reinterpret_cast<const float*>(fn_ptr),
-        reinterpret_cast<float*>(partial_ws),
-        reinterpret_cast<const float*>(inv_rms_ptr),
-        tickets,
-        reinterpret_cast<const float*>(hc_scale),
-        reinterpret_cast<const float*>(hc_base),
-        reinterpret_cast<float*>(pre_out),
-        reinterpret_cast<float*>(post_out),
-        reinterpret_cast<float*>(comb_out),
-        M, K_flat, num_splits, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+    auto res = static_cast<const __nv_bfloat16*>(res_flat);
+    auto fn = static_cast<const float*>(fn_ptr);
+    auto ws = static_cast<float*>(partial_ws);
+    if (K_flat % 16 == 0) {
+        const int sm = hdlab::dsv41::runtime_group_min_sm();
+        int tiles = (M + 15) / 16;
+        // Bound traffic by the caller's scratch and avoid empty K slices.
+        num_splits = hdlab::dsv41::mhc_tc_splits(M, K_flat, sm, num_splits);
+        if (packed_fn)
+            mhc_mix_tc_partial<<<dim3(num_splits, tiles), 256, 0, stream>>>(
+                res, static_cast<const __nv_bfloat16*>(fn_ptr), ws, M, K_flat);
+        else
+            mhc_mix_tc_partial<<<dim3(num_splits, tiles), 256, 0, stream>>>(res, fn, ws, M, K_flat);
+    } else {
+        mhc_mix_gemm_splitk_kernel<8><<<dim3(num_splits, (M + 7) / 8), 256, 0, stream>>>(
+            res, fn, ws, M, K_flat, num_splits);
+    }
+    if (cudaGetLastError() != cudaSuccess) return -2;
+    mhc_finish<false, false, true><<<M, 256, 0, stream>>>(
+        ws, M, 0, num_splits, static_cast<const float*>(inv_rms_ptr),
+        static_cast<const float*>(hc_scale), static_cast<const float*>(hc_base),
+        static_cast<float*>(pre_out), static_cast<float*>(post_out), static_cast<float*>(comb_out),
+        nullptr, nullptr, nullptr, 0.f, 0.f, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
 // Scratch bytes for hdlab_mhc_fused_small_m (0 if the shape is unsupported).
 size_t hdlab_mhc_fused_small_m_workspace_bytes(int M, int H) {
-    if (M <= 0 || M > kSmallMaxM || H <= 0 || (H % kSmallHC) != 0) return 0;
+    if (M <= 0 || M > kSmallMaxM || H <= 0 || H > INT32_MAX / 4 || (H % kSmallHC) != 0) return 0;
     return ((size_t)(H / kSmallHC) + 1) * (size_t)M * kSmallWs * sizeof(float);
 }
 
-// Single-launch small-M (1 <= M <= 16) mHC sublayer boundary. Semantics match
+// Stream-ordered small-M (1 <= M <= 16) mHC sublayer boundary. Semantics match
 // dsv41_mhc_post_pre (post mapping, bf16 residual, delayed pre-mix collapse,
 // RMSNorm, mix GEMM, sigmoid pre/post, Sinkhorn):
 //   x [M,H] bf16 (ignored if !do_post), res [M,4,H] bf16, post [M,4] f32,
@@ -1404,45 +1619,80 @@ int hdlab_mhc_fused_small_m(
                          reinterpret_cast<uintptr_t>(inv_rms_out);
     if ((a4 & 3) || (a16 & 15)) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    const int grid = H / kSmallHC;
-    auto* tickets = reinterpret_cast<int*>(static_cast<float*>(workspace) + (size_t)grid * M * kSmallWs);
-    if (cudaMemsetAsync(tickets, 0, sizeof(*tickets), stream) != cudaSuccess) return -2;
-    auto launch = [&](auto dp, auto sk) {
-        mhc_small_m_fused_kernel<decltype(dp)::value, decltype(sk)::value><<<grid, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(res_ptr),
-            reinterpret_cast<const float*>(post_ptr),
-            reinterpret_cast<const float*>(comb_ptr),
-            reinterpret_cast<const float*>(pre_ptr),
-            reinterpret_cast<const float*>(fn_ptr),
-            reinterpret_cast<const float*>(hc_scale),
-            reinterpret_cast<const float*>(hc_base),
-            reinterpret_cast<const __nv_bfloat16*>(norm_w_ptr),
-            reinterpret_cast<__nv_bfloat16*>(res_out_ptr),
-            reinterpret_cast<__nv_bfloat16*>(layer_in_ptr),
-            reinterpret_cast<float*>(post_out),
-            reinterpret_cast<float*>(comb_out),
-            reinterpret_cast<float*>(pre_out),
-            reinterpret_cast<float*>(inv_rms_out),
-            reinterpret_cast<float*>(workspace),
-            tickets,
-            M, H, rms_eps, norm_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha,
-            sinkhorn_iters);
-    };
-    if (do_post) {
-        if (defer) launch(std::true_type{}, std::false_type{});
-        else launch(std::true_type{}, std::true_type{});
-    } else {
-        if (defer) launch(std::false_type{}, std::false_type{});
-        else launch(std::false_type{}, std::true_type{});
+    if (!fast_mhc()) {
+        const int grid = H / kSmallHC;
+        auto* tickets = reinterpret_cast<int*>(static_cast<float*>(workspace) + (size_t)grid * M * kSmallWs);
+        if (cudaMemsetAsync(tickets, 0, sizeof(*tickets), stream) != cudaSuccess) return -2;
+        auto launch = [&](auto dp, auto sk) {
+            legacy::mhc_small_m_fused_kernel<decltype(dp)::value, decltype(sk)::value><<<grid, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(res_ptr),
+                reinterpret_cast<const float*>(post_ptr),
+                reinterpret_cast<const float*>(comb_ptr),
+                reinterpret_cast<const float*>(pre_ptr),
+                reinterpret_cast<const float*>(fn_ptr),
+                reinterpret_cast<const float*>(hc_scale),
+                reinterpret_cast<const float*>(hc_base),
+                reinterpret_cast<const __nv_bfloat16*>(norm_w_ptr),
+                reinterpret_cast<__nv_bfloat16*>(res_out_ptr),
+                reinterpret_cast<__nv_bfloat16*>(layer_in_ptr),
+                reinterpret_cast<float*>(post_out),
+                reinterpret_cast<float*>(comb_out),
+                reinterpret_cast<float*>(pre_out),
+                reinterpret_cast<float*>(inv_rms_out),
+                reinterpret_cast<float*>(workspace),
+                tickets,
+                M, H, rms_eps, norm_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha,
+                sinkhorn_iters);
+        };
+        if (do_post) {
+            if (defer) launch(std::true_type{}, std::false_type{});
+            else launch(std::true_type{}, std::true_type{});
+        } else {
+            if (defer) launch(std::false_type{}, std::false_type{});
+            else launch(std::false_type{}, std::true_type{});
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
     }
+
+    int grid = H / kSmallHC;
+    // The deferred API infers the pitch from H. Only the inline tail can
+    // subdivide a tile, and only when the existing workspace has room.
+    const bool narrow = !defer && grid < hdlab::dsv41::runtime_group_min_sm() &&
+        workspace_bytes >= size_t(2 * grid) * M * kSmallWs * sizeof(float);
+    if (narrow) grid *= 2;
+    auto ws = static_cast<float*>(workspace);
+    auto layer = static_cast<__nv_bfloat16*>(layer_in_ptr);
+    auto launch = [&](auto dp, auto hc) {
+        mhc_small_m_fused_kernel<decltype(dp)::value, decltype(hc)::value><<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x_ptr), static_cast<const __nv_bfloat16*>(res_ptr),
+            static_cast<const float*>(post_ptr), static_cast<const float*>(comb_ptr),
+            static_cast<const float*>(pre_ptr), static_cast<const float*>(fn_ptr),
+            static_cast<__nv_bfloat16*>(res_out_ptr), layer, ws, M, H);
+    };
+    auto dispatch = [&](auto hc) {
+        if (do_post) launch(std::true_type{}, hc);
+        else launch(std::false_type{}, hc);
+    };
+    if (narrow) dispatch(std::integral_constant<int, kSmallHC / 2>{});
+    else dispatch(std::integral_constant<int, kSmallHC>{});
+    if (cudaGetLastError() != cudaSuccess) return -2;
+    auto finish = [&](auto sk) {
+        mhc_finish<true, true, decltype(sk)::value><<<M, 256, 0, stream>>>(
+            ws, M, H, grid, nullptr, static_cast<const float*>(hc_scale), static_cast<const float*>(hc_base),
+            static_cast<float*>(pre_out), static_cast<float*>(post_out), static_cast<float*>(comb_out),
+            static_cast<float*>(inv_rms_out), layer, static_cast<const __nv_bfloat16*>(norm_w_ptr),
+            rms_eps, norm_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+    };
+    if (defer) finish(std::false_type{});
+    else finish(std::true_type{});
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
 // Deferred half of hdlab_mhc_fused_small_m(..., flags=1): reduces the mix and
 // sq partials of that call's workspace and writes post_out [M,4], comb_out
-// [M,16], pre_out [M,4] (and inv_rms_out [M] if non-null); bit-identical to
-// the inline (flags=0) result.  Uses no ticket state, so it may run on a side
+// [M,16], pre_out [M,4] (and inv_rms_out [M] if non-null). The inline API
+// can use finer K partitions. No ticket state is needed, so this can run on a side
 // stream that waits for the main call.  Returns 0, -1 or -2.
 int hdlab_mhc_fused_small_m_sinkhorn(
     const void* workspace,
@@ -1469,15 +1719,24 @@ int hdlab_mhc_fused_small_m_sinkhorn(
           reinterpret_cast<uintptr_t>(inv_rms_out)) & 3) != 0)
         return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    mhc_small_m_sinkhorn_kernel<<<M, 256, 0, stream>>>(
-        reinterpret_cast<const float*>(workspace),
-        reinterpret_cast<const float*>(hc_scale),
-        reinterpret_cast<const float*>(hc_base),
-        reinterpret_cast<float*>(post_out),
-        reinterpret_cast<float*>(comb_out),
-        reinterpret_cast<float*>(pre_out),
-        reinterpret_cast<float*>(inv_rms_out),
-        M, H, H / kSmallHC, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+    if (!fast_mhc()) {
+        legacy::mhc_small_m_sinkhorn_kernel<<<M, 256, 0, stream>>>(
+            reinterpret_cast<const float*>(workspace),
+            reinterpret_cast<const float*>(hc_scale),
+            reinterpret_cast<const float*>(hc_base),
+            reinterpret_cast<float*>(post_out),
+            reinterpret_cast<float*>(comb_out),
+            reinterpret_cast<float*>(pre_out),
+            reinterpret_cast<float*>(inv_rms_out),
+            M, H, H / kSmallHC, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters);
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+    }
+    mhc_finish<true, false, true><<<M, 256, 0, stream>>>(
+        static_cast<const float*>(workspace), M, H, H / kSmallHC, nullptr,
+        static_cast<const float*>(hc_scale), static_cast<const float*>(hc_base),
+        static_cast<float*>(pre_out), static_cast<float*>(post_out), static_cast<float*>(comb_out),
+        static_cast<float*>(inv_rms_out), nullptr, nullptr, rms_eps, 0.f, hc_pre_eps, hc_sinkhorn_eps,
+        hc_post_alpha, sinkhorn_iters);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
@@ -1533,8 +1792,8 @@ __device__ __forceinline__ void normalize(const Args& a, int token, int chunk, f
     bf16* output = a.layer_input + token * hidden;
     output[h] = rounded;
 
-    // At ws + splits*M*26 the stock boundary stores its arrival counter.
-    // Here the same tail holds M*norm_chunks floats; tickets live outside ws.
+    // The stock boundary reserves an extra M*26 floats at the end.
+    // The tail holds M*norm_chunks floats followed by M arrival tickets.
     // The deferred Sinkhorn consumes columns 0..24 of each split, never 25.
     float* partial = a.workspace + splits * M * 26 + token * norm_chunks;
     __shared__ float warps[8];
@@ -1557,7 +1816,6 @@ __device__ __forceinline__ void normalize(const Args& a, int token, int chunk, f
         const float sum = warp_reduce_sum(lane < norm_chunks ? __ldcg(partial + lane) : 0.0f);
         if (lane == 0) {
             inverse = rsqrtf(sum / float(hidden) + norm_eps);
-            a.tickets[token] = 0;
         }
     }
     __syncthreads();
@@ -1689,7 +1947,7 @@ template<int M> void enqueue(Args args, float norm_eps, cudaStream_t stream) {
 
 // Post-map + split norm for the deferred Sinkhorn. res and res_out are
 // disjoint [M,4,H] bf16 buffers: other CTAs still read res during writeback.
-// Order all split-norm boundaries (including graph replays) on each device.
+// The caller owns the workspace, including arrival tickets.
 // Only the boundary uses the device tickets; Sinkhorn may run on a side stream.
 extern "C" int hdlab_mhc_small_m_split_norm(
     const void* x, const void* res, const void* post, const void* comb,
@@ -1711,17 +1969,17 @@ extern "C" int hdlab_mhc_small_m_split_norm(
                          reinterpret_cast<uintptr_t>(comb) | reinterpret_cast<uintptr_t>(pre_mix);
     if ((a16 & 15) || (a4 & 3)) return -1;
 
-    int dev;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return -2;
-    int* tickets = small_norm_tickets[dev].load(std::memory_order_acquire);
-    if (!tickets) return -2;
+    static_assert(small_m_split_norm::norm_chunks + 1 <= kSmallWs);
+    auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    auto* tickets = reinterpret_cast<int*>(static_cast<float*>(workspace) +
+        M * (small_m_split_norm::splits * kSmallWs + small_m_split_norm::norm_chunks));
+    if (cudaMemsetAsync(tickets, 0, M * sizeof(int), stream) != cudaSuccess) return -2;
     small_m_split_norm::Args args{
         static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(res),
         static_cast<const float*>(post), static_cast<const float*>(comb),
         static_cast<const float*>(pre_mix), static_cast<const float*>(fn),
         static_cast<const __nv_bfloat16*>(norm_w), static_cast<__nv_bfloat16*>(res_out),
         static_cast<__nv_bfloat16*>(layer_in), static_cast<float*>(workspace), tickets};
-    auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     switch (M) {
         case 1: small_m_split_norm::enqueue<1>(args, norm_eps, stream); break;
         case 2: small_m_split_norm::enqueue<2>(args, norm_eps, stream); break;

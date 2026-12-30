@@ -66,7 +66,7 @@ int main(int argc, char** argv) try {
     std::string bytes;
     Json root;
     if (!safetensors::detail::read_file_bytes(
-            args > 1 ? argv[1] : "./oracle_gemma4.json", bytes) ||
+            args > 1 ? argv[1] : "/dev/shm/hdlab-sportscar-ram/oracle_gemma4.json", bytes) ||
         !gemma4::ModelConfig::parse_config(bytes, root))
         throw std::runtime_error("cannot read oracle JSON");
     auto ids = read_tensor(root, {"prompt_ids", "input_ids", "prompt_token_ids"});
@@ -93,7 +93,7 @@ int main(int argc, char** argv) try {
         compare(tag, ref, got, ids.size(), H);
     };
     gemma4::DriverOptions opts;
-    opts.checkpoint_dir = args > 2 ? argv[2] : "./gemma4-31b";
+    opts.checkpoint_dir = args > 2 ? argv[2] : "/srv/hot/models/Gemma-4-31B-IT-Abliterated";
     auto open = abi::record<OpenC>();
     open.bundle_fd = -1;
     open.generation = 1;

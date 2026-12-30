@@ -21,8 +21,11 @@ const safetensors::TensorView& require(const Tensors& tensors, const std::string
 }
 
 Sm80Weight pack(const Tensors& tensors, const std::string& prefix, bool gate, std::vector<uint8_t>& bytes,
-                float clamp_limit) {
-    const unsigned n = gate ? 2304 : 5120, k = gate ? 5120 : 2304;
+                float clamp_limit, unsigned hidden, unsigned inter, ExpertSlice slice, unsigned padded) {
+    const unsigned full_n = gate ? inter : hidden, full_k = gate ? hidden : inter;
+    const unsigned n = gate ? padded : hidden, k = gate ? hidden : padded;
+    const unsigned n0 = gate ? slice.offset : 0, k0 = gate ? 0 : slice.offset;
+    const unsigned valid_n = gate ? slice.width : hidden, valid_k = gate ? hidden : slice.width;
     const auto& shape = require(tensors, prefix + (gate ? "w1.trellis" : "w2.trellis")).shape;
     if (shape.size() != 3 || (shape[2] != 48 && !(gate && shape[2] == 40)))
         throw std::runtime_error("unsupported trellis " + prefix);
@@ -43,16 +46,16 @@ Sm80Weight pack(const Tensors& tensors, const std::string& prefix, bool gate, st
         };
         if (quant::load32(get("a4nx", Type::I32, {})) != 0x46495451)
             throw std::runtime_error("bad FITQ magic " + key);
-        const auto* su = get("suh", Type::F16, {k});
-        const auto* sv = get("svh", Type::F16, {n});
-        if (first && std::memcmp(first, su, 2 * k)) throw std::runtime_error("gate/up signs differ " + key);
+        const auto* su = get("suh", Type::F16, {full_k}) + 2 * k0;
+        const auto* sv = get("svh", Type::F16, {full_n}) + 2 * n0;
+        if (first && std::memcmp(first, su, 2 * valid_k)) throw std::runtime_error("gate/up signs differ " + key);
         first = su;
-        for (unsigned i = 0; i < k; ++i) {
+        for (unsigned i = 0; i < valid_k; ++i) {
             const auto h = quant::load16(su + 2 * i);
             if ((h & 32767) != 0x3c00) throw std::runtime_error("non-unit suh " + key);
             bytes[w.in_offset() + i / 8] |= (h >> 15) << (i % 8);
         }
-        for (unsigned i = 0; i < n; ++i) {
+        for (unsigned i = 0; i < valid_n; ++i) {
             const unsigned row = part * n + i;
             const auto h = quant::load16(sv + 2 * i);
             const uint16_t mag = h & 32767;
@@ -60,14 +63,14 @@ Sm80Weight pack(const Tensors& tensors, const std::string& prefix, bool gate, st
             bytes[w.out_offset() + row / 8] |= (h >> 15) << (row % 8);
             std::memcpy(bytes.data() + w.layout.bytes() + 2 * row, &mag, 2);
         }
-        const auto* src = get("trellis", Type::I16, {k / 16, n / 16, shape[2]});
+        const auto* src = get("trellis", Type::I16, {full_k / 16, full_n / 16, shape[2]});
         const unsigned tile = 4 * tile_words(code);
-        for (unsigned tc = 0; tc < k / 16; ++tc)
-            for (unsigned tr = 0; tr < n / 16; ++tr) {
+        for (unsigned tc = 0; tc < valid_k / 16; ++tc)
+            for (unsigned tr = 0; tr < valid_n / 16; ++tr) {
                 const unsigned r = part * (n / 16) + tr;
                 for (unsigned p = 0; p < tile / 16; ++p)
                     std::memcpy(bytes.data() + w.layout.offset(r / 8, tc / 4, p, 4 * (r % 8) + tc % 4),
-                                src + (tc * (n / 16) + tr) * tile + 16 * p, 16);
+                                src + (size_t(tc + k0 / 16) * (full_n / 16) + tr + n0 / 16) * tile + 16 * p, 16);
             }
     }
     w.sign_in_digest = sign_digest({w.data + w.in_offset(), k / 8});
@@ -76,8 +79,25 @@ Sm80Weight pack(const Tensors& tensors, const std::string& prefix, bool gate, st
 } // namespace
 
 void load_fitq(const std::string& directory, unsigned layer, unsigned rank, const ExpertSink& sink,
-               float clamp_limit, const std::string& shard_name) {
-    if (rank >= 3) throw std::invalid_argument("invalid rank");
+               float clamp_limit, const std::string& shard_name, unsigned tp) {
+    if (!tp || tp > max_tp || rank >= tp) throw std::invalid_argument("invalid rank");
+    std::array<int, max_tp> sms{1, 1, 1, 1};
+    auto plan = ExpertPartitionPlan::build(384, 2304, std::span(sms).first(tp), MoeBalanceMode::UniformEp);
+    load_fitq(directory, layer, plan.ranks[rank], 5120, 2304, sink, clamp_limit, shard_name);
+}
+
+void load_fitq(const std::string& directory, unsigned layer, std::span<const ExpertSlice> local,
+               unsigned hidden, unsigned inter, const ExpertSink& sink, float clamp_limit,
+               const std::string& shard_name) {
+    if (local.empty()) return;
+    unsigned padded = 0;
+    for (auto slice : local) {
+        if (slice.global_expert < 0 || slice.offset < 0 || slice.width <= 0 ||
+            (hidden | inter | slice.offset | slice.width) % 128 ||
+            unsigned(slice.offset) + unsigned(slice.width) > inter)
+            throw std::invalid_argument("invalid FITQ expert slice");
+        padded = std::max(padded, unsigned(slice.width));
+    }
     safetensors::MappedShard shard;
     Tensors tensors;
     std::string error;
@@ -92,12 +112,12 @@ void load_fitq(const std::string& directory, unsigned layer, unsigned rank, cons
     if (!shard.open(path, tensors, {}, &error)) throw std::runtime_error(error);
     std::vector<uint8_t> gu, down;
     fitq10::SignDigest shared{};
-    for (unsigned i = 0; i < 128; ++i) {
-        const auto key = "layers." + id + ".ffn.experts." + std::to_string(rank * 128 + i) + ".";
-        const auto gate = pack(tensors, key, true, gu, clamp_limit);
+    for (unsigned i = 0; i < local.size(); ++i) {
+        const auto key = "layers." + id + ".ffn.experts." + std::to_string(local[i].global_expert) + ".";
+        const auto gate = pack(tensors, key, true, gu, clamp_limit, hidden, inter, local[i], padded);
         if (i && shared != gate.sign_in_digest) throw std::runtime_error("inconsistent input RHT " + key);
         shared = gate.sign_in_digest;
-        sink(i, {gate, pack(tensors, key, false, down, 0)});
+        sink(i, {gate, pack(tensors, key, false, down, 0, hidden, inter, local[i], padded)});
     }
 #ifdef __linux__
     madvise(const_cast<uint8_t*>(shard.base()), std::filesystem::file_size(path), MADV_DONTNEED);

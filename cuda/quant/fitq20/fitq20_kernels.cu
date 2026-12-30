@@ -1,21 +1,71 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "quant/fitq20/fitq20_linear.cuh"
-#include "quant/fitq20/fitq20_rht.cuh"
+#include "quant/fitq20/fitq20_prefill.cuh"
+#include "quant/fitq20/fitq20_grouped_prefill.cuh"
+#include "quant/fitq20/fitq20_expert_prefill.cuh"
+#include <cstdlib>
+#include <bit>
+#include "quant/fitq20/fitq20_moe.cuh"
+#include "quant/fitq20/fitq_decode_plan.hpp"
+#include "quant/fitq20/fitq_rht_block.cuh"
 #include "core/sm80_common.hpp"
 
 #include <algorithm>
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "quant/fitq20/fitq20_reuse_types.cuh"
+
 namespace hdlab::fitq20 {
+static thread_local DecodePolicy decode_policy{};
+DecodePolicy& decode_state() { return decode_policy; }
 namespace gpu {
+
+// FP32 projection storage may be a full global row or just one shared tile.
+// Round both inputs before signing/clamping, exactly as at the old BF16 boundary.
+struct RoutedInput {
+    const float *gate, *up;
+    const Fitq20ExpertSlot* expert;
+    unsigned first;
+};
+
+template<bool SwiGLU>
+__device__ __forceinline__ float4 load_epilogue4(RoutedInput input, uint32_t, uint32_t col4,
+                                                 const uint32_t* signs, const __nv_bfloat16*, float limit) {
+    static_assert(SwiGLU);
+    const float4 g = reinterpret_cast<const float4*>(input.gate)[col4];
+    const float4 u = reinterpret_cast<const float4*>(input.up)[col4];
+    const unsigned base = input.first + col4 * 4;
+    auto activate = [&](float gate, float up, unsigned j) {
+        const bool live = active_column(*input.expert, j);
+        gate = __bfloat162float(__float2bfloat16_rn(live ? gate : 0.f));
+        up = __bfloat162float(__float2bfloat16_rn(live ? up : 0.f));
+        return swiglu_bf16(gate, apply_sign_bit(up, signs, j), limit);
+    };
+    return make_float4(activate(g.x, u.x, base), activate(g.y, u.y, base + 1),
+                       activate(g.z, u.z, base + 2), activate(g.w, u.w, base + 3));
+}
+
+// Share the RHT and Block-A8 reductions with ordinary input quantization.
+// Compile out the activation entirely for the original linear path.
+template<bool SwiGLU>
+__device__ __forceinline__ float4 load_epilogue4(MatrixView input, uint32_t row, uint32_t col4,
+                                                 const uint32_t* signs, const __nv_bfloat16* up,
+                                                 float limit) {
+    if constexpr (!SwiGLU) return load_signed_input4(input, row, col4, signs);
+    float4 g = load_signed_input4(input, row, col4, nullptr);
+    input.data = const_cast<__nv_bfloat16*>(up);
+    float4 u = load_signed_input4(input, row, col4, signs);
+    // Applying the sign to up commutes with the symmetric clamp.
+    auto activate = [limit](float gate, float value) { return swiglu_bf16(gate, value, limit); };
+    return make_float4(activate(g.x, u.x), activate(g.y, u.y), activate(g.z, u.z), activate(g.w, u.w));
+}
 
 // Fast 1-CTA-per-row RHT + Block-128 A8 kernel for rot_in <= 128 and b_a8 == 128.
 // Zero SMEM for RHT, exact per-128-block amax/scale/sum_a, computes exact row weighted_sum.
-__global__ __launch_bounds__(256, 4)
-void rht_a8_fast128_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
-                           uint32_t rot_in, RhtA8Rows out) {
-    const uint32_t row = blockIdx.x;
+template<bool SwiGLU, class Input>
+__device__ __forceinline__ void rht_a8_fast128_row(uint32_t row, Input input, const uint32_t* __restrict__ sign_in,
+                           uint32_t rot_in, RhtA8Rows out, const __nv_bfloat16* up, float limit) {
     if (row >= out.rows) return;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
@@ -26,24 +76,9 @@ void rht_a8_fast128_kernel(MatrixView input, const uint32_t* __restrict__ sign_i
     float local_wsum = 0.0f;
     for (uint32_t b = warp; b < n_blocks; b += 8u) {
         const uint32_t col4 = b * 32u + lane;
-        float4 v = load_signed_input4(input, row, col4, sign_in);
-        warp_fwht_128(v, lane, rot_in);
-        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-        amax = fmaxf(amax, 1e-8f);
-        const float s_inv = __fdiv_rn(127.0f, amax);
-        const float scale = __fdiv_rn(amax, 127.0f);
-        int32_t sum_a = 0;
-        xq_u32[col4] = pack_a8_4(v, s_inv, sum_a);
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            sum_a += __shfl_xor_sync(0xffffffffu, sum_a, off);
-        if (lane == 0u) {
-            sc_row[b] = scale;
-            local_wsum = __fadd_rn(local_wsum, __fmul_rn(scale, __int2float_rn(sum_a)));
-        }
+        float4 v = load_epilogue4<SwiGLU>(input, row, col4, sign_in, up, limit);
+        const float term = quantize_rht128(v, lane, rot_in, xq_u32 + col4, sc_row + b);
+        if (lane == 0u) local_wsum = __fadd_rn(local_wsum, term);
     }
     __shared__ float warp_wsum[8];
     if (lane == 0u) warp_wsum[warp] = local_wsum;
@@ -55,6 +90,13 @@ void rht_a8_fast128_kernel(MatrixView input, const uint32_t* __restrict__ sign_i
             acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off));
         if (lane == 0u) out.weighted_sum[row] = acc;
     }
+}
+
+template<bool SwiGLU = false>
+__global__ __launch_bounds__(256, 4)
+void rht_a8_fast128_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
+                           uint32_t rot_in, RhtA8Rows out, const __nv_bfloat16* up = nullptr, float limit = 0.f) {
+    rht_a8_fast128_row<SwiGLU>(blockIdx.x, input, sign_in, rot_in, out, up, limit);
 }
 
 // General RHT + Block-A8 kernel supporting arbitrary rot_in (up to 8192) and arbitrary b_a8 (>= 16, power of 2).
@@ -298,11 +340,10 @@ void rht_a8_4096_kernel(MatrixView input, const uint32_t* __restrict__ sign_in, 
     }
 }
 
-__global__ __launch_bounds__(256, 2)
-void rht_a8_wide_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
-                        uint32_t rot_in, RhtA8Rows out) {
+template<bool SwiGLU, class Input>
+__device__ __forceinline__ void rht_a8_wide_row(uint32_t row, Input input, const uint32_t* __restrict__ sign_in,
+                        uint32_t rot_in, RhtA8Rows out, const __nv_bfloat16* up, float limit) {
     extern __shared__ float smem[];
-    const uint32_t row = blockIdx.x;
     if (row >= out.rows) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -324,7 +365,7 @@ void rht_a8_wide_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
         const uint32_t base4 = base >> 2;
         if (rot_in <= 128u) {
             for (uint32_t i4 = tid; i4 < padded4; i4 += 256u) {
-                float4 v = (i4 < chunk4) ? load_signed_input4(input, row, base4 + i4, sign_in)
+                float4 v = (i4 < chunk4) ? load_epilogue4<SwiGLU>(input, row, base4 + i4, sign_in, up, limit)
                                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 warp_fwht_128(v, lane, rot_in);
                 if (i4 < chunk4) sm4[i4] = v;
@@ -332,7 +373,7 @@ void rht_a8_wide_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
             __syncthreads();
         } else {
             for (uint32_t i4 = tid; i4 < chunk4; i4 += 256u) {
-                float4 v = load_signed_input4(input, row, base4 + i4, sign_in);
+                float4 v = load_epilogue4<SwiGLU>(input, row, base4 + i4, sign_in, up, limit);
                 const float x0 = __fadd_rn(v.x, v.y), x1 = __fsub_rn(v.x, v.y);
                 const float x2 = __fadd_rn(v.z, v.w), x3 = __fsub_rn(v.z, v.w);
                 v = make_float4(__fadd_rn(x0, x2), __fadd_rn(x1, x3),
@@ -463,14 +504,20 @@ void rht_a8_wide_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
     }
 }
 
+template<bool SwiGLU = false>
+__global__ __launch_bounds__(256, 2)
+void rht_a8_wide_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
+                        uint32_t rot_in, RhtA8Rows out, const __nv_bfloat16* up = nullptr, float limit = 0.f) {
+    rht_a8_wide_row<SwiGLU>(blockIdx.x, input, sign_in, rot_in, out, up, limit);
+}
+
 
 // Exact whole-token A8 kernel (b_a8 == K, arbitrary K % 16 == 0, any power-of-2 rot_in <= 8192).
 // Dynamic SMEM: (rot_in > 128) ? rot_in * sizeof(float) : 0.
-__global__ __launch_bounds__(256, 2)
-void rht_a8_whole_token_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
-                               uint32_t rot_in, RhtA8Rows out) {
+template<bool SwiGLU, class Input>
+__device__ __forceinline__ void rht_a8_whole_token_row(uint32_t row, Input input, const uint32_t* __restrict__ sign_in,
+                               uint32_t rot_in, RhtA8Rows out, const __nv_bfloat16* up, float limit) {
     extern __shared__ float smem[];
-    const uint32_t row = blockIdx.x;
     if (row >= out.rows) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -485,7 +532,7 @@ void rht_a8_whole_token_kernel(MatrixView input, const uint32_t* __restrict__ si
 
     const auto fwht_chunk_smem = [&](uint32_t base4, uint32_t rot4) {
         for (uint32_t i4 = tid; i4 < rot4; i4 += 256u) {
-            float4 v = load_signed_input4(input, row, base4 + i4, sign_in);
+            float4 v = load_epilogue4<SwiGLU>(input, row, base4 + i4, sign_in, up, limit);
             const float x0 = __fadd_rn(v.x, v.y), x1 = __fsub_rn(v.x, v.y);
             const float x2 = __fadd_rn(v.z, v.w), x3 = __fsub_rn(v.z, v.w);
             v = make_float4(__fadd_rn(x0, x2), __fadd_rn(x1, x3),
@@ -527,7 +574,7 @@ void rht_a8_whole_token_kernel(MatrixView input, const uint32_t* __restrict__ si
     if (rot_in <= 128u) {
         const uint32_t padded4 = (K4 + 31u) & ~31u;
         for (uint32_t i4 = tid; i4 < padded4; i4 += 256u) {
-            float4 v = (i4 < K4) ? load_signed_input4(input, row, i4, sign_in)
+            float4 v = (i4 < K4) ? load_epilogue4<SwiGLU>(input, row, i4, sign_in, up, limit)
                                  : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             warp_fwht_128(v, lane, rot_in);
             if (i4 < K4) {
@@ -569,7 +616,7 @@ void rht_a8_whole_token_kernel(MatrixView input, const uint32_t* __restrict__ si
     if (rot_in <= 128u) {
         const uint32_t padded4 = (K4 + 31u) & ~31u;
         for (uint32_t i4 = tid; i4 < padded4; i4 += 256u) {
-            float4 v = (i4 < K4) ? load_signed_input4(input, row, i4, sign_in)
+            float4 v = (i4 < K4) ? load_epilogue4<SwiGLU>(input, row, i4, sign_in, up, limit)
                                  : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             warp_fwht_128(v, lane, rot_in);
             if (i4 < K4) {
@@ -601,6 +648,13 @@ void rht_a8_whole_token_kernel(MatrixView input, const uint32_t* __restrict__ si
             out.weighted_sum[row] = __fmul_rn(scale, ssum);
         }
     }
+}
+
+template<bool SwiGLU = false>
+__global__ __launch_bounds__(256, 2)
+void rht_a8_whole_token_kernel(MatrixView input, const uint32_t* __restrict__ sign_in,
+                               uint32_t rot_in, RhtA8Rows out, const __nv_bfloat16* up = nullptr, float limit = 0.f) {
+    rht_a8_whole_token_row<SwiGLU>(blockIdx.x, input, sign_in, rot_in, out, up, limit);
 }
 
 // Fused SwiGLU(gate, up) + RHT (rot_in <= 128) + Block-128 A8 quantization.
@@ -1217,12 +1271,9 @@ void fused_swiglu_rht_a8_wide_multicta_kernel(const __nv_bfloat16* __restrict__ 
 // Output unrotation for wide rot_out > 128 (up to 8192): y = D_out * (H_rot * y_tilde).
 // Supports separate FP32 src_in -> BF16 dst_out (zero premature BF16 rounding) or in-place FP32.
 // Dynamic SMEM: rot_out * sizeof(float).
-__global__ __launch_bounds__(256, 2)
-void apply_rot_out_wide_kernel(MatrixView src_in, MatrixView dst_out,
-                               const uint32_t* __restrict__ out_signs, uint32_t rot_out) {
+__device__ __forceinline__ void apply_rot_out_wide_row(uint32_t row, MatrixView src_in, MatrixView dst_out,
+                               const uint32_t* __restrict__ out_signs, uint32_t rot_out, uint32_t blk) {
     extern __shared__ float smem[];
-    const uint32_t row = blockIdx.y;
-    const uint32_t blk = blockIdx.x;
     if (row >= dst_out.rows) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -1295,6 +1346,12 @@ void apply_rot_out_wide_kernel(MatrixView src_in, MatrixView dst_out,
     }
 }
 
+__global__ __launch_bounds__(256, 2)
+void apply_rot_out_wide_kernel(MatrixView src_in, MatrixView dst_out,
+                               const uint32_t* __restrict__ out_signs, uint32_t rot_out) {
+    apply_rot_out_wide_row(blockIdx.y, src_in, dst_out, out_signs, rot_out, blockIdx.x);
+}
+
 
 static constexpr uint32_t M_CTA = 128u;
 
@@ -1345,9 +1402,9 @@ struct GroupLaunch {
 };
 static_assert(std::is_trivially_copyable_v<GroupLaunch>);
 
-template<Code C, uint32_t WN, uint32_t WK>
-__global__ __launch_bounds__(32 * WN * WK, (WN * WK <= 8u) ? 4 : ((WN * WK <= 16u) ? 2 : 1))
-void gemv_a8_kernel(const __grid_constant__ GroupLaunch grp, RhtA8Rows x) {
+template<Code C, uint32_t WN, uint32_t WK, class Group>
+__device__ __forceinline__ void gemv_a8_tile(const Group& grp, RhtA8Rows x,
+                                            uint32_t row_limit = UINT32_MAX) {
     static_assert(WN == 4u || WN == 8u);
     static_assert(WK == 1u || WK == 2u || WK == 4u);
     constexpr uint32_t CTA_ROWS = WN * 16u;
@@ -1370,7 +1427,8 @@ void gemv_a8_kernel(const __grid_constant__ GroupLaunch grp, RhtA8Rows x) {
     const uint32_t t = lane & 3u;
 
     const uint32_t nt = chunk * WN + wn;
-    const uint32_t n_tiles = w.rows >> 4;
+    // A rebased tile retains w.rows as the input-major pack stride.
+    const uint32_t n_tiles = min(w.rows, row_limit) >> 4;
     const bool valid_nt = (nt < n_tiles);
     constexpr bool use_plan = (C != Code::plain8 && geometry(C).W <= 32u);
     struct EmptyPlan {
@@ -1571,13 +1629,19 @@ void gemv_a8_kernel(const __grid_constant__ GroupLaunch grp, RhtA8Rows x) {
         cta_fwht_out128(smem_out, tid, w.rot_out);
         if (tid < M_CTA) {
             const uint32_t r = r_base + tid;
-            if (r < w.rows) {
+            if (r < min(w.rows, row_limit)) {
                 float y = __fmul_rn(smem_out[tid], rsqrtf(static_cast<float>(w.rot_out)));
                 y = apply_sign_bit(y, w.out_signs, r);
                 write_matrix_elem(out, 0u, r, y);
             }
         }
     }
+}
+
+template<Code C, uint32_t WN, uint32_t WK>
+__global__ __launch_bounds__(32 * WN * WK, (WN * WK <= 8u) ? 4 : ((WN * WK <= 16u) ? 2 : 1))
+void gemv_a8_kernel(const __grid_constant__ GroupLaunch grp, RhtA8Rows x) {
+    gemv_a8_tile<C, WN, WK>(grp, x);
 }
 
 // ============================================================================
@@ -2166,6 +2230,15 @@ void linear_a16_plain8_tc_kernel(const __grid_constant__ Fitq20Weight w, MatrixV
     }
 }
 
+// Device lambdas cannot be instantiated by the host launch dispatcher.
+template<unsigned I = 0, class Fn>
+__device__ __forceinline__ DispatchStatus dispatch_tile(Code code, Fn&& fn) {
+    if (code == static_cast<Code>(I)) return fn.template operator()<static_cast<Code>(I)>();
+    if constexpr (I < static_cast<unsigned>(Code::plain8))
+        return dispatch_tile<I + 1>(code, fn);
+    return DispatchStatus::Invalid;
+}
+
 template<class Fn>
 DispatchStatus dispatch_code(Code c, Fn&& fn) {
     switch (c) {
@@ -2251,6 +2324,8 @@ DispatchStatus maybe_rot_out_wide(const Fitq20Weight& w, MatrixView src_in, Matr
 }
 
 #include "quant/fitq20/fitq20_sm80.cuh"
+#include "quant/fitq20/fitq_independent.cuh"
+#include "quant/fitq20/fitq_split.cuh"
 
 } // namespace gpu
 
@@ -2336,22 +2411,41 @@ DispatchStatus repack_to_sm80(const void* src_canonical, void* dst_sm80,
     return repack_packed_kstrip_sm80(src_canonical, dst_sm80, code, rows, cols, 0u, cols >> 6, stream_ptr);
 }
 
+// Set before engine initialization and keep constant across graph capture/replay.
+static bool deterministic_moe() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("HDLAB_FITQ20_DETERMINISTIC_MOE");
+        return env && *env == '1';
+    }();
+    return enabled;
+}
+static bool init_m1_residency(M1Residency& m1);
+
+bool configure_reuse();
+
 DispatchStatus init_gpu() {
+    if (!configure_reuse()) return DispatchStatus::Invalid;
+    if (!init_m1_residency(decode_policy.m1)) return DispatchStatus::Invalid;
+    int resident = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, gpu::split_product<Code::plain8, 1>,
+                                                      256, 0) != cudaSuccess || resident < 1)
+        return DispatchStatus::Invalid;
+    decode_policy.resident = unsigned(resident);
     auto cfg = [](const void* fn, size_t smem = 0u) -> bool {
         return configure_sm80_kernel_attrs(fn, smem) == cudaSuccess;
     };
     auto cfg_stream = [](const void* fn, int carveout = 25) -> bool {
         return fn && cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout) == cudaSuccess;
     };
-    if (!cfg(reinterpret_cast<const void*>(gpu::rht_a8_fast128_kernel)) ||
+    if (!cfg(reinterpret_cast<const void*>(gpu::rht_a8_fast128_kernel<false>)) ||
         !cfg(reinterpret_cast<const void*>(gpu::rht_a8_512_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::rht_a8_512_multicta_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::rht_a8_4096_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::fused_swiglu_rht_a8_512_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::fused_swiglu_rht_a8_512_multicta_kernel)) ||
-        !cfg(reinterpret_cast<const void*>(gpu::rht_a8_wide_kernel)) ||
+        !cfg(reinterpret_cast<const void*>(gpu::rht_a8_wide_kernel<false>)) ||
         !cfg(reinterpret_cast<const void*>(gpu::rht_a8_wide_multicta_kernel)) ||
-        !cfg(reinterpret_cast<const void*>(gpu::rht_a8_whole_token_kernel)) ||
+        !cfg(reinterpret_cast<const void*>(gpu::rht_a8_whole_token_kernel<false>)) ||
         !cfg(reinterpret_cast<const void*>(gpu::fused_swiglu_rht_a8_fast128_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::fused_swiglu_rht_a8_wide_kernel)) ||
         !cfg(reinterpret_cast<const void*>(gpu::fused_swiglu_rht_a8_wide_multicta_kernel)) ||
@@ -2388,6 +2482,14 @@ DispatchStatus init_gpu() {
             if (!ok || !cfg_stream(reinterpret_cast<const void*>(gpu::sm80::stream_imma_sm80_kernel<C, 4u, 2u>)))
                 return DispatchStatus::Invalid;
         }
+        if constexpr (geometry(C).W > 48u) {
+            if (!ok || !cfg(reinterpret_cast<const void*>(gpu::sm80::prefill_imma_sm80_kernel<C, 64u>)))
+                return DispatchStatus::Invalid;
+        }
+        if constexpr (geometry(C).W <= 48u) {
+            if (!ok || !cfg(reinterpret_cast<const void*>(gpu::sm80::prefill_imma_sm80_block_kernel<C, 64u>)))
+                return DispatchStatus::Invalid;
+        }
         if constexpr (geometry(C).W <= 28u) {
             if (!ok || !cfg(reinterpret_cast<const void*>(gpu::sm80::prefill_imma_sm80_block_kernel<C, 128u>)))
                 return DispatchStatus::Invalid;
@@ -2413,6 +2515,20 @@ DispatchStatus prequant_rht_a8(MatrixView input, const uint32_t* sign_in, uint32
     if (b_a8 < 16u || (b_a8 % 16u) != 0u || (input.columns % b_a8) != 0u) return DispatchStatus::Invalid;
     if (b_a8 > 131072u || (!whole_token && ((b_a8 & (b_a8 - 1u)) != 0u || b_a8 > 8192u)))
         return DispatchStatus::Unsupported;
+    // Consume only an exact signed basis and a contiguous subview. The
+    // submitting scope clears the binding when the activation is overwritten.
+    const auto& cache = decode_policy.prepacked;
+    if (decode_policy.source && input.dtype == Dtype::Bf16 && b_a8 == 128 &&
+        input.columns == cache.cols && sign_in == decode_policy.signs && rot_in == decode_policy.rotation &&
+        input.stride_bytes == 2ull * input.columns && input.rows <= cache.rows) {
+        const auto offset = uintptr_t(input.data) - uintptr_t(decode_policy.source);
+        if (offset <= (cache.rows - input.rows) * input.stride_bytes && !(offset % input.stride_bytes)) {
+            out = a8_row(cache, unsigned(offset / input.stride_bytes), input.columns, 128);
+            out.rows = input.rows;
+            ++decode_policy.prepacked_hits;
+            return DispatchStatus::Ok;
+        }
+    }
     if (!bind_rht_workspace(scratch, input.rows, input.columns, b_a8, out))
         return DispatchStatus::Capacity;
 
@@ -2452,6 +2568,31 @@ DispatchStatus prequant_rht_a8(MatrixView input, const uint32_t* sign_in, uint32
         }
     }
     return (cudaGetLastError() == cudaSuccess) ? DispatchStatus::Ok : DispatchStatus::Invalid;
+}
+
+DispatchStatus prequant_clamped_swiglu_rht_a8(const void* gate, const void* up,
+                                              uint32_t rows, uint32_t cols, float limit,
+                                              const uint32_t* sign_in, uint32_t rot_in,
+                                              uint32_t b_a8, Workspace scratch, RhtA8Rows& out) {
+    if (!gate || !up || !rows || !cols || !std::isfinite(limit) ||
+        ((uintptr_t(gate) | uintptr_t(up)) & 7u)) return DispatchStatus::Invalid;
+    if (!b_a8) b_a8 = cols;
+    if (!rot_in || (rot_in & (rot_in - 1)) || rot_in > 8192 || cols % rot_in ||
+        b_a8 % 16 || cols % b_a8 || b_a8 > 131072 ||
+        (b_a8 != cols && (b_a8 > 8192 || (b_a8 & (b_a8 - 1))))) return DispatchStatus::Unsupported;
+    if (!bind_rht_workspace(scratch, rows, cols, b_a8, out)) return DispatchStatus::Capacity;
+    MatrixView g{const_cast<void*>(gate), 2ull * rows * cols, 2ull * cols, rows, cols, 8, Dtype::Bf16};
+    auto u = static_cast<const __nv_bfloat16*>(up);
+    auto st = static_cast<cudaStream_t>(scratch.stream);
+    if (rot_in <= 128 && b_a8 == 128)
+        gpu::rht_a8_fast128_kernel<true><<<rows, 256, 0, st>>>(g, sign_in, rot_in, out, u, limit);
+    else if (b_a8 == cols && (b_a8 > 8192 || (b_a8 & (b_a8 - 1))))
+        gpu::rht_a8_whole_token_kernel<true><<<rows, 256, rot_in * sizeof(float), st>>>(
+            g, sign_in, rot_in, out, u, limit);
+    else
+        gpu::rht_a8_wide_kernel<true><<<rows, 256, std::max(rot_in, b_a8) * sizeof(float), st>>>(
+            g, sign_in, rot_in, out, u, limit);
+    return cudaGetLastError() == cudaSuccess ? DispatchStatus::Ok : DispatchStatus::Invalid;
 }
 
 DispatchStatus prequant_swiglu_rht_a8(const void* gate_bf16, const void* up_bf16,
@@ -2543,6 +2684,8 @@ DispatchStatus linear_prequant(const RhtA8Rows& x, const Fitq20Weight& w, Matrix
         grp.tab.count = 1u;
         grp.tab.segments[0] = {w, proj_out};
         grp.chunk_end[0] = n_chunks128;
+        const auto split = gpu::try_split(grp.tab, x, sms, f32_out_scratch, f32_out_scratch_bytes, st, false);
+        if (split != DispatchStatus::Unsupported) return split;
         auto launch_sm80 = [&]<Code C>() -> DispatchStatus {
             if (M <= 8u) {
                 const bool use_wk4 = (x.num_blocks >= 4u) &&
@@ -2585,6 +2728,20 @@ DispatchStatus linear_prequant(const RhtA8Rows& x, const Fitq20Weight& w, Matrix
                         m_tiles128_u64 <= 65535ull &&
                         uint64_t(n_chunks128) * m_tiles128_u64 >= min_ctas) {
                         gpu::sm80::prefill_imma_sm80_block_kernel<C, 128u><<<dim3(n_chunks128, static_cast<uint32_t>(m_tiles128_u64), 1u), 256u, 0, st>>>(grp, x);
+                        ran = true;
+                    }
+                }
+                // Count waves per panel. Three K64 stages fit the wide
+                // packets without an opt-in shared memory allocation.
+                if (!ran && sms && M >= 64 && !(w.rows & 127)) {
+                    const uint64_t tiles = (uint64_t(M) + 63) / 64;
+                    if (!ran && tiles <= 65535 && n_chunks128 * tiles >= sms) {
+                        if constexpr (geometry(C).W <= 48u)
+                            gpu::sm80::prefill_imma_sm80_block_kernel<C,64u>
+                                <<<dim3(n_chunks128, unsigned(tiles)),256,0,st>>>(grp, x);
+                        else
+                            gpu::sm80::prefill_imma_sm80_kernel<C,64u>
+                                <<<dim3(n_chunks128, unsigned(tiles)),256,0,st>>>(w, x, proj_out);
                         ran = true;
                     }
                 }
@@ -2735,6 +2892,34 @@ DispatchStatus linear_a16(MatrixView input, const Fitq20Weight& w, MatrixView ou
     return gpu::dispatch_code(w.code, launch);
 }
 
+DispatchStatus linear_columns(MatrixView input, const Fitq20Weight& w, unsigned begin,
+                              MatrixView output, Workspace ws, unsigned sms) {
+    using S = DispatchStatus;
+    if (!column_window_supported(w, begin, input.columns) || !input.rows ||
+        !gpu::valid_matrix_view(output, input.rows, w.rows)) return S::Invalid;
+    RhtA8Rows x{};
+    auto rc = prequant_rht_a8(input, w.sign_in ? w.sign_in + begin / 32 : nullptr,
+                               w.rot_in, 128, ws, x);
+    if (rc != S::Ok) return rc;
+    SegTab tab{};
+    tab.count = 1;
+    tab.segments[0] = {w, output};
+    // The tile uses x.cols as logical K and w.cols as the storage pitch.
+    tab.segments[0].weight.data = static_cast<const uint8_t*>(w.data) +
+                                    uint64_t(begin) * 2 * geometry(w.code).W;
+    auto stream = static_cast<cudaStream_t>(ws.stream);
+    const auto used = rht_workspace_bytes(input.rows, input.columns);
+    if (ws.bytes > used) {
+        rc = gpu::try_split(tab, x, sms, static_cast<uint8_t*>(ws.data)+used, ws.bytes-used, stream, false, true);
+        if (rc != S::Unsupported) return rc;
+    }
+    const dim3 grid(w.rows/128, (input.rows+7)/8);
+    return gpu::dispatch_code(w.code, [&]<Code C>() {
+        gpu::independent_stream<C,1,1><<<grid,256,0,stream>>>(tab,x,false);
+        return cudaGetLastError() == cudaSuccess ? S::Ok : S::Invalid;
+    });
+}
+
 DispatchStatus linear(MatrixView input, const Fitq20Weight& w, MatrixView output,
                       Workspace scratch, unsigned sms,
                       void* f32_out_scratch, uint64_t f32_out_scratch_bytes) {
@@ -2772,7 +2957,7 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
         const Dtype dt0 = s0.output.dtype;
         const bool sm80_prefill_cand = (layout0 == 1u && x.rows >= 96u && x.b_a8 == 128u &&
                                         geometry(code0).W <= 28u);
-        bool fusable = (((layout0 == 1u) ? (x.rows <= 16u) : (x.rows <= 8u)) || sm80_prefill_cand) &&
+        bool fusable = (((layout0 == 1u) ? (x.rows <= (decode_policy.split ? 64u : 16u)) : (x.rows <= 8u)) || sm80_prefill_cand) &&
                        (layout0 <= 1u) &&
                        (dt0 == Dtype::Bf16 || dt0 == Dtype::F32) &&
                        (layout0 == 1u ? (x.b_a8 == 128u && (reinterpret_cast<uintptr_t>(x.xq) & 15u) == 0u)
@@ -2802,6 +2987,8 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
         if (fusable) {
             auto st = static_cast<cudaStream_t>(stream_ptr);
             const uint32_t M = x.rows;
+            const auto split = gpu::try_split(tab, x, sms, f32_out_scratch, f32_out_scratch_bytes, st, false);
+            if (split != DispatchStatus::Unsupported) return split;
             if (layout0 == 1u) {
                 gpu::GroupLaunch grp{};
                 grp.tab = tab;
@@ -2929,6 +3116,77 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
     return DispatchStatus::Ok;
 }
 
+DispatchStatus linear_bases(MatrixView input, const SegTab& tab, RhtA8Rows staging, Workspace partial, unsigned sms, M1Pack pack) {
+    using S = DispatchStatus;
+    if (!decode_policy.split || tab.count != 2 || staging.rows != 2 * input.rows ||
+        input.dtype != Dtype::Bf16 || input.columns != staging.cols || staging.b_a8 != 128 ||
+        input.rows > 64 || !gpu::valid_matrix_view(input, input.rows, input.columns)) return S::Unsupported;
+    for (unsigned i = 0; i < tab.count; ++i) {
+        const auto& w = tab.segments[i].weight;
+        if (!w.valid() || w.layout != 1 || w.cols != input.columns || w.rot_in > 128 ||
+            !w.rot_in || w.rot_out > 128 || w.a8_block_size != 128 || w.rows % 128 ||
+            w.code != tab.segments[0].weight.code || w.rows > tab.segments[0].weight.rows ||
+            !gpu::valid_matrix_view(tab.segments[i].output, input.rows, w.rows)) return S::Unsupported;
+    }
+    auto st = static_cast<cudaStream_t>(partial.stream);
+    staging.rows = input.rows;
+    const auto& w = tab.segments[0].weight;
+    unsigned skip = input.data == decode_policy.source && staging.xq == decode_policy.prepacked.xq &&
+        staging.scales == decode_policy.prepacked.scales && staging.weighted_sum == decode_policy.prepacked.weighted_sum &&
+        w.sign_in == decode_policy.signs && w.rot_in == decode_policy.rotation;
+    const auto& second = tab.segments[1].weight;
+    if (skip && input.rows == decode_policy.prepacked.rows &&
+        second.sign_in == decode_policy.second_signs && second.rot_in == decode_policy.second_rotation) ++skip;
+    decode_policy.prepacked_hits += skip;
+    if (skip < tab.count) {
+        gpu::pack_bases<<<dim3(input.rows, tab.count - skip),256,0,st>>>(tab, input, staging, skip);
+        if (cudaGetLastError() != cudaSuccess) return S::Invalid;
+    }
+    return gpu::try_split(tab, staging, sms, partial.data, partial.bytes, st, true, false, pack.norm ? pack : M1Pack{});
+}
+
+DispatchStatus linear_independent(MatrixView input, const SegTab& tab, Workspace scratch, unsigned sms, M1Pack pack) {
+    using S = DispatchStatus;
+    if (tab.count < 2 || tab.count > 8 || !input.rows || input.rows > 64 ||
+        !tab.cols || tab.cols % 128 || tab.a8_block_size != 128 || !tab.rot_in || tab.rot_in > 128 ||
+        (tab.rot_in & (tab.rot_in - 1)) || input.dtype != Dtype::Bf16 ||
+        input.columns != uint64_t(tab.cols) * tab.count || !gpu::valid_matrix_view(input, input.rows, input.columns))
+        return S::Unsupported;
+    const auto& first = tab.segments[0].weight;
+    for (unsigned i = 0; i < tab.count; ++i) {
+        const auto& w = tab.segments[i].weight;
+        if (!w.valid() || !can_repack_sm80(w.code, w.rows, w.cols) || (uintptr_t(w.data) & 15) ||
+            !w.rot_out || (w.rot_out & (w.rot_out - 1)) || w.rows % w.rot_out ||
+            !gpu::valid_matrix_view(tab.segments[i].output, input.rows, w.rows) ||
+            w.layout != 1 || w.rows != first.rows || w.code != first.code || w.rot_out != first.rot_out ||
+            w.rot_out > 128 || w.cols != tab.cols || w.sign_in != tab.sign_in ||
+            w.rot_in != tab.rot_in || w.a8_block_size != 128) return S::Unsupported;
+    }
+    RhtA8Rows x{};
+    if (!bind_rht_workspace(scratch, input.rows * tab.count, tab.cols, 128, x)) return S::Unsupported;
+    auto st = static_cast<cudaStream_t>(scratch.stream);
+    input.columns = tab.cols;
+    x.rows = input.rows;
+    gpu::independent_rht<<<dim3(input.rows, tab.count), 256, 0, st>>>(input, tab.sign_in, tab.rot_in, x);
+    if (cudaGetLastError() != cudaSuccess) return S::Invalid;
+    const auto used = rht_workspace_bytes(x.rows * tab.count, x.cols);
+    const auto rc = gpu::try_split(tab, x, sms, static_cast<uint8_t*>(scratch.data) + used,
+                                   scratch.bytes - used, st, true, false, pack.norm ? M1Pack{} : pack);
+    if (rc != S::Unsupported) return rc;
+    const dim3 grid((first.rows + 127) / 128, tab.count * ((x.rows + 7) / 8));
+    const bool split = sms && grid.x * grid.y <= 2ull * sms && x.num_blocks > 1;
+    return gpu::dispatch_code(first.code, [&]<Code C>() {
+        auto run = [&]<unsigned NT>() {
+            if (split)
+                gpu::independent_stream<C, 2, NT><<<grid, 512, 0, st>>>(tab, x);
+            else
+                gpu::independent_stream<C, 1, NT><<<grid, 256, 0, st>>>(tab, x);
+        };
+        run.template operator()<1>();
+        return cudaGetLastError() == cudaSuccess ? S::Ok : S::Invalid;
+    });
+}
+
 DispatchStatus linear_group(MatrixView input, const SegTab& tab, Workspace scratch,
                             unsigned sms,
                             void* f32_out_scratch, uint64_t f32_out_scratch_bytes) {
@@ -2960,3 +3218,605 @@ DispatchStatus linear_group(MatrixView input, const SegTab& tab, Workspace scrat
 }
 
 } // namespace hdlab::fitq20
+
+namespace hdlab::fitq20 {
+namespace gpu {
+struct DeviceRoutes {
+    const int *ids, *map;
+    const float* weights;
+    const Fitq20ExpertSlot* experts;
+    uint32_t count, k, h, d;
+
+    __device__ const Fitq20ExpertSlot* slot(unsigned s) const {
+        const int id = local_route(ids[s], map, count);
+        return id < 0 ? nullptr : experts + id;
+    }
+};
+
+// A single-segment adapter keeps the ordinary decode tile's segment
+// lookup compile-time constant without materializing an eight-entry table.
+struct SingleProjection {
+    struct {
+        enum { count = 1 };
+        Segment segments[1];
+    } tab;
+    unsigned chunk_end[1];
+};
+
+__global__ void routed_projection(DeviceRoutes routes, RhtA8Rows a, float* output, bool down) {
+    const unsigned s = blockIdx.y;
+    const auto* e = routes.slot(s);
+    if (!e) return;
+    const auto& w = down ? e->down : blockIdx.z ? e->up : e->gate;
+    if (blockIdx.x * 128 >= w.rows) return;
+    const unsigned pitch = down ? routes.h : routes.d;
+    float* dst = output + size_t(down ? s : 2*s + blockIdx.z) * pitch;
+    MatrixView out{dst, 4ull * pitch, 4ull * pitch, 1, w.rows, 16, Dtype::F32};
+    auto x = a8_row(a, down ? s : s / routes.k, w.cols, down ? w.a8_block_size : a.b_a8);
+    SingleProjection group{{{{w, out}}}, {}};
+    dispatch_device(w.code, [&]<Code C>() {
+        if (w.layout) sm80::stream_imma_sm80_tile<C, 1, 1>(group, x);
+        else gemv_a8_tile<C, 8, 1>(group, x);
+        return DispatchStatus::Ok;
+    });
+}
+
+// The streaming tile handles rotations through 128. Wider inverse RHTs
+// must finish in FP32 before crossing the BF16 projection boundary.
+__global__ void routed_unrotate(DeviceRoutes routes, float* output, bool down) {
+    const unsigned s = blockIdx.y;
+    const auto* e = routes.slot(s);
+    if (!e) return;
+    const auto& w = down ? e->down : blockIdx.z ? e->up : e->gate;
+    if (w.rot_out <= 128 || blockIdx.x * w.rot_out >= w.rows) return;
+    const unsigned pitch = down ? routes.h : routes.d;
+    float* dst = output + size_t(down ? s : 2*s + blockIdx.z) * pitch;
+    MatrixView v{dst, 4ull * pitch, 4ull * pitch, 1, w.rows, 16, Dtype::F32};
+    apply_rot_out_wide_row(0, v, v, w.out_signs, w.rot_out, blockIdx.x);
+}
+
+struct DownBasis {
+    const uint32_t* signs;
+    unsigned rot;
+
+    __device__ DownBasis resolve(const Fitq20Weight& down) const {
+        return down.sign_in || down.rot_in == 1 ? DownBasis{down.sign_in, down.rot_in} : *this;
+    }
+
+    __device__ bool tile_local(const Fitq20ExpertSlot& e) const {
+        return e.gate.rot_out <= 128 && e.up.rot_out <= 128 && rot <= 128 &&
+               e.down.a8_block_size == 128 && e.gate.rows % 128 == 0;
+    }
+};
+
+#include "quant/fitq20/fitq_decode_tiles.cuh"
+#include "quant/fitq20/fitq_grouped_decode.cuh"
+#include "quant/fitq20/fitq20_stream_codec.cuh"
+#include "quant/fitq20/fitq20_block_a8_stream.cuh"
+
+// The existing decode tiles address both weights and output by blockIdx.x.
+// Launch with x=0 and rebase to tile z so the output can be a real 128-float
+// shared array. Preserve the original K-tile stride for input-major packs.
+__device__ __noinline__ void project_gate_up_tile(const Fitq20Weight& weight, RhtA8Rows x,
+                                                   unsigned tile, float* dst) {
+    const unsigned first = tile * 128;
+    const unsigned remaining = weight.rows - first;
+    MatrixView out{dst, 512, 512, 1, min(remaining, 128u), 16, Dtype::F32};
+    dispatch_device(weight.code, [&]<Code C>() {
+        auto w = weight;
+        w.s_row += first;
+        if (w.out_signs) w.out_signs += first / 32;
+        constexpr unsigned words = geometry(C).W;
+        if (w.layout) {
+            w.data = static_cast<const uint32_t*>(w.data) + size_t(tile) * (w.cols >> 6) * 32 * words;
+            w.rows = remaining;
+        } else if constexpr (C == Code::plain8) {
+            w.data = static_cast<const uint8_t*>(w.data) + size_t(first) * w.cols;
+        } else {
+            w.data = static_cast<const uint32_t*>(w.data) + size_t(tile) * 8 * words;
+        }
+        SingleProjection group{{{{w, out}}}, {}};
+        if (w.layout) sm80::stream_imma_sm80_tile<C, 1, 1>(group, x);
+        else gemv_a8_tile<C, 8, 1>(group, x, remaining);
+        return DispatchStatus::Ok;
+    });
+}
+
+__global__ __launch_bounds__(256, 2)
+void routed_gate_up_swiglu_a8(DeviceRoutes routes, RhtA8Rows input, RhtA8Rows a,
+                              float* fallback, float limit, DownBasis basis) {
+    const unsigned s = blockIdx.y, b = blockIdx.z, first = b * 128;
+    const auto* e = routes.slot(s);
+    if (!e || first >= e->gate.rows) return;
+    basis = basis.resolve(e->down);
+    const bool fuse = basis.tile_local(*e);
+    const auto x = a8_row(input, s / routes.k, e->gate.cols, input.b_a8);
+    __shared__ alignas(16) float tile[2][128];
+    // Reuse the same decode implementation and its shared unrotation storage
+    // for both codebooks. Nonlocal rotations still need the FP32 row path.
+    #pragma unroll 1
+    for (unsigned plane = 0; plane < 2; ++plane) {
+        float* dst = fuse ? tile[plane] : fallback + size_t(2 * s + plane) * routes.d + first;
+        project_gate_up_tile(plane ? e->up : e->gate, x, b, dst);
+        __syncthreads();
+    }
+    if (!fuse || threadIdx.x >= 32) return;
+    const unsigned lane = threadIdx.x;
+    const RoutedInput gu{tile[0], tile[1], e, first};
+    const float4 v = load_epilogue4<true>(gu, 0, lane, basis.signs, nullptr, limit);
+    auto dst = a8_row(a, s, e->gate.rows, 128);
+    const float term = quantize_rht128(v, lane, basis.rot,
+        reinterpret_cast<uint32_t*>(dst.xq + first) + lane, dst.scales + b);
+    // Physical scale pitch is routes.d/16. Use its spare capacity for one
+    // weighted block sum per 128 values, avoiding unordered FP32 atomics.
+    if (lane == 0) dst.scales[dst.num_blocks + b] = term;
+}
+
+__global__ void routed_activation(DeviceRoutes routes, float* gu, RhtA8Rows a,
+                                  float limit, DownBasis basis, bool skinny) {
+    const unsigned s = blockIdx.x;
+    const auto* e = routes.slot(s);
+    if (!e) return;
+    const unsigned d = e->gate.rows;
+    auto dst = a8_row(a, s, d, e->down.a8_block_size);
+    const unsigned block = dst.b_a8;
+    basis = basis.resolve(e->down);
+    if (skinny && basis.tile_local(*e)) {
+        // Match the eight strided warp accumulators and XOR tree in
+        // rht_a8_fast128_row. No projection or activation data is reread.
+        const unsigned lane = threadIdx.x;
+        if (lane >= 32) return;
+        float acc = 0.f;
+        if (lane < 8)
+            for (unsigned b = lane; b < dst.num_blocks; b += 8)
+                acc = __fadd_rn(acc, dst.scales[dst.num_blocks + b]);
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1)
+            acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+        if (lane == 0) *dst.weighted_sum = acc;
+        return;
+    }
+    float* gate = gu + size_t(s) * 2 * routes.d;
+    // Skinny launches skip the separate gate/up unrotation grid. Only a
+    // fallback expert with a wide output basis needs these butterflies.
+    if (skinny) {
+        for (unsigned plane = 0; plane < 2; ++plane) {
+            const auto& w = plane ? e->up : e->gate;
+            if (w.rot_out <= 128) continue;
+            MatrixView v{gate + plane * routes.d, 4ull*d, 4ull*d, 1, d, 16, Dtype::F32};
+            for (unsigned b = 0; b < d / w.rot_out; ++b) {
+                apply_rot_out_wide_row(0, v, v, w.out_signs, w.rot_out, b);
+                __syncthreads();
+            }
+        }
+    }
+    const RoutedInput view{gate, gate + routes.d, e, 0};
+    if (block == 128 && basis.rot <= 128)
+        rht_a8_fast128_row<true>(0, view, basis.signs, basis.rot, dst, nullptr, limit);
+    else if (block == d && (block & (block - 1)))
+        rht_a8_whole_token_row<true>(0, view, basis.signs, basis.rot, dst, nullptr, limit);
+    else
+        rht_a8_wide_row<true>(0, view, basis.signs, basis.rot, dst, nullptr, limit);
+}
+
+__global__ void routed_combine(DeviceRoutes routes, const float* partial, MatrixView y) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= routes.h) return;
+    float sum = 0.f;
+    for (unsigned i = 0; i < routes.k; ++i) {
+        const unsigned s = blockIdx.y * routes.k + i;
+        if (!routes.slot(s)) continue;
+        const float v = __bfloat162float(__float2bfloat16_rn(partial[size_t(s) * routes.h + j]));
+        sum = __fadd_rn(sum, __fmul_rn(v, routes.weights[s]));
+    }
+    write_matrix_elem(y, blockIdx.y, j, sum);
+}
+
+// Pass small route batches by value. No device allocator, staging copy,
+// stream synchronization or lifetime dependency on a host route array.
+struct MoeBatch {
+    static constexpr unsigned capacity = 128;
+    uint32_t slot[capacity];
+    float weight[capacity];
+};
+
+template<bool Scatter>
+__global__ void moe_rows(const __grid_constant__ MoeBatch batch, MatrixView x, __nv_bfloat16* group,
+                         float* partial, unsigned start, unsigned top_k) {
+    const unsigned i = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= x.columns) return;
+    auto& value = group[size_t(start + i) * x.columns + col];
+    const unsigned slot = batch.slot[i];
+    if constexpr (Scatter) {
+        partial[size_t(slot) * x.columns + col] = batch.weight[i] * __bfloat162float(value);
+    } else {
+        const auto* row = static_cast<const uint8_t*>(x.data) + size_t(slot / top_k) * x.stride_bytes;
+        value = reinterpret_cast<const __nv_bfloat16*>(row)[col];
+    }
+}
+
+__global__ void moe_combine_rows(const float* partial, MatrixView y, unsigned top_k) {
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= y.columns) return;
+    for (size_t r = blockIdx.y; r < y.rows; r += gridDim.y) {
+        float value = 0.f;
+        for (unsigned j = 0; j < top_k; ++j) value += partial[(r * top_k + j) * y.columns + col];
+        auto* row = static_cast<uint8_t*>(y.data) + r * y.stride_bytes;
+        if (y.dtype == Dtype::F32) reinterpret_cast<float*>(row)[col] = value;
+        else reinterpret_cast<__nv_bfloat16*>(row)[col] = __float2bfloat16_rn(value);
+    }
+}
+} // namespace gpu
+
+static bool init_m1_residency(M1Residency& m1) {
+    auto query = [](auto fn, unsigned& blocks) {
+        int value = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&value, fn, 256, 0) != cudaSuccess || value < 1)
+            return false;
+        blocks = unsigned(value);
+        return true;
+    };
+    for (unsigned i = 0; i < unsigned(Code::invalid); ++i) {
+        auto rc = gpu::dispatch_code(Code(i), [&]<Code C>() {
+            return query(gpu::dense_m1<C>, m1.dense[i]) &&
+                   query(gpu::split_product<C,1,1>, m1.split[0][i]) &&
+                   query(gpu::independent_stream<C,1,1>, m1.direct[0][i]) &&
+                   query(gpu::split_product<C,1,2>, m1.split[1][i]) &&
+                   query(gpu::independent_stream<C,1,2>, m1.direct[1][i]) ? DispatchStatus::Ok : DispatchStatus::Invalid;
+        });
+        if (rc != DispatchStatus::Ok) return false;
+    }
+    return query(gpu::routed_stream_decode<true, false, true>, m1.gate[0]) &&
+           query(gpu::routed_stream_decode<true, true, true>, m1.gate[1]) &&
+           (deterministic_moe()
+                ? query(gpu::routed_stream_decode<false, false, false>, m1.down[0]) &&
+                  query(gpu::routed_stream_decode<false, true, false>, m1.down[1])
+                : query(gpu::routed_stream_decode<false, false, true>, m1.down[0]) &&
+                  query(gpu::routed_stream_decode<false, true, true>, m1.down[1]));
+}
+
+DispatchStatus moe_routed_forward_device(MatrixView x, MatrixView y, const int* topk_ids,
+    const int* expert_map, const float* topk_weights, const Fitq20ExpertSlot* d_experts,
+    uint32_t m, uint32_t top_k, uint32_t hidden, uint32_t max_inter_width, uint32_t local_experts,
+    float clamp_limit, const uint32_t* sign_in_gu, uint32_t rot_in_gu,
+    const uint32_t* sign_in_down, uint32_t rot_in_down, uint32_t b_a8,
+    Workspace scratch, cudaStream_t stream, unsigned decode_sms, RouteFamily low, const void** bf16_slots) {
+    if (bf16_slots) *bf16_slots = nullptr;
+    using S = DispatchStatus;
+    const auto need = moe_device_workspace_bytes(m, hidden, max_inter_width, top_k);
+    if (!need || !topk_ids || !expert_map || !topk_weights || !d_experts || !local_experts ||
+        !std::isfinite(clamp_limit) || !gpu::valid_matrix_view(x, m, hidden) ||
+        !gpu::valid_matrix_view(y, m, hidden) || x.dtype != Dtype::Bf16) return S::Invalid;
+    if (!scratch.data || scratch.bytes < need || (uintptr_t(scratch.data) & 255)) return S::Capacity;
+    const unsigned slots = m * top_k;
+    gpu::DeviceRoutes routes{topk_ids, expert_map, topk_weights, d_experts,
+                             local_experts, top_k, hidden, max_inter_width};
+    if (decode_policy.distinct)
+        gpu::count_local_experts<<<1,256,0,stream>>>(routes,slots,decode_policy.distinct);
+    auto* proj = static_cast<float*>(scratch.data);
+    const auto align = [](uint64_t n) { return (n + 255) & ~255ull; };
+    // Keep input and down A8 rows disjoint while skinny CTAs run concurrently.
+    // The former BF16 arena has 4 bytes/column. Packed bytes, one scale per
+    // 16 columns and a row sum take at most 1.5 bytes/column (d >= 16).
+    const size_t elements = size_t(slots) * max_inter_width;
+    auto* packed = reinterpret_cast<int8_t*>(scratch.data) +
+                   align(4ull * slots * std::max<uint64_t>(2ull * max_inter_width, hidden));
+    auto* scales = reinterpret_cast<float*>(packed + elements);
+    RhtA8Rows down_a{packed, scales, scales + elements / 16, slots, max_inter_width, 16, max_inter_width / 16};
+    auto* base = reinterpret_cast<uint8_t*>(packed) + align(4ull * elements);
+    Workspace ws{base, need - uint64_t(base - static_cast<uint8_t*>(scratch.data)), stream};
+    RhtA8Rows a{};
+    auto rc = prequant_rht_a8(x, sign_in_gu, rot_in_gu, b_a8, ws, a);
+    if (rc != S::Ok) return rc;
+    const unsigned tiles = (max_inter_width + 127) / 128;
+    const bool skinny = m <= 16 && tiles <= 65535;
+    const gpu::DownBasis basis{sign_in_down, rot_in_down};
+    const bool fast = decode_sms && b_a8 == 128 && rot_in_down <= 128 && slots <= DecodePolicy::ticket_count;
+    const bool grouped = m >= 2 && m <= 512 && decode_policy.grouped && fast;
+    if (!grouped && !(skinny && fast)) decode_policy.fallback_rows += m;
+    auto* tail = static_cast<uint8_t*>(scratch.data) + need;
+    const uint64_t available = scratch.bytes - need;
+    // The spare half of the padded A8 slab is disjoint from all scales and sums.
+    auto* groups = reinterpret_cast<gpu::RouteGroup*>(packed + 2 * elements);
+    auto* counters = fast && (skinny || grouped) ? decode_policy.counters(stream) : nullptr;
+    const bool stream8 = grouped && counters && decode_policy.stream8 && m <= 32 && low.gate && low.down;
+    auto* count = stream8 ? reinterpret_cast<unsigned*>(groups + slots) : nullptr;
+    if (grouped) {
+        if (2 * elements < slots * sizeof(*groups) + (stream8 ? sizeof(unsigned) : 0)) return S::Capacity;
+        if (stream8) ++decode_policy.streamed;
+        if (stream8 && slots <= 256 && local_experts < (1u<<24))
+            gpu::route_groups_radix<<<1,256,0,stream>>>(routes,slots,groups,count);
+        else {
+            if (stream8 && cudaMemsetAsync(count,0,sizeof(unsigned),stream) != cudaSuccess) return S::Invalid;
+            gpu::route_groups<<<slots, 32, 0, stream>>>(routes, groups, count);
+        }
+        if (cudaGetLastError() != cudaSuccess) return S::Invalid;
+        ++decode_policy.groups;
+    }
+    const bool compact = m == 1 && counters && decode_policy.split && decode_policy.m1_routed;
+    if (compact && y.dtype == Dtype::F32 && !(hidden % 128) && !(max_inter_width % 128) &&
+        decode_policy.m1.gate[low.gate] && decode_policy.m1.down[low.down]) {
+        // Size against the actual grid, including masked slots. A one-CTA
+        // per tile grid is the lower bound even if it exceeds one wave.
+        const auto per_split = 8ull * slots * max_inter_width;
+        const unsigned splits = uint64_t(tiles + 1) * slots <= DecodePolicy::ticket_count
+            ? fitq::m1_splits(hidden, tiles * slots, decode_sms, decode_policy.m1.gate[low.gate],
+                              available, per_split) : 1;
+        auto* output = static_cast<float*>(y.data);
+        auto gate = [&]<bool Low>() {
+            gpu::routed_stream_decode<true, Low, true><<<dim3(tiles, slots, splits), 256, 0, stream>>>(
+                routes, a, down_a, nullptr, clamp_limit, basis, counters, reinterpret_cast<float*>(tail),
+                counters + slots, output);
+        };
+        if (low.gate) gate.template operator()<true>(); else gate.template operator()<false>();
+        if (cudaGetLastError() != cudaSuccess) return S::Invalid;
+        const bool ordered = deterministic_moe();
+        const unsigned down_splits = !ordered && max_inter_width >= 256 &&
+            (hidden/128)*slots <= DecodePolicy::ticket_count &&
+            available >= 8ull*slots*hidden ? 2 : 1;
+        auto down = [&]<bool Low>() {
+            if (ordered)
+                gpu::routed_stream_decode<false, Low, false><<<dim3(hidden / 128, slots), 256, 0, stream>>>(
+                    routes, a, down_a, proj, clamp_limit, basis, nullptr);
+            else
+                gpu::routed_stream_decode<false, Low, true><<<dim3(hidden / 128, slots, down_splits), 256, 0, stream>>>(
+                    routes, a, down_a, nullptr, clamp_limit, basis, nullptr, reinterpret_cast<float*>(tail), counters, output);
+        };
+        if (low.down) down.template operator()<true>(); else down.template operator()<false>();
+        if (splits > 1) ++decode_policy.routed;
+        ++decode_policy.compact_gate;
+        if (ordered) {
+            if (cudaGetLastError() != cudaSuccess) return S::Invalid;
+            gpu::routed_combine<<<dim3((hidden + 255) / 256, m), 256, 0, stream>>>(routes, proj, y);
+        } else ++decode_policy.fused_down;
+        decode_policy.low_gate += low.gate;
+        decode_policy.low_down += low.down;
+        decode_policy.gate_wave += fitq::fits_wave(uint64_t(tiles)*slots*splits, decode_sms,
+                                                    decode_policy.m1.gate[low.gate]);
+        decode_policy.down_wave += fitq::fits_wave(uint64_t(hidden/128)*slots*down_splits, decode_sms,
+                                                    decode_policy.m1.down[low.down]);
+        return cudaGetLastError() == cudaSuccess ? S::Ok : S::Invalid;
+    }
+    const bool direct_slots = bf16_slots && stream8 && decode_policy.prefetch8 &&
+                              !(hidden%128) && y.dtype == Dtype::F32;
+    auto project = [&](bool down, unsigned width) {
+        const unsigned chunks = (width + 127) / 128;
+        const dim3 grid(chunks, slots);
+        if (stream8) {
+            const unsigned live = std::min(slots,local_experts);
+            const dim3 compact_grid(chunks,live+(slots-live)/8);
+            auto launch = [&]<bool Prefetch>() {
+                if (down)
+                    gpu::stream_m8<false,Prefetch><<<compact_grid,256,0,stream>>>(
+                        routes,groups,count,down_a,{},proj,0,{},nullptr,direct_slots);
+                else
+                    gpu::stream_m8<true,Prefetch><<<compact_grid,256,0,stream>>>(
+                        routes,groups,count,a,down_a,nullptr,clamp_limit,basis,counters);
+            };
+            if (decode_policy.prefetch8) launch.template operator()<true>();
+            else launch.template operator()<false>();
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (grouped) {
+            if (down)
+                gpu::grouped_decode_product<<<grid, 256, 0, stream>>>(routes, groups, down_a, proj);
+            else
+                gpu::grouped_gate_up<<<grid, 256, 0, stream>>>(routes, groups, a, down_a, clamp_limit, basis, counters);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (skinny && fast) {
+            const unsigned global = decode_policy.global_experts;
+            const unsigned live = global && global > local_experts
+                ? unsigned((uint64_t(slots) * local_experts + global - 1) / global) : slots;
+            const auto plan = fitq::plan_decode_split(1, width, hidden, slots,
+                decode_policy.split ? decode_sms : 0, decode_policy.resident, available, 2, live);
+            if (down) {
+                gpu::routed_stream_decode<false><<<grid, 256, 0, stream>>>(routes, a, down_a, proj, clamp_limit, basis, counters);
+            } else {
+                unsigned splits = 1;
+                if (counters && plan.tiles && plan.tiles + slots <= DecodePolicy::ticket_count) {
+                    splits = std::min(2u, plan.splits);
+                }
+                gpu::routed_stream_decode<true><<<dim3(chunks, slots, splits), 256, 0, stream>>>(
+                    routes, a, down_a, proj, clamp_limit, basis, counters, reinterpret_cast<float*>(tail),
+                    counters ? counters + slots : nullptr);
+                if (splits > 1) ++decode_policy.routed;
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
+        const unsigned planes = down ? 1 : 2;
+        if (!down && skinny) {
+            gpu::routed_gate_up_swiglu_a8<<<dim3(1, slots, tiles), 256, 0, stream>>>(
+                routes, a, down_a, proj, clamp_limit, basis);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        gpu::routed_projection<<<dim3((width+127)/128, slots, planes), 256, 0, stream>>>(
+            routes, down ? down_a : a, proj, down);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (width >= 256)
+            gpu::routed_unrotate<<<dim3(width/256, slots, planes), 256,
+                                   4 * std::min(width, 8192u), stream>>>(routes, proj, down);
+        return cudaGetLastError() == cudaSuccess;
+    };
+    if (!project(false, max_inter_width)) return S::Invalid;
+    if (!counters)
+        gpu::routed_activation<<<slots, 256, 4 * std::min(max_inter_width, 8192u), stream>>>(
+            routes, proj, down_a, clamp_limit, basis, skinny || grouped);
+    if (cudaGetLastError() != cudaSuccess || !project(true, hidden)) return S::Invalid;
+    if (direct_slots) *bf16_slots = proj;
+    else gpu::routed_combine<<<dim3((hidden+255)/256, m), 256, 0, stream>>>(routes, proj, y);
+    return cudaGetLastError() == cudaSuccess ? S::Ok : S::Invalid;
+}
+
+DispatchStatus moe_routed_forward(MatrixView x, MatrixView y, std::span<const Fitq20ExpertSlot> local_experts,
+                                  std::span<const Route> routes, uint32_t top_k, uint32_t inter_width,
+                                  float clamp_limit, Workspace scratch, unsigned sms, bool shared_decode) {
+    using S = DispatchStatus;
+    const unsigned m = x.rows, h = x.columns;
+    const auto need = moe_routed_workspace_bytes(m, h, inter_width, top_k);
+    if (!need || routes.size() != uint64_t(m) * top_k || !std::isfinite(clamp_limit) ||
+        x.dtype != Dtype::Bf16 || !gpu::valid_matrix_view(x, m, h) ||
+        !gpu::valid_matrix_view(y, m, h)) return S::Invalid;
+    if (!scratch.data || scratch.bytes < need || (uintptr_t(scratch.data) & 255)) return S::Capacity;
+    // A unit-routed shared expert already owns contiguous BF16 rows.
+    // Elide route vectors, memset, scatter, gather and the final sum.
+    if (shared_decode && top_k == 1 && local_experts.size() == 1 && (m <= 16 || (m <= 64 && decode_policy.grouped)) && y.dtype == Dtype::Bf16) {
+        const auto& e = local_experts.front();
+        const unsigned d = e.gate.rows;
+        bool unit = d && d <= inter_width && e.gate.cols == h && e.up.rows == d &&
+                    e.down.rows == h && e.down.cols == d && !e.active_start &&
+                    (!e.active_width || e.active_width == d);
+        for (unsigned i = 0; unit && i < m; ++i)
+            unit = routes[i].row == i && !routes[i].expert && routes[i].weight == 1.f;
+        const size_t plane = (2ull * m * d + 255) & ~size_t(255);
+        const size_t stage = (4ull * m * std::max(h,d) + 255) & ~size_t(255);
+        auto* base = static_cast<uint8_t*>(scratch.data);
+        auto view = [&](void* ptr) { return MatrixView{ptr, plane, 2ull*d, m, d, 16, Dtype::Bf16}; };
+        SegTab pair{};
+        if (unit && e.gate.rot_out <= 128 && e.up.rot_out <= 128 &&
+            pair.append(e.gate, view(base)) && pair.append(e.up, view(base + plane))) {
+            void* wide = base + 2 * plane;
+            const size_t used = 2 * plane + stage;
+            Workspace ws{base + used, scratch.bytes - used, scratch.stream};
+            RhtA8Rows a{};
+            auto rc = prequant_rht_a8(x, e.gate.sign_in, e.gate.rot_in, e.gate.a8_block_size, ws, a);
+            if (rc != S::Ok) return rc;
+            auto* counters = decode_policy.counters(scratch.stream);
+            RhtA8Rows dst{};
+            if (m == 1 && counters && e.gate.code < Code::fq4 && e.gate.code == e.up.code &&
+                e.gate.layout == 1 && e.up.layout == 1 && !(d%128) && !(h%128) &&
+                e.gate.a8_block_size == 128 && e.down.a8_block_size == 128 && e.down.rot_in <= 128 &&
+                bind_rht_workspace({base,2*plane,scratch.stream},2,d,128,dst)) {
+                dst.rows = 1;
+                gpu::shared_pair<<<d/128,256,0,static_cast<cudaStream_t>(scratch.stream)>>>(
+                    e,a,dst,clamp_limit,counters);
+                if (cudaGetLastError() != cudaSuccess) return S::Invalid;
+                ++decode_policy.shared;
+                return linear_prequant(dst,e.down,y,scratch.stream,sms,wide,scratch.bytes-2*plane);
+            }
+            const auto split_stage = [&](unsigned cols, unsigned block) -> size_t {
+                const auto bytes = rht_workspace_bytes(m, cols, block);
+                return bytes <= ws.bytes ? ws.bytes - bytes : 0;
+            };
+            const size_t gu_bytes = split_stage(h, e.gate.a8_block_size);
+            if (gu_bytes >= stage) wide = base + scratch.bytes - gu_bytes;
+            // A contiguous shared expert can use the existing cp.async M32 tile
+            // directly. Keep independent weight formats and rotation checks.
+            const bool tile32 = decode_policy.shared32 && m > 16 && m <= 32 &&
+                e.gate.layout == 1 && e.up.layout == 1 && e.down.layout == 1 &&
+                a.b_a8 == 128 && e.down.a8_block_size == 128 && e.down.rot_out <= 128;
+            if (tile32) {
+                for (unsigned p = 0; p < pair.count; ++p) {
+                    const auto& seg = pair.segments[p];
+                    rc = linear_prequant(a, seg.weight, seg.output, scratch.stream, sms, nullptr, 0);
+                    if (rc != S::Ok) return rc;
+                }
+                ++decode_policy.shared_tiles;
+            } else rc = linear_group_prequant(a, pair, scratch.stream, sms, wide, std::max(stage, gu_bytes));
+            if (rc != S::Ok) return rc;
+            rc = prequant_clamped_swiglu_rht_a8(base, base + plane, m, d, clamp_limit, e.down.sign_in,
+                                               e.down.rot_in, e.down.a8_block_size, ws, a);
+            if (rc != S::Ok) return rc;
+            const size_t down_bytes = split_stage(d, e.down.a8_block_size);
+            wide = down_bytes >= stage ? base + scratch.bytes - down_bytes : base + 2 * plane;
+            ++decode_policy.shared;
+            return linear_prequant(a, e.down, y, scratch.stream, sms, tile32 ? nullptr : wide,
+                                   tile32 ? 0 : std::max(stage, down_bytes));
+        }
+    }
+    std::vector<std::vector<unsigned>> groups(local_experts.size());
+    for (size_t i = 0; i < routes.size(); ++i) {
+        const auto& route = routes[i];
+        if (route.expert == UINT32_MAX) continue;
+        if (route.expert >= groups.size() || route.row != i / top_k || !std::isfinite(route.weight))
+            return S::Invalid;
+        auto& ids = groups[route.expert];
+        if (!ids.empty() && ids.back() / top_k == route.row) return S::Invalid;
+        ids.push_back(i);
+    }
+    auto st = static_cast<cudaStream_t>(scratch.stream);
+    auto* base = static_cast<uint8_t*>(scratch.data);
+    auto take = [&](uint64_t bytes) {
+        auto* ptr = base;
+        base += (bytes + 255) & ~uint64_t(255);
+        return ptr;
+    };
+    const uint64_t partial_bytes = 4ull * m * top_k * h;
+    auto* partial = reinterpret_cast<float*>(take(partial_bytes));
+    auto* io = reinterpret_cast<__nv_bfloat16*>(take(2ull * m * h));
+    auto* gate = take(2ull * m * inter_width);
+    auto* up = take(2ull * m * inter_width);
+    const uint64_t wide_bytes = 4ull * m * std::max(h, inter_width);
+    auto* wide = take(wide_bytes);
+    Workspace ws{base, need - uint64_t(base - static_cast<uint8_t*>(scratch.data)), scratch.stream};
+    if (cudaMemsetAsync(partial, 0, partial_bytes, st) != cudaSuccess) return S::Invalid;
+    const unsigned blocks = (h + 255) / 256;
+    for (size_t e = 0; e < groups.size(); ++e) {
+        const auto& ids = groups[e];
+        const unsigned n = ids.size();
+        if (!n) continue;
+        const auto& w = local_experts[e];
+        const unsigned d = w.gate.rows;
+        if (!w.gate.valid() || !w.up.valid() || !w.down.valid() || d > inter_width ||
+            w.gate.cols != h || w.up.cols != h || w.up.rows != d || w.down.cols != d ||
+            w.down.rows != h) return S::Invalid;
+        auto transfer = [&]<bool Scatter>() {
+            for (unsigned first = 0; first < n; first += gpu::MoeBatch::capacity) {
+                gpu::MoeBatch batch{};
+                unsigned count = std::min(n - first, gpu::MoeBatch::capacity);
+                for (unsigned i = 0; i < count; ++i) {
+                    batch.slot[i] = ids[first + i];
+                    batch.weight[i] = routes[batch.slot[i]].weight;
+                }
+                gpu::moe_rows<Scatter><<<dim3(blocks, count), 256, 0, st>>>(batch, x, io, partial, first, top_k);
+            }
+            return cudaGetLastError() == cudaSuccess;
+        };
+        if (!transfer.template operator()<false>()) return S::Invalid;
+        auto view = [n](void* p, unsigned cols) {
+            return MatrixView{p, 2ull * n * cols, 2ull * cols, n, cols, 16, Dtype::Bf16};
+        };
+        RhtA8Rows a{};
+        auto quant = [&](const Fitq20Weight& proj) {
+            return prequant_rht_a8(view(io, h), proj.sign_in, proj.rot_in, proj.a8_block_size, ws, a);
+        };
+        auto project = [&](const Fitq20Weight& proj, void* dst) {
+            return linear_prequant(a, proj, view(dst, proj.rows), st, sms, wide, wide_bytes);
+        };
+        auto rc = quant(w.gate);
+        if (rc != S::Ok) return rc;
+        SegTab pair{};
+        pair.append(w.gate, view(gate, d));
+        const bool same = pair.append(w.up, view(up, d));
+        // linear_prequant selects streaming IMMA for 1..16 rows. Larger
+        // groups can share a gate/up dispatch when the input bases match.
+        if (same && n > 16 && w.gate.rot_out <= 128 && w.up.rot_out <= 128) {
+            rc = linear_group_prequant(a, pair, st, sms, wide, wide_bytes);
+        } else {
+            rc = project(w.gate, gate);
+            if (rc == S::Ok && !same) rc = quant(w.up);
+            if (rc == S::Ok) rc = project(w.up, up);
+        }
+        if (rc != S::Ok) return rc;
+        if (w.active_width) {
+            if (w.active_start >= d || w.active_width > d - w.active_start) return S::Invalid;
+            auto clear = [&](unsigned start, unsigned width) {
+                return !width || cudaMemset2DAsync(gate + 2ull * start, 2ull * d, 0, 2ull * width, n, st) == cudaSuccess;
+            };
+            const unsigned end = w.active_start + w.active_width;
+            if (!clear(0, w.active_start) || !clear(end, d - end)) return S::Invalid;
+        }
+        rc = prequant_clamped_swiglu_rht_a8(gate, up, n, d, clamp_limit, w.down.sign_in,
+                                             w.down.rot_in, w.down.a8_block_size, ws, a);
+        if (rc != S::Ok) return rc;
+        rc = project(w.down, io);
+        if (rc != S::Ok) return rc;
+        if (!transfer.template operator()<true>()) return S::Invalid;
+    }
+    gpu::moe_combine_rows<<<dim3(blocks, std::min(m, 65535u)), 256, 0, st>>>(partial, y, top_k);
+    return cudaGetLastError() == cudaSuccess ? S::Ok : S::Invalid;
+}
+} // namespace hdlab::fitq20
+#include "quant/fitq20/fitq20_grouped.cuh"
+#include "quant/fitq20/fitq20_dense_lt.cuh"
+#include "quant/fitq20/fitq20_twostage.cuh"

@@ -191,8 +191,11 @@ int hdlab_mhc_post_collapse_rmsnorm(
     float rms_eps,
     float norm_eps,
     void* stream_ptr);
+int hdlab_mhc_mix_decode_one(const void* x, const void* fn, int k, void* ws, unsigned* ticket,
+        const float* inv, const float* scale, const float* base, float* pre, float* post, float* comb,
+        unsigned splits, float pre_eps, float eps, float alpha, int iters, void* stream);
 int hdlab_mhc_mix_gemm_sinkhorn_fused(
-    const void* res_flat,
+    const void* res_flat, bool packed_fn,
     const void* fn_ptr,
     void* partial_ws,
     const void* inv_rms_ptr,

@@ -1162,7 +1162,7 @@ template<class State,bool Compact = false>
 #else
 template<class State>
 #endif
-__global__ __launch_bounds__(128,3) void gdn_wy_recur64_kernel(
+__global__ __launch_bounds__(128,4) void gdn_wy_recur64_kernel(
         const __grid_constant__ DeviceGdn b,unsigned slots) {
 #if !HDLAB_FAST_FMAD
     constexpr bool Compact = false;
@@ -1193,7 +1193,7 @@ __global__ __launch_bounds__(128,3) void gdn_wy_recur64_kernel(
         for (unsigned r = 0; r < 4; ++r)
             s[i][r] = read_state(state[16*i+8*(r/2)+128*(r%2)]);
     for (unsigned base = 0; base < count; base += 64) {
-#pragma unroll
+#pragma unroll 1
         for (unsigned half = 0; half < 2; ++half) {
             const unsigned start = base+32*half;
             if (start >= count) break;
@@ -1218,11 +1218,9 @@ __global__ __launch_bounds__(128,3) void gdn_wy_recur64_kernel(
                     mma_m16n8k16_f32_bf16(pred[j],load_matrix(sm.w,16*j,16*i),a,d);
                     mma_m16n8k16_f32_bf16(y[j],load_matrix(sm.q,16*j,16*i),a,d);
                 }
-            }
-#pragma unroll
-            for (unsigned i = 0; i < 8; ++i)
 #pragma unroll
                 for (unsigned r = 0; r < 4; ++r) s[i][r] *= decay;
+            }
 #pragma unroll
             for (unsigned j = 0; j < 2; ++j) {
                 auto delta = [&](unsigned word,unsigned r) {
@@ -2070,7 +2068,7 @@ __device__ __forceinline__ void attention_gqa12(
 }
 
 template<class P>
-__global__ __launch_bounds__(128,3) void attention_gqa12_split_kernel(
+__global__ __launch_bounds__(128,4) void attention_gqa12_split_kernel(
 #if HDLAB_FAST_FMAD && defined(HDLAB_QWEN38_FIXED_TILES)
         const BatchRow* rows,unsigned layer,const Selection* groups,const float* q,AttentionPartial* work,
         float* out = nullptr,const float* gate = nullptr,bool rot = false,bool tile_split = false) {
@@ -3000,7 +2998,7 @@ __device__ __forceinline__ void sparse_fetch4w(SparseTile4W::Live& s,unsigned sl
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-__global__ __launch_bounds__(128,hdlab::sm90_relax_blocks(3)) void attention_gqa12_sparse_qreg4w_kernel(
+__global__ __launch_bounds__(128,4) void attention_gqa12_sparse_qreg4w_kernel(
         const BatchRow* rows,unsigned layer,const Selection* groups,const float* q,
         float* out,const float* gate,bool rot) {
     extern __shared__ __align__(16) unsigned char sparse_storage[];

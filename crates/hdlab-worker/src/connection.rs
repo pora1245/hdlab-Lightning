@@ -268,7 +268,12 @@ impl Connection {
         submitted: impl FnOnce(),
     ) -> Result<Message> {
         let send = crate::timetable::now();
-        ensure!(data.len() <= MAX_BYTES);
+        let limit = record_limit(opcode);
+        ensure!(
+            data.len() <= limit,
+            "IPC opcode {opcode} payload {} exceeds {limit} bytes",
+            data.len()
+        );
         let start = Instant::now();
         let control = matches!(opcode, ABORT | HEARTBEAT | SHUTDOWN);
         let (tx, rx) = mpsc::channel();

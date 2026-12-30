@@ -3,6 +3,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -59,7 +63,13 @@ struct Ring {
         fd = static_cast<int>(syscall(SYS_io_uring_setup, depth, &params));
         if (fd < 0) {
             setup_errno = errno;
-            if (errno == ENOSYS || errno == EPERM || errno == EACCES) return;
+            if (errno == ENOSYS || errno == EPERM || errno == EACCES) {
+                std::fprintf(stderr,
+                             "hdlab-table-store: io_uring_setup unavailable (errno=%d); "
+                             "using parallel O_DIRECT pread fallback\n",
+                             setup_errno);
+                return;
+            }
             io_error("io_uring_setup");
         }
         size_t sq_bytes = params.sq_off.array + params.sq_entries * sizeof(unsigned);
@@ -140,8 +150,85 @@ struct IoUringReader::Impl {
     std::atomic<int> last_error{};
     Ring ring;
     std::atomic<uint64_t> reads{}, bytes{}, failures{};
+    // Pre-spawned parallel O_DIRECT pread pool when io_uring is blocked (e.g., default container seccomp).
+    static constexpr unsigned pread_threads = 8;
+    std::mutex load_mu;
+    std::mutex pool_mu;
+    std::condition_variable pool_cv, pool_done_cv;
+    std::vector<std::thread> pool;
+    Window** pool_batch{};
+    unsigned pool_count{}, pool_remaining{};
+    uint64_t pool_gen{};
+    std::atomic<unsigned> pool_next{};
+    bool pool_stop{};
 
-    ~Impl() { if (fd >= 0) close(fd); }
+    void start_pread_pool() {
+        pool.reserve(pread_threads);
+        for (unsigned t = 0; t < pread_threads; ++t) {
+            pool.emplace_back([this] {
+                uint64_t seen = 0;
+                for (;;) {
+                    Window** batch = nullptr;
+                    unsigned count = 0;
+                    {
+                        std::unique_lock lk(pool_mu);
+                        pool_cv.wait(lk, [&] { return pool_stop || pool_gen != seen; });
+                        if (pool_stop) return;
+                        seen = pool_gen;
+                        batch = pool_batch;
+                        count = pool_count;
+                    }
+                    for (;;) {
+                        unsigned idx = pool_next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= count) break;
+                        auto& w = *batch[idx];
+                        ssize_t rc = pread(fd, w.data, w.bytes, w.offset);
+                        w.result = rc < 0 ? -errno : static_cast<int>(rc);
+                    }
+                    {
+                        std::lock_guard lk(pool_mu);
+                        if (--pool_remaining == 0) pool_done_cv.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    void parallel_pread(Window** batch, unsigned count) {
+        if (pool.empty() || count <= 1) {
+            for (unsigned i = 0; i < count; ++i) {
+                auto& w = *batch[i];
+                ssize_t rc = pread(fd, w.data, w.bytes, w.offset);
+                w.result = rc < 0 ? -errno : static_cast<int>(rc);
+            }
+            return;
+        }
+        std::lock_guard submit_lk(load_mu);
+        {
+            std::lock_guard lk(pool_mu);
+            pool_batch = batch;
+            pool_count = count;
+            pool_next.store(0, std::memory_order_relaxed);
+            pool_remaining = static_cast<unsigned>(pool.size());
+            ++pool_gen;
+        }
+        pool_cv.notify_all();
+        std::unique_lock lk(pool_mu);
+        pool_done_cv.wait(lk, [&] { return pool_remaining == 0; });
+    }
+
+    ~Impl() {
+        if (!pool.empty()) {
+            {
+                std::lock_guard lk(pool_mu);
+                pool_stop = true;
+            }
+            pool_cv.notify_all();
+            for (auto& th : pool)
+                if (th.joinable()) th.join();
+        }
+        if (fd >= 0) close(fd);
+    }
 
     void init(int input, uint32_t align, uint32_t size) {
         if (!power_of_two(align) || align < 512 || !size || size % align || size > INT32_MAX)
@@ -164,7 +251,8 @@ struct IoUringReader::Impl {
         buffer = window_map.base + ((-base) & (align - 1));
         ring.init();
         synchronous = ring.fd < 0;
-        if (!synchronous) fallback.map(-1, window_map.bytes, 0);
+        if (synchronous) start_pread_pool();
+        else fallback.map(-1, window_map.bytes, 0);
     }
 
     bool load(std::span<Window> windows) {
@@ -184,11 +272,7 @@ struct IoUringReader::Impl {
                 synchronous = true;
             }
             if (synchronous) {
-                for (unsigned i = 0; i < n; ++i) {
-                    auto& w = *pending[i];
-                    w.result = pread(fd, w.data, w.bytes, w.offset);
-                    if (w.result < 0) w.result = -errno;
-                }
+                parallel_pread(pending.data(), n);
             }
             unsigned again = 0;
             for (unsigned i = 0; i < n; ++i) {

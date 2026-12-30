@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 
 #include "abi_shim.hpp"
 #include "platform_handle.hpp"
@@ -98,6 +99,8 @@ class ManifestReader {
         if (kind == Kind::JsonLiteral && value.size() > 1 && value.front() == '0' && value[1] != '.') return false;
         auto end = value.data() + value.size();
         auto r = std::from_chars(value.data(), end, field);
+        if constexpr (std::is_floating_point_v<T>)
+            if (!std::isfinite(field)) return false;
         return r.ec == std::errc{} && r.ptr == end;
     }
     bool assign(Text key, Text value, Kind kind) {
@@ -131,6 +134,56 @@ class ManifestReader {
         if (key == "draft_window_cap") return put(spec.draft_window_cap);
         if (key == "draft_sink_tokens") return put(spec.draft_sink_tokens);
         if (key == "dspark_skip_multi_ingest") return put(spec.dspark_skip_multi_ingest);
+        if (key == "attn_mode") return put(spec.attn_mode);
+        if (key == "moe_balance") return put(spec.moe_balance);
+        if (key == "comm_mode") return put(spec.comm_mode);
+        if (key == "engram_prefetch") return put(spec.engram_prefetch);
+        if (key == "ram_kv_offload") return put(spec.ram_kv_offload);
+        if (key == "ram_kv_budget_bytes") {
+            // An unset optional budget serializes as null in Launch::manifest.
+            if (kind == Kind::JsonLiteral && value == "null") {
+                spec.ram_kv_budget_bytes = 0;
+                return true;
+            }
+            return put(spec.ram_kv_budget_bytes);
+        }
+        if (key == "tp_fused_ar") return put(spec.tp_fused_ar);
+        if (key == "target_verify") return put(spec.target_verify);
+        if (key == "prompt_lookup") return put(spec.prompt_lookup);
+        if (key == "suffix_draft") return put(spec.suffix_draft);
+        if (key == "token_recycle") return put(spec.token_recycle);
+        if (key == "copy_verify") return put(spec.copy_verify);
+        if (key == "varlen_verify_budget") return put(spec.varlen_verify_budget);
+        if (key == "relax_thinking_only") return put(spec.relax_thinking_only);
+        if (key == "relax_auto_backoff") return put(spec.relax_auto_backoff);
+        if (key == "draft_typical") return put(spec.draft_typical);
+        if (key == "moe_renorm") return put(spec.moe_renorm);
+        if (key == "green_ctx") return put(spec.green_ctx);
+        if (key == "dbo") return put(spec.dbo);
+        if (key == "draft_verify_row_budget") return put(spec.draft_verify_row_budget);
+        if (key == "draft_proposal_max_k") return put(spec.draft_proposal_max_k);
+        if (key == "relax_topk") return put(spec.relax_topk);
+        if (key == "moe_min_experts") return put(spec.moe_min_experts);
+        if (key == "prefill_version") return put(spec.prefill_version);
+        if (key == "prefill_ced_mode") return put(spec.prefill_ced_mode);
+        if (key == "yoco_replay_tokens") return put(spec.yoco_replay_tokens);
+        if (key == "priority_sm_count") return put(spec.priority_sm_count);
+        if (key == "dbo_min_rows") return put(spec.dbo_min_rows);
+        if (key == "relax_logit_delta") return put(spec.relax_logit_delta);
+        if (key == "draft_typical_eps") return put(spec.draft_typical_eps);
+        if (key == "draft_typical_alpha") return put(spec.draft_typical_alpha);
+        if (key == "draft_fuzzy_js") return put(spec.draft_fuzzy_js);
+        if (key == "moe_mass_threshold") return put(spec.moe_mass_threshold);
+        if (key == "moe_relative_drop") return put(spec.moe_relative_drop);
+        if (key == "draft_cum_conf")
+            return put(spec.draft_cum_conf) && spec.draft_cum_conf >= 0 && spec.draft_cum_conf <= 1;
+        if (key == "dead_row_tau")
+            return put(spec.dead_row_tau) && spec.dead_row_tau >= 0 && spec.dead_row_tau <= 1;
+        if (key == "sere_threshold") return put(spec.sere_threshold);
+        if (key == "priority_sm_pct") return put(spec.priority_sm_pct);
+        if (key == "drafter_ko") return put(spec.drafter_ko);
+        if (key == "drafter_batch") return put(spec.drafter_batch);
+        if (key == "draft_max_k") return put(spec.draft_max_k);
         if (key == "draft_max_active") return put(spec.draft_max_active);
         if (key == "confidence_threshold") return put(spec.confidence_threshold);
         if (key == "draft_kv_offload") return put(spec.draft_kv_offload);

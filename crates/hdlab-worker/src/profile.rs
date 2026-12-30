@@ -1,5 +1,9 @@
 //! Deployment-specific estimates. The planner still validates the queried strides.
-use crate::dspark::{draft_mode_code, dspark_kv};
+// @card capability_drafter
+// @card internal
+use crate::dspark::{dspark_kv, profile_draft_mode};
+// @end use crate::dspark::profile_draft_mode;
+// @end
 use anyhow::{Result, ensure};
 use hdlab_core::{
     planner::{GIB, Kv, Profile, Search},
@@ -8,12 +12,15 @@ use hdlab_core::{
 use hdlab_sys::{ArenaConfigC, GroupHandle, ModelCapsC};
 
 pub const QWEN_DRAFT_K: u32 = 7;
+// @card model_deepseek_v41_flash
 pub const DEEPSEEK_BOS_ID: u32 = 0;
 pub const DEEPSEEK_EOS_ID: u32 = 1;
 pub const DEEPSEEK_PAD_ID: u32 = 2;
+// @end
 const QWEN_EOS_ID: u32 = 248044;
 const IMAGE_ID: u32 = 248056;
 
+// @card internal
 pub fn qwen38_vision(p: &Profile) -> bool {
     cfg!(all(
         feature = "capability-vision",
@@ -23,7 +30,9 @@ pub fn qwen38_vision(p: &Profile) -> bool {
         && p.max_image_tiles > 0
         && p.max_vision_pixels >= 1024
 }
+// @end
 
+// @card model_muse_glimmer15
 pub fn glimmer_vision(p: &Profile) -> bool {
     cfg!(all(
         feature = "capability-vision",
@@ -31,8 +40,10 @@ pub fn glimmer_vision(p: &Profile) -> bool {
     )) && p.glimmer()
         && (p.vision || std::env::var_os("HDLAB_GLIMMER_VISION_DIR").is_some_and(|v| !v.is_empty()))
 }
+// @end pub fn glimmer_vision(_: &Profile) -> bool { false }
 
 pub fn profile_kv(profile: &Profile) -> Result<Kv> {
+    // @card model_deepseek_v41_flash
     if profile.deepseek_v41() {
         profile.validate()?;
         // Three half-rate and one full-rate KV/index pair. SWA and MTP live in S_slot.
@@ -42,6 +53,8 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
             separate_draft: 0,
         });
     }
+    // @end
+    // @card model_gemma4
     if profile.gemma4() {
         profile.validate()?;
         return Ok(Kv {
@@ -50,6 +63,8 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
             separate_draft: 0,
         });
     }
+    // @end
+    // @card model_muse_glimmer15
     if matches!(
         profile.model.as_str(),
         "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
@@ -73,6 +88,8 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
             separate_draft: 0,
         });
     }
+    // @end
+    // @card internal
     let layers = match profile.model.as_str() {
         "qwen38-fn" if profile.quant == "fitq10" => 12,
         "qwen4-35b-a3b"
@@ -109,6 +126,7 @@ pub fn profile_kv(profile: &Profile) -> Result<Kv> {
         },
         separate_draft: 0,
     })
+    // @end anyhow::bail!("unsupported model or draft mode")
 }
 
 /// Plan against the actual rank limits. Native drivers may pad each layer
@@ -124,31 +142,48 @@ pub(crate) struct Initialized {
 
 pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initialized> {
     let mut kv = profile_kv(p)?;
-    let mode = draft_mode_code(&p.draft)?;
+    // @card capability_drafter
+    let mode = profile_draft_mode(p)?;
     let decode_rows = (p.n_active + p.n_pm).max(mode.block_rows);
+    // @end ensure!(p.draft == "off"); let decode_rows = p.n_active + p.n_pm;
     let mut config = ArenaConfigC {
         n_active: p.n_active,
         n_pm: p.n_pm,
         n_transit: p.n_transit,
-        // DFlash-2 verifies in the resident SWA ring. Keep the scheduler
+        // Glimmer DFlash-2 verifies in the resident SWA ring. Keep the scheduler
         // limit in the profile and omit shadow slots from the arena budget.
-        n_verify_cap: if p.draft == "dflash2" {
+        n_verify_cap: if p.glimmer() && p.draft == "dflash2" {
             0
         } else {
-            p.n_verify_cap
+            p.verify_slots()
         },
         bucket_rows: decode_rows,
         graph_count: p.graph_count,
         graph_rows: p.graph_rows,
         chunk_tokens: p.chunk_tokens,
+        // @card capability_drafter
         max_k: if p.dspark() {
-            p.draft_max_k
+            p.verify_depth()
         } else {
             mode.max_k
         },
+        // @end max_k: 0,
+        // @card internal
         logits_rows: if p.gemma4() {
             decode_rows + p.n_transit
-        } else if p.draft == "dflash2" && p.draft_verify_row_budget > 0 {
+        // @card capability_drafter
+        } else if p.deepseek_v41() && mode.draft_mask != 0 {
+            let rows = mode.block_rows * p.verify_slots();
+            let budget = match p.draft_verify_row_budget {
+                0 => p.chunk_tokens,
+                limit => limit,
+            };
+            decode_rows.max(rows.min(budget))
+        // @end
+        } else if matches!(p.draft.as_str(), "dflash2" | "native-dspark")
+        // @end logits_rows: if p.draft == "dflash2"
+            && p.draft_verify_row_budget > 0
+        {
             decode_rows.max(p.draft_verify_row_budget)
         } else {
             decode_rows
@@ -157,7 +192,9 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initial
         vision: (p.vision || glimmer_vision(p)).into(),
         max_vision_pixels: p.max_vision_pixels,
         max_image_tiles: p.max_image_tiles,
+        // @card capability_drafter
         draft_mask: mode.draft_mask,
+        // @end draft_mask: 0,
         draft_kv_bytes: kv.separate_draft,
         table_mode: match p.table_mode.as_str() {
             "ram" => 0,
@@ -202,7 +239,9 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initial
         if !explicit_slots && config.n_pm > 0 {
             config.n_pm = 0;
         }
+        // @card capability_drafter
         config.bucket_rows = (config.n_active + config.n_pm).max(mode.block_rows);
+        // @end config.bucket_rows = config.n_active + config.n_pm;
         if !explicit_chunk && config.chunk_tokens > 256 {
             config.chunk_tokens = 256;
         }
@@ -248,9 +287,12 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initial
         std::env::var("HDLAB_GLIMMER_GRAPH").as_deref(),
         Ok("0" | "off" | "OFF")
     );
-    // Reserve graph headroom for all Glimmer modes (including NoDraft) so CUDA graph
-    // instantiation never exhausts local VRAM or triggers Windows WDDM paging.
-    let desired_guard = if p.glimmer() && config.guard_bytes > 0 && graphs_enabled {
+    // On >=20 GiB GPUs without an explicit VRAM cap, add graph_guard on top of
+    // guard_bytes so CUDA graph instantiation never leaves <300 MiB free.
+    let desired_guard = if p.glimmer()
+        && config.guard_bytes > 0
+        && graphs_enabled
+    {
         if explicit_ceiling.is_none() && max_device_total >= 20 * GIB && config.guard_bytes < GIB {
             config.guard_bytes.saturating_add(graph_guard).min(GIB)
         } else {
@@ -334,7 +376,9 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initial
 /// The text driver checks these companion cursors against its committed cut.
 #[derive(Clone, Default)]
 pub(crate) struct Tail {
+    // @card model_deepseek_v41_flash
     pub deepseek: bool,
+    // @end
     position: u64,
     last_eos: Option<u64>,
     ids: [i32; 2],
@@ -343,16 +387,20 @@ pub(crate) struct Tail {
 impl Tail {
     pub fn reset(&mut self) {
         *self = Self {
+            // @card model_deepseek_v41_flash
             deepseek: self.deepseek,
+            // @end
             ..Default::default()
         };
     }
     pub fn eos(&self) -> u32 {
+        // @card model_deepseek_v41_flash
         if self.deepseek {
             DEEPSEEK_EOS_ID
         } else {
             QWEN_EOS_ID
         }
+        // @end QWEN_EOS_ID
     }
     pub fn extend(&mut self, input: &[i32]) {
         for &id in input {
@@ -380,6 +428,7 @@ impl Tail {
     }
 }
 
+// @card model_muse_glimmer15
 #[cfg(test)]
 mod glimmer_tests {
     use super::*;
@@ -490,7 +539,7 @@ mod glimmer_tests {
             include_str!("../../../configs/glimmer15_int4_dflash2_tp1_e1.toml"),
         ] {
             let p = check_formats(text);
-            let mode = draft_mode_code(&p.draft).unwrap();
+            let mode = profile_draft_mode(&p).unwrap();
             assert_eq!(
                 (mode.draft_mask, mode.block_rows, p.draft_max_k),
                 (8, 16, 15)
@@ -527,6 +576,7 @@ mod glimmer_tests {
         }
     }
 }
+// @end
 
 #[test]
 fn qwen4_kv_stride() -> Result<()> {

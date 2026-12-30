@@ -26,11 +26,12 @@ jobs:
           test -s rust-toolchain.toml
           python3 ci/check_features_sync.py --self-test
           python3 ci/check_features_sync.py
+          python3 ci/test_modular_cards.py
           python3 - <<'PY'
           from pathlib import Path
-          from ci.check_features_sync import read
+          import tomllib
 
-          limits = read(Path("tests/tolerances.toml"))
+          limits = tomllib.loads(Path("tests/tolerances.toml").read_text(encoding="utf-8"))
           floors = limits["numerical"]
           if (floors["qwen_top1_floor"], floors["glm_top1_floor"]) != (0.96, 0.95):
               raise SystemExit("conversion floors disagree with §7")

@@ -22,9 +22,18 @@ use std::{
     time::Duration,
 };
 
-const VERSION: u64 = 10; // Optional sealed image descriptor header on PREFILL.
+const VERSION: u64 = 13; // Paired prefill chunks. Worker and gateway must agree on record stride.
 // Holds a full 262,144+ bit vocabulary mask plus the sampler and page ID.
-pub const MAX_BYTES: usize = 64 * 1024;
+pub const MAX_BYTES: usize = 64 * 1024 + 8;
+const RECORD_BYTES: usize = 2 * MAX_BYTES - 8;
+// Gateway admission, lane publication and receipt share this wire limit.
+pub(super) fn record_limit(opcode: u64) -> usize {
+    if opcode == crate::PREFILL {
+        RECORD_BYTES
+    } else {
+        MAX_BYTES
+    }
+}
 pub(crate) const CAP: usize = 32;
 #[repr(C, align(64))]
 struct Record {
@@ -35,7 +44,7 @@ struct Record {
     opcode: AtomicU64,
     offset: AtomicU64,
     length: AtomicU64,
-    data: [AtomicU64; MAX_BYTES / 8],
+    data: [AtomicU64; RECORD_BYTES / 8],
 }
 #[repr(C, align(64))]
 struct Cursor(AtomicU64);
@@ -148,14 +157,16 @@ struct Shared {
     decode_collect_timeouts: AtomicU64,
     result_futex: ShmSignal,
     cmd_futex: ShmSignal,
+    slot_verify_steps: AtomicU64,
+    hbm_bytes: AtomicU64,
 }
 
-// v8 wire layout (64 KiB payload). Endpoint events must never become part of Shared.
+// Shared wire layout (128 KiB plus endpoint). Endpoint events must never become part of Shared.
 const _: () = {
     assert!(size_of::<ShmSignal>() == 64);
-    assert!(std::mem::offset_of!(Shared, result_futex) == 6_298_048);
-    assert!(std::mem::offset_of!(Shared, cmd_futex) == 6_298_112);
-    assert!(size_of::<Shared>() == 6_298_176);
+    assert!(std::mem::offset_of!(Shared, result_futex) == 12_589_504);
+    assert!(std::mem::offset_of!(Shared, cmd_futex) == 12_589_568);
+    assert!(size_of::<Shared>() == 12_589_696);
 };
 
 /// High-water marks and step count in the current worker generation.
@@ -167,6 +178,8 @@ pub struct BatchStats {
     pub max_decode_rows: u64,
     pub max_pm_decode_slots: u64,
     pub decode_steps: u64,
+    pub slot_verify_steps: u64,
+    pub hbm_bytes: u64,
     /// From the first TOKEN/CHAIN until collection ends, excluding prefill-led passes.
     pub decode_collect_us: u64,
     pub decode_collect_timeouts: u64,
@@ -191,7 +204,7 @@ impl Lane {
         Ok(true)
     }
     fn write(&self, seq: u64, generation: u64, id: u64, opcode: u64, data: &[u8]) -> Result<bool> {
-        ensure!(data.len() <= MAX_BYTES);
+        ensure!(data.len() <= record_limit(opcode));
         seq.checked_add(1).context("sequence exhausted")?;
         if seq
             .checked_sub(self.head.0.load(Acquire))
@@ -207,7 +220,7 @@ impl Lane {
         r.sequence.store(seq, Relaxed);
         r.id.store(id, Relaxed);
         r.opcode.store(opcode, Relaxed);
-        r.offset.store((index * MAX_BYTES) as u64, Relaxed);
+        r.offset.store((index * RECORD_BYTES) as u64, Relaxed);
         r.length.store(data.len() as u64, Relaxed);
         for (dst, chunk) in r.data.iter().zip(data.chunks(8)) {
             let mut word = [0; 8];
@@ -233,8 +246,8 @@ impl Lane {
             r.version.load(Relaxed) == VERSION
                 && r.generation.load(Relaxed) == generation
                 && r.sequence.load(Relaxed) == seq
-                && r.offset.load(Relaxed) == (index * MAX_BYTES) as u64
-                && n <= MAX_BYTES,
+                && r.offset.load(Relaxed) == (index * RECORD_BYTES) as u64
+                && n <= record_limit(r.opcode.load(Relaxed)),
             "invalid or stale SHM record"
         );
         let mut data = Vec::with_capacity(n.div_ceil(8) * 8);
@@ -266,6 +279,8 @@ impl ResultSignal {
             max_decode_rows: s.max_decode_rows.load(Relaxed),
             max_pm_decode_slots: s.max_pm_decode_slots.load(Relaxed),
             decode_steps: s.decode_steps.load(Relaxed),
+            slot_verify_steps: s.slot_verify_steps.load(Relaxed),
+            hbm_bytes: s.hbm_bytes.load(Relaxed),
             decode_collect_us: s.decode_collect_us.load(Relaxed),
             decode_collect_timeouts: s.decode_collect_timeouts.load(Relaxed),
         }
@@ -274,6 +289,9 @@ impl ResultSignal {
     fn shared(&self) -> &Shared {
         // SAFETY: validated, fixed-length shared mapping.
         unsafe { &*self.map.as_ptr().cast::<Shared>() }
+    }
+    pub fn record_hbm(&self, bytes: u64) {
+        self.shared().hbm_bytes.fetch_add(bytes, Relaxed);
     }
     pub fn has_results(&self) -> bool {
         self.shared().results.has_pending()
@@ -474,6 +492,13 @@ impl Endpoint {
             s.decode_collect_timeouts.fetch_add(1, Relaxed);
         }
     }
+    #[cfg_attr(not(any(test, feature = "capability-drafter")), allow(dead_code))]
+    pub fn record_verify(&self, slots: usize, rows: usize, pm_first: bool) {
+        self.shared()
+            .slot_verify_steps
+            .fetch_add(slots as u64, Relaxed);
+        self.record_step(false, slots, rows, pm_first);
+    }
     pub fn record_step(&self, prefill: bool, slots: usize, rows: usize, pm_first: bool) {
         let s = self.shared();
         if prefill {
@@ -495,6 +520,20 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn count_verified_slots_only() {
+        let (ep, _resources) = Endpoint::fresh(1).unwrap();
+        ep.record_step(true, 2, 32, false);
+        ep.record_step(false, 3, 3, true);
+        ep.record_verify(3, 12, true);
+        ep.record_verify(1, 2, false);
+        ep.signal().record_hbm(316);
+        ep.signal().record_hbm(332);
+        let stats = ep.signal().stats();
+        assert_eq!(stats.hbm_bytes, 648);
+        assert_eq!((stats.decode_steps, stats.slot_verify_steps), (3, 4));
+    }
+
     #[test]
     fn local_signal_wakes_32_followers_quickly() {
         let signal = LocalSignal::default();
@@ -546,6 +585,42 @@ mod tests {
         }
     }
     #[test]
+    fn full_16k_ced_frame_round_trip() {
+        let (mut gateway, file) = Endpoint::fresh(7).unwrap();
+        let mut worker = Endpoint::attach(&file, 7).unwrap();
+        let tokens: Vec<u32> = (0..16384).collect();
+        let mut frame = crate::wire::encode(&tokens);
+        frame.extend_from_slice(&32767u32.to_le_bytes());
+        frame.extend_from_slice(&crate::PREFILL_END.to_le_bytes());
+        assert_eq!(frame.len(), MAX_BYTES);
+        for id in 0..=CAP {
+            assert!(gateway.command(id as u64, crate::PREFILL, &frame, false).unwrap());
+            let msg = worker.receive().unwrap().unwrap();
+            let mut ids = crate::wire::decode(&msg.data).unwrap();
+            assert_eq!(crate::take_prefill_end(&mut ids, 0).unwrap(), 32767);
+            assert_eq!(ids, tokens);
+        }
+    }
+    #[test]
+    fn paired_ced_frame_keeps_absolute_endpoint() {
+        let (mut gateway, file) = Endpoint::fresh(7).unwrap();
+        let mut worker = Endpoint::attach(&file, 7).unwrap();
+        for (end, split) in [(8191, 5504), (32767, 30080), (32768, 30208)] {
+            let mut frame = crate::wire::encode(&(0..end).collect::<Vec<u32>>());
+            frame.extend_from_slice(&end.to_le_bytes());
+            frame.extend_from_slice(&crate::PREFILL_END.to_le_bytes());
+            assert!(gateway.command(1, crate::PREFILL, &frame, false).unwrap());
+            let msg = worker.receive().unwrap().unwrap();
+            let mut ids = crate::wire::decode(&msg.data).unwrap();
+            assert_eq!(crate::take_prefill_end(&mut ids, 0).unwrap(), end);
+            let last = ids.chunks(16384).next_back().unwrap();
+            let prefix = split - last[0];
+            assert_eq!(last[prefix as usize], split);
+            assert_eq!(last.len() - prefix as usize, (end - split) as usize);
+        }
+        assert!(gateway.command(1, crate::PREFILL, &vec![0; RECORD_BYTES + 1], false).is_err());
+    }
+    #[test]
     fn bounded_priority_and_stale() {
         let (mut gateway, file) = Endpoint::fresh(7).unwrap();
         let mut worker = Endpoint::attach(&file, 7).unwrap();
@@ -591,6 +666,7 @@ mod tests {
     }
 }
 
+// @card capability_drafter
 // Mirrors ds::Ring in qwen38_dsampler.cuh. The producer owns each entry
 // through its system release store. Only the worker publishes consumed.
 pub(crate) struct DeviceRing {
@@ -734,3 +810,4 @@ mod device_tests {
         Ok(())
     }
 }
+// @end pub(crate) struct DeviceRing; impl DeviceRing { pub const BYTES: u64 = 4096; }

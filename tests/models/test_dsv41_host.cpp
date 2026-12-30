@@ -20,6 +20,38 @@ using namespace hdlab;
 using namespace hdlab::dsv41;
 
 namespace {
+void check_resident_gather() {
+    constexpr size_t count = 1021;
+    std::mt19937 random(123);
+    std::vector<uint8_t> weights(count * 256), scales(count * 8);
+    for (auto& byte : weights) byte = random();
+    for (auto& byte : scales) byte = random();
+    LookupPool workers(8);
+    ResidentGather gather(weights.data(), scales.data(), count, workers);
+    for (size_t n : {1, 6, 63, 64, 65, 512, 511, 6}) {
+        std::vector<HashRow> rows(n);
+        std::vector<uint8_t> expected, actual(n * 24 * 264);
+        for (auto& row : rows) {
+            for (auto& id : row[0]) id = random() % count;
+            row[0][0] = 0;
+            row[0][1] = row[0][2] = count - 1;
+            row[1].fill(UINT32_MAX);
+            for (auto id : row[0]) {
+                auto weight = weights.begin() + id * 256;
+                auto scale = scales.begin() + id * 8;
+                expected.insert(expected.end(), weight, weight + 256);
+                expected.insert(expected.end(), scale, scale + 8);
+            }
+        }
+        assert(gather.gather(rows, actual));
+        assert(actual == expected);
+        assert(!gather.gather(rows, std::span(actual).first(actual.size() - 1)));
+        rows.back()[0].back() = count;
+        assert(!gather.gather(rows, actual));
+        assert(actual == expected);
+    }
+}
+
 void check_positions() {
     struct Segment {
         int start, length;
@@ -96,9 +128,50 @@ void check_embedding(const Config& cfg) {
     auto raw = tensors.at("embed.weight").data;
     std::array ids{129279, 0, 43135, 43136, 64640, 86272, 128799, 0};
     std::vector<uint16_t> stage(ids.size() * 5120);
+    std::vector<int> slots(cfg.vocab_size);
+    std::array<int, ids.size()> inverse{};
+    assert(gather_unique_embedding(table, ids, stage.data(), cfg.hidden_size, slots, inverse) == 7);
+    for (size_t i = 0; i < ids.size(); ++i)
+        assert(!std::memcmp(stage.data() + inverse[i] * 5120, raw + ids[i] * 10240, 10240));
+    assert(gather_unique_embedding(table, std::span(ids).last(1), stage.data(), cfg.hidden_size,
+                                   slots, std::span(inverse).first(1)) == 1 && inverse[0] == 0);
     gather_embedding(table, ids, stage.data());
     for (size_t i = 0; i < ids.size(); ++i)
         assert(!std::memcmp(stage.data() + i * 5120, raw + ids[i] * 10240, 10240));
+}
+void check_large_embedding() {
+    constexpr int hidden = 257;
+    std::vector<uint16_t> table(8192 * hidden), stage(table.size());
+    std::iota(table.begin(), table.end(), uint16_t{17});
+    std::vector<int> tokens(8192), slots(8192), inverse(8192);
+    for (int distinct : {1, 511, 512, 513, 4099, 8192}) {
+        for (unsigned i = 0; i < tokens.size(); ++i) tokens[i] = 8191 - int(i % distinct);
+        assert(gather_unique_embedding(table,tokens,stage.data(),hidden,slots,inverse) == distinct);
+        std::vector<uint16_t> expected(size_t(distinct)*hidden);
+        gather_embedding(table,std::span(tokens).first(distinct),expected.data(),hidden);
+        assert(std::equal(expected.begin(),expected.end(),stage.begin()));
+        for (unsigned i = 0; i < tokens.size(); ++i) assert(inverse[i] == int(i % distinct));
+    }
+}
+void check_tap_layout() {
+    Options opt;
+    assert((opt.tap_layer_ids == std::vector<unsigned>{37,38,39}));
+    opt.capture_taps = true;
+    opt.tap_layer_ids = {28,32,36};
+    TapLayout layout{TapLayout::mask(opt.tap_layer_ids,40)};
+    assert(TapLayout::elements(opt.tap_layer_ids,opt.rows,5120) == 3ull*opt.rows*5120);
+    layout.external |= TapLayout::mask(std::array{4u,18u},40);
+    layout.external |= TapLayout::mask(std::array{7u,18u,38u},40);
+    for (int i = 0; i < 40; ++i) {
+        const bool ext = i == 4 || i == 7 || i == 18 || i == 38;
+        const bool builtin = i == 28 || i == 32 || i == 36;
+        assert(layout.permits_precollapse(i,false) == !ext);
+        assert(layout.permits_precollapse(i,true) == !(ext || builtin));
+    }
+    for (auto ids : {std::vector<unsigned>{}, {0,40}, {36,36}}) {
+        try { TapLayout::mask(ids,40); assert(false); }
+        catch (const std::invalid_argument&) {}
+    }
 }
 void check_hashes(const std::string& dir) {
     std::string json;
@@ -138,7 +211,25 @@ void check_hashes(const std::string& dir) {
         } else
             assert(cursor.skip_value());
     });
-    HashTables hashes(dir);
+    const HashTables hashes(dir);
+    std::vector<int> batch(8192);
+    for (size_t i = 0; i < batch.size(); ++i) batch[i] = tokens[i % tokens.size()];
+    auto compute = [&] {
+        std::vector<HashRow> result;
+        for (unsigned n : {0,1,2,3,17,32})
+            hashes.append_suffix(result,std::span(tokens).first(n),std::span(batch).first(n ? 65 : 8192));
+        return result;
+    };
+    auto pending = std::async(std::launch::async,compute);
+    std::vector<HashRow> sequential;
+    for (unsigned n : {0,1,2,3,17,32}) {
+        std::vector<int> all(tokens.begin(),tokens.begin()+n);
+        all.insert(all.end(),batch.begin(),batch.begin()+(n ? 65 : 8192));
+        const auto rows = hashes.suffix(all,n);
+        sequential.insert(sequential.end(),rows.begin(),rows.end());
+    }
+    assert(pending.get() == sequential);
+    puts("Concurrent Engram batch matches sequential full history");
     for (int i = 0; i < 2; ++i)
         for (size_t start = 0; start <= tokens.size(); ++start) {
             auto actual =
@@ -150,6 +241,22 @@ void check_hashes(const std::string& dir) {
 }
 
 void partitions() {
+    for (auto [sms, mode] : {std::pair{std::array{108, 108}, "auto"}, std::pair{std::array{128, 108}, "0"}}) {
+        auto plan = PartitionPlan::select(sms, mode);
+        assert(plan.tp == 2 && !plan.is_asymmetric);
+        for (int r = 0; r < 2; ++r) {
+            assert(plan.head[r].offset == r * 64640 && plan.head[r].rows == 64640);
+            assert(plan.shared[r].offset == r * 1152 && plan.shared[r].rows == 1152);
+        }
+    }
+    {
+        auto plan = PartitionPlan::select(std::array{128, 108}, "auto");
+        assert(plan.tp == 2 && plan.is_asymmetric);
+        assert(plan.head[0].offset == 0 && plan.head[0].rows == 70144 &&
+               plan.head[1].offset == 70144 && plan.head[1].rows == 59136);
+        assert(plan.shared[0].offset == 0 && plan.shared[0].rows == 1280 &&
+               plan.shared[1].offset == 1280 && plan.shared[1].rows == 1024);
+    }
     std::array sym{108, 108, 108};
     for (auto mode : {"auto", "", "0"})
         assert(!PartitionPlan::select(sym, mode).is_asymmetric);
@@ -175,7 +282,7 @@ void partitions() {
     assert(empty.wall_ms == 0);
     for (int i = 0; i < 16; ++i)
         assert(buckets[i] == i && empty.profile_ms[i] == 0);
-    for (auto plan : {PartitionPlan::uniform(), forced})
+    for (auto plan : {PartitionPlan::uniform(3), forced})
         for (auto sh : plan.shared)
             for (int m = 1; m <= 3072; ++m) {
                 assert(sh.rows <= max_shared_rows && m * sh.rows <= m * shared_x_offset);
@@ -191,42 +298,23 @@ void partitions() {
         rejects([&] { Int8Options::parse(nullptr, value); });
     assert(!Int8Options::parse("", "").enabled && Int8Options::parse("", "").min_m == 225);
     for (const char* value : std::array<const char*, 3>{nullptr, "", "1"}) {
-        auto opts = ExecutionOptions::parse(value, value, value, value, "", value);
+        auto opts = ExecutionOptions::parse(value, value, value, value);
         assert(opts.overlap_shared);
-        assert(opts.host_embed && opts.fused_path && opts.cuda_graph && opts.attn_sp && opts.attn_sp_min_m == 128);
+        assert(opts.host_embed && opts.fused_path && opts.cuda_graph);
     }
-    auto off = ExecutionOptions::parse("0", "0", "0", "0", "32", "0");
+    auto off = ExecutionOptions::parse("0", "0", "0", "0");
     assert(!off.overlap_shared);
-    assert(!off.host_embed && !off.fused_path && !off.cuda_graph && !off.attn_sp && off.attn_sp_min_m == 32);
-    auto automatic = ExecutionOptions::parse("", "", "", "auto", "2048");
-    assert(automatic.attn_sp && automatic.attn_sp_min_m == 2048);
+    assert(!off.host_embed && !off.fused_path && !off.cuda_graph);
     for (auto bad : {"on", "01", "2"}) {
-        rejects([&] { ExecutionOptions::parse("", "", "", "", "", bad); });
-        rejects([&] { ExecutionOptions::parse("", "", "", "", "", "", "", "", bad, ""); });
-        rejects([&] { ExecutionOptions::parse("", "", "", "", "", "", "", "", "", bad); });
-        rejects([&] { ExecutionOptions::parse(bad, "", "", "", ""); });
-        rejects([&] { ExecutionOptions::parse("", bad, "", "", ""); });
-        rejects([&] { ExecutionOptions::parse("", "", bad, "", ""); });
-        rejects([&] { ExecutionOptions::parse("", "", "", bad, ""); });
+        rejects([&] { ExecutionOptions::parse("", "", "", bad); });
+        rejects([&] { ExecutionOptions::parse("", "", "", "", "", "", bad, ""); });
+        rejects([&] { ExecutionOptions::parse("", "", "", "", "", "", "", bad); });
+        rejects([&] { ExecutionOptions::parse(bad, "", ""); });
+        rejects([&] { ExecutionOptions::parse("", bad, ""); });
+        rejects([&] { ExecutionOptions::parse("", "", bad); });
     }
-    for (auto bad : {"31", "2049", "32x", " 32", "999999999999"})
-        rejects([&] { ExecutionOptions::parse("", "", "", "", bad); });
     test::check_attention_options();
-    auto even = AttnSplitPlan::compute(512, sym);
-    assert(even[0].rows == 171 && even[1].rows == 171 && even[2].rows == 170);
     for (auto sms : {std::array{128, 110, 108}, std::array{110, 128, 108}, std::array{108, 110, 128}}) {
-        for (int m = 1; m <= 3072; ++m) {
-            auto split = AttnSplitPlan::compute(m, sms);
-            int end = 0;
-            for (int r = 0; r < 3; ++r) {
-                auto [offset, rows] = split[r];
-                assert(offset == end && std::abs(rows - double(m) * sms[r] / 346) <= 1);
-                if (m == 512)
-                    assert(rows == (sms[r] == 128 ? 190 : sms[r] == 110 ? 163 : 159));
-                end += rows;
-            }
-            assert(end == m);
-        }
         auto plan = PartitionPlan::select(sms, "auto");
         assert(plan.is_asymmetric);
         auto check = [&](auto parts, int alignment, int sum, std::array<int, 3> counts) {
@@ -551,7 +639,7 @@ void corrupt_fitq() {
                              "bad tensor layers.0.ffn.experts.0.w3.trellis",
                              ""};
         try {
-            load_fitq(".", 0, 0, [](unsigned, const auto&) { std::abort(); }, 10, path);
+            load_fitq(".", 0, 0, [](unsigned, const auto&) { std::abort(); }, 10, path, 3);
             assert(false);
         } catch (const std::runtime_error& e) {
             assert(std::string(e.what()).find(errors[test]) != std::string::npos);
@@ -561,21 +649,35 @@ void corrupt_fitq() {
 }
 } // namespace
 int main(int argc, char** argv) {
+    {
+        const uint8_t bytes[]{127,129,130,126};
+        const uint16_t scales[]{0x3c00,0x3800};
+        const int tokens[]{1,0,1};
+        uint16_t out[6]{};
+        gather_embedding(scales, tokens, out, 2, bytes);
+        assert((std::vector<uint16_t>(out,out+6) == std::vector<uint16_t>{0x3f80,0xbf80,0xbf80,0x3f80,0x3f80,0xbf80}));
+        int slots[2], inverse[3];
+        assert(gather_unique_embedding(scales,tokens,out,2,slots,inverse,{},bytes)==2);
+        assert(inverse[2]==0 && inverse[1]==1 && out[0]==0x3f80 && out[3]==0x3f80);
+    }
+    check_large_embedding();
+    check_tap_layout();
+    check_resident_gather();
     check_positions();
     partitions();
-    auto root = argc > 2 ? argv[2] : test::model;
-    if (argc > 2 || std::filesystem::exists(std::filesystem::path(root) / "config.json")) {
-        check_config_rejection(root);
-        check_embedding(Config(root));
-        int8_test(root);
-    }
+    const char *fixture = std::getenv("HDLAB_DSV41_HOST_FIXTURE");
+    auto root = argc > 2 ? argv[2] : fixture ? fixture : test::model;
+    check_config_rejection(root);
+    check_embedding(Config(root));
+    int8_test(root);
     corrupt_marlin();
     corrupt_fitq();
     puts("8 corrupt FITQ shards and 7 invalid Marlin projections rejected");
     if (argc > 1) check_hashes(argv[1]);
     if (argc > 2) {
         Config cfg(argv[2]);
-        assert(cfg.engram[1] && cfg.engram[14] && shard(2).offset + shard(2).rows == 129280);
+        const auto head = uniform_shard(2, 3, 1010, 128);
+        assert(cfg.engram[1] && cfg.engram[14] && head.offset + head.rows == 129280);
         puts("40-layer checkpoint configuration and index passed");
     }
 }

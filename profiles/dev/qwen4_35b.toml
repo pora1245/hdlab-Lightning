@@ -1,0 +1,11 @@
+[model]
+enabled = ["qwen4_35b"]
+
+[quant]
+enabled = ["fitq10"]
+
+[capabilities]
+vision = false
+drafter_binding = "dynamic"
+
+[compile_defines]

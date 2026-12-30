@@ -5,21 +5,7 @@ use image::metadata::Orientation;
 use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::{self, BufRead, Cursor, Read, Seek};
 
-#[derive(Clone, Copy)]
-pub struct Bounds {
-    pub max_pixels: u64,
-    pub max_tiles: u64,
-    pub max_encoded: usize,
-}
-impl Default for Bounds {
-    fn default() -> Self {
-        Self {
-            max_pixels: 16_777_216,
-            max_tiles: 4096,
-            max_encoded: 16 << 20,
-        }
-    }
-}
+pub use super::Bounds;
 pub struct Tiles {
     pub grid: [u32; 2],
     pub rgb_bf16: Vec<u16>,
@@ -35,8 +21,11 @@ pub fn preprocess(urls: &[String], bounds: Bounds) -> Result<Vec<Tiles>> {
 enum Recipe {
     Mock,
     Glimmer,
+    // @card internal
     Qwen,
+    // @end
 }
+// @card internal
 // Qwen smart_resize in merged 32-pixel grid units.
 fn qwen_smart_resize(height: u32, width: u32, cap: u64) -> Result<[u32; 2]> {
     ensure!(cap > 0, "vision disabled or image limit exceeded");
@@ -62,6 +51,7 @@ fn qwen_smart_resize(height: u32, width: u32, cap: u64) -> Result<[u32; 2]> {
     }
     Ok(grid)
 }
+// @end
 
 fn mime_token(s: &str) -> bool {
     !s.is_empty()
@@ -471,12 +461,14 @@ fn check_exr(bytes: &[u8], max_alloc: u64) -> Result<u64> {
 fn decode(urls: &[String], bounds: Bounds, recipe: Recipe) -> Result<Vec<Tiles>> {
     ensure!(urls.len() <= 16 && (urls.is_empty() || cfg!(feature = "capability-vision")));
     let mut remaining = bounds;
+    // @card internal
     // Keep the input decoder bounded independently of the GPU grid. A
     // large source can be downsampled to a smaller Qwen profile budget.
     if recipe == Recipe::Qwen {
         remaining.max_tiles = remaining.max_tiles.min(bounds.max_pixels / 1024);
         remaining.max_pixels = Bounds::default().max_pixels;
     }
+    // @end
     let decoder_bytes = remaining
         .max_pixels
         .checked_mul(16)
@@ -545,9 +537,11 @@ fn decode(urls: &[String], bounds: Bounds, recipe: Recipe) -> Result<Vec<Tiles>>
             _ => (width, height),
         };
         let pixels = data_pixels.max(u64::from(width) * u64::from(height));
+        // @card internal
         let grid = if recipe == Recipe::Qwen {
             qwen_smart_resize(height, width, remaining.max_tiles.min(4096))?
         } else if recipe == Recipe::Glimmer {
+        // @end let grid = if recipe == Recipe::Glimmer {
             smart_resize(height, width, bounds.max_tiles.min(4096) as u32)?
         } else {
             [height.div_ceil(32), width.div_ceil(32)]
@@ -584,6 +578,7 @@ fn decode(urls: &[String], bounds: Bounds, recipe: Recipe) -> Result<Vec<Tiles>>
         image.apply_orientation(orientation);
         let pixels = image.into_rgb8();
         ensure!(pixels.dimensions() == (width, height));
+        // @card internal
         if recipe == Recipe::Qwen {
             let [h, w] = grid;
             let resized = image::imageops::resize(
@@ -615,6 +610,7 @@ fn decode(urls: &[String], bounds: Bounds, recipe: Recipe) -> Result<Vec<Tiles>>
             });
             continue;
         }
+        // @end
         if recipe == Recipe::Glimmer {
             let [h, w] = grid.map(|n| n * 2);
             let resized = image::imageops::resize(
@@ -700,12 +696,16 @@ fn smart_resize(height: u32, width: u32, cap: u32) -> Result<[u32; 2]> {
     Ok(grid)
 }
 
+// @card model_muse_glimmer15
 pub fn glimmer(urls: &[String], bounds: Bounds) -> Result<Vec<hdlab_worker::ImageSpan>> {
     spans(decode(urls, bounds, Recipe::Glimmer)?)
 }
+// @end
+// @card internal
 pub fn qwen38(urls: &[String], bounds: Bounds) -> Result<Vec<hdlab_worker::ImageSpan>> {
     spans(decode(urls, bounds, Recipe::Qwen)?)
 }
+// @end
 fn spans(tiles: Vec<Tiles>) -> Result<Vec<hdlab_worker::ImageSpan>> {
     use sha2::{Digest, Sha256};
     tiles
@@ -735,8 +735,8 @@ fn spans(tiles: Vec<Tiles>) -> Result<Vec<hdlab_worker::ImageSpan>> {
 #[test]
 fn glimmer_oracle() -> Result<()> {
     let root =
-        std::path::PathBuf::from(std::env::var("HDLAB_TEST_VISION_ORACLE").unwrap_or_default());
-    if root.as_os_str().is_empty() || !root.exists() {
+        std::path::Path::new("/srv/hot/workspaces/hdlab-lightning-phase3-handoff/vision_oracle");
+    if !root.exists() {
         return Ok(());
     }
     for (name, grid) in [("sq224", [1, 16, 16]), ("rect448x336", [1, 24, 32])] {

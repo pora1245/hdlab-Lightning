@@ -12,10 +12,9 @@ work=$(mktemp -d /tmp/hdlab-quant-cuda.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 export TMPDIR="$work"
 flags=(-gencode=arch=compute_80,code=sm_80 -O2 -std=c++20 --fmad=false --ftz=false -Xptxas=-v -Xcompiler=-Wall,-Wextra,-Werror
-       -Iinclude -Icuda -DHDLAB_ENABLE_QUANT_FITQ10=1 -DHDLAB_ENABLE_GGUF_CODECS=1
-       -DHDLAB_ENABLE_QUANT_GGUF=1)
+       -Iinclude -Icuda -DHDLAB_ENABLE_QUANT_FITQ10=1)
 for src in cuda/quant/fitq10/fitq10_{loader.cpp,decode.cpp,kernels.cu} \
-           cuda/quant/gguf/gguf_{loader,codecs}.cpp tests/quant/compile_device.cu; do
+           tests/quant/compile_device.cu; do
     base=$(basename "$src")
     "$nvcc" "${flags[@]}" -x cu -c "$src" -o "$work/$base.o" 2>&1 | tee "$work/$base.log"
 done

@@ -10,9 +10,11 @@ cmake_language(DEFER DIRECTORY "${PROJECT_SOURCE_DIR}/cuda"
   CALL target_link_libraries hdlab_registry PUBLIC hdlab_gemma4)
 
 # Host-only oracle and benchmark harness. Keep STL code out of cudafe++.
-set(parity_source "${PROJECT_SOURCE_DIR}/tests/models/test_gemma4_parity.cu")
-set_source_files_properties("${parity_source}" PROPERTIES LANGUAGE CXX)
-add_executable(test_gemma4_parity "${parity_source}" ${hdlab_exe_manifest})
-target_link_libraries(test_gemma4_parity PRIVATE hdlab_gemma4 hdlab_abi_shim
-  hdlab_core hdlab::headers CUDA::cudart)
-set_target_properties(test_gemma4_parity PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
+if(BUILD_TESTING)
+  set(parity_source "${PROJECT_SOURCE_DIR}/tests/models/test_gemma4_parity.cu")
+  set_source_files_properties("${parity_source}" PROPERTIES LANGUAGE CXX)
+  add_executable(test_gemma4_parity "${parity_source}" ${hdlab_exe_manifest})
+  target_link_libraries(test_gemma4_parity PRIVATE hdlab_gemma4 hdlab_abi_shim
+    hdlab_core hdlab::headers CUDA::cudart)
+  set_target_properties(test_gemma4_parity PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
+endif()

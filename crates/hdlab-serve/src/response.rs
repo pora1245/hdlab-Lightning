@@ -7,6 +7,24 @@ fn parse_glimmer_recipient(hdr: &str) -> Option<&str> {
     (!recip.is_empty()).then_some(recip)
 }
 
+// @card model_muse_glimmer15
+fn is_incomplete_glimmer_header(text: &str) -> bool {
+    let s = text.trim_start();
+    !s.is_empty()
+        && (s.starts_with("<|start|>")
+            || "<|start|>".starts_with(s)
+            || s.starts_with("to=")
+            || "to=".starts_with(s))
+}
+
+fn trailing_incomplete_glimmer_end(text: &str) -> Option<usize> {
+    let start = text.rfind("<|")?;
+    let tail = &text[start..];
+    (("<|eom|>".starts_with(tail) && tail.len() < "<|eom|>".len())
+        || ("<|eot|>".starts_with(tail) && tail.len() < "<|eot|>".len()))
+    .then_some(start)
+}
+
 fn parse_atem_blocks(r: &Prepared, src: &str) -> (Vec<(String, String)>, Vec<(usize, usize)>) {
     let mut calls = Vec::new();
     let mut malformed = Vec::new();
@@ -95,6 +113,7 @@ fn parse_atem_blocks(r: &Prepared, src: &str) -> (Vec<(String, String)>, Vec<(us
     }
     (calls, malformed)
 }
+// @end
 
 use axum::response::sse::{Event, Sse};
 use futures::Stream;
@@ -179,23 +198,29 @@ struct OutputState {
     think_buf: String,
     reasoning: String,
     in_tool_call: bool,
+    // @card model_deepseek_v41_flash
     dsml: crate::deepseek::CallScanner,
+    // @end
     strip_leading_newlines: bool,
     tool_buf: String,
     parsed_tools: Vec<(String, String)>,
     visible_content: String,
     visible: usize,
+    // @card model_muse_glimmer15
     glimmer_buf: String,
     glimmer_channel: u8, // 0=header, 1=self(reasoning), 2=user/commentary(content), 3=tool
     glimmer_turn_start: usize,
+    // @end
     suppressed_ranges: VecDeque<(usize, usize)>,
 }
 impl OutputState {
+    // @card model_muse_glimmer15
     fn suppress_range(&mut self, start: usize, end: usize) {
         if start < end {
             self.suppressed_ranges.push_back((start, end));
         }
     }
+    // @end
 
     fn record_decoded(&mut self, vocab: &Vocabulary, draw: Option<Draw>, decoded: &str) {
         let mut special_span = 0usize;
@@ -206,10 +231,12 @@ impl OutputState {
                         decoded.len()
                     } else {
                         let tb = token_bytes(vocab, draw.token);
+                        // @card model_muse_glimmer15
                         let tag_bytes = vocab
                             .glimmer_control_tag(draw.token)
                             .map(str::as_bytes)
                             .unwrap_or(tb);
+                        // @end let tag_bytes = tb;
                         if !tag_bytes.is_empty() && decoded.as_bytes().ends_with(tag_bytes) {
                             tag_bytes.len()
                         } else if !tb.is_empty() && decoded.as_bytes().ends_with(tb) {
@@ -320,6 +347,7 @@ impl OutputState {
         self.logs(r, vocab, self.raw_len.saturating_sub(self.visible))
     }
 
+    // @card model_gemma4
     fn process_gemma4_text(&mut self, raw: &str, flush: bool) -> Vec<(Value, usize)> {
         self.think_buf.push_str(raw);
         let mut out = Vec::new();
@@ -367,6 +395,8 @@ impl OutputState {
         }
         out
     }
+    // @end
+    // @card model_muse_glimmer15
     fn process_glimmer_text(
         &mut self,
         r: &Prepared,
@@ -391,10 +421,10 @@ impl OutputState {
                 }
                 if flush_end && !self.glimmer_buf.is_empty() {
                     let text = std::mem::take(&mut self.glimmer_buf);
-                    let trimmed = text.trim_start();
-                    // Do not leak truncated protocol headers (e.g. "<|start|>assistant to=se")
-                    // into visible content when generation hits max_tokens mid-header.
-                    if !(trimmed.starts_with("<|start|>") || trimmed.starts_with("to=")) {
+                    // Do not leak truncated protocol headers (e.g. " to", "<|sta",
+                    // "<|start|>assistant to=se") into visible content when generation
+                    // hits max_tokens mid-header.
+                    if !is_incomplete_glimmer_header(&text) {
                         self.visible_content.push_str(&text);
                         deltas.push((json!({"content": text}), self.raw_len));
                     } else {
@@ -418,7 +448,15 @@ impl OutputState {
                 self.glimmer_buf = rest;
                 (c, true)
             } else if flush_end {
-                (std::mem::take(&mut self.glimmer_buf), true)
+                let mut c = std::mem::take(&mut self.glimmer_buf);
+                // Strip any trailing incomplete closing delimiter (`<|`, `<|e`, `<|eo`,
+                // `<|eom`, `<|eom|`, `<|eot`, `<|eot|`) when max_tokens truncates mid-tag,
+                // while leaving ordinary `<` (e.g. `x < y`) untouched.
+                if let Some(pos) = trailing_incomplete_glimmer_end(&c) {
+                    self.suppress_range(chunk_start + pos, self.raw_len);
+                    c.truncate(pos);
+                }
+                (c, true)
             } else if self.glimmer_channel == 3 {
                 break; // wait for closing tag on tool call
             } else {
@@ -491,7 +529,9 @@ impl OutputState {
         }
         deltas
     }
+    // @end
 
+    // @card model_deepseek_v41_flash
     fn process_deepseek(
         &mut self,
         auto_tools: bool,
@@ -587,6 +627,7 @@ impl OutputState {
         }
         out
     }
+    // @end
 
     fn process_structured_text(
         &mut self,
@@ -596,15 +637,21 @@ impl OutputState {
         flush_end: bool,
     ) -> Vec<(Value, usize)> {
         self.raw_len += raw.len();
+        // @card model_deepseek_v41_flash
         if r.deepseek_v41 {
             return self.process_deepseek(r.auto_tools, id, raw, flush_end);
         }
+        // @end
+        // @card model_gemma4
         if r.gemma4 {
             return self.process_gemma4_text(raw, flush_end);
         }
+        // @end
+        // @card model_muse_glimmer15
         if r.muse_glimmer {
             return self.process_glimmer_text(r, id, raw, flush_end);
         }
+        // @end
         let mut deltas = Vec::new();
         let mut content_part = String::new();
         if r.thinking_enabled {
@@ -804,9 +851,13 @@ enum GlimmerPhase {
 // decodes, independently of SSE batching and stop-string lookbehind.
 #[derive(Default)]
 struct ReasoningUsage {
+    // @card internal
     gemma4: bool,
+    // @end
     muse_glimmer: bool,
+    // @card model_muse_glimmer15
     glimmer_has_special_tags: bool,
+    // @end
     active: bool,
     matched: usize,
     tokens: usize,
@@ -820,10 +871,13 @@ impl ReasoningUsage {
     fn new(
         vocab: &Vocabulary,
         thinking_enabled: bool,
+        // @card internal
         gemma4: bool,
+        // @end
         muse_glimmer: bool,
         glimmer_prefilled_user: bool,
     ) -> Self {
+        // @card model_muse_glimmer15
         let glimmer_has_special_tags = muse_glimmer
             && vocab
                 .tokenizer
@@ -833,10 +887,15 @@ impl ReasoningUsage {
                 .tokenizer
                 .token_to_id("<|eom|>")
                 .is_some_and(|id| vocab.glimmer_control_tag(id) == Some("<|eom|>"));
+        // @end let _ = vocab;
         Self {
+            // @card internal
             gemma4,
+            // @end
             muse_glimmer,
+            // @card model_muse_glimmer15
             glimmer_has_special_tags,
+            // @end
             active: !muse_glimmer && thinking_enabled,
             matched: 0,
             tokens: 0,
@@ -889,6 +948,7 @@ impl ReasoningUsage {
             self.consume(text);
             return;
         }
+        // @card model_muse_glimmer15
         if self.glimmer_has_special_tags {
             match vocab.glimmer_control_tag(token) {
                 Some("<|start|>") => {
@@ -919,11 +979,7 @@ impl ReasoningUsage {
             }
             return;
         }
-        // Fallback for mock/byte-level tokenizers where Glimmer control markers
-        // are tokenized as ordinary text rather than added special tokens.
-        // Any token buffered inside IncrementalDecoder (whether in Header or
-        // SelfReasoning, e.g. split UTF-8 or mixed delimiter+incomplete UTF-8)
-        // is tracked with its byte length until decoding flushes.
+        // @end
         if text.is_empty() {
             if !vocab.is_suppressed_special(token) {
                 self.glimmer_deferred.push((
@@ -936,9 +992,6 @@ impl ReasoningUsage {
         let prev_len = self.glimmer_tail.len();
         self.glimmer_tail.push_str(text);
         let total_len = self.glimmer_tail.len();
-        // Map each token in this decoded batch (deferred tokens + current token)
-        // to its byte span inside [prev_len, total_len) from the right, matching
-        // OutputState::record_decoded.
         let batch_len = self.glimmer_deferred.len() + 1;
         let mut spans = vec![(prev_len, total_len); batch_len];
         if batch_len > 1 {
@@ -1079,11 +1132,13 @@ impl ReasoningUsage {
             return;
         }
         self.tokens += 1;
+        // @card internal
         let end: &[u8] = if self.gemma4 {
             b"<channel|>"
         } else {
             b"</think>"
         };
+        // @end let end: &[u8] = b"</think>";
         for byte in text.bytes() {
             if byte == end[self.matched] {
                 self.matched += 1;
@@ -1154,10 +1209,12 @@ impl Drop for Generation {
         if !self.released {
             let worker = self.worker.clone();
             let replica = Arc::clone(&self.gateway.0.workers[self.replica]);
+            let notify = Arc::clone(&self.gateway.0.admit_notify);
             let id = self.id;
             let finish = move || {
                 let _ = worker.finish(id);
                 replica.refresh(&worker);
+                notify.notify_waiters();
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(finish);
@@ -1205,6 +1262,23 @@ impl RequestTiming {
     }
 }
 
+impl Tenant {
+    fn record_retained_prefix(&mut self, owner: &Owner, name: &str, worker: &Worker, id: u64) {
+        let generation = worker.generation();
+        if !self.current(owner) {
+            worker.vram_drop(generation, id, *owner.ns);
+        } else if let Some(entry) = self.entries.get_mut(name) {
+            if entry.vram_ref != Some((generation, id)) {
+                entry.cut_ref = entry.vram_ref.replace((generation, id));
+                if let Some(until) = entry.pin {
+                    worker.vram_pin(generation, id, *entry.ns, until);
+                }
+            }
+        }
+        // Capacity eviction leaves shared, possibly pinned IDs to the worker LRU.
+    }
+}
+
 impl Generation {
     pub(super) fn new(
         gateway: Gateway,
@@ -1226,7 +1300,9 @@ impl Generation {
             && r.tool.is_none()
             && !r.thinking_enabled
             && !r.auto_tools
+            // @card internal
             && !r.muse_glimmer && !r.gemma4 && !r.deepseek_v41
+            // @end && !r.muse_glimmer
             && r.sampler.logprobs_requested == 0)
         .then(
                 || {
@@ -1253,13 +1329,17 @@ impl Generation {
             Relaxed,
         );
         let in_thinking = r.thinking_enabled;
-        let gemma4 = r.gemma4;
+        // @card internal
+        let is_g4 = r.gemma4;
+        // @end let is_g4 = false;
         let muse_glimmer = r.muse_glimmer;
         let glimmer_prefilled_user = r.glimmer_prefilled_user;
         let reasoning_usage = ReasoningUsage::new(
             &gateway.0.model.vocab,
             in_thinking,
-            gemma4,
+            // @card internal
+            is_g4,
+            // @end
             muse_glimmer,
             glimmer_prefilled_user,
         );
@@ -1296,12 +1376,14 @@ impl Generation {
             released: false,
             timing,
             output: OutputState {
-                in_reasoning: in_thinking && !gemma4 && !muse_glimmer,
+                in_reasoning: in_thinking && !is_g4 && !muse_glimmer,
+                // @card model_muse_glimmer15
                 glimmer_channel: if muse_glimmer && glimmer_prefilled_user {
                     2
                 } else {
                     0
                 },
+                // @end
                 ..Default::default()
             },
             content: String::new(),
@@ -1398,7 +1480,7 @@ impl Generation {
         ensure!(self.worker.is_live(), "worker fenced");
         Ok(self.worker.active())
     }
-    fn publish(&mut self) -> Result<()> {
+    fn prepare_publish(&mut self) -> Result<&'static str> {
         self.current()?;
         ensure!(!self.published);
         let reason = self.reason.context("unfinished output")?;
@@ -1414,8 +1496,15 @@ impl Generation {
         // the cancellation lock before asking the worker for its cursor.
         self.end_decode();
         self.check_cancelled()?;
+        Ok(reason)
+    }
+    fn finish_slot(&mut self, reason: &str) {
         let mut committed = self.r.prompt.clone();
         committed.extend_from_slice(&self.accepted);
+        #[cfg(test)]
+        if let Some(gate) = { self.gateway.0.teardowns.gate.lock().unwrap().take() } {
+            let _ = gate.blocking_recv();
+        }
         let retained = self.worker.finish_with_prefix(
             self.id,
             &committed,
@@ -1423,21 +1512,26 @@ impl Generation {
         );
         self.released = true;
         self.gateway.0.workers[self.replica].refresh(&self.worker);
+        self.gateway.0.admit_notify.notify_waiters();
         let retained = retained.unwrap_or(None);
-        let vram_ref = retained
-            .or(self.vram_id)
-            .map(|id| (self.worker.generation(), id));
-        let cut_ref = self
-            .vram_id
-            .map(|id| (self.worker.generation(), id))
-            .filter(|v| Some(*v) != vram_ref);
+        // Only the worker knows which final prefix actually landed in VRAM.
+        // Never recreate an entry revoked or evicted during the RPC.
+        if let Some(id) = retained {
+            let mut tenants = self.gateway.0.tenants.lock().unwrap();
+            let tenant = tenants.get_mut(&self.owner.key).unwrap();
+            tenant.record_retained_prefix(&self.owner, &self.name, &self.worker, id);
+        }
+    }
+    fn publish(&mut self, reason: &str) -> Result<()> {
+        let vram_ref = self.vram_id.map(|id| (self.worker.generation(), id));
         let mut should_reclaim = false;
         {
             let mut lock = self.gateway.0.tenants.lock().unwrap();
             let tenant = lock.get_mut(&self.owner.key).unwrap();
             ensure!(tenant.current(&self.owner));
             let now = Instant::now();
-            let fresh = self.checkpoint.take();
+            // Another request may have discovered an eviction while we decoded.
+            let fresh = self.checkpoint.take().filter(|p| !p.is_stale());
             if tenant.entries.len() >= self.gateway.0.capacity * 2
                 && let Some(key) = tenant
                     .entries
@@ -1461,7 +1555,7 @@ impl Generation {
                 self.name.clone(),
                 Entry {
                     vram_ref,
-                    cut_ref,
+                    cut_ref: None,
                     ns: self.owner.ns.clone(),
                     checkpoint: fresh,
                     pin: None,
@@ -1562,6 +1656,12 @@ impl Generation {
                 } else {
                     model.eos.as_slice()
                 };
+                // The CHAIN stop list is also the worker's relaxation boundary.
+                // Custom stops still apply when model EOS is ignored.
+                let mut stops = std::borrow::Cow::Borrowed(eos);
+                if !self.r.stop_ids.is_empty() {
+                    stops.to_mut().extend_from_slice(&self.r.stop_ids);
+                }
                 let (draws, proposed) = {
                     let worker = Arc::clone(&self.worker);
                     let sampler = self.r.sampler;
@@ -1579,7 +1679,7 @@ impl Generation {
                         root,
                         &sampler,
                         &model.valid_ids,
-                        eos,
+                        &stops,
                         depth,
                         || submitted(self),
                     )?
@@ -1936,7 +2036,9 @@ impl Generation {
             .push_with_specials(
                 &model.vocab,
                 token,
+                // @card internal
                 self.r.muse_glimmer || self.r.gemma4 || self.r.deepseek_v41,
+                // @end self.r.muse_glimmer,
             )?
             .unwrap_or_default();
         self.output.record_decoded(&model.vocab, draw, &text);
@@ -1988,7 +2090,9 @@ impl Generation {
             .push_with_specials(
                 &self.gateway.0.model.vocab,
                 token,
+                // @card internal
                 self.r.muse_glimmer || self.r.gemma4 || self.r.deepseek_v41,
+                // @end self.r.muse_glimmer,
             )?
             .unwrap_or_default();
         self.output
@@ -2010,8 +2114,32 @@ impl Generation {
         };
         json!({"id":self.name,"model":self.gateway.0.model.name,"created":self.created,"object":object,"choices":choices})
     }
-    fn call(&self, args: &str) -> Value {
-        json!({"id":format!("call_{:x}",self.id),"type":"function","function":{"name":self.r.tool,"arguments":args}})
+    fn call(&self, args: &str) -> Result<Value> {
+        match self.r.tool.as_ref() {
+            Some(crate::request::ForcedTool::Single(name)) => Ok(json!({
+                "id": format!("call_{:x}", self.id),
+                "type": "function",
+                "function": {"name": name, "arguments": args}
+            })),
+            Some(crate::request::ForcedTool::AnyOf) => {
+                let env: Value =
+                    serde_json::from_str(args).context("invalid forced tool envelope")?;
+                let name = env
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .context("missing forced tool name")?;
+                let obj = env
+                    .get("arguments")
+                    .filter(|v| v.is_object())
+                    .context("missing forced tool arguments")?;
+                Ok(json!({
+                    "id": format!("call_{:x}", self.id),
+                    "type": "function",
+                    "function": {"name": name, "arguments": obj.to_string()}
+                }))
+            }
+            None => anyhow::bail!("missing forced tool configuration"),
+        }
     }
     fn buffered(mut self) -> Result<Value> {
         let result = self.buffered_inner().inspect_err(|_| {
@@ -2033,7 +2161,7 @@ impl Generation {
             }
         }
     }
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         self.end_decode();
         if self.released {
             return;
@@ -2041,6 +2169,7 @@ impl Generation {
         self.released = true;
         let _ = self.worker.finish(self.id);
         self.gateway.0.workers[self.replica].refresh(&self.worker);
+        self.gateway.0.admit_notify.notify_waiters();
     }
     fn buffered_inner(&mut self) -> Result<Value> {
         while self.reason.is_none() {
@@ -2052,8 +2181,10 @@ impl Generation {
             if (self.r.thinking_enabled
                 || self.r.auto_tools
                 || self.r.muse_glimmer
+                // @card internal
                 || self.r.gemma4
                 || self.r.deepseek_v41)
+                // @end )
                 && !d1.is_empty()
             {
                 let _ = self
@@ -2064,8 +2195,10 @@ impl Generation {
             if (self.r.thinking_enabled
                 || self.r.auto_tools
                 || self.r.muse_glimmer
+                // @card internal
                 || self.r.gemma4
                 || self.r.deepseek_v41)
+                // @end )
                 && !d2.is_empty()
             {
                 let _ = self
@@ -2078,8 +2211,10 @@ impl Generation {
         if self.r.thinking_enabled
             || self.r.auto_tools
             || self.r.muse_glimmer
+            // @card internal
             || self.r.gemma4
             || self.r.deepseek_v41
+            // @end
         {
             let _ = self
                 .output
@@ -2092,7 +2227,7 @@ impl Generation {
             json!({"index":0,"finish_reason":self.reason,"logprobs":self.logs(self.content.len())});
         if self.r.chat {
             choice["message"] = if self.reason == Some("tool_calls") && self.r.tool.is_some() {
-                json!({"role":"assistant","content":null,"tool_calls":[self.call(&self.content)]})
+                json!({"role":"assistant","content":null,"tool_calls":[self.call(&self.content)?]})
             } else if !self.output.parsed_tools.is_empty() {
                 let tcs: Vec<Value> = self
                     .output
@@ -2100,9 +2235,11 @@ impl Generation {
                     .iter()
                     .enumerate()
                     .map(|(idx, (fname, fargs))| {
+                        // @card model_deepseek_v41_flash
                         if self.r.deepseek_v41 {
                             return crate::deepseek::openai_call(self.id, idx, fname, fargs);
                         }
+                        // @end
                         json!({
                             "id": format!("call_{:x}_{idx}", self.id),
                             "type": "function",
@@ -2123,8 +2260,10 @@ impl Generation {
             } else if self.r.thinking_enabled
                 || self.r.auto_tools
                 || self.r.muse_glimmer
+                // @card internal
                 || self.r.gemma4
                 || self.r.deepseek_v41
+                // @end
             {
                 let mut msg = json!({"role":"assistant","content":self.output.visible_content});
                 if !self.output.reasoning.is_empty() {
@@ -2140,7 +2279,9 @@ impl Generation {
         let mut v = self.envelope(json!([choice]));
         v["usage"] = self.usage();
         v["timings"] = self.timings();
-        self.publish()?;
+        let reason = self.prepare_publish()?;
+        self.publish(reason)?;
+        self.finish_slot(reason);
         Ok(v)
     }
     fn chunk(&self, delta: Value, reason: Option<&str>, logs: Value) -> Value {
@@ -2230,7 +2371,7 @@ impl Generation {
                         .chunk(json!({"content":self.content}), None, logs)
                         .to_string());
                 }
-                let mut call = self.call(&self.content);
+                let mut call = self.call(&self.content)?;
                 call["index"] = json!(0);
                 Ok(self
                     .chunk(json!({"tool_calls":[call]}), None, logs)
@@ -2240,8 +2381,10 @@ impl Generation {
                 if self.r.thinking_enabled
                     || self.r.auto_tools
                     || self.r.muse_glimmer
+                    // @card internal
                     || self.r.gemma4
                     || self.r.deepseek_v41
+                    // @end
                 {
                     while self.reason.is_none() {
                         ensure!(!tx.is_closed(), "stream closed");
@@ -2333,12 +2476,8 @@ impl Generation {
                     self.reason = Some("tool_calls");
                 }
                 self.emit_start = timetable::now();
-                self.publish()?;
-                *stage = if self.r.usage {
-                    Stage::Usage
-                } else {
-                    Stage::Done
-                };
+                let reason = self.prepare_publish()?;
+                *stage = Stage::End(reason);
                 Ok(self
                     .chunk(
                         if self.r.chat { json!({}) } else { json!("") },
@@ -2347,18 +2486,7 @@ impl Generation {
                     )
                     .to_string())
             }
-            Stage::Usage => {
-                *stage = Stage::Done;
-                let mut value = self.envelope(json!([]));
-                value["usage"] = self.usage();
-                value["timings"] = self.timings();
-                Ok(value.to_string())
-            }
-            Stage::Done => {
-                *stage = Stage::End;
-                Ok("[DONE]".into())
-            }
-            Stage::End => unreachable!(),
+            Stage::End(_) => unreachable!(),
         }
     }
     pub(super) async fn respond(mut self) -> ApiResult<Response> {
@@ -2420,17 +2548,19 @@ impl Generation {
         .into_response())
     }
 }
-fn emit_stream_error(job: &mut Generation, tx: &tokio::sync::mpsc::Sender<String>) {
+fn stream_error(job: &mut Generation) -> [String; 3] {
     job.mark_failed();
     let delta = if job.r.chat { json!({}) } else { json!("") };
-    let _ = tx.blocking_send(job.chunk(delta, Some("error"), Value::Null).to_string());
     let error = json!({"error":{
         "type":"server_error",
         "code":"worker_unavailable",
         "message":"generation interrupted"
     }});
-    let _ = tx.blocking_send(error.to_string());
-    let _ = tx.blocking_send("[DONE]".to_owned());
+    [
+        job.chunk(delta, Some("error"), Value::Null).to_string(),
+        error.to_string(),
+        "[DONE]".to_owned(),
+    ]
 }
 
 struct SseStream {
@@ -2465,9 +2595,11 @@ impl Stream for SseStream {
                         json!({"error":{"type":"server_error","code":"worker_unavailable","message":"generation interrupted"}})
                             .to_string(),
                     );
-                    stage = Stage::End;
+                    job.release();
+                    return;
                 }
-                while !matches!(stage, Stage::End) {
+                let mut terminal = Vec::new();
+                loop {
                     if tx.is_closed() {
                         break;
                     }
@@ -2479,10 +2611,21 @@ impl Stream for SseStream {
                         Ok(data) if job.gateway.current(&job.owner) => data,
                         _ if tx.is_closed() => break,
                         _ => {
-                            emit_stream_error(&mut job, &tx);
+                            terminal.clear();
+                            terminal.extend(stream_error(&mut job));
                             break;
                         }
                     };
+                    // Once decoding ends, even the last content delta may
+                    // encounter a full channel. Preserve the whole tail in order.
+                    if job.reason.is_some() {
+                        terminal.push(data);
+                        job.emitted();
+                        if matches!(stage, Stage::End(_)) {
+                            break;
+                        }
+                        continue;
+                    }
                     let write = timetable::Span::new("gw_sse_write", 0, job.id, 1, "kind=blocking");
                     if tx.blocking_send(data).is_err() {
                         break;
@@ -2490,8 +2633,42 @@ impl Stream for SseStream {
                     drop(write);
                     job.emitted();
                 }
-                // Release the lease before channel EOF lets a client reuse
-                // the only slot for its next request.
+                // Keep teardown on this already-running blocking task so
+                // runtime shutdown drains it even if the client disconnects.
+                // The original sender holds EOF until the slot is released.
+                let gateway = job.gateway.clone();
+                let _teardown = gateway.0.teardowns.start();
+                let mut finish = None;
+                if let Stage::End(reason) = stage
+                    && !job.failed
+                {
+                    if job.publish(reason).is_ok() {
+                        if job.r.usage {
+                            let mut value = job.envelope(json!([]));
+                            value["usage"] = job.usage();
+                            value["timings"] = job.timings();
+                            terminal.push(value.to_string());
+                        }
+                        terminal.push("[DONE]".to_owned());
+                        finish = Some(reason);
+                    } else {
+                        terminal.clear();
+                        terminal.extend(stream_error(&mut job));
+                    }
+                }
+                if !terminal.is_empty() {
+                    let sender = tx.clone();
+                    tokio::spawn(async move {
+                        for frame in terminal {
+                            if sender.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                if let Some(reason) = finish {
+                    job.finish_slot(reason);
+                }
                 job.release();
                 drop(job);
                 drop(tx);
@@ -2517,9 +2694,7 @@ enum Stage {
     Role,
     Tool,
     Content,
-    Usage,
-    Done,
-    End,
+    End(&'static str),
 }
 
 fn schema_prefers_string(schema: &Value, vstr: &str) -> bool {
@@ -2942,6 +3117,16 @@ mod tests {
             assert_eq!(body["replicas"][0]["ready"], true);
             assert_eq!(body["replicas"][0]["failure_reason"], Value::Null);
             assert_eq!(body["replicas"], before["replicas"]);
+            assert_eq!(body["active_route"], "off");
+            assert_eq!(body["green_ctx_active"], false);
+            let runtime = &body["runtime"];
+            assert_eq!(runtime["active_route"], "off");
+            assert_eq!(runtime["drafter_roles"], json!([]));
+            assert_eq!(runtime["green_ctx_configured"], false);
+            assert_eq!(runtime["green_ctx_active"], false);
+            assert_eq!(runtime["bucket_b"].as_object().unwrap().len(), 7);
+            assert_eq!(body["draft_k"], 0);
+            assert_eq!(body["n_verify_cap"], 0);
             assert_eq!(
                 health_ready(State(g.clone())).await.status(),
                 StatusCode::OK
@@ -2949,8 +3134,27 @@ mod tests {
             let report = metrics(State(g.clone())).await;
             assert!(report.contains("hdlab_kv_free_ratio{replica=\"0\"} "));
             assert!(report.contains("hdlab_decode_steps_total{replica=\"0\"} 0\n"));
+            assert!(report.contains("hdlab_slot_verify_steps_total{replica=\"0\"} 0\n"));
+            assert!(report.contains("hdlab_hbm_bytes_total 0\n"));
             assert!(report.contains("hdlab_free_slots 1\n"));
         });
+    }
+
+    #[test]
+    fn green_context_requires_a_ready_worker() {
+        let (g, _) = test_gateway();
+        let replica = &g.0.workers[0];
+        let _guard = replica.worker.write().unwrap();
+        for (ready, active) in [(true, true), (false, true), (true, false)] {
+            {
+                let mut snapshot = replica.snapshot.lock().unwrap();
+                snapshot.ready = ready;
+                snapshot.green_ctx_active = active;
+            }
+            let body = health_payload(&g).1;
+            assert_eq!(body["runtime"]["green_ctx_active"], ready && active);
+            assert_eq!(body["green_ctx_active"], ready && active);
+        }
     }
 
     #[test]
@@ -3031,6 +3235,63 @@ mod tests {
         (gateway, headers)
     }
 
+    #[test]
+    fn late_vram_prefix_survives_capacity_eviction_only() -> Result<()> {
+        let (gateway, headers) = test_gateway();
+        let worker = gateway.0.workers[0].worker.read().unwrap().clone();
+        for (request, revocation) in [
+            (1, None),
+            (2, Some(json!({"id": "entry"}))),
+            (3, Some(json!({"cache_salt": "salt"}))),
+            (4, Some(json!({}))),
+        ] {
+            let owner = gateway
+                .auth(&headers)
+                .and_then(|o| gateway.scoped(o, Some("salt"), None))
+                .map_err(|e| anyhow::anyhow!(e.2))?;
+            {
+                let mut tenants = gateway.0.tenants.lock().unwrap();
+                let tenant = tenants.get_mut(&owner.key).unwrap();
+                tenant.entries.insert(
+                    "entry".into(),
+                    Entry {
+                        ns: owner.ns.clone(),
+                        vram_ref: None,
+                        cut_ref: None,
+                        checkpoint: None,
+                        pin: None,
+                        used: Instant::now(),
+                    },
+                );
+                if revocation.is_none() {
+                    tenant.entries.remove("entry");
+                }
+            }
+            if let Some(body) = &revocation {
+                let Json(result) = revoke(&gateway, &headers, &serde_json::to_vec(body)?, true)
+                    .map_err(|e| anyhow::anyhow!(e.2))?;
+                assert_eq!(result["count"], 1);
+            }
+
+            // Model a late save under the original namespace after removal.
+            // The ID must exist before the guard, even for a namespace reset.
+            let prompt = [request as u32; 128];
+            worker
+                .begin_request(request, *owner.ns, &prompt, None, 1, false)?
+                .unwrap();
+            let id = worker.finish_with_prefix(request, &prompt, true)?.unwrap();
+            let contains = || worker.vram_contains(worker.generation(), id, *owner.ns);
+            assert!(contains());
+            let mut tenants = gateway.0.tenants.lock().unwrap();
+            let tenant = tenants.get_mut(&owner.key).unwrap();
+            tenant.record_retained_prefix(&owner, "entry", &worker, id);
+            assert_eq!(contains(), revocation.is_none(), "{revocation:?}");
+            assert!(!tenant.entries.contains_key("entry"));
+        }
+        Ok(())
+    }
+
+    // @card model_deepseek_v41_flash
     async fn check_inference(app: &Router, path: &str, options: Value, status: u16) {
         use axum::body::{Body, to_bytes};
         use tower::ServiceExt;
@@ -3056,6 +3317,7 @@ mod tests {
             assert_eq!(result["error"]["type"], "invalid_request_error");
         }
     }
+    // @end
 
     #[tokio::test]
     async fn deepseek_sampler_http_admission() {
@@ -3065,16 +3327,20 @@ mod tests {
         for path in ["/v1/chat/completions", "/v1/completions"] {
             for options in [
                 json!({"logprobs":true}),
-                json!({"top_logprobs":0}),
-                json!({"logprobs":1}),
+                if path == "/v1/chat/completions" {
+                    json!({"logprobs":true,"top_logprobs":2})
+                } else {
+                    json!({"logprobs":2})
+                },
                 json!({"min_p":0.01}),
                 json!({"presence_penalty":-0.5}),
                 json!({"frequency_penalty":0.5}),
                 json!({"repetition_penalty":1.1}),
-                json!({"repetition_penalty":0}),
             ] {
-                check_inference(&app, path, options, 400).await;
+                check_inference(&app, path, options, 200).await;
             }
+            check_inference(&app, path, json!({"repetition_penalty":0}), 400).await;
+            check_inference(&app, path, json!({"top_logprobs":0}), 400).await;
             check_inference(&app, path, json!({}), 200).await;
             check_inference(
                 &app,
@@ -3185,6 +3451,168 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stream_delivers_finish_usage_and_done_before_slot_teardown() {
+        use futures::StreamExt;
+
+        let (gateway, headers) = test_gateway();
+        let owner = gateway.auth(&headers).map_err(|e| e.2).unwrap();
+        let req = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"hello"}],
+            "stream":true, "stream_options":{"include_usage":true}, "max_tokens":1
+        }))
+        .unwrap();
+        let r =
+            request::prepare(req, true, &gateway.0.model, vision::Bounds::default(), 4096).unwrap();
+        let job = gateway
+            .admit(
+                owner,
+                r,
+                timetable::now(),
+                Instant::now(),
+                &AtomicBool::new(false),
+            )
+            .map_err(|e| e.2)
+            .unwrap();
+        let worker = job.worker.clone();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        *gateway.0.teardowns.gate.lock().unwrap() = Some(gate);
+        let response = job.respond().await.map_err(|e| e.2).unwrap();
+        let mut body = response.into_body().into_data_stream();
+        // The gate stays closed until the client sees [DONE]. The timeout
+        // only turns a deadlock into a test failure.
+        let chunks = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut chunks = Vec::<Value>::new();
+            loop {
+                let frame = body.next().await.unwrap().unwrap();
+                let data = std::str::from_utf8(&frame)
+                    .unwrap()
+                    .trim()
+                    .strip_prefix("data: ")
+                    .unwrap();
+                if data == "[DONE]" {
+                    break chunks;
+                }
+                chunks.push(serde_json::from_str(data).unwrap());
+            }
+        })
+        .await
+        .expect("terminal SSE blocked on slot teardown");
+        let [.., finish, usage] = chunks.as_slice() else {
+            panic!("missing terminal chunks: {chunks:?}");
+        };
+        assert_eq!(finish["choices"][0]["finish_reason"], "length");
+        assert_eq!(usage["usage"]["completion_tokens"], 1);
+        assert_eq!(worker.active(), 1);
+        let name = finish["id"].as_str().unwrap();
+        assert!(
+            gateway.0.tenants.lock().unwrap()[&hash(b"test")]
+                .entries
+                .contains_key(name)
+        );
+        let metrics = &gateway.0.metrics;
+        assert_eq!(metrics.active.load(Relaxed), 0);
+        assert_eq!(
+            metrics.finish.each_ref().map(|n| n.load(Relaxed)),
+            [0, 1, 0, 0, 0]
+        );
+        release.send(()).unwrap();
+        assert!(body.next().await.is_none());
+        assert_eq!(worker.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn full_terminal_channel_does_not_hold_the_slot() {
+        use futures::StreamExt;
+
+        let (gateway, headers) = test_gateway();
+        let worker = gateway.0.workers[0].worker.read().unwrap().clone();
+        // After the role frame, sixteen byte tokens fill the channel.
+        // Leave the reader paused until the worker has released its slot.
+        let request = json!({
+            "model": MOCK_MODEL, "messages":[{"role":"user","content":"abcdefghijklmnop"}],
+            "stream":true, "max_tokens":16, "temperature":0
+        });
+        let response = inference(gateway, headers, request.to_string().into(), true)
+            .await
+            .map_err(|e| e.2)
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(worker.active(), 1);
+        body.next().await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.active() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("full SSE channel held a finished slot");
+        let frames = body.collect::<Vec<_>>().await;
+        assert_eq!(frames.len(), 18);
+        assert_eq!(
+            frames.last().unwrap().as_ref().unwrap().as_ref(),
+            b"data: [DONE]\n\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_reuse_after_done_waits_for_the_only_slot() {
+        use axum::body::Body;
+        use futures::StreamExt;
+        use tower::ServiceExt;
+
+        let (gateway, _) = test_gateway();
+        let app = gateway.clone().router();
+        let request = || {
+            app.clone().oneshot(
+                axum::http::Request::post("/v1/completions")
+                    .header("authorization", "Bearer test")
+                    .body(Body::from(
+                        json!({
+                            "model": MOCK_MODEL, "prompt":"hello", "stream":true, "max_tokens":1
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+        };
+        let teardowns = &gateway.0.teardowns;
+        let mut response = request().await.unwrap();
+        for attempt in 1..=100 {
+            let (release, gate) = tokio::sync::oneshot::channel();
+            *teardowns.gate.lock().unwrap() = Some(gate);
+            let (waiting, blocked) = tokio::sync::oneshot::channel();
+            *teardowns.waiting.lock().unwrap() = Some(waiting);
+            let mut body = response.into_body().into_data_stream();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let frame = body.next().await.unwrap().unwrap();
+                    if frame.as_ref() == b"data: [DONE]\n\n" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("DONE blocked behind teardown");
+            drop(body);
+            // Keep ABORT gated until the next HTTP request actually finds
+            // the only slot busy. No sleeps or assumptions about IPC speed.
+            let next = request();
+            tokio::pin!(next);
+            tokio::select! {
+                result = blocked => { result.unwrap(); release.send(()).unwrap(); },
+                early = &mut next => panic!("request {attempt} returned early: {:?}", early.unwrap().status()),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("admission never waited"),
+            }
+            response = next.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "request {attempt}");
+        }
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(gateway.0.metrics.pressure.load(Relaxed), 0);
+    }
+
     #[test]
     fn stream_error_terminates_in_order() {
         let (gateway, headers) = test_gateway();
@@ -3206,16 +3634,14 @@ mod tests {
         assert!(allowed(&job.mock_proposal().unwrap().1, b'h'.into()));
         job.reasoning_usage.active = false;
         assert!(!allowed(&job.mock_proposal().unwrap().1, b'h'.into()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        emit_stream_error(&mut job, &tx);
+        let [chunk, event, done] = stream_error(&mut job);
         assert!(job.failed);
-        let chunk: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let chunk: Value = serde_json::from_str(&chunk).unwrap();
         assert_eq!(chunk["choices"][0]["finish_reason"], "error");
-        let event: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let event: Value = serde_json::from_str(&event).unwrap();
         assert_eq!(event["error"]["code"], "worker_unavailable");
         assert_eq!(event["error"]["type"], "server_error");
-        assert_eq!(rx.try_recv().unwrap(), "[DONE]");
-        assert!(rx.try_recv().is_err());
+        assert_eq!(done, "[DONE]");
     }
 
     #[test]
@@ -3614,6 +4040,7 @@ fn gemma_channels() {
     }
 }
 
+// @card model_deepseek_v41_flash
 #[cfg(test)]
 mod deepseek_tests {
     use super::*;
@@ -3742,6 +4169,13 @@ mod deepseek_tests {
             assert_eq!(o.visible_content, s);
         }
     }
+}
+// @end
+
+// @card model_muse_glimmer15
+#[cfg(test)]
+mod glimmer_reasoning_tests {
+    use super::*;
 
     #[test]
     fn glimmer_reasoning_usage_tracks_channels_across_thinking_modes_and_multi_self() {
@@ -3796,7 +4230,15 @@ mod deepseek_tests {
         // Both thinking_enabled=true and thinking_enabled=false must report exact 5 self tokens ("abc" + "xy").
         for thinking in [true, false] {
             let mut dec = IncrementalDecoder::default();
-            let mut usage = ReasoningUsage::new(&model.vocab, thinking, false, true, false);
+            let mut usage = ReasoningUsage::new(
+                &model.vocab,
+                thinking,
+                // @card internal
+                false,
+                // @end
+                true,
+                false,
+            );
             assert!(!usage.allow_lang_guard(), "guard must not run on Glimmer header");
             let mut saw_user_guard = false;
             for &id in &ids {
@@ -3831,7 +4273,15 @@ mod deepseek_tests {
             .get_ids()
             .to_vec();
         let mut dec = IncrementalDecoder::default();
-        let mut usage = ReasoningUsage::new(&model.vocab, false, false, true, true);
+        let mut usage = ReasoningUsage::new(
+            &model.vocab,
+            false,
+            // @card internal
+            false,
+            // @end
+            true,
+            true,
+        );
         assert!(usage.allow_lang_guard());
         for &id in &direct_ids {
             if id == eot {
@@ -3879,10 +4329,34 @@ mod deepseek_tests {
             assert!(!st_trunc.visible_content.contains("<atem:"));
         }
 
-        // Truncated header at max_tokens flush must NOT leak protocol syntax into content.
-        let mut st_hdr = OutputState::default();
-        st_hdr.process_structured_text(&prep, 3, "<|start|>assistant to=se", true);
-        assert!(st_hdr.visible_content.is_empty());
+        // Truncated headers at max_tokens flush (including 1-token " to" / " t" / "<|sta")
+        // must NOT leak protocol syntax into content, while valid headerless JSON or normal
+        // words ("today") and completed user-channel "to" are preserved.
+        for partial in [
+            " t",
+            " to",
+            " to=",
+            " to=se",
+            "<",
+            "<|sta",
+            "<|start|>assistant to=se",
+        ] {
+            let mut st_hdr = OutputState::default();
+            st_hdr.process_structured_text(&prep, 3, partial, true);
+            assert!(
+                st_hdr.visible_content.is_empty(),
+                "leaked partial header {partial:?}: {:?}",
+                st_hdr.visible_content
+            );
+        }
+        for literal in ["{\"a\":1}", "today", "to be continued"] {
+            let mut st_lit = OutputState::default();
+            st_lit.process_structured_text(&prep, 4, literal, true);
+            assert_eq!(st_lit.visible_content, literal);
+        }
+        let mut st_user_to = OutputState::default();
+        st_user_to.process_structured_text(&prep, 5, " to=user<|message|>to<|eot|>", true);
+        assert_eq!(st_user_to.visible_content, "to");
 
         // Fallback text-mode ReasoningUsage (byte-level tokenizer without special control tags):
         // handles literal delimiter prefixes ("<"+"x", "<"+"<"+"|eom|>"), multi-token "<|eom|>",
@@ -3905,7 +4379,15 @@ mod deepseek_tests {
             .get_ids()
             .to_vec();
         let mut fb_dec = IncrementalDecoder::default();
-        let mut fb_usage = ReasoningUsage::new(&fallback_model.vocab, true, false, true, false);
+        let mut fb_usage = ReasoningUsage::new(
+            &fallback_model.vocab,
+            true,
+            // @card internal
+            false,
+            // @end
+            true,
+            false,
+        );
         assert!(!fb_usage.glimmer_has_special_tags);
         for &id in &fb_ids {
             let text = fb_dec
@@ -3985,7 +4467,15 @@ mod deepseek_tests {
         let mut mixed_vocab = Vocabulary::byte_level().unwrap();
         mixed_vocab.bytes[200] = b"<|message|>\xEA".to_vec();
         mixed_vocab.bytes[201] = b"\xB0\x80".to_vec();
-        let mut mixed_usage = ReasoningUsage::new(&mixed_vocab, true, false, true, false);
+        let mut mixed_usage = ReasoningUsage::new(
+            &mixed_vocab,
+            true,
+            // @card internal
+            false,
+            // @end
+            true,
+            false,
+        );
         mixed_usage.consume_token(&mixed_vocab, b' ' as u32, " to=self");
         mixed_usage.consume_token(&mixed_vocab, 200, "");
         mixed_usage.consume_token(&mixed_vocab, 201, "<|message|>가");
@@ -4095,5 +4585,39 @@ mod deepseek_tests {
                 );
             }
         }
+
+        // Truncated closing delimiters (`<|eo`, `<|eot|`, etc.) at max_tokens must not
+        // leak into visible content, while ordinary `<` characters remain intact.
+        for (raw, expected) in [
+            ("to=user<|message|>answer<|eo", "answer"),
+            ("to=user<|message|>hello<|eot|", "hello"),
+            ("to=user<|message|>done<|", "done"),
+            ("to=user<|message|>x < y", "x < y"),
+        ] {
+            for stream in [false, true] {
+                let mut st = OutputState::default();
+                let mut streamed = String::new();
+                if stream {
+                    for ch in raw.chars() {
+                        let piece = ch.to_string();
+                        for (d, _) in st.process_structured_text(&lp_prep, 11, &piece, false) {
+                            if let Some(s) = d["content"].as_str() {
+                                streamed.push_str(s);
+                            }
+                        }
+                    }
+                    for (d, _) in st.process_structured_text(&lp_prep, 11, "", true) {
+                        if let Some(s) = d["content"].as_str() {
+                            streamed.push_str(s);
+                        }
+                    }
+                    assert_eq!(streamed, expected, "stream={stream} raw={raw:?}");
+                } else {
+                    let _ = st.process_structured_text(&lp_prep, 11, raw, true);
+                }
+                assert_eq!(st.visible_content, expected, "stream={stream} raw={raw:?}");
+            }
+        }
     }
 }
+// @end

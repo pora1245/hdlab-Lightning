@@ -1,6 +1,6 @@
 use crate::{
     model::Model,
-    vision::{self, Bounds},
+    vision::Bounds,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hdlab_core::{
@@ -9,6 +9,9 @@ use hdlab_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(feature = "capability-vision")]
+use crate::vision;
+#[cfg(feature = "capability-vision")]
 use sha2::{Digest, Sha256};
 
 #[derive(Deserialize, Default)]
@@ -54,11 +57,58 @@ pub struct Request {
     pub drop_thinking: Option<Value>,
     pub thinking_budget: Option<u32>,
 }
+impl Request {
+    /// Preserve the legacy numeric priority API. An explicit header wins.
+    pub fn route_priority(&mut self, headers: &axum::http::HeaderMap, model: &str) -> Result<()> {
+        if self.model != model && self.model.strip_suffix("-priority") == Some(model) {
+            self.model.truncate(model.len());
+            self.priority = Some(-10);
+        }
+        let mut values = headers.get_all("x-hdlab-priority").iter();
+        if let Some(value) = values.next() {
+            ensure!(values.next().is_none(), "duplicate X-Hdlab-Priority");
+            self.priority = Some(match value.to_str()?.trim() {
+                "1" => -10,
+                "0" => 0,
+                _ => bail!("X-Hdlab-Priority must be 0 or 1"),
+            });
+        }
+        Ok(())
+    }
+}
+#[test]
+fn priority_header_and_alias() -> Result<()> {
+    let mut h = axum::http::HeaderMap::new();
+    let mut r = Request {
+        model: "flash-priority".into(),
+        ..Default::default()
+    };
+    r.route_priority(&h, "flash")?;
+    assert_eq!((&*r.model, r.priority), ("flash", Some(-10)));
+    for (value, n) in [("0", 0), ("1", -10)] {
+        h.insert("x-hdlab-priority", value.parse()?);
+        r.route_priority(&h, "flash")?;
+        assert_eq!(r.priority, Some(n));
+    }
+    h.insert("x-hdlab-priority", "-1".parse()?);
+    assert!(r.route_priority(&h, "flash").is_err());
+    Ok(())
+}
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct StreamOptions {
     #[serde(default)]
     pub include_usage: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForcedTool {
+    /// Single forced function (`tool_choice: {"type":"function",...}` or single-tool
+    /// `"required"`): the model generates ONLY the function's JSON arguments object.
+    Single(String),
+    /// Multi-tool `tool_choice: "required"`: the model generates a grammar-constrained
+    /// `{"name": "<fn>", "arguments": { ... }}` envelope selecting any declared tool.
+    AnyOf,
 }
 
 pub struct Prepared {
@@ -68,7 +118,7 @@ pub struct Prepared {
     pub prompt: Vec<u32>,
     pub target: Vec<u32>,
     pub priority: bool,
-    pub tool: Option<String>,
+    pub tool: Option<ForcedTool>,
     pub grammar: Option<Grammar>,
     pub stop: StopMatcher,
     pub stop_ids: Vec<u32>,
@@ -82,8 +132,12 @@ pub struct Prepared {
     pub thinking_budget: Option<u32>,
     pub muse_glimmer: bool,
     pub glimmer_prefilled_user: bool,
+    // @card internal
     pub gemma4: bool,
+    // @end
+    // @card model_deepseek_v41_flash
     pub deepseek_v41: bool,
+    // @end
     pub auto_tools: bool,
     pub tool_properties: std::collections::HashMap<String, Value>,
     pub affinity: Option<String>,
@@ -117,6 +171,74 @@ fn format_tools_header(tools: &[Value]) -> String {
     }
     s.push_str("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
     s
+}
+
+pub(crate) fn format_forced_tools_instruction(tools: &[Value], escape_glimmer: bool) -> String {
+    if tools.len() == 1 {
+        return format_forced_tool_instruction(&tools[0], escape_glimmer);
+    }
+    let mut s = String::from(
+        "You MUST call one of the functions listed below by outputting ONLY a single JSON object of the form {\"name\": \"<function_name>\", \"arguments\": { ... }}. Choose the function that best fits the user's request, put its exact name in \"name\", and put its argument values matching that function's parameter schema in \"arguments\". Extract argument values from the conversation; do not put a function name into an argument value unless the user explicitly requested it.\nAvailable functions:",
+    );
+    for tool in tools {
+        let f = tool.get("function").unwrap_or(tool);
+        let name = f.get("name").and_then(Value::as_str).unwrap_or("function");
+        let desc = f
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty());
+        let params = f
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"}));
+        s.push_str("\n- `");
+        s.push_str(name);
+        s.push('`');
+        if let Some(d) = desc {
+            s.push_str(": ");
+            s.push_str(d);
+        }
+        s.push_str("\n  Parameter JSON Schema: ");
+        s.push_str(&params.to_string());
+    }
+    // @card model_muse_glimmer15
+    if escape_glimmer {
+        esc_glimmer(&s)
+    } else {
+        s
+    }
+    // @end let _ = escape_glimmer; s
+}
+
+pub(crate) fn format_forced_tool_instruction(tool: &Value, escape_glimmer: bool) -> String {
+    let f = tool.get("function").unwrap_or(tool);
+    let name = f.get("name").and_then(Value::as_str).unwrap_or("function");
+    let desc = f
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let params = f
+        .get("parameters")
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object"}));
+    let mut s = format!(
+        "Call the function `{name}` by outputting ONLY a single JSON object containing its argument values matching the parameter schema below. Extract argument values from the conversation; do not wrap the output in a function-call envelope and do not put the function name into an argument value unless the user explicitly requested it."
+    );
+    if let Some(d) = desc {
+        s.push_str("\nFunction description: ");
+        s.push_str(d);
+    }
+    s.push_str("\nParameter JSON Schema:\n");
+    s.push_str(&params.to_string());
+    // @card model_muse_glimmer15
+    if escape_glimmer {
+        esc_glimmer(&s)
+    } else {
+        s
+    }
+    // @end let _ = escape_glimmer; s
 }
 
 fn push_tool_result(prompt: &mut String, content: &str) {
@@ -160,6 +282,7 @@ fn messages(
         None,
         reasoning_effort,
         auto_tools,
+        &[],
         true,
     )
     .map(|(prompt, last, thinking, _)| (prompt, last, thinking))
@@ -174,6 +297,7 @@ fn messages_with_options(
     thinking_override: Option<bool>,
     reasoning_effort: Option<&str>,
     auto_tools: &[Value],
+    forced_tools: &[Value],
     allow_glimmer_direct_prefill: bool,
 ) -> Result<(String, String, bool, bool)> {
     ensure!(!input.is_empty() && input.len() <= 4096);
@@ -184,26 +308,40 @@ fn messages_with_options(
     let thinking_enabled = model.thinking_template
         && thinking_override
             .or(explicit_kw_thinking)
+            // @card internal
             .unwrap_or(!model.gemma4);
+            // @end .unwrap_or(true);
+    // @card model_gemma4
     if model.gemma4 {
         ensure!(
             auto_tools.is_empty(),
             "Gemma 4 does not support automatic tool calling"
         );
-        let (prompt, last, thinking) = render_gemma4(input, thinking_enabled)?;
+        let (prompt, last, thinking) =
+            render_gemma4_with_forced_tool(input, thinking_enabled, forced_tools)?;
         return Ok((prompt, last, thinking, false));
     }
+    // @end
+    // @card model_muse_glimmer15
     if model.muse_glimmer {
-        let prefill_user = !thinking_enabled && auto_tools.is_empty() && allow_glimmer_direct_prefill;
+        // Prefill the direct user/JSON message channel whenever thinking is disabled and
+        // automatic ATEM tool selection is inactive — including forced JSON-grammar tool
+        // calls so the model generates arguments inside a trained message body rather than
+        // directly after raw `<|start|>assistant`.
+        let prefill_user =
+            (!thinking_enabled && auto_tools.is_empty() && allow_glimmer_direct_prefill)
+                || !forced_tools.is_empty();
         let (prompt, last, thinking) = render_muse_glimmer_with_prefill(
             input,
             thinking_enabled,
             reasoning_effort,
             auto_tools,
+            forced_tools,
             prefill_user,
         )?;
         return Ok((prompt, last, thinking, prefill_user));
     }
+    // @end let _ = allow_glimmer_direct_prefill;
     let mut urls = Vec::new();
     let mut prompt = String::new();
     let mut last = String::new();
@@ -225,7 +363,16 @@ fn messages_with_options(
         ""
     };
 
-    let has_tools_prompt = model.chatml && !auto_tools.is_empty();
+    let tools_header = if !model.chatml {
+        String::new()
+    } else if !auto_tools.is_empty() {
+        format_tools_header(auto_tools)
+    } else if !forced_tools.is_empty() {
+        format_forced_tools_instruction(forced_tools, false)
+    } else {
+        String::new()
+    };
+    let has_tools_prompt = !tools_header.is_empty();
 
     for (idx, m) in input.iter().enumerate() {
         let role = text(&m["role"])?;
@@ -244,6 +391,7 @@ fn messages_with_options(
                     match text(&part["type"])? {
                         "text" | "input_text" => last.push_str(text(&part["text"])?),
                         "image_url" if role == "user" => {
+                            // @card internal
                             if model.live {
                                 ensure!(
                                     model.qwen38 && bounds.max_tiles > 0,
@@ -252,6 +400,7 @@ fn messages_with_options(
                                 last.push_str("<|image_pad|>");
                                 continue;
                             }
+                            // @end ensure!(!model.live, "live image spans unavailable");
                             ensure!(urls.len() < max_images_per_request());
                             urls.push(text(&part["image_url"]["url"])?.to_string());
                             last.push_str("<image>")
@@ -272,7 +421,7 @@ fn messages_with_options(
                     prompt.push_str("\n\n");
                 }
                 if has_tools_prompt {
-                    prompt.push_str(&format_tools_header(auto_tools));
+                    prompt.push_str(&tools_header);
                     if !last.trim().is_empty() {
                         prompt.push_str("\n\n");
                     }
@@ -289,7 +438,7 @@ fn messages_with_options(
                     }
                 }
                 if has_tools_prompt {
-                    prompt.push_str(&format_tools_header(auto_tools));
+                    prompt.push_str(&tools_header);
                 }
                 prompt.push_str("<|im_end|>\n");
             }
@@ -363,6 +512,13 @@ fn messages_with_options(
         }
     }
     flush_tool_results(&mut prompt, &mut pending_order, &mut pending_results);
+    #[cfg(not(feature = "capability-vision"))]
+    {
+        let _ = bounds;
+        ensure!(urls.is_empty(), "image input disabled");
+    }
+    #[cfg(feature = "capability-vision")]
+    {
     let mut media = String::new();
     for image in vision::preprocess(&urls, bounds)? {
         let mut h = Sha256::new();
@@ -375,6 +531,7 @@ fn messages_with_options(
         media.push_str(&format!("<image:{:x}>", h.finalize()));
     }
     prompt.insert_str(0, &media);
+    }
     prompt.push_str(if model.chatml {
         "<|im_start|>assistant\n"
     } else {
@@ -393,6 +550,13 @@ fn messages_with_options(
 // llguidance, and the final object must parse and reach an accepting state.
 fn example(s: &Value, depth: usize) -> Result<Value> {
     ensure!(depth < 24 && s.is_object());
+    if let Some(first) = s
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    {
+        return example(first, depth + 1);
+    }
     if let Some(v) = s.get("const").or_else(|| s["enum"].as_array()?.first()) {
         return Ok(v.clone());
     }
@@ -415,13 +579,20 @@ fn example(s: &Value, depth: usize) -> Result<Value> {
         _ => bail!("unsupported schema type"),
     })
 }
-fn structure(
+fn structure_with_limit(
     r: &Request,
     vocab: &Vocabulary,
     live: bool,
-) -> Result<(Option<String>, Option<Value>, bool)> {
-    ensure!(r.tools.len() <= 64);
-    let mut tools = Vec::new();
+    max_tools: usize,
+) -> Result<(Option<ForcedTool>, Option<Value>, bool)> {
+    ensure!(
+        r.tools.len() <= max_tools,
+        "too many tools ({} > max {})",
+        r.tools.len(),
+        max_tools
+    );
+    let mut tools = Vec::with_capacity(r.tools.len());
+    let mut seen_names = std::collections::HashSet::with_capacity(r.tools.len());
     for tool in &r.tools {
         let f = &tool["function"];
         let name = text(&f["name"])?;
@@ -436,7 +607,10 @@ fn structure(
             .get("parameters")
             .cloned()
             .unwrap_or_else(|| json!({"type":"object"}));
-        ensure!(schema["type"] == "object" && !tools.iter().any(|(k, _)| *k == name));
+        ensure!(
+            schema["type"] == "object" && seen_names.insert(name),
+            "invalid or duplicate tool schema"
+        );
         if !live {
             vocab.grammar(schema.clone())?;
         }
@@ -457,10 +631,33 @@ fn structure(
         None
     };
     let mut auto_tools = false;
-    let selected = match &r.tool_choice {
+    let selected: Option<(ForcedTool, Value)> = match &r.tool_choice {
         Some(Value::String(s)) if s == "none" => None,
-        Some(Value::String(s)) if s == "required" => Some(tools.first().context("tools required")?),
-        None if !live && schema.is_none() => tools.first(),
+        Some(Value::String(s)) if s == "required" => {
+            ensure!(!tools.is_empty(), "tools required");
+            if tools.len() == 1 {
+                Some((ForcedTool::Single(tools[0].0.to_string()), tools[0].1.clone()))
+            } else {
+                let branches: Vec<Value> = tools
+                    .iter()
+                    .map(|(name, params)| {
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "name": { "const": name },
+                                "arguments": params,
+                            },
+                            "required": ["name", "arguments"],
+                            "additionalProperties": false
+                        })
+                    })
+                    .collect();
+                Some((ForcedTool::AnyOf, json!({ "anyOf": branches })))
+            }
+        }
+        None if !live && schema.is_none() => tools
+            .first()
+            .map(|(name, params)| (ForcedTool::Single((*name).to_string()), params.clone())),
         None | Some(Value::String(_)) => {
             if let Some(Value::String(s)) = &r.tool_choice {
                 ensure!(s == "auto", "invalid tool_choice");
@@ -468,18 +665,19 @@ fn structure(
             auto_tools = schema.is_none() && !tools.is_empty();
             None
         }
-        Some(v) if v["type"] == "function" => Some(
-            tools
+        Some(v) if v["type"] == "function" => {
+            let (name, params) = tools
                 .iter()
                 .find(|(n, _)| v["function"]["name"] == *n)
-                .context("unknown function")?,
-        ),
+                .context("unknown function")?;
+            Some((ForcedTool::Single((*name).to_string()), params.clone()))
+        }
         _ => bail!("invalid tool_choice"),
     };
-    if let Some((name, parameters)) = selected {
+    if let Some((forced, parameters)) = selected {
         ensure!(schema.is_none());
         vocab.grammar(parameters.clone())?;
-        return Ok((Some(name.to_string()), Some(parameters.clone()), false));
+        return Ok((Some(forced), Some(parameters), false));
     }
     Ok((None, schema, auto_tools))
 }
@@ -508,6 +706,30 @@ fn max_stop_sequences() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|n| n.clamp(1, 64))
         .unwrap_or(4)
+}
+
+fn parse_max_tools_value(raw: Option<&str>) -> Result<usize> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(256);
+    };
+    let n: usize = raw
+        .parse()
+        .with_context(|| format!("invalid HDLAB_MAX_TOOLS {raw:?}"))?;
+    ensure!(
+        (1..=2048).contains(&n),
+        "HDLAB_MAX_TOOLS must be 1..=2048 (got {n})"
+    );
+    Ok(n)
+}
+
+pub fn parse_max_tools_env() -> Result<usize> {
+    let raw = std::env::var("HDLAB_MAX_TOOLS").ok();
+    parse_max_tools_value(raw.as_deref())
+}
+
+#[cfg(test)]
+pub(crate) fn max_tools_per_request() -> usize {
+    parse_max_tools_env().unwrap_or(256)
 }
 
 fn env_f32(name: &str) -> Option<f32> {
@@ -555,8 +777,9 @@ pub fn prepare(
     bounds: Bounds,
     context: usize,
 ) -> Result<Prepared> {
-    prepare_with_loras(&[], r, chat, model, bounds, context)
+    prepare_with_loras_and_limit(&[], r, chat, model, bounds, context, max_tools_per_request())
 }
+#[cfg(test)]
 pub fn prepare_with_loras(
     adapters: &[crate::lora::Adapter],
     r: Request,
@@ -565,32 +788,30 @@ pub fn prepare_with_loras(
     bounds: Bounds,
     context: usize,
 ) -> Result<Prepared> {
-    if model.deepseek_v41 {
-        // Match the native sampler before either endpoint can admit a worker job.
-        ensure!(
-            r.logprobs.as_ref().is_none_or(|v| v == false) && r.top_logprobs.is_none(),
-            "DeepSeek V4.1 does not support logprobs or top_logprobs"
-        );
-        ensure!(
-            r.min_p.unwrap_or(0.) == 0.,
-            "DeepSeek V4.1 requires min_p = 0"
-        );
-        ensure!(
-            r.presence_penalty == 0.,
-            "DeepSeek V4.1 requires presence_penalty = 0"
-        );
-        ensure!(
-            r.frequency_penalty == 0.,
-            "DeepSeek V4.1 requires frequency_penalty = 0"
-        );
-        ensure!(
-            r.repetition_penalty.unwrap_or(1.) == 1.,
-            "DeepSeek V4.1 requires repetition_penalty = 1"
-        );
-        if !chat {
-            crate::deepseek::settings(&r)?;
-        }
+    prepare_with_loras_and_limit(
+        adapters,
+        r,
+        chat,
+        model,
+        bounds,
+        context,
+        max_tools_per_request(),
+    )
+}
+pub fn prepare_with_loras_and_limit(
+    adapters: &[crate::lora::Adapter],
+    r: Request,
+    chat: bool,
+    model: &Model,
+    bounds: Bounds,
+    context: usize,
+    max_tools: usize,
+) -> Result<Prepared> {
+    // @card model_deepseek_v41_flash
+    if model.deepseek_v41 && !chat {
+        crate::deepseek::settings(&r)?;
     }
+    // @end
     let scale = r.lora_scale.unwrap_or(1.);
     ensure!(
         scale.is_finite() && (0.0..=2.0).contains(&scale),
@@ -616,6 +837,7 @@ pub fn prepare_with_loras(
     let vocab = &model.vocab;
     ensure!(r.n.unwrap_or(1) == 1 && (r.stream || r.stream_options.is_none()));
     ensure!(r.max_completion_tokens.is_none() || (chat && r.max_tokens.is_none()));
+    // @card model_deepseek_v41_flash
     let deepseek = model.deepseek_v41 && chat;
     let (tool, schema, auto_tools) = if deepseek
         && !r.tools.is_empty()
@@ -624,10 +846,15 @@ pub fn prepare_with_loras(
             .is_none_or(|c| c == "auto" || c == "none")
     {
         ensure!(
-            r.tools.len() <= 64
-                && r.response_format
-                    .as_ref()
-                    .is_none_or(|v| v["type"] == "text")
+            r.tools.len() <= max_tools,
+            "too many tools ({} > max {})",
+            r.tools.len(),
+            max_tools
+        );
+        ensure!(
+            r.response_format
+                .as_ref()
+                .is_none_or(|v| v["type"] == "text")
         );
         (
             None,
@@ -635,16 +862,32 @@ pub fn prepare_with_loras(
             r.tool_choice.as_ref().is_none_or(|c| c != "none"),
         )
     } else {
-        structure(&r, vocab, model.live)?
+    // @end let (tool, schema, auto_tools) = {
+        structure_with_limit(&r, vocab, model.live, max_tools)?
     };
+    let forced_tools: &[Value] = match &tool {
+        Some(ForcedTool::Single(name)) => r
+            .tools
+            .iter()
+            .find(|t| t["function"]["name"].as_str() == Some(name.as_str()))
+            .map(std::slice::from_ref)
+            .unwrap_or(&[]),
+        Some(ForcedTool::AnyOf) => &r.tools,
+        None => &[],
+    };
+    #[cfg_attr(not(feature = "capability-vision"), allow(unused_mut))]
+    // @card model_deepseek_v41_flash
     let (mut prompt, last, thinking_enabled, glimmer_prefilled_user) = if deepseek {
-        let p = crate::deepseek::render(
+        let p = crate::deepseek::render_with_forced_tool(
             &r,
             if auto_tools { &r.tools } else { &[] },
+            forced_tools,
             schema.is_some() || tool.is_some(),
+            max_tools,
         )?;
         (p.encode(model)?, p.last, p.thinking, false)
     } else if chat {
+    // @end let (mut prompt, last, thinking_enabled, glimmer_prefilled_user) = if chat {
         ensure!(r.prompt.is_none());
         let tool_defs: &[Value] = if auto_tools { &r.tools } else { &[] };
         let default_effort_env = std::env::var("HDLAB_DEFAULT_REASONING_EFFORT")
@@ -704,6 +947,7 @@ pub fn prepare_with_loras(
             thinking_override,
             eff_effort,
             tool_defs,
+            forced_tools,
             tool.is_none(),
         )?;
         (vocab.encode(&text)?, last, thinking, prefilled_user)
@@ -712,9 +956,14 @@ pub fn prepare_with_loras(
         let p = r.prompt.as_ref().context("prompt required")?;
         (vocab.encode(p)?, p.clone(), false, false)
     };
+    #[cfg(not(feature = "capability-vision"))]
+    let images = Vec::new();
+    #[cfg(feature = "capability-vision")]
     let mut images = Vec::new();
+    // @card internal
     let qwen = model.live && model.qwen38;
     if (model.muse_glimmer || qwen) && chat {
+    // @end if model.muse_glimmer && chat {
         let mut urls = Vec::new();
         for m in r.messages.as_deref().unwrap_or_default() {
             if let Some(parts) = m["content"].as_array() {
@@ -729,18 +978,27 @@ pub fn prepare_with_loras(
                 }
             }
         }
+        #[cfg(not(feature = "capability-vision"))]
+        ensure!(urls.is_empty(), "image input disabled");
+        #[cfg(feature = "capability-vision")]
         if !urls.is_empty() {
+            // @card internal
+            // @card model_muse_glimmer15
             images = if qwen {
                 vision::qwen38(&urls, bounds)?
             } else {
                 vision::glimmer(&urls, bounds)?
             };
+            // @end images = vision::qwen38(&urls, bounds)?;
             prompt = expand_images(prompt, &mut images, qwen)?;
+            // @end images = vision::glimmer(&urls, bounds)?; prompt = expand_images(prompt, &mut images, false)?;
         }
     }
+    // @card internal
     if qwen && images.is_empty() {
         ensure!(!prompt.contains(&248056), "unexpected image marker");
     }
+    // @end
     ensure!(!model.live || !prompt.is_empty(), "empty live prompt");
     let max = match r.max_completion_tokens.or(r.max_tokens) {
         Some(m) => m,
@@ -771,12 +1029,26 @@ pub fn prepare_with_loras(
         ensure!(r.stop.is_none() && r.stop_token_ids.is_empty() && !r.ignore_eos);
         let grammar = vocab.grammar(s.clone())?;
         if !model.live {
-            target = vocab.encode(&example(&s, 0)?.to_string())?;
-            let mut trial = grammar.clone();
-            for &id in &target {
-                trial.commit(id)?;
+            let from_last = (!last.is_empty())
+                .then(|| {
+                    let ids = vocab.encode(&last).ok()?;
+                    let mut trial = grammar.clone();
+                    for &id in &ids {
+                        trial.commit(id).ok()?;
+                    }
+                    trial.accepting().ok()?.then_some(ids)
+                })
+                .flatten();
+            if let Some(ids) = from_last {
+                target = ids;
+            } else {
+                target = vocab.encode(&example(&s, 0)?.to_string())?;
+                let mut trial = grammar.clone();
+                for &id in &target {
+                    trial.commit(id)?;
+                }
+                ensure!(trial.accepting()?, "schema not satisfiable by fixture");
             }
-            ensure!(trial.accepting()?, "schema not satisfiable by fixture");
         }
         Some(grammar)
     } else {
@@ -804,7 +1076,9 @@ pub fn prepare_with_loras(
     );
     let (logs, k) = match r.logprobs {
         None => (false, 0),
+        // @card internal
         Some(Value::Bool(v)) if chat || model.deepseek_v41 => (v, r.top_logprobs.unwrap_or(0)),
+        // @end Some(Value::Bool(v)) if chat => (v, r.top_logprobs.unwrap_or(0)),
         Some(Value::Number(n)) if !chat => {
             (true, n.as_u64().context("invalid logprobs")?.try_into()?)
         }
@@ -891,13 +1165,19 @@ pub fn prepare_with_loras(
         thinking_budget,
         muse_glimmer: model.muse_glimmer && chat,
         glimmer_prefilled_user: model.muse_glimmer && chat && glimmer_prefilled_user,
+        // @card internal
         gemma4: model.gemma4 && chat,
+        // @end
+        // @card model_deepseek_v41_flash
         deepseek_v41: deepseek,
+        // @end
         auto_tools,
         tool_properties: r
             .tools
             .into_iter()
+            // @card model_deepseek_v41_flash
             .filter(|_| !deepseek)
+            // @end
             .map(|mut tool| {
                 let f = &mut tool["function"];
                 (
@@ -927,7 +1207,7 @@ fn forced_tool_accepts_text_and_ignores_unknown_effort() {
         prepare(req, true, &model, Bounds::default(), 4096)
     };
     let medium = run("medium").unwrap();
-    assert_eq!(medium.tool.as_deref(), Some("f"));
+    assert_eq!(medium.tool, Some(ForcedTool::Single("f".into())));
     assert_eq!(run("turbo").unwrap().prompt, medium.prompt);
 }
 
@@ -984,6 +1264,7 @@ fn live_chatml_rejects_invalid_tool_history() {
     }
 }
 
+// @card model_muse_glimmer15
 fn esc_glimmer(value: &str) -> String {
     value
         .replace("<|", "< |")
@@ -1026,8 +1307,19 @@ fn format_atem_call(name: &str, args: &Value) -> String {
     out.push_str("</atem:invoke>\n</atem:function_calls>");
     out
 }
+// @end
 
-fn render_gemma4(mut input: &[Value], thinking: bool) -> Result<(String, String, bool)> {
+// @card model_gemma4
+#[cfg(test)]
+fn render_gemma4(input: &[Value], thinking: bool) -> Result<(String, String, bool)> {
+    render_gemma4_with_forced_tool(input, thinking, &[])
+}
+
+fn render_gemma4_with_forced_tool(
+    mut input: &[Value],
+    thinking: bool,
+    forced_tools: &[Value],
+) -> Result<(String, String, bool)> {
     fn content(v: &Value) -> Result<String> {
         if let Some(parts) = v.as_array() {
             let mut result = String::new();
@@ -1045,15 +1337,23 @@ fn render_gemma4(mut input: &[Value], thinking: bool) -> Result<(String, String,
     }
     let mut prompt = String::from("<bos>");
     let system = matches!(input[0]["role"].as_str(), Some("system" | "developer"));
-    if thinking || system {
+    if thinking || system || !forced_tools.is_empty() {
         prompt.push_str("<|turn>system\n");
         if thinking {
             prompt.push_str("<|think|>\n");
         }
+        let mut sys_body = String::new();
         if system {
-            prompt.push_str(content(&input[0]["content"])?.trim());
+            sys_body.push_str(content(&input[0]["content"])?.trim());
             input = &input[1..];
         }
+        if !forced_tools.is_empty() {
+            if !sys_body.is_empty() {
+                sys_body.push_str("\n\n");
+            }
+            sys_body.push_str(&format_forced_tools_instruction(forced_tools, false));
+        }
+        prompt.push_str(&sys_body);
         prompt.push_str("<turn|>\n");
     }
     let mut last = String::new();
@@ -1081,6 +1381,7 @@ fn render_gemma4(mut input: &[Value], thinking: bool) -> Result<(String, String,
     }
     Ok((prompt, last, thinking))
 }
+// @end
 #[test]
 fn gemma_prompt() {
     let history = serde_json::json!([
@@ -1122,16 +1423,21 @@ fn gemma_prompt() {
         "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n"
     );
 }
+#[cfg(any(test, feature = "capability-vision"))]
 fn expand_images(
     ids: Vec<u32>,
     images: &mut [hdlab_worker::ImageSpan],
+    // @card internal
     qwen: bool,
+    // @end _: bool,
 ) -> Result<Vec<u32>> {
+    // @card internal
     let (start, pad, end) = if qwen {
         (248053, 248056, 248054)
     } else {
         (200080, 200092, 200081)
     };
+    // @end let (start, pad, end) = (200080, 200092, 200081);
     let mut expanded = Vec::with_capacity(ids.len());
     let mut next = images.iter_mut();
     for token in ids {
@@ -1149,6 +1455,7 @@ fn expand_images(
     Ok(expanded)
 }
 
+// @card model_muse_glimmer15
 #[cfg(test)]
 fn render_muse_glimmer(
     input: &[Value],
@@ -1162,6 +1469,7 @@ fn render_muse_glimmer(
         thinking_enabled,
         reasoning_effort,
         auto_tools,
+        &[],
         prefill_user,
     )
 }
@@ -1171,6 +1479,7 @@ fn render_muse_glimmer_with_prefill(
     thinking_enabled: bool,
     reasoning_effort: Option<&str>,
     auto_tools: &[Value],
+    forced_tools: &[Value],
     prefill_user: bool,
 ) -> Result<(String, String, bool)> {
     let mut prompt = String::new();
@@ -1226,10 +1535,13 @@ fn render_muse_glimmer_with_prefill(
             td.push('\n');
         }
         sys_parts.push(td);
+    } else if !forced_tools.is_empty() {
+        sys_parts.push(format_forced_tools_instruction(forced_tools, true));
     }
-    if !custom_sys_text
-        .to_ascii_lowercase()
-        .contains("reasoning strength:")
+    if forced_tools.is_empty()
+        && !custom_sys_text
+            .to_ascii_lowercase()
+            .contains("reasoning strength:")
     {
         sys_parts.push(format!("Reasoning strength: {strength}."));
     }
@@ -1379,6 +1691,7 @@ fn render_muse_glimmer_with_prefill(
     }
     Ok((prompt, last, thinking_enabled))
 }
+// @end
 
 #[cfg(test)]
 mod thinking_budget_tests {
@@ -1411,11 +1724,11 @@ mod thinking_budget_tests {
             resolve_thinking_budget(true, 8192, Some(99999), 16384),
             Some(8191)
         );
-    assert_eq!(
-        resolve_thinking_budget(true, 1, Some(10), 16384),
-        None
-    );
-}
+        assert_eq!(
+            resolve_thinking_budget(true, 1, Some(10), 16384),
+            None
+        );
+    }
 }
 
 #[test]
@@ -1513,6 +1826,170 @@ fn glimmer_reasoning_effort_and_thinking_controls() -> Result<()> {
     .err()
     .expect("expected duplicate tool call error");
     assert!(dup_err.to_string().contains("duplicate tool call"), "{dup_err}");
+
+    // Forced tool calls (required / named) must include the selected tool's JSON argument
+    // schema instruction (NOT ATEM XML) and prefill the direct message channel (`to=user`),
+    // while leaving Gemma 4 forced calls accepted.
+    for tool_choice in [
+        json!("required"),
+        json!({"type":"function","function":{"name":"lookup_box"}}),
+    ] {
+        let (prep_forced, prompt_forced) = run(json!({
+            "messages":[{"role":"user","content":"Call lookup_box with name Orion."}],
+            "tools":[{
+                "type":"function",
+                "function":{
+                    "name":"lookup_box",
+                    "description":"Offline test fixture",
+                    "parameters":{
+                        "type":"object",
+                        "properties":{"name":{"type":"string"}},
+                        "required":["name"],
+                        "additionalProperties":false
+                    }
+                }
+            }],
+            "tool_choice": tool_choice,
+            "reasoning_effort":"off"
+        }))?;
+        assert_eq!(prep_forced.tool, Some(ForcedTool::Single("lookup_box".into())));
+        assert!(!prep_forced.auto_tools);
+        assert!(prep_forced.glimmer_prefilled_user);
+        assert!(prompt_forced.contains("lookup_box"), "{prompt_forced}");
+        assert!(prompt_forced.contains("Offline test fixture"), "{prompt_forced}");
+        assert!(prompt_forced.contains("\"properties\""), "{prompt_forced}");
+        assert!(!prompt_forced.contains("<atem:function_calls>"), "{prompt_forced}");
+        assert!(!prompt_forced.contains("Reasoning strength:"), "{prompt_forced}");
+        assert!(
+            prompt_forced.ends_with("<|start|>assistant to=user<|message|>"),
+            "{prompt_forced}"
+        );
+    }
+
+    // Multi-tool `tool_choice: "required"` uses a discriminated `anyOf` JSON envelope
+    // so the model can choose ANY declared function (including the 2nd tool) rather
+    // than silently forcing the first tool.
+    let multi_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup_box",
+                "description": "Look up a box",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Check weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    ]);
+    let (prep_multi, prompt_multi) = run(json!({
+        "messages": [{"role": "user", "content": "Check the weather in Seoul."}],
+        "tools": multi_tools,
+        "tool_choice": "required",
+        "reasoning_effort": "off"
+    }))?;
+    assert_eq!(prep_multi.tool, Some(ForcedTool::AnyOf));
+    assert!(prompt_multi.contains("lookup_box"), "{prompt_multi}");
+    assert!(prompt_multi.contains("get_weather"), "{prompt_multi}");
+    assert!(prompt_multi.contains("\"name\""), "{prompt_multi}");
+    assert!(prompt_multi.ends_with("<|start|>assistant to=user<|message|>"));
+    // Verify the compiled `anyOf` grammar accepts the 2nd tool and rejects unknown names.
+    let mut g_ok = prep_multi.grammar.clone().expect("anyOf grammar");
+    for id in model
+        .vocab
+        .encode(r#"{"name":"get_weather","arguments":{"city":"Seoul"}}"#)?
+    {
+        g_ok.commit(id)?;
+    }
+    assert!(g_ok.accepting()?);
+    let mut g_bad = prep_multi.grammar.clone().expect("anyOf grammar");
+    let bad_commit = model
+        .vocab
+        .encode(r#"{"name":"unknown_fn","arguments":{}}"#)?
+        .into_iter()
+        .try_for_each(|id| g_bad.commit(id));
+    assert!(bad_commit.is_err());
+
+    // ChatML forced tool call also includes JSON-argument schema conditioning.
+    let chatml_forced = prepare(
+        serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"Call lookup_box with name Orion."}],
+            "tools":[{
+                "type":"function",
+                "function":{
+                    "name":"lookup_box",
+                    "description":"Offline test fixture",
+                    "parameters":{"type":"object","properties":{"name":{"type":"string"}}}
+                }
+            }],
+            "tool_choice":{"type":"function","function":{"name":"lookup_box"}}
+        }))?,
+        true,
+        &chatml,
+        Bounds::default(),
+        2048,
+    )?;
+    let chatml_forced_text = chatml.vocab.tokenizer.decode(&chatml_forced.prompt, false).unwrap();
+    assert!(chatml_forced_text.contains("lookup_box"), "{chatml_forced_text}");
+    assert!(chatml_forced_text.contains("Parameter JSON Schema"), "{chatml_forced_text}");
+    assert!(!chatml_forced_text.contains("<tool_call>"), "{chatml_forced_text}");
+
+    // Startup validation for HDLAB_MAX_TOOLS rejects malformed and out-of-range values.
+    assert_eq!(parse_max_tools_value(None)?, 256);
+    assert_eq!(parse_max_tools_value(Some("  "))?, 256);
+    assert_eq!(parse_max_tools_value(Some("64"))?, 64);
+    assert_eq!(parse_max_tools_value(Some("2048"))?, 2048);
+    assert!(parse_max_tools_value(Some("0")).is_err());
+    assert!(parse_max_tools_value(Some("2049")).is_err());
+    assert!(parse_max_tools_value(Some("abc")).is_err());
+
+    // Env-independent tool count limits & O(N) duplicate name rejection.
+    let make_tools_req = |count: usize| -> Request {
+        let tools: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i}"),
+                        "parameters": {"type": "object"}
+                    }
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools
+        }))
+        .unwrap()
+    };
+    assert!(structure_with_limit(&make_tools_req(0), &model.vocab, true, 256).is_ok());
+    assert!(structure_with_limit(&make_tools_req(75), &model.vocab, true, 256).is_ok());
+    assert!(structure_with_limit(&make_tools_req(256), &model.vocab, true, 256).is_ok());
+    assert!(structure_with_limit(&make_tools_req(257), &model.vocab, true, 256).is_err());
+    assert!(structure_with_limit(&make_tools_req(10), &model.vocab, true, 8).is_err());
+    let dup_tools: Request = serde_json::from_value(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"type":"function","function":{"name":"dup","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"dup","parameters":{"type":"object"}}}
+        ]
+    }))?;
+    assert!(structure_with_limit(&dup_tools, &model.vocab, true, 256).is_err());
     Ok(())
 }
 
@@ -1549,14 +2026,14 @@ fn glimmer_image_parts() -> Result<()> {
 #[test]
 fn glimmer_tokenizer_image_followup() -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let dir = std::path::PathBuf::from(std::env::var("HDLAB_TEST_GLIMMER_DIR").unwrap_or_default());
-    let oracle = std::path::PathBuf::from(
-        std::env::var("HDLAB_TEST_VISION_PNG").unwrap_or_default(),
+    let dir = std::path::Path::new("/srv/hot/models/fitq-glimmer15/glimmer15-t2-embBF16-head2");
+    let oracle = std::path::Path::new(
+        "/srv/hot/workspaces/hdlab-lightning-phase3-handoff/vision_oracle/sq224.png",
     );
-    if dir.as_os_str().is_empty() || oracle.as_os_str().is_empty() || !dir.join("tokenizer.json").exists() || !oracle.exists() {
+    if !dir.join("tokenizer.json").exists() || !oracle.exists() {
         return Ok(());
     }
-    let model = Model::checkpoint("muse-glimmer-1.5".into(), &dir)?;
+    let model = Model::checkpoint("muse-glimmer-1.5".into(), dir)?;
     let url = format!(
         "data:image/png;base64,{}",
         STANDARD.encode(std::fs::read(oracle)?)
@@ -1694,11 +2171,11 @@ fn qwen38_image_expansion() -> Result<()> {
     expected.extend([248056; 70]);
     expected.extend([248054, 2]);
     assert_eq!(ids, expected);
-    let dir = std::path::PathBuf::from(
-        std::env::var("HDLAB_TEST_QWEN38_DIR").unwrap_or_default(),
+    let dir = std::path::Path::new(
+        "/srv/storage/workspaces/qwen38-reopt/quant_out/qwen38-fn-uncensored-4.53bpw-maxiq",
     );
-    if !dir.as_os_str().is_empty() && dir.join("tokenizer.json").exists() {
-        let model = Model::checkpoint("qwen38-fn".into(), &dir)?;
+    if dir.join("tokenizer.json").exists() {
+        let model = Model::checkpoint("qwen38-fn".into(), dir)?;
         let render = |bounds| {
             prepare(
                 Request {
@@ -1726,5 +2203,42 @@ fn qwen38_image_expansion() -> Result<()> {
         let wrapped = &ids[1..ids.len() - 1];
         assert_eq!(&live.prompt[i - 1..i - 1 + wrapped.len()], wrapped);
     }
+    Ok(())
+}
+
+#[test]
+fn gemma4_forced_tool_conditioning() -> Result<()> {
+    // Gemma 4 forced tool call must still be accepted without tripping the auto-tool guard.
+    let mut gemma = Model::mock()?;
+    gemma.gemma4 = true;
+    gemma.thinking_template = true;
+    let gemma_forced = prepare(
+        serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"Call lookup_box with name Orion."}],
+            "tools":[{
+                "type":"function",
+                "function":{
+                    "name":"lookup_box",
+                    "parameters":{"type":"object","properties":{"name":{"type":"string"}}}
+                }
+            }],
+            "tool_choice":"required"
+        }))?,
+        true,
+        &gemma,
+        Bounds::default(),
+        2048,
+    )?;
+    assert_eq!(gemma_forced.tool, Some(ForcedTool::Single("lookup_box".into())));
+    let gemma_forced_text = gemma
+        .vocab
+        .tokenizer
+        .decode(&gemma_forced.prompt, false)
+        .unwrap();
+    assert!(gemma_forced_text.contains("lookup_box"), "{gemma_forced_text}");
+    assert!(
+        gemma_forced_text.contains("Parameter JSON Schema"),
+        "{gemma_forced_text}"
+    );
     Ok(())
 }

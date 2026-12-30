@@ -180,7 +180,7 @@ struct Accum {
 };
 
 template<int BM, int BN, int Threads, class T, bool Fuse>
-static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? hdlab::sm90_relax_blocks(3) : 2)) void prefill(
+static __device__ __forceinline__ void prefill_tile(
     const BF* w, const BF* up, const BF* x, unsigned M, unsigned N, unsigned K, T* out, float clamp_limit = 0.0f) {
     constexpr int stride = 4 * (BM + BN * (Fuse ? 2 : 1));
     static_assert(3 * stride * sizeof(uint4) <= 48 * 1024);
@@ -238,6 +238,20 @@ static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? h
     acc.update(buf[cur], BM, BN, r, c);
     if (K >= 64) acc.update(buf[next], BM, BN, r, c);
     acc.write(out, M, N, m + r, n + c, clamp_limit);
+}
+
+template<int BM, int BN, int Threads, class T, bool Fuse>
+static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? hdlab::sm90_relax_blocks(3) : 2)) void prefill(
+    const BF* w, const BF* up, const BF* x, unsigned M, unsigned N, unsigned K, T* out, float clamp_limit = 0.0f) {
+    prefill_tile<BM, BN, Threads, T, Fuse>(w, up, x, M, N, K, out, clamp_limit);
+}
+
+// A pair of independent projection planes shares one launch and input.
+// Keep the original tensor core reduction and FP32 output for both.
+template<class T>
+static __global__ __launch_bounds__(256, 2) void prefill_pair(
+    const BF* a, const BF* b, const BF* x, unsigned M, unsigned N, unsigned K, T* y, T* z) {
+    prefill_tile<64,64,256,T,false>(blockIdx.y ? b : a, nullptr, x, M, N, K, blockIdx.y ? z : y);
 }
 
 struct Batch { MultiSeg a, b, c, d; };

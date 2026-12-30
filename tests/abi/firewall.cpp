@@ -16,6 +16,12 @@ int main() {
     auto p = record<ProbeC>();
     o.manifest_fd = -1;
     assert(hdlab_backend_probe(&o, &g, &p).code == 9);
+    o.required_features = HDLAB_FEATURE_GREEN_CTX_ACTIVE;
+    assert(hdlab_backend_probe(&o, &g, &p).code == 9); // driver decides availability
+    o.required_features = HDLAB_FEATURE_CED_V1;
+    assert(hdlab_backend_probe(&o, &g, &p).code == 9);
+    o.required_features = 1ull << 15;
+    assert(hdlab_backend_probe(&o, &g, &p).code == 1);
     g.generation = 99;
     auto s = hdlab_arena_seal(&g);
     assert(s.status_class == 2 && s.code == 13 && s.generation == 99);

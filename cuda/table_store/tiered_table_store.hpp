@@ -5,6 +5,7 @@
 
 namespace hdlab {
 
+class LookupPool;
 struct TableStoreOptions {
     // Pass the resolved descriptor for an opaque fd_lease. By default
     // fd_lease itself is a borrowed Linux descriptor.
@@ -13,6 +14,9 @@ struct TableStoreOptions {
     bool (*bind_io_thread)(void*) noexcept{};
     void* context{};
     bool lock_row_cache{true};
+    // Borrowed for the store lifetime. Only synchronous demand uses this
+    // pool. Its owner must serialize demand across stores sharing it.
+    LookupPool* lookup_pool{};
 };
 
 struct TableBacking {

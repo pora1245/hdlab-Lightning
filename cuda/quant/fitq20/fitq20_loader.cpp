@@ -5,6 +5,9 @@
 #include "core/platform_os.hpp"
 
 #include <algorithm>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +17,9 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace hdlab::fitq20 {
 
@@ -162,6 +168,7 @@ void check_exact_keys(const Json& obj, const std::set<std::string_view>& require
 } // namespace
 
 struct Container::MappedShards {
+    bool streamed{};
     struct ShardMap {
         platform::OsFile file;
         platform::OsMapping map;
@@ -200,6 +207,25 @@ std::string compute_weights_sha256_v2_from_manifest(std::string_view canonical_m
     detail::CanonicalJsonParser parser(canonical_manifest_json);
     Json root = parser.parse_exact();
     return compute_weights_sha256_v2(root);
+}
+
+void Container::discard_tensor(const Tensor& t) const {
+#ifdef __linux__
+    if (!shards_impl_->streamed) return;
+    // Only whole read-only file pages owned by this tensor. Any later
+    // consumer can refault the verified mapping without stale pointers.
+    const auto page = platform::page_size();
+    for (const auto& [_, ref] : t.parts) {
+        auto addr = reinterpret_cast<uintptr_t>(ref.ptr);
+        auto begin = (addr + page - 1) / page * page;
+        auto end = (addr + ref.nbytes) / page * page;
+        if (end > begin)
+            require(!madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED),
+                    "FITQ 2.0 discard mapped pages");
+    }
+#else
+    (void)t;
+#endif
 }
 
 void Container::verify_tensor(std::string_view name) const {
@@ -303,6 +329,21 @@ void Container::verify_all_tensors(size_t num_threads) const {
     names_list.reserve(tensors.size());
     for (const auto& [k, _] : tensors) names_list.push_back(k);
 
+    verify_tensors(names_list, num_threads);
+}
+
+void Container::discard_pages() const {
+#ifdef __linux__
+    // Drop this mapping's PTEs before advising the kernel about clean file pages.
+    for (const auto& shard : shards_impl_->shards) {
+        require(::madvise(const_cast<uint8_t*>(shard.map.data()), shard.bytes, MADV_DONTNEED) == 0,
+                "FITQ 2.0 failed to discard shard mapping");
+        shard.file.discard(0, shard.bytes);
+    }
+#endif
+}
+
+void Container::verify_tensors(std::span<const std::string_view> names_list, size_t num_threads) const {
     if (num_threads <= 1u || names_list.size() < 8u) {
         for (std::string_view n : names_list) verify_tensor(n);
         return;
@@ -311,7 +352,7 @@ void Container::verify_all_tensors(size_t num_threads) const {
     std::atomic<size_t> cursor{0};
     std::atomic<bool> failed{false};
     std::exception_ptr first_err;
-    std::vector<std::thread> threads;
+    std::vector<std::jthread> threads;
     threads.reserve(n_workers);
     for (size_t w = 0; w < n_workers; ++w) {
         threads.emplace_back([&]() {
@@ -391,6 +432,7 @@ Container Container::open(const std::string& checkpoint_dir, ReadOptions opts) {
     Container out;
     out.dir_ = checkpoint_dir;
     out.shards_impl_ = std::make_shared<MappedShards>();
+    out.shards_impl_->streamed = opts.verify == VerifyMode::Streamed;
 
     const std::string manifest_path = checkpoint_dir + "/fitq_manifest.json";
     const std::string manifest_bytes = read_file_bytes(manifest_path);

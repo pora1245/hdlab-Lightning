@@ -211,7 +211,7 @@ void fitq_test(string dir,int layer) {
             };
             raw.push_back({copy("trellis"),(uint16_t*)copy("suh"),(uint16_t*)copy("svh")});
         }
-    });
+    }, 10, {}, 3);
     Buffer<ExpertDesc> table(128);
     Buffer<Raw> source(384);
     table.put(desc.data(),128);
@@ -235,7 +235,7 @@ void fitq_test(string dir,int layer) {
             routes.put(host.data(),slots);
             GPU(cudaMemset(hits.p,0,sizeof(unsigned)));
             auto run=[&](FitqPath path) {
-                CHECK(fitq_moe(x.p,out.p,m,table.p,routes.p,code,{ws.p,ws.n,nullptr},path));
+                CHECK(fitq_moe(x.p,out.p,m,table.p,routes.p,code,{ws.p,ws.n,nullptr},path,128,2304));
             };
             printf("FITQ L%d M=%u mode=%d ",layer,m,mode);
             float base=time_us([&]{run(FitqPath::Gemv);});
@@ -505,7 +505,7 @@ void clamp_test() {
             up.put(&b,1,r*k);
         }
         for(float limit:{-1.f,0.f,10.f}) {
-            CHECK(bf16_tc::launch_swiglu_bf16(nullptr,min_sm_count,gate.p,up.p,x.p,m,4,k,out.p,limit));
+            CHECK(bf16_tc::launch_swiglu_bf16(nullptr,runtime_group_min_sm(),gate.p,up.p,x.p,m,4,k,out.p,limit));
             auto actual=out.read();
             for(int i=0;i<m*4;++i) {
                 float g=gates[i%4],u=ups[i%4];
@@ -569,9 +569,9 @@ Outputs rank_test(int rank,const Marlin& q) {
             CHECK(!dsv41_linear(x.p,w.p,s.p,out.p,m,8192,1280,i*8192,32768,ws.p,ws.n,nullptr));
             tensors.save("wq_b.slice"+std::to_string(i)+id,out,m*8192);
         }
-        CHECK(bf16_tc::launch_gemm(nullptr,min_sm_count,dense.p,x.p,m,384,5120,out.p));
+        CHECK(bf16_tc::launch_gemm(nullptr,runtime_group_min_sm(),dense.p,x.p,m,384,5120,out.p));
         tensors.save("bf16"+id,out,m*384);
-        CHECK(bf16_tc::launch_swiglu_bf16(nullptr,min_sm_count,dense.p,dense.p+192*5120,x.p,m,192,5120,out.p,10));
+        CHECK(bf16_tc::launch_swiglu_bf16(nullptr,runtime_group_min_sm(),dense.p,dense.p+192*5120,x.p,m,192,5120,out.p,10));
         tensors.save("bf16.swiglu"+id,out,m*192);
         const int split=woa_splitk(m);
         CHECK(sm80_woa_workspace_bytes(m,8,1024,4096,split)<=int64_t(ws.n));

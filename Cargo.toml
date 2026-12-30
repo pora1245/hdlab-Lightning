@@ -7,19 +7,6 @@ edition = "2024"
 rust-version = "1.100.1"
 version = "0.1.0"
 
-[workspace.metadata.hdlab_features]
-model_qwen38_fn = true
-model_qwen4_35b = true
-model_glm53_flash = false
-model_deepseek_v41_flash = true
-model_muse_glimmer15 = true
-model_gemma4 = true
-quant_fitq10 = true
-quant_fitq20 = true
-quant_gguf_compat = false
-capability_vision = true
-capability_drafter = true
-
 [workspace.dependencies]
 hdlab-sys = { path = "crates/hdlab-sys", default-features = false }
 hdlab-core = { path = "crates/hdlab-core", default-features = false }

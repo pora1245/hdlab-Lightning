@@ -15,12 +15,18 @@ struct ProbeTable {
     uint32_t uva_mask{};
     uint32_t shared_switch[max_ranks]{};
     uint32_t mapped[max_ranks]{};
+    uint32_t l2_bytes[max_ranks]{};
+    bool host_mailbox_fallback{};
 };
 
 enum class ProbeStatus {
     Ok, Invalid, Unavailable, Asymmetric, Unsupported, EnableFailed, CleanupFailed
 };
 
+uint32_t min_sm_count(const ProbeTable&);
+bool all_p2p_connected(const ProbeTable&);
+bool needs_host_mailbox(const ProbeTable&);
+ProbeStatus validate_topology_with_fallback(const ProbeTable&, bool allow_host_fallback);
 ProbeStatus validate_topology(const ProbeTable&);
 bool export_probe(const ProbeTable&, ProbeC&);
 

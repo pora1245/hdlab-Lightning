@@ -17,7 +17,7 @@ inline int cached_sms(int dev) {
         int n;
         if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
             return 0;
-        count = n < hdlab::dsv41::min_sm_count ? hdlab::dsv41::min_sm_count : n;
+        count = n;
         last = dev;
     }
     return count;

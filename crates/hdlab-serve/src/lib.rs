@@ -1,12 +1,34 @@
 #![deny(warnings)]
 //! OpenAI gateway. The offline deployment uses a byte-level mock model and
 //! supervises separate CPU workers. No CUDA ownership in the HTTP process.
+// @card model_deepseek_v41_flash
 mod deepseek;
+// @end
 pub mod lora;
 mod model;
 mod request;
 mod response;
+#[derive(Clone, Copy)]
+pub struct Bounds {
+    pub max_pixels: u64,
+    pub max_tiles: u64,
+    pub max_encoded: usize,
+}
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            max_pixels: 16_777_216,
+            max_tiles: 4096,
+            max_encoded: 16 << 20,
+        }
+    }
+}
+#[cfg(feature = "capability-vision")]
 pub mod vision;
+#[cfg(not(feature = "capability-vision"))]
+pub mod vision {
+    pub use super::Bounds;
+}
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -38,7 +60,7 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex, RwLock, Weak,
+        Arc, Condvar, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -227,15 +249,47 @@ struct Metrics {
     checkpoint_pressure_reclaims: AtomicU64,
     finish: [AtomicU64; 5],
 }
+// The generic throttle disables PM speculation. A DeepSeek priority lane
+// owns a separate slot and can verify a solo chain without a shared shadow.
+#[derive(Clone, Copy)]
+struct ServeLimits {
+    base: hdlab_core::scheduler::Throttle,
+    priority_chain: bool,
+}
+impl std::ops::Deref for ServeLimits {
+    type Target = hdlab_core::scheduler::Throttle;
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+impl ServeLimits {
+    fn depth(self, active: u32, verifying: u32, priority: bool) -> u32 {
+        self.base
+            .depth(active, verifying, priority && !self.priority_chain)
+    }
+}
+#[derive(Clone, Copy)]
+struct ServeThrottle {
+    limits: ServeLimits,
+    base: ConfidenceThrottle,
+}
+impl std::ops::Deref for ServeThrottle {
+    type Target = ConfidenceThrottle;
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
 struct DraftControl {
     gate: hdlab_worker::DraftGate,
     pipe_restore: bool,
-    throttle: ConfidenceThrottle,
+    throttle: ServeThrottle,
     shadows: Vec<Arc<tokio::sync::Semaphore>>,
 }
 #[derive(Clone)]
 struct ReplicaSnapshot {
     ready: bool,
+    green_ctx_active: bool,
+    prior_hbm_bytes: u64,
     restarting: bool,
     generation: u64,
     last_ok_epoch_ms: u64,
@@ -250,11 +304,22 @@ struct ReplicaSnapshot {
 }
 
 impl ReplicaSnapshot {
+    fn update(&mut self, worker: &Worker, restarting: bool) {
+        let mut next = Self::sample(worker, restarting);
+        next.prior_hbm_bytes = self.prior_hbm_bytes;
+        if next.generation != self.generation {
+            next.prior_hbm_bytes += self.batch_stats.hbm_bytes;
+        }
+        *self = next;
+    }
+
     // Exit probes and all IPC run outside the snapshot lock.
     fn sample(worker: &Worker, restarting: bool) -> Self {
         let ready = !restarting && worker.is_live();
         Self {
             ready,
+            green_ctx_active: worker.green_ctx_active(),
+            prior_hbm_bytes: 0,
             restarting,
             generation: worker.generation(),
             last_ok_epoch_ms: worker.last_ok_epoch_ms(),
@@ -293,7 +358,8 @@ impl Replica {
         let mut snapshot = self.snapshot.lock().unwrap();
         // Old streams may release their lease after a replacement was installed.
         if snapshot.generation == worker.generation() {
-            *snapshot = ReplicaSnapshot::sample(worker, snapshot.restarting);
+            let restarting = snapshot.restarting;
+            snapshot.update(worker, restarting);
         }
         snapshot.clone()
     }
@@ -308,12 +374,169 @@ impl Replica {
     }
 }
 
+#[derive(Default)]
+struct Teardowns {
+    state: Mutex<TeardownState>,
+    released: Condvar,
+    #[cfg(test)]
+    waiting: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[derive(Default)]
+struct TeardownState {
+    pending: usize,
+    completed: u64,
+}
+
+struct Teardown<'a>(&'a Teardowns);
+
+impl Drop for Teardown<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.pending -= 1;
+        state.completed = state.completed.wrapping_add(1);
+        self.0.released.notify_all();
+    }
+}
+
+impl Teardowns {
+    fn start(&self) -> Teardown<'_> {
+        self.state.lock().unwrap().pending += 1;
+        Teardown(self)
+    }
+
+    // Admission runs on the blocking pool. A completion during the replica
+    // scan also warrants a retry, even if the last teardown has finished.
+    fn retry(&self, observed: u64, deadline: Instant, cancel: &AtomicBool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        while !cancel.load(Relaxed) && Instant::now() < deadline {
+            if state.completed != observed {
+                return true;
+            }
+            if state.pending == 0 {
+                break;
+            }
+            #[cfg(test)]
+            if let Some(waiting) = self.waiting.lock().unwrap().take() {
+                let _ = waiting.send(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            (state, _) = self
+                .released
+                .wait_timeout(state, remaining.min(Duration::from_millis(25)))
+                .unwrap();
+        }
+        false
+    }
+}
+
+#[derive(serde::Serialize)]
+struct RuntimeConfig {
+    active_route: String,
+    drafter_roles: Vec<&'static str>,
+    green_ctx_configured: bool,
+    prefill_ced_mode: Option<hdlab_core::prefill::CedMode>,
+    bucket_b: Value,
+    draft_k: u32,
+    n_verify_cap: u32,
+}
+impl RuntimeConfig {
+    fn from_profile(profile: Option<&Profile>) -> Self {
+        let route = match profile {
+            // @card model_deepseek_v41_flash
+            Some(p) if p.draft == "dflash2" && p.drafter_batch.is_some() => "dflash2+eagle3",
+            Some(p) if p.draft == "eagle3" && p.drafter_ko.is_some() => "dflash2+eagle3",
+            Some(p) if p.deepseek_v41() && matches!(p.draft.as_str(), "dspark" | "block-tap") => {
+                "native-dspark"
+            }
+            // @end
+            Some(p) if p.draft != "off" => &p.draft,
+            Some(p) if p.no_learn() => "nolearn",
+            _ => "off",
+        };
+        let mut drafter_roles = Vec::new();
+        if let Some(p) = profile.filter(|p| p.draft != "off") {
+            if p.drafter_path.is_none()
+                || (p.drafter_path != p.drafter_ko && p.drafter_path != p.drafter_batch)
+            {
+                drafter_roles.push("general");
+            }
+            if p.drafter_ko.is_some() {
+                drafter_roles.push("korean");
+            }
+            if p.drafter_batch.is_some() {
+                drafter_roles.push("batch");
+            }
+        }
+        Self {
+            active_route: route.into(),
+            drafter_roles,
+            green_ctx_configured: profile.is_some_and(|p| p.green_ctx),
+            prefill_ced_mode: profile.map(|p| p.ced_mode()),
+            bucket_b: json!({
+                "relax_thinking_only": profile.is_some_and(|p| p.relax_thinking_only),
+                "relax_topk": profile.map_or(0, |p| p.relax_topk),
+                "moe_mass_threshold": profile.map_or(0., |p| p.moe_mass_threshold),
+                "moe_min_experts": profile.map_or(0, |p| p.moe_min_experts),
+                "moe_relative_drop": profile.map_or(0., |p| p.moe_relative_drop),
+                "sere_threshold": profile.map_or(0., |p| p.sere_threshold),
+                "yoco_replay_tokens": profile.map_or(0, |p| p.yoco_replay_tokens),
+            }),
+            draft_k: profile
+                .filter(|_| route != "off")
+                .map_or(0, |p| p.draft_max_k),
+            n_verify_cap: profile.map_or(0, Profile::verify_slots),
+        }
+    }
+}
+
+// @card capability_drafter
+#[test]
+fn health_reports_effective_drafting_settings() -> Result<()> {
+    let native = Profile::load(include_str!(
+        "../../../configs/deepseek_v41_fitq_hybrid_tp3.toml"
+    ))?;
+    let runtime = RuntimeConfig::from_profile(Some(&native));
+    assert_eq!(runtime.active_route, "native-dspark");
+    assert_eq!((runtime.draft_k, runtime.n_verify_cap), (5, 8));
+
+    let mut p = Profile::load(include_str!(
+        "../../../configs/deepseek_v41_fitq20_tp2.toml"
+    ))?;
+    p.green_ctx = true;
+    p.prompt_lookup = true;
+    let runtime = RuntimeConfig::from_profile(Some(&p));
+    assert!(runtime.green_ctx_configured);
+    assert!(runtime.drafter_roles.is_empty());
+    assert_eq!(runtime.active_route, "nolearn");
+    assert_eq!(runtime.n_verify_cap, 8);
+
+    p.drafter_ko = Some("ko".into());
+    p.drafter_batch = Some("batch".into());
+    p.resolve_drafters();
+    p.validate()?;
+    let runtime = RuntimeConfig::from_profile(Some(&p));
+    assert_eq!(runtime.active_route, "dflash2+eagle3");
+    assert_eq!(runtime.drafter_roles, ["korean", "batch"]);
+    p.drafter_path = Some("main".into());
+    p.relax_topk = 4;
+    let runtime = RuntimeConfig::from_profile(Some(&p));
+    assert_eq!(runtime.drafter_roles, ["general", "korean", "batch"]);
+    assert_eq!(runtime.bucket_b["relax_topk"], 4);
+    Ok(())
+}
+// @end
+
 struct Inner {
+    runtime: RuntimeConfig,
     tenants: Mutex<HashMap<Key, Tenant>>,
     // RPCs share a generation. Only supervision needs exclusive access.
     workers: Vec<Arc<Replica>>,
     supervising: Mutex<()>,
     draining: AtomicBool,
+    teardowns: Teardowns,
     model: Model,
     context: usize,
     public: bool,
@@ -331,9 +554,11 @@ struct Inner {
     capacity: usize,
     pressure_active: AtomicBool,
     reclaim_policy: CheckpointReclaimPolicy,
-    preprocessing: tokio::sync::Semaphore,
-    #[allow(dead_code)]
-    queue_timeout: Duration,
+    admit_queue: Arc<tokio::sync::Semaphore>,
+    preprocessing: Arc<tokio::sync::Semaphore>,
+    admit_notify: Arc<tokio::sync::Notify>,
+    queue_timeout_ms: AtomicU64,
+    max_tools: usize,
     cors_origin: Option<HeaderValue>,
     max_pin_ttl_secs: u64,
 }
@@ -392,9 +617,11 @@ fn vision_bounds(profile: &Profile) -> vision::Bounds {
         max_tiles: u64::from(profile.max_image_tiles),
         ..Default::default()
     };
+    // @card internal
     if profile.model == "qwen38-fn" && !hdlab_worker::profile::qwen38_vision(profile) {
         bounds.max_tiles = 0;
     }
+    // @end
     if profile.glimmer() {
         let defaults = vision::Bounds::default();
         if bounds.max_pixels == 0 {
@@ -497,7 +724,8 @@ impl Gateway {
         path: &Path,
         keys: &[&str],
         replicas: usize,
-        launch: Launch,
+        #[allow(unused_mut)]
+        mut launch: Launch,
         alias: Option<String>,
     ) -> Result<Self> {
         let mut model = match &launch {
@@ -514,24 +742,46 @@ impl Gateway {
         let (slots, bounds) = if let Some(profile) = launch.profile() {
             profile.validate_build()?;
             ensure!(
+                // @card internal
                 (profile.model == "qwen4-35b-a3b" && cfg!(feature = "model-qwen4-35b"))
                     || (profile.deepseek_v41() && cfg!(feature = "model-deepseek-v41-flash"))
                     || (profile.gemma4() && cfg!(feature = "model-gemma4"))
                     || (profile.model == "qwen38-fn" && cfg!(feature = "model-qwen38-fn"))
                     || matches!(
+                // @end matches!(
                         profile.model.as_str(),
                         "muse-glimmer-1.5" | "muse_glimmer15" | "muse-glimmer-1.5-30b"
                     )
             );
             profile_kv(profile)?;
+            // @card model_deepseek_v41_flash
             if profile.deepseek_v41() {
                 model.bind_deepseek()?;
             }
+            // @end
+            // @card internal
             model.qwen38 = profile.model == "qwen38-fn";
+            // @end
             (profile.n_active, vision_bounds(profile))
         } else {
             (16, vision::Bounds::default())
         };
+        // @card model_deepseek_v41_flash
+        if let Launch::Profile { profile, .. } = &mut launch
+            && profile.deepseek_v41()
+            && model.live
+        {
+            let token = |s: &str| model.vocab.tokenizer.token_to_id(s);
+            profile.spec_boundaries = hdlab_core::spec_relax::Boundaries {
+                begin_thinking_token: token("<think>"),
+                end_thinking_token: model.think_end,
+                tools: ["｜DSML｜", "<tool_call>", deepseek::CALLS]
+                    .into_iter()
+                    .filter_map(token)
+                    .collect(),
+            };
+        }
+        // @end
         Self::configured(path, keys, replicas, slots, bounds, launch, model)
     }
     fn configured(
@@ -545,6 +795,7 @@ impl Gateway {
     ) -> Result<Self> {
         let loras = match std::env::var_os("HDLAB_LORA_REGISTRY") {
             None => Vec::new(),
+            // @card internal
             Some(spec) => {
                 ensure!(
                     launch.live() && launch.profile().is_some_and(|p| p.model == "qwen38-fn"),
@@ -552,6 +803,7 @@ impl Gateway {
                 );
                 lora::registry(spec.to_str().context("invalid registry encoding")?)?
             }
+            // @end Some(_) => anyhow::bail!("LoRA unavailable in this pack"),
         };
         let profile = launch.profile();
         let public = keys.is_empty() && launch.live();
@@ -631,9 +883,11 @@ impl Gateway {
             capabilities["prefix_cache"] = json!(false);
         }
         Ok(Self(Arc::new(Inner {
+            runtime: RuntimeConfig::from_profile(profile),
             workers,
             supervising: Mutex::new(()),
             draining: AtomicBool::new(false),
+            teardowns: Teardowns::default(),
             tenants: Mutex::new(tenants),
             next: AtomicU64::new(now + keys.len() as u64 + 1),
             req_seq: AtomicU64::new(1),
@@ -650,21 +904,29 @@ impl Gateway {
                 .as_secs(),
             bounds,
             drafter: profile
-                .filter(|p| !launch.live() || p.dspark())
+                .filter(|p| !launch.live() || p.dspark() || p.no_learn())
                 .and_then(|p| {
-                    p.throttle(if p.dspark() {
-                        p.draft_max_k
+                    // The offline token recycler has a fixed-size candidate buffer.
+                    // Live worker chains use the model's configured verification depth.
+                    p.throttle(if launch.live() && (p.dspark() || p.no_learn()) {
+                        p.verify_depth()
                     } else {
                         QWEN_DRAFT_K
                     })
                     .map(|throttle| (p, throttle))
                 })
                 .map(|(p, throttle)| DraftControl {
-                    gate: hdlab_worker::DraftGate::new(p),
+                    gate: hdlab_worker::DraftGate::gateway(p),
                     pipe_restore: response::pipe_restore(
                         std::env::var("HDLAB_DRAFT_PIPE_RESTORE").ok().as_deref(),
                     ),
-                    throttle,
+                    throttle: ServeThrottle {
+                        base: throttle,
+                        limits: ServeLimits {
+                            base: throttle.limits,
+                            priority_chain: launch.live() && p.priority_chain(),
+                        },
+                    },
                     shadows: (0..replicas)
                         .map(|_| {
                             Arc::new(tokio::sync::Semaphore::new(
@@ -678,16 +940,21 @@ impl Gateway {
             capacity: actual_slots as usize * replicas,
             pressure_active: AtomicBool::new(false),
             reclaim_policy: CheckpointReclaimPolicy::from_env(profile, launch.live()),
-            preprocessing: tokio::sync::Semaphore::new(
+            admit_queue: Arc::new(tokio::sync::Semaphore::new(
+                ((actual_slots as usize * replicas) * 4).clamp(16, 128),
+            )),
+            preprocessing: Arc::new(tokio::sync::Semaphore::new(
                 replicas * (actual_slots + actual_pm) as usize,
-            ),
-            queue_timeout: Duration::from_secs(
+            )),
+            admit_notify: Arc::new(tokio::sync::Notify::new()),
+            queue_timeout_ms: AtomicU64::new(
                 std::env::var("HDLAB_QUEUE_TIMEOUT_SECS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map(|s| s.min(3600))
-                    .unwrap_or(2),
+                    .map(|s| s.min(3600).saturating_mul(1000))
+                    .unwrap_or(0),
             ),
+            max_tools: request::parse_max_tools_env()?,
             cors_origin: match std::env::var("HDLAB_CORS_ORIGIN") {
                 Ok(raw) => {
                     let s = raw.trim();
@@ -823,6 +1090,18 @@ impl Gateway {
         self.0
             .draining
             .store(true, std::sync::atomic::Ordering::Release);
+        self.0.admit_queue.close();
+        self.0.preprocessing.close();
+        self.0.admit_notify.notify_waiters();
+    }
+    pub fn set_queue_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .min(3_600_000);
+        self.0.queue_timeout_ms.store(ms, Relaxed);
+    }
+    fn queue_timeout(&self) -> Duration {
+        Duration::from_millis(self.0.queue_timeout_ms.load(Relaxed))
     }
     /// A fenced generation is never reused. New requests can use the next
     /// sealed generation. Existing streams retain their original lease.
@@ -854,7 +1133,7 @@ impl Gateway {
             if self.0.draining.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            *w.snapshot.lock().unwrap() = ReplicaSnapshot::sample(&worker, true);
+            w.snapshot.lock().unwrap().update(&worker, true);
             match worker.replacement(next) {
                 Ok(replacement) => {
                     let n = self.0.workers.len().max(1) as u64;
@@ -872,10 +1151,10 @@ impl Gateway {
                     let mut current = w.worker.write().unwrap();
                     *current = Arc::new(replacement);
                     current.set_checkpoint_pressure_paused(self.0.pressure_active.load(Relaxed));
-                    *w.snapshot.lock().unwrap() = ReplicaSnapshot::sample(&current, false);
+                    w.snapshot.lock().unwrap().update(&current, false);
                 }
                 Err(_) => {
-                    *w.snapshot.lock().unwrap() = ReplicaSnapshot::sample(&worker, false);
+                    w.snapshot.lock().unwrap().update(&worker, false);
                 }
             }
         }
@@ -1084,107 +1363,500 @@ impl Gateway {
             run();
         }
     }
+    #[cfg(test)]
     fn admit(
         &self,
         owner: Owner,
-        mut r: request::Prepared,
+        r: request::Prepared,
         received: u64,
         req_start: Instant,
         cancel: &AtomicBool,
     ) -> ApiResult<Generation> {
-        if self.0.draining.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(unavailable());
-        }
         let id = self
             .0
             .next
             .try_update(Relaxed, Relaxed, |x| x.checked_add(1))
             .map_err(|_| unavailable())?;
+        match self.try_admit_once(id, owner, r, received, req_start, cancel, None)? {
+            AdmitAttempt::Admitted(lease) => Ok(lease),
+            AdmitAttempt::Busy(_) => {
+                self.0.metrics.pressure.fetch_add(1, Relaxed);
+                Err(pressure())
+            }
+        }
+    }
+
+    fn try_admit_once(
+        &self,
+        id: u64,
+        owner: Owner,
+        mut r: request::Prepared,
+        received: u64,
+        req_start: Instant,
+        cancel: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> ApiResult<AdmitAttempt> {
+        if self.0.draining.load(std::sync::atomic::Ordering::Acquire) || cancel.load(Relaxed) {
+            return Err(unavailable());
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Ok(AdmitAttempt::Busy(Box::new(r)));
+        }
         let index = r.affinity.as_ref().map_or(id, |s| {
             u64::from_le_bytes(hash(s.as_bytes())[..8].try_into().unwrap())
         }) as usize;
-        let mut busy = false;
         let media: Vec<hdlab_worker::MediaTag> = r
             .images
             .iter()
             .map(hdlab_worker::ImageSpan::media_tag)
             .collect();
 
-        for offset in 0..self.0.workers.len() {
-            let i = index.wrapping_add(offset) % self.0.workers.len();
-            let replica = &self.0.workers[i];
-            let w = Arc::clone(&replica.worker.read().unwrap());
-            if !w.is_ready() {
-                replica.refresh(&w);
-                continue;
+        let teardowns = &self.0.teardowns;
+        let mut teardown_deadline = None;
+        loop {
+            if self.0.draining.load(std::sync::atomic::Ordering::Acquire) || cancel.load(Relaxed) {
+                return Err(unavailable());
             }
-            let previous = {
-                let mut tenants = self.0.tenants.lock().unwrap();
-                let t = tenants.get_mut(&owner.key).unwrap();
-                if !t.current(&owner) {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Ok(AdmitAttempt::Busy(Box::new(r)));
+            }
+            let observed = teardowns.state.lock().unwrap().completed;
+            let mut busy = false;
+            for offset in 0..self.0.workers.len() {
+                if self.0.draining.load(std::sync::atomic::Ordering::Acquire)
+                    || cancel.load(Relaxed)
+                {
                     return Err(unavailable());
                 }
-                t.entries
-                    .values_mut()
-                    .filter(|e| {
-                        e.checkpoint
-                            .as_ref()
-                            .is_some_and(|p| p.matches(&w, *owner.ns, &r.prompt, &media))
-                    })
-                    .max_by_key(|e| e.checkpoint.as_ref().unwrap().len_tokens())
-                    .and_then(|e| {
-                        e.used = Instant::now();
-                        e.checkpoint.clone()
-                    })
-            };
-            let prefill_start = Instant::now();
-            let result = w.begin_media_request(
-                &r.images,
-                r.lora_pack,
-                id,
-                *owner.ns,
-                &r.prompt,
-                previous,
-                r.sampler.remaining_tokens,
-                r.priority && self.0.pm_enabled,
-                cancel,
-                |deficit| self.evict_checkpoint(w.generation(), deficit),
-            );
-            replica.refresh(&w);
-            match result {
-                Ok(Some(admission)) => {
-                    // The worker has consumed all patch rows. Do not keep
-                    // image payloads alive for the duration of a slow stream.
-                    r.images.clear();
-                    let prefill = prefill_start.elapsed();
-                    timetable::record("gw_req_recv", received, admission.leased, 0, id, 1, "");
-                    let lease = Generation::new(
-                        self.clone(),
-                        owner.clone(),
-                        i,
-                        w,
-                        id,
-                        r,
-                        admission,
-                        response::RequestTiming::new(req_start, prefill),
-                    );
-                    if !self.current(&owner) {
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    return Ok(AdmitAttempt::Busy(Box::new(r)));
+                }
+                let i = index.wrapping_add(offset) % self.0.workers.len();
+                let replica = &self.0.workers[i];
+                let w = Arc::clone(&replica.worker.read().unwrap());
+                if !w.is_ready() {
+                    replica.refresh(&w);
+                    continue;
+                }
+                let (matched_key, previous) = {
+                    let tenants = self.0.tenants.lock().unwrap();
+                    let t = tenants.get(&owner.key).unwrap();
+                    if !t.current(&owner) {
                         return Err(unavailable());
                     }
-                    return Ok(lease);
-                }
-                Ok(None) => busy = true,
-                Err(_) if cancel.load(Relaxed) => return Err(unavailable()),
-                Err(_) => {
-                    self.0.metrics.faults.fetch_add(1, Relaxed);
+                    match t
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| {
+                            e.checkpoint
+                                .as_ref()
+                                .is_some_and(|p| p.matches(&w, *owner.ns, &r.prompt, &media))
+                        })
+                        .max_by_key(|(_, e)| e.checkpoint.as_ref().unwrap().len_tokens())
+                    {
+                        Some((k, e)) => (Some(k.clone()), e.checkpoint.clone()),
+                        None => (None, None),
+                    }
+                };
+                let prefill_start = Instant::now();
+                let result = w.begin_media_request_with_invalidation_and_deadline(
+                    &r.images,
+                    r.lora_pack,
+                    id,
+                    *owner.ns,
+                    &r.prompt,
+                    previous,
+                    r.sampler.remaining_tokens,
+                    r.priority && self.0.pm_enabled,
+                    cancel,
+                    Some(&self.0.draining),
+                    deadline,
+                    |deficit| self.evict_checkpoint(w.generation(), deficit),
+                    |stale| {
+                        // A backend eviction invalidates all aliases, even pinned
+                        // ones. Preserve unrelated VRAM state and newer saves.
+                        let mut tenants = self.0.tenants.lock().unwrap();
+                        if let Some(t) = tenants.get_mut(&owner.key) {
+                            for e in t.entries.values_mut() {
+                                if e.checkpoint.as_ref().is_some_and(|p| Arc::ptr_eq(p, stale)) {
+                                    e.checkpoint = None;
+                                }
+                            }
+                        }
+                    },
+                );
+                replica.refresh(&w);
+                match result {
+                    Ok(Some(admission)) => {
+                        if let Some(key) = matched_key {
+                            let mut tenants = self.0.tenants.lock().unwrap();
+                            if let Some(t) = tenants.get_mut(&owner.key)
+                                && let Some(e) = t.entries.get_mut(&key)
+                            {
+                                e.used = Instant::now();
+                            }
+                        }
+                        // The worker has consumed all patch rows. Do not keep
+                        // image payloads alive for the duration of a slow stream.
+                        r.images.clear();
+                        let prefill = prefill_start.elapsed();
+                        timetable::record("gw_req_recv", received, admission.leased, 0, id, 1, "");
+                        let mut lease = Generation::new(
+                            self.clone(),
+                            owner.clone(),
+                            i,
+                            w,
+                            id,
+                            r,
+                            admission,
+                            response::RequestTiming::new(req_start, prefill),
+                        );
+                        if cancel.load(std::sync::atomic::Ordering::Acquire)
+                            || !self.current(&owner)
+                            || self.0.draining.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            lease.release();
+                            return Err(unavailable());
+                        }
+                        return Ok(AdmitAttempt::Admitted(lease));
+                    }
+                    Ok(None) => busy = true,
+                    Err(_)
+                        if cancel.load(Relaxed)
+                            || self.0.draining.load(std::sync::atomic::Ordering::Acquire) =>
+                    {
+                        return Err(unavailable());
+                    }
+                    Err(_) => {
+                        self.0.metrics.faults.fetch_add(1, Relaxed);
+                    }
                 }
             }
+            if !busy {
+                return Err(unavailable());
+            }
+            // If an already-completed SSE stream is currently running post-[DONE] slot
+            // teardown, wait boundedly for that teardown before surfacing Busy/429.
+            // When no teardown is in flight (`pending == 0`), `retry` returns immediately
+            // without sleeping on the blocking pool.
+            let until = *teardown_deadline.get_or_insert_with(|| {
+                let cap = Instant::now() + Duration::from_secs(2);
+                deadline.map_or(cap, |dl| dl.min(cap))
+            });
+            let retry = teardowns.retry(observed, until, cancel);
+            if cancel.load(Relaxed)
+                || self.0.draining.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(unavailable());
+            }
+            if !retry {
+                return Ok(AdmitAttempt::Busy(Box::new(r)));
+            }
         }
-        if busy {
-            self.0.metrics.pressure.fetch_add(1, Relaxed);
-            Err(pressure())
+    }
+}
+
+enum AdmitAttempt {
+    Admitted(Generation),
+    Busy(Box<request::Prepared>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BlockingStartError {
+    TimedOut,
+    Failed,
+}
+
+/// Run `op` on Tokio's blocking pool while bounding ONLY the wait for a
+/// blocking thread to start executing `op`. Once `op` claims ownership
+/// (`STARTED`), `deadline` is NOT enforced by an outer timer (preserving
+/// post-reservation prefill semantics while `op` itself checks `deadline`
+/// during slot reservation). Ownership transfer uses an explicit two-way
+/// handoff (`Handoff<T>`): whether the caller drops before `op()` completes OR
+/// after `op()` publishes `Ready(value)` before consumption, the producer
+/// blocking thread reclaims `value` and runs `on_abandoned(value)`
+/// synchronously before exiting (never deferring cleanup onto a saturated
+/// blocking pool).
+async fn run_blocking_before_start<T, F, C>(
+    deadline: Option<Instant>,
+    op: F,
+    on_abandoned: C,
+) -> std::result::Result<T, BlockingStartError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    C: FnOnce(T) + Send + 'static,
+{
+    run_blocking_before_start_with_hook(deadline, op, on_abandoned, || {}).await
+}
+
+async fn run_blocking_before_start_with_hook<T, F, C, H>(
+    deadline: Option<Instant>,
+    op: F,
+    on_abandoned: C,
+    on_published: H,
+) -> std::result::Result<T, BlockingStartError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    C: FnOnce(T) + Send + 'static,
+    H: FnOnce() + Send + 'static,
+{
+    use std::sync::{
+        Condvar,
+        atomic::{AtomicU8, Ordering},
+    };
+    const PENDING: u8 = 0;
+    const STARTED: u8 = 1;
+    const TIMED_OUT: u8 = 2;
+
+    enum Handoff<T> {
+        Waiting,
+        Ready(T),
+        Claimed,
+        Abandoned(Option<T>),
+        Failed,
+    }
+
+    fn abandon_handoff<T>(handoff: &(Mutex<Handoff<T>>, Condvar)) {
+        let mut guard = handoff.0.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, Handoff::Abandoned(None)) {
+            Handoff::Ready(value) => *guard = Handoff::Abandoned(Some(value)),
+            Handoff::Claimed => *guard = Handoff::Claimed,
+            Handoff::Failed => *guard = Handoff::Failed,
+            Handoff::Abandoned(val) => *guard = Handoff::Abandoned(val),
+            Handoff::Waiting => {}
+        }
+        drop(guard);
+        handoff.1.notify_one();
+    }
+
+    struct ShutdownGuard<T> {
+        handoff: Arc<(Mutex<Handoff<T>>, Condvar)>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+    impl<T> Drop for ShutdownGuard<T> {
+        fn drop(&mut self) {
+            abandon_handoff(&self.handoff);
+            self.notify.notify_one();
+        }
+    }
+
+    struct ClaimGuard<T> {
+        handoff: Arc<(Mutex<Handoff<T>>, Condvar)>,
+        watch: tokio::task::JoinHandle<()>,
+        armed: bool,
+    }
+    impl<T> Drop for ClaimGuard<T> {
+        fn drop(&mut self) {
+            if self.armed {
+                abandon_handoff(&self.handoff);
+            }
+            self.watch.abort();
+        }
+    }
+
+    struct CompletionGuard<T> {
+        handoff: Arc<(Mutex<Handoff<T>>, Condvar)>,
+        notify: Arc<tokio::sync::Notify>,
+        armed: bool,
+    }
+    impl<T> Drop for CompletionGuard<T> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let mut guard = self.handoff.0.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, Handoff::Waiting) {
+                *guard = Handoff::Failed;
+            }
+            drop(guard);
+            self.notify.notify_one();
+        }
+    }
+
+    if let Some(dl) = deadline
+        && Instant::now() >= dl
+    {
+        return Err(BlockingStartError::TimedOut);
+    }
+
+    let state = Arc::new(AtomicU8::new(PENDING));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let handoff = Arc::new((Mutex::new(Handoff::Waiting), Condvar::new()));
+    let result_notify = Arc::new(tokio::sync::Notify::new());
+
+    // Runtime-owned shutdown sentinel: constructed OUTSIDE the async block so
+    // even an unpolled task dropped during Runtime::drop runs ShutdownGuard
+    // and returns an unconsumed Ready(T) to the producer without deadlock.
+    let shutdown_guard = ShutdownGuard {
+        handoff: Arc::clone(&handoff),
+        notify: Arc::clone(&result_notify),
+    };
+    let watch = tokio::spawn(async move {
+        let _guard = shutdown_guard;
+        std::future::pending::<()>().await;
+    });
+    let mut claim = ClaimGuard {
+        handoff: Arc::clone(&handoff),
+        watch,
+        armed: true,
+    };
+
+    let worker_state = Arc::clone(&state);
+    let worker_handoff = Arc::clone(&handoff);
+    let worker_notify = Arc::clone(&result_notify);
+    // Constructed OUTSIDE the blocking closure so dropping an unstarted
+    // closure during shutdown still marks Handoff::Failed and wakes receiver.
+    let completion_guard = CompletionGuard {
+        handoff: Arc::clone(&worker_handoff),
+        notify: Arc::clone(&worker_notify),
+        armed: true,
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let mut completion_guard = completion_guard;
+        if worker_state
+            .compare_exchange(PENDING, STARTED, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _ = started_tx.send(());
+        let value = op();
+        let (published, mut abandoned) = {
+            let mut guard = worker_handoff.0.lock().unwrap_or_else(|e| e.into_inner());
+            completion_guard.armed = false;
+            if matches!(*guard, Handoff::Abandoned(_)) {
+                (false, Some(value))
+            } else {
+                *guard = Handoff::Ready(value);
+                (true, None)
+            }
+        };
+        if published {
+            // Wake consumer strictly AFTER releasing the handoff mutex.
+            worker_notify.notify_one();
+            on_published();
+            let mut guard = worker_handoff.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard = worker_handoff
+                .1
+                .wait_while(guard, |s| matches!(s, Handoff::Ready(_)))
+                .unwrap_or_else(|e| e.into_inner());
+            abandoned = match std::mem::replace(&mut *guard, Handoff::Claimed) {
+                Handoff::Abandoned(val) => {
+                    *guard = Handoff::Abandoned(None);
+                    val
+                }
+                Handoff::Claimed => None,
+                other => {
+                    *guard = other;
+                    None
+                }
+            };
+        }
+        if let Some(unclaimed) = abandoned {
+            on_abandoned(unclaimed);
+        }
+    });
+
+    if let Some(dl) = deadline {
+        let remaining = dl.saturating_duration_since(Instant::now());
+        let timed_out = if remaining.is_zero() {
+            true
         } else {
-            Err(unavailable())
+            match tokio::time::timeout(remaining, started_rx).await {
+                Ok(Ok(())) => false,
+                Ok(Err(_)) => {
+                    claim.armed = false;
+                    return Err(BlockingStartError::Failed);
+                }
+                Err(_) => true,
+            }
+        };
+        if timed_out
+            && state
+                .compare_exchange(PENDING, TIMED_OUT, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            claim.armed = false;
+            task.abort();
+            return Err(BlockingStartError::TimedOut);
+        }
+    }
+
+    loop {
+        let notified = result_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let mut guard = handoff.0.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *guard, Handoff::Waiting) {
+                Handoff::Ready(value) => {
+                    *guard = Handoff::Claimed;
+                    drop(guard);
+                    claim.armed = false;
+                    handoff.1.notify_one();
+                    return Ok(value);
+                }
+                Handoff::Failed => {
+                    *guard = Handoff::Failed;
+                    drop(guard);
+                    claim.armed = false;
+                    return Err(BlockingStartError::Failed);
+                }
+                Handoff::Abandoned(val) => {
+                    *guard = Handoff::Abandoned(val);
+                    drop(guard);
+                    claim.armed = false;
+                    return Err(BlockingStartError::Failed);
+                }
+                other => *guard = other,
+            }
+        }
+        notified.await;
+    }
+}
+async fn acquire_with_deadline(
+    g: &Gateway,
+    sem: &Arc<tokio::sync::Semaphore>,
+    deadline: Option<Instant>,
+) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+    if g.0.draining.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(unavailable());
+    }
+    match deadline {
+        None => sem.clone().try_acquire_owned().map_err(|e| match e {
+            tokio::sync::TryAcquireError::Closed => unavailable(),
+            tokio::sync::TryAcquireError::NoPermits => {
+                g.0.metrics.pressure.fetch_add(1, Relaxed);
+                pressure()
+            }
+        }),
+        Some(dl) => {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                g.0.metrics.pressure.fetch_add(1, Relaxed);
+                return Err(pressure());
+            }
+            match tokio::time::timeout(remaining, sem.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => {
+                    if g.0.draining.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(unavailable());
+                    }
+                    Ok(permit)
+                }
+                Ok(Err(_)) => Err(unavailable()),
+                Err(_) => {
+                    g.0.metrics.pressure.fetch_add(1, Relaxed);
+                    Err(pressure())
+                }
+            }
         }
     }
 }
@@ -1197,7 +1869,8 @@ async fn completion(State(g): State<Gateway>, h: HeaderMap, body: Bytes) -> ApiR
 async fn inference(g: Gateway, h: HeaderMap, body: Bytes, chat: bool) -> ApiResult<Response> {
     let req_start = Instant::now();
     let owner = g.auth(&h)?;
-    let r: Request = serde_json::from_slice(&body).map_err(bad)?;
+    let mut r: Request = serde_json::from_slice(&body).map_err(bad)?;
+    r.route_priority(&h, &g.0.model.name).map_err(bad)?;
     let received = timetable::now();
     if r.model != g.0.model.name {
         return Err(ApiError(
@@ -1235,21 +1908,123 @@ async fn inference(g: Gateway, h: HeaderMap, body: Bytes, chat: bool) -> ApiResu
     let _guard = CancelAdmission(cancel.clone());
     g.0.metrics.waiting_queue_depth.fetch_add(1, Relaxed);
     let waiting = Waiting { gateway: g.clone() };
-    let job = tokio::task::spawn_blocking(move || {
-        let _waiting = waiting;
-        let permit = g.0.preprocessing.try_acquire().map_err(|_| {
+    // Hard-cap concurrent waiting/preparing requests without allowing an unbounded
+    // secondary waiter queue to accumulate parsed request bodies in RAM.
+    let queue_permit = acquire_with_deadline(&g, &g.0.admit_queue, None).await?;
+    let queue_timeout = g.queue_timeout();
+    let deadline = (!queue_timeout.is_zero()).then(|| Instant::now() + queue_timeout);
+    let prep_permit = acquire_with_deadline(&g, &g.0.preprocessing, deadline).await?;
+    let prepared = {
+        let g_prep = g.clone();
+        match run_blocking_before_start(
+            deadline,
+            move || {
+                let _prep = prep_permit;
+                request::prepare_with_loras_and_limit(
+                    &g_prep.0.loras,
+                    r,
+                    chat,
+                    &g_prep.0.model,
+                    g_prep.0.bounds,
+                    g_prep.0.context,
+                    g_prep.0.max_tools,
+                )
+            },
+            |_| {},
+        )
+        .await
+        {
+            Ok(res) => res.map_err(bad)?,
+            Err(BlockingStartError::TimedOut) => {
+                g.0.metrics.pressure.fetch_add(1, Relaxed);
+                return Err(pressure());
+            }
+            Err(BlockingStartError::Failed) => return Err(unavailable()),
+        }
+    };
+    let owner = g.scoped(owner, salt.as_deref(), prepared.lora_key.as_deref())?;
+    let id = g
+        .0
+        .next
+        .try_update(Relaxed, Relaxed, |x| x.checked_add(1))
+        .map_err(|_| unavailable())?;
+    let mut pending = Some(prepared);
+    let job = loop {
+        if g.0.draining.load(std::sync::atomic::Ordering::Acquire) || cancel.load(Relaxed) {
+            return Err(unavailable());
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
             g.0.metrics.pressure.fetch_add(1, Relaxed);
-            pressure()
-        })?;
-        let prepared =
-            request::prepare_with_loras(&g.0.loras, r, chat, &g.0.model, g.0.bounds, g.0.context)
-                .map_err(bad)?;
-        drop(permit);
-        let owner = g.scoped(owner, salt.as_deref(), prepared.lora_key.as_deref())?;
-        g.admit(owner, prepared, received, req_start, &cancel)
-    })
-    .await
-    .map_err(|_| unavailable())??;
+            return Err(pressure());
+        }
+        let notified = g.0.admit_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let prepared = pending.take().unwrap();
+        let attempt = {
+            let g_admit = g.clone();
+            let owner = owner.clone();
+            let cancel_task = cancel.clone();
+            match run_blocking_before_start(
+                deadline,
+                move || {
+                    g_admit.try_admit_once(
+                        id,
+                        owner,
+                        prepared,
+                        received,
+                        req_start,
+                        &cancel_task,
+                        deadline,
+                    )
+                },
+                |res| {
+                    if let Ok(AdmitAttempt::Admitted(mut lease)) = res {
+                        lease.release();
+                    }
+                },
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(BlockingStartError::TimedOut) => {
+                    g.0.metrics.pressure.fetch_add(1, Relaxed);
+                    return Err(pressure());
+                }
+                Err(BlockingStartError::Failed) => return Err(unavailable()),
+            }
+        };
+        match attempt {
+            AdmitAttempt::Admitted(lease) => break lease,
+            AdmitAttempt::Busy(prepared) => {
+                pending = Some(*prepared);
+                if g.0.draining.load(std::sync::atomic::Ordering::Acquire) || cancel.load(Relaxed)
+                {
+                    return Err(unavailable());
+                }
+                let Some(dl) = deadline else {
+                    g.0.metrics.pressure.fetch_add(1, Relaxed);
+                    return Err(pressure());
+                };
+                let now = Instant::now();
+                if now >= dl {
+                    g.0.metrics.pressure.fetch_add(1, Relaxed);
+                    return Err(pressure());
+                }
+                let wait_for = dl
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(50));
+                tokio::select! {
+                    () = notified.as_mut() => {}
+                    () = tokio::time::sleep(wait_for) => {}
+                }
+            }
+        }
+    };
+    drop(queue_permit);
+    drop(waiting);
     job.respond().await
 }
 async fn cors_and_request_id(State(g): State<Gateway>, req: AxumRequest, next: Next) -> Response {
@@ -1280,7 +2055,7 @@ async fn cors_and_request_id(State(g): State<Gateway>, req: AxumRequest, next: N
         );
         headers.insert(
             HeaderName::from_static("access-control-allow-headers"),
-            HeaderValue::from_static("authorization, content-type, x-request-id"),
+            HeaderValue::from_static("authorization, content-type, x-request-id, x-hdlab-priority"),
         );
         headers.insert(
             HeaderName::from_static("access-control-expose-headers"),
@@ -1295,8 +2070,10 @@ async fn cors_and_request_id(State(g): State<Gateway>, req: AxumRequest, next: N
 fn model_capabilities(m: &Model, launch: &Launch) -> Value {
     let vision_enabled = if m.live {
         launch.profile().is_some_and(|p| {
+            // @card internal
             (m.muse_glimmer && hdlab_worker::profile::glimmer_vision(p))
                 || hdlab_worker::profile::qwen38_vision(p)
+            // @end m.muse_glimmer && hdlab_worker::profile::glimmer_vision(p)
         })
     } else {
         launch.profile().is_some_and(|p| p.vision) && cfg!(feature = "capability-vision")
@@ -1412,6 +2189,7 @@ fn health_payload(g: &Gateway) -> (bool, Value) {
     let mut total_free = 0usize;
     let mut kv_sum = 0.0f64;
     let mut kv_cnt = 0usize;
+    let mut green_ctx_active = false;
     let replicas: Vec<_> =
         g.0.workers
             .iter()
@@ -1434,6 +2212,7 @@ fn health_payload(g: &Gateway) -> (bool, Value) {
                 ready |= ok;
                 total_active += active;
                 if ok {
+                    green_ctx_active |= worker.green_ctx_active;
                     kv_sum += kv_free;
                     kv_cnt += 1;
                 }
@@ -1450,6 +2229,8 @@ fn health_payload(g: &Gateway) -> (bool, Value) {
             })
             .collect();
     ready &= !g.0.draining.load(std::sync::atomic::Ordering::Acquire);
+    let mut runtime = json!(g.0.runtime);
+    runtime["green_ctx_active"] = json!(green_ctx_active);
     let free_slots = total_free;
     let kv_free_ratio = if kv_cnt > 0 {
         kv_sum / kv_cnt as f64
@@ -1460,6 +2241,11 @@ fn health_payload(g: &Gateway) -> (bool, Value) {
         ready,
         json!({
             "ready": ready,
+            "active_route": g.0.runtime.active_route,
+            "green_ctx_active": green_ctx_active,
+            "runtime": runtime,
+            "draft_k": g.0.runtime.draft_k,
+            "n_verify_cap": g.0.runtime.n_verify_cap,
             "max_slots": g.0.capacity,
             "active_requests": total_active,
             "free_slots": free_slots,
@@ -1490,7 +2276,7 @@ async fn metrics(State(g): State<Gateway>) -> String {
     let m = &g.0.metrics;
     let tokens = m.tokens.load(Relaxed);
     let mut result = format!(
-        "hdlab_queue_depth {}\nhdlab_admitted_rows_total {}\nhdlab_tokens_total {tokens}\nhdlab_tokens_per_second {}\nhdlab_ttft_us_sum {}\nhdlab_itl_us_sum {}\nhdlab_cache_hits_total {}\nhdlab_pressure_total {}\nhdlab_faults_total {}\nhdlab_dma_bytes_total 0\nhdlab_draft_accepted_total {}\nhdlab_checkpoint_ttl_reclaims_total {}\nhdlab_checkpoint_pressure_reclaims_total {}\nhdlab_checkpoint_pressure_paused {}\n",
+        "hdlab_queue_depth {}\nhdlab_admitted_rows_total {}\nhdlab_tokens_total {tokens}\nhdlab_tokens_per_second {}\nhdlab_ttft_us_sum {}\nhdlab_itl_us_sum {}\nhdlab_cache_hits_total {}\nhdlab_pressure_total {}\nhdlab_faults_total {}\nhdlab_draft_accepted_total {}\nhdlab_checkpoint_ttl_reclaims_total {}\nhdlab_checkpoint_pressure_reclaims_total {}\nhdlab_checkpoint_pressure_paused {}\n",
         m.waiting_queue_depth.load(Relaxed),
         m.rows.load(Relaxed),
         tokens as f64 / g.0.start.elapsed().as_secs_f64().max(0.001),
@@ -1505,6 +2291,7 @@ async fn metrics(State(g): State<Gateway>) -> String {
         u8::from(g.0.pressure_active.load(Relaxed))
     );
     let mut free_slots = 0usize;
+    let mut hbm_bytes = 0u64;
     for (i, worker) in g.0.workers.iter().enumerate() {
         let worker = worker.observe();
         let v = worker.vram;
@@ -1523,6 +2310,7 @@ async fn metrics(State(g): State<Gateway>) -> String {
             free_slots += (g.0.slots_per_worker as usize).saturating_sub(worker.active as usize);
         }
         let stats = worker.batch_stats;
+        hbm_bytes += worker.prior_hbm_bytes + stats.hbm_bytes;
         let ckpt = worker.checkpoint_stats;
         result.push_str(&format!(
             "hdlab_kv_free_ratio{{replica=\"{i}\"}} {}\n",
@@ -1535,6 +2323,7 @@ async fn metrics(State(g): State<Gateway>) -> String {
             ("max_decode_rows", stats.max_decode_rows),
             ("max_pm_first_decode_slots", stats.max_pm_decode_slots),
             ("decode_steps_total", stats.decode_steps),
+            ("slot_verify_steps_total", stats.slot_verify_steps),
             ("decode_collect_us_sum", stats.decode_collect_us),
             (
                 "decode_collect_timeouts_total",
@@ -1549,6 +2338,7 @@ async fn metrics(State(g): State<Gateway>) -> String {
             result.push_str(&format!("hdlab_{name}{{replica=\"{i}\"}} {value}\n"));
         }
     }
+    result.push_str(&format!("hdlab_hbm_bytes_total {hbm_bytes}\n"));
     result.push_str(&format!("hdlab_free_slots {free_slots}\n"));
     for (i, reason) in ["stop", "length", "tool_calls", "abort", "error"]
         .iter()
@@ -1888,10 +2678,12 @@ mod lora_admin_tests {
             workers: vec![],
             supervising: Mutex::new(()),
             draining: AtomicBool::new(false),
+            teardowns: Teardowns::default(),
             model: Model::mock().unwrap(),
             context: 4096,
             public: true,
             pm_enabled: true,
+            runtime: RuntimeConfig::from_profile(None),
             capabilities: Value::Null,
             loras: vec![],
             slots_per_worker: 8,
@@ -1905,8 +2697,11 @@ mod lora_admin_tests {
             capacity: 8,
             pressure_active: AtomicBool::new(false),
             reclaim_policy: CheckpointReclaimPolicy::from_env(None, false),
-            preprocessing: tokio::sync::Semaphore::new(1),
-            queue_timeout: Duration::from_secs(2),
+            admit_queue: Arc::new(tokio::sync::Semaphore::new(16)),
+            preprocessing: Arc::new(tokio::sync::Semaphore::new(1)),
+            admit_notify: Arc::new(tokio::sync::Notify::new()),
+            queue_timeout_ms: AtomicU64::new(0),
+            max_tools: 256,
             cors_origin: Some(HeaderValue::from_static("*")),
             max_pin_ttl_secs: 3600,
         }));
@@ -2015,5 +2810,313 @@ mod lora_admin_tests {
             assert_eq!(other["entries"], 3);
             assert_eq!(other["pinned"], 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod blocking_start_tests {
+    use super::{
+        BlockingStartError, run_blocking_before_start, run_blocking_before_start_with_hook,
+    };
+    use std::sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn blocking_start_times_out_when_pool_saturated_without_running_op() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let e = Arc::clone(&entered);
+            let r = Arc::clone(&release);
+            let hog = tokio::task::spawn_blocking(move || {
+                e.wait();
+                r.wait();
+            });
+            entered.wait();
+
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_w = Arc::clone(&ran);
+            let deadline = Some(Instant::now() + Duration::from_millis(80));
+            let start = Instant::now();
+            let res = run_blocking_before_start(
+                deadline,
+                move || {
+                    ran_w.store(true, Ordering::SeqCst);
+                    1usize
+                },
+                |_| {},
+            )
+            .await;
+            assert_eq!(res, Err(BlockingStartError::TimedOut));
+            assert!(start.elapsed() < Duration::from_millis(500));
+
+            release.wait();
+            hog.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!ran.load(Ordering::SeqCst), "timed-out op must never execute");
+        });
+    }
+
+    #[test]
+    fn blocking_start_does_not_abort_long_execution_after_start() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let deadline = Some(Instant::now() + Duration::from_millis(60));
+            let res = run_blocking_before_start(
+                deadline,
+                || {
+                    std::thread::sleep(Duration::from_millis(180));
+                    42usize
+                },
+                |_| panic!("completed operation must not be treated as abandoned"),
+            )
+            .await;
+            assert_eq!(res, Ok(42));
+        });
+    }
+
+    #[test]
+    fn blocking_start_abandoned_before_delivery_runs_sync_before_exit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let started = Arc::new(Barrier::new(2));
+            let proceed = Arc::new(Barrier::new(2));
+            let cleaned = Arc::new(AtomicBool::new(false));
+            let cleaned_before_next_task = Arc::new(AtomicBool::new(false));
+
+            let s = Arc::clone(&started);
+            let p = Arc::clone(&proceed);
+            let c = Arc::clone(&cleaned);
+            let mut fut = Box::pin(run_blocking_before_start(
+                Some(Instant::now() + Duration::from_secs(5)),
+                move || {
+                    s.wait();
+                    p.wait();
+                    1usize
+                },
+                move |_| {
+                    c.store(true, Ordering::SeqCst);
+                },
+            ));
+
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            started.wait();
+
+            let c_check = Arc::clone(&cleaned);
+            let order_ok = Arc::clone(&cleaned_before_next_task);
+            let sentinel = tokio::task::spawn_blocking(move || {
+                order_ok.store(c_check.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+
+            drop(fut);
+            proceed.wait();
+            sentinel.await.unwrap();
+            assert!(
+                cleaned_before_next_task.load(Ordering::SeqCst),
+                "cleanup must complete synchronously before producer exits blocking thread"
+            );
+        });
+    }
+
+    #[test]
+    fn blocking_start_abandoned_after_delivery_before_consume_runs_sync_before_exit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let op_gate = Arc::new(Barrier::new(2));
+            let published = Arc::new(Barrier::new(2));
+            let producer_tid = Arc::new(Mutex::new(None));
+            let cleanup_tid = Arc::new(Mutex::new(None));
+            let cleaned = Arc::new(AtomicBool::new(false));
+            let cleaned_before_next_task = Arc::new(AtomicBool::new(false));
+
+            let gate_w = Arc::clone(&op_gate);
+            let prod_tid_w = Arc::clone(&producer_tid);
+            let clean_tid_w = Arc::clone(&cleanup_tid);
+            let c = Arc::clone(&cleaned);
+            let pub_w = Arc::clone(&published);
+            let mut fut = Box::pin(run_blocking_before_start_with_hook(
+                None,
+                move || {
+                    *prod_tid_w.lock().unwrap() = Some(std::thread::current().id());
+                    gate_w.wait();
+                    7usize
+                },
+                move |v| {
+                    assert_eq!(v, 7);
+                    *clean_tid_w.lock().unwrap() = Some(std::thread::current().id());
+                    c.store(true, Ordering::SeqCst);
+                },
+                move || {
+                    pub_w.wait();
+                },
+            ));
+
+            // Poll once while op() is blocked on op_gate: guaranteed Pending.
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+
+            // Release op() and synchronize strictly on post-Ready publication.
+            op_gate.wait();
+            published.wait();
+
+            let c_check = Arc::clone(&cleaned);
+            let order_ok = Arc::clone(&cleaned_before_next_task);
+            let sentinel = tokio::task::spawn_blocking(move || {
+                order_ok.store(c_check.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+
+            drop(fut);
+            tokio::time::timeout(Duration::from_secs(2), sentinel)
+                .await
+                .expect("producer hung after post-delivery cancellation")
+                .unwrap();
+            assert!(
+                cleaned_before_next_task.load(Ordering::SeqCst),
+                "post-delivery cancellation must synchronously release on producer thread before exit"
+            );
+            assert_eq!(
+                *cleanup_tid.lock().unwrap(),
+                *producer_tid.lock().unwrap(),
+                "post-delivery cleanup must execute on the exact producer blocking thread"
+            );
+        });
+    }
+
+    fn verify_runtime_shutdown_reclaims_unconsumed(multi_thread: bool) {
+        let rt = if multi_thread {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+
+        let op_gate = Arc::new(Barrier::new(2));
+        let published = Arc::new(Barrier::new(2));
+        let producer_tid = Arc::new(Mutex::new(None));
+        let cleanup_tid = Arc::new(Mutex::new(None));
+        let cleanup_count = Arc::new(AtomicUsize::new(0));
+
+        let gate_w = Arc::clone(&op_gate);
+        let prod_tid_w = Arc::clone(&producer_tid);
+        let clean_tid_w = Arc::clone(&cleanup_tid);
+        let count_w = Arc::clone(&cleanup_count);
+        let pub_w = Arc::clone(&published);
+
+        let mut fut = rt.block_on(async move {
+            let mut fut = Box::pin(run_blocking_before_start_with_hook(
+                None,
+                move || {
+                    *prod_tid_w.lock().unwrap() = Some(std::thread::current().id());
+                    gate_w.wait();
+                    9usize
+                },
+                move |v| {
+                    assert_eq!(v, 9);
+                    *clean_tid_w.lock().unwrap() = Some(std::thread::current().id());
+                    count_w.fetch_add(1, Ordering::SeqCst);
+                },
+                move || {
+                    pub_w.wait();
+                },
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            fut
+        });
+
+        // Allow op() to complete and publish Handoff::Ready(9) while `fut` is
+        // retained without polling or dropping.
+        op_gate.wait();
+        published.wait();
+
+        // Drop the Tokio runtime BEFORE dropping `fut`. Runtime destruction must
+        // reclaim Ready(9) via ShutdownGuard and finish promptly without hang.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Runtime::drop hung waiting on blocking producer with retained future");
+
+        assert_eq!(cleanup_count.load(Ordering::SeqCst), 1);
+        assert_eq!(*cleanup_tid.lock().unwrap(), *producer_tid.lock().unwrap());
+
+        // Polling or dropping the retained future afterwards must fail closed
+        // without double-releasing ownership.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert_eq!(
+            fut.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(BlockingStartError::Failed))
+        );
+        drop(fut);
+        assert_eq!(cleanup_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn blocking_start_reclaims_unconsumed_value_on_multithread_shutdown() {
+        verify_runtime_shutdown_reclaims_unconsumed(true);
+    }
+
+    #[test]
+    fn blocking_start_reclaims_unconsumed_value_on_current_thread_shutdown() {
+        verify_runtime_shutdown_reclaims_unconsumed(false);
+    }
+
+    #[test]
+    fn blocking_start_reports_failure_when_op_panics() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let res = run_blocking_before_start(
+                Some(Instant::now() + Duration::from_secs(2)),
+                || -> usize { panic!("intentional blocking panic") },
+                |_| panic!("panicking op produced no value"),
+            )
+            .await;
+            assert_eq!(res, Err(BlockingStartError::Failed));
+        });
     }
 }

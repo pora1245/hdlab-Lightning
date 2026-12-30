@@ -11,6 +11,9 @@ pub mod files;
 pub mod timetable;
 pub use bindings::*;
 
+/// Internal Verify result bit, set alongside the accepted-token bit.
+pub const HDLAB_TOKEN_FLAG_RELAXED: u32 = 1 << 3;
+
 /// Width of the rank-indexed arrays in the current backend ABI.
 pub const fn supported_abi_ranks(n: u32) -> bool {
     matches!(n, 1..=4)
@@ -118,6 +121,7 @@ fn output<T>(s: &mut [T]) -> *mut T {
 pub struct GroupHandle {
     raw: GroupC,
     devices: Vec<DeviceC>,
+    probe_features: u64,
     layout: u64,
     page_owner_mask: u64,
     sequence: u64,
@@ -148,6 +152,8 @@ fn host_buffer<T>(data: &[T]) -> BufferC {
 pub struct Step<'a> {
     pub kind: u32,
     pub bucket_rows: u32,
+    /// Length of the contiguous live prefix, including slot anchors.
+    pub active_rows: Option<u32>,
     pub draft_strategy: u32,
     pub slots: &'a [SlotStepDescC],
     pub rows: &'a [RowC],
@@ -214,6 +220,7 @@ impl GroupHandle {
         let h = Self {
             raw,
             devices,
+            probe_features: p.feature_bits,
             layout: 0,
             page_owner_mask: 0,
             sequence: 0,
@@ -228,6 +235,10 @@ impl GroupHandle {
             return Err(invalid(13));
         }
         Ok(h)
+    }
+    /// Static capabilities advertised before model initialization.
+    pub fn probe_features(&self) -> u64 {
+        self.probe_features
     }
     pub fn devices(&self) -> &[DeviceC] {
         &self.devices
@@ -328,6 +339,9 @@ impl GroupHandle {
     }
     pub fn run(&mut self, s: Step<'_>, out: Output<'_>) -> Result<(usize, usize, usize)> {
         // Reject invalid replacements before consuming a step epoch.
+        if s.active_rows.is_some_and(|n| n as usize > s.rows.len()) {
+            return Err(invalid(1));
+        }
         if s.copies
             .iter()
             .any(|op| op.src.id == op.dst.id || (op.src.id ^ op.dst.id) & self.page_owner_mask != 0)
@@ -348,6 +362,7 @@ impl GroupHandle {
                 &many
             }
         };
+        // @card capability_vision
         let mut vision = Vec::with_capacity(s.vision.len());
         for v in s.vision {
             let mut span = v.meta;
@@ -384,6 +399,7 @@ impl GroupHandle {
             span.positions = host_buffer(v.positions);
             vision.push(span);
         }
+        // @end let vision: Vec<VisionSpanC> = Vec::new();
         let tap = if let Some(t) = s.tap {
             if t.layers.is_empty() {
                 return Err(invalid(1));
@@ -404,7 +420,7 @@ impl GroupHandle {
             step_epoch: epoch,
             collective_seq: self.sequence,
             step_kind: s.kind,
-            active_rows: len(s.rows)?,
+            active_rows: s.active_rows.unwrap_or(len(s.rows)?),
             bucket_rows: s.bucket_rows,
             draft_strategy: s.draft_strategy,
             num_slots: len(s.slots)?,
@@ -490,7 +506,8 @@ impl GroupHandle {
             && out.tokens[..counts.1].iter().all(|t| {
                 t.abi_version == HDLAB_ABI_VERSION
                     && t.struct_size as usize == size_of::<TokenResultC>()
-                    && t.flags & !7 == 0
+                    && (t.flags & !7 == 0
+                        || (p.step_kind == 4 && t.flags == (1 | HDLAB_TOKEN_FLAG_RELAXED)))
                     && t.logprob.is_finite()
                     && t.topk_offset as usize + t.topk_count as usize <= counts.2
                     && t.source_row < p.num_rows

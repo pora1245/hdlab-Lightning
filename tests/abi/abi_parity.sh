@@ -23,7 +23,7 @@ g++ -std=c++20 "${flags[@]}" -pthread -fPIC -shared -Wl,-z,defs -DHDLAB_LINK_REG
     cuda/abi/abi_shim.cpp tests/abi/manifest_driver.cpp "$out/compat.a" -o "$out/libhdlab_backend.so"
 g++ -std=c++20 "${flags[@]}" -pthread tests/abi/manifest.cpp -L"$out" -Wl,-rpath,"$out" \
     -lhdlab_backend -o "$out/manifest"
-"$out/manifest"
+"$out/manifest" tests/models/dsv41_{fitq20_tp2,mxfp4_tp4}.json
 sed -nE 's/^(StatusC|uint32_t) (hdlab_[a-z_]+)\(.*/\2/p' include/hdlab_backend_abi.h | sort > "$out/want"
 nm -g --defined-only "$out/firewall" | awk '$3 ~ /^hdlab_/ {print $3}' | sort > "$out/got"
 diff -u "$out/want" "$out/got"

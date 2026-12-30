@@ -30,6 +30,8 @@ struct Workspace {
     unsigned used;
     Item head[limit];
 };
+static_assert(sizeof(Part) <= 6400);
+static_assert(sizeof(Workspace) <= 16640);
 __device__ Part* parts(SampleBuffers b, unsigned n) {
     return b.scratch && size_t(b.capacity)*sizeof(Candidate) >= n*sizeof(Part)
         ? reinterpret_cast<Part*>(b.scratch) : nullptr;

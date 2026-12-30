@@ -351,11 +351,21 @@ fn matching_feature_sets() {
             .join("Cargo.toml");
         toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     };
-    let root = manifest("../..");
-    let features = root["workspace"]["metadata"]["hdlab_features"]
-        .as_table()
-        .unwrap();
-    assert_eq!(features.len(), 11);
+    let read = |name: &str| -> toml::Value {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        toml::from_str(&std::fs::read_to_string(root.join(name)).unwrap()).unwrap()
+    };
+    let catalog = read("features.toml");
+    let all = read("profiles/dev/all.toml");
+    let features = catalog["features"].as_table().unwrap();
+    let enabled = |key: &str| match key {
+        "capability_vision" => all["capabilities"]["vision"].as_bool().unwrap(),
+        "capability_drafter" => all["capabilities"]["drafter_binding"].as_str() == Some("dynamic"),
+        _ => {
+            let (section, name) = key.split_once('_').unwrap();
+            all[section]["enabled"].as_array().unwrap().iter().any(|k| k.as_str() == Some(name))
+        }
+    };
     for dir in ["../hdlab-sys", ".", "../hdlab-worker", "../hdlab-serve"] {
         let package = manifest(dir);
         let listed = package["features"].as_table().unwrap();
@@ -369,15 +379,15 @@ fn matching_feature_sets() {
             defaults.len(),
             expected
                 .iter()
-                .filter(|(_, v)| v.as_bool() == Some(true))
+                .filter(|(key, _)| enabled(key))
                 .count()
         );
-        for (key, default) in expected {
+        for (key, _) in expected {
             let name = key.replace('_', "-");
             assert!(listed.contains_key(&name));
             assert_eq!(
                 defaults.contains(&toml::Value::String(name)),
-                default.as_bool().unwrap()
+                enabled(key)
             )
         }
     }
@@ -1081,8 +1091,8 @@ fn checkpoint_intervals() {
     let mut cache = PrefixCache::default();
     let ns = cache.create(1, 1).unwrap();
     let key = Identity::digest(&[b"boundary"]);
-    for t in [512, 1024, 2048, 4096, 8192, 256, 1536, 16384] {
-        let valid = matches!(t, 512 | 1024 | 2048 | 4096 | 8192);
+    for t in [512, 1024, 2048, 4096, 8192, 256, 1536, 16384, 32768] {
+        let valid = matches!(t, 512 | 1024 | 2048 | 4096 | 8192 | 16384);
         profile.boundary = t;
         assert_eq!(profile.validate().is_ok(), valid);
         assert_eq!(Scheduler::new(512, 10000, 100, t).is_ok(), valid);

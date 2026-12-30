@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <algorithm>
 #include <atomic>
 #include "dsv41_sm80_common.cuh"
 
@@ -367,7 +368,9 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     return u ^ mask;
 }
 
-template <int THREADS>
+enum class TopkStage { Row, Slice, Merge };
+
+template <int THREADS, TopkStage stage = TopkStage::Row>
 __global__ __launch_bounds__(THREADS, (THREADS == 512 ? 2 : 4)) void topk_per_row_radix11_kernel(
     const float* __restrict__ logits,
     const int32_t* __restrict__ cu_ks,
@@ -376,7 +379,9 @@ __global__ __launch_bounds__(THREADS, (THREADS == 512 ? 2 : 4)) void topk_per_ro
     int M,
     int N,
     int logits_stride_m,
-    int K) {
+    int K,
+    float* __restrict__ slice_scores = nullptr,
+    const int32_t* __restrict__ merge_indices = nullptr) {
     static_assert(THREADS == 256 || THREADS == 512, "THREADS must be 256 or 512");
     constexpr int WARPS = THREADS >> 5;
     constexpr int H2048_PER_T = 2048 / THREADS;
@@ -410,10 +415,30 @@ __global__ __launch_bounds__(THREADS, (THREADS == 512 ? 2 : 4)) void topk_per_ro
     if (row >= M) return;
     const int tid = threadIdx.x;
 
-    const int32_t ks = max(0, cu_ks[row]);
-    const int32_t ke = min(N, cu_ke[row]);
-    const int32_t len = max(0, ke - ks);
-    int32_t* dst = out_indices + (size_t)row * K;
+    const int ks = stage == TopkStage::Merge ? 0 : max(0, cu_ks[row]);
+    const int ke = stage == TopkStage::Merge ? N : min(N, cu_ke[row]);
+    const int visible = ke > ks ? ke - ks : 0;
+    // Split only the visible range. Indices remain relative to ks, even for a
+    // nonzero window origin. Each slice occupies K consecutive workspace slots.
+    const int splits = stage == TopkStage::Slice ? gridDim.y : 1;
+    const int slice = stage == TopkStage::Slice ? blockIdx.y : 0;
+    const int span = visible / splits, extra = visible % splits;
+    const int begin = slice * span + min(slice, extra);
+    const int len = span + (slice < extra);
+    const size_t offset = (size_t(row) * splits + slice) * K;
+    const size_t row_base = size_t(row) * logits_stride_m;
+    const float* lrow = logits + row_base + (len ? ks + begin : 0);
+    int32_t* dst = out_indices + offset;
+    auto store = [&](int pos, int idx) {
+        if constexpr (stage == TopkStage::Slice) {
+            slice_scores[offset + pos] = idx < 0 ? -INFINITY : lrow[idx];
+            dst[pos] = idx < 0 ? -1 : begin + idx;
+        } else if constexpr (stage == TopkStage::Merge) {
+            dst[pos] = idx < 0 ? -1 : merge_indices[row_base + idx];
+        } else {
+            dst[pos] = idx;
+        }
+    };
 
     if (len <= K) {
         // Only emit finite entries (e.g. after candidate block masking), ascending, -1 padded
@@ -423,25 +448,23 @@ __global__ __launch_bounds__(THREADS, (THREADS == 512 ? 2 : 4)) void topk_per_ro
             s_any_nonfin = 0u;
         }
         __syncthreads();
-        const float* lrow0 = logits + (size_t)row * logits_stride_m + ks;
         for (int i = tid; i < len; i += THREADS) {
-            if (!isfinite(lrow0[i])) atomicExch(&s_any_nonfin, 1u);
+            if (!isfinite(lrow[i])) atomicExch(&s_any_nonfin, 1u);
         }
         __syncthreads();
         if (s_any_nonfin == 0u) {
-            for (int i = tid; i < K; i += THREADS) dst[i] = (i < len) ? i : -1;
+            for (int i = tid; i < K; i += THREADS) store(i, i < len ? i : -1);
             return;
         }
         if (tid == 0) {
             for (int i = 0; i < len; ++i) {
-                if (isfinite(lrow0[i])) dst[out_cnt++] = i;
+                if (isfinite(lrow[i])) store(out_cnt++, i);
             }
-            while ((int)out_cnt < K) dst[out_cnt++] = -1;
+            while ((int)out_cnt < K) store(out_cnt++, -1);
         }
         return;
     }
 
-    const float* lrow = logits + (size_t)row * logits_stride_m + ks;
     int32_t* out_buf = (K <= 512) ? s_out : dst;
 
     // Alignment peel so every row gets vectorized 16-byte float4 HBM loads regardless of ks
@@ -538,30 +561,34 @@ __global__ __launch_bounds__(THREADS, (THREADS == 512 ? 2 : 4)) void topk_per_ro
     const uint32_t chosen_cnt = s_chosen_cnt;
 
     auto sort_and_store_out = [&]() {
-        if (K == 512) {
-            uint32_t* s_idx = s_hist;  // reuse 2048-uint32 SMEM!
+        // Local winners must be in index order for every K. Concatenating
+        // ordered slices makes the merge's lowest-position tie break exact.
+        if (K == 512 || stage != TopkStage::Row) {
+            uint32_t* s_idx = s_hist;
             if constexpr (THREADS == 512) {
-                int32_t v0 = s_out[tid];
-                s_idx[tid] = (v0 < 0) ? 0x7FFFFFFFu : (uint32_t)v0;
-                __syncthreads();
+                // Keep intra-warp bitonic steps in registers. Alternate two
+                // shared buffers so cross-warp steps need only one barrier.
+                int v = tid < K ? s_out[tid] : -1;
+                uint32_t value = v < 0 ? 0x7fffffffu : uint32_t(v);
+                int bank = 0;
                 for (int size = 2; size <= 512; size <<= 1) {
                     for (int stride = size >> 1; stride > 0; stride >>= 1) {
-                        if (tid < 256) {
-                            int pos = 2 * tid - (tid & (stride - 1));
-                            uint32_t a = s_idx[pos];
-                            uint32_t b = s_idx[pos + stride];
-                            bool asc = ((pos & size) == 0);
-                            if ((a > b) == asc) {
-                                s_idx[pos] = b;
-                                s_idx[pos + stride] = a;
-                            }
+                        uint32_t peer;
+                        if (stride < 32) {
+                            peer = __shfl_xor_sync(0xffffffffu, value, stride);
+                        } else {
+                            s_idx[bank + tid] = value;
+                            __syncthreads();
+                            peer = s_idx[bank + (tid ^ stride)];
+                            bank ^= 512;
                         }
-                        __syncthreads();
+                        bool take_min = ((tid & size) == 0) == ((tid & stride) == 0);
+                        value = take_min ? min(value, peer) : max(value, peer);
                     }
                 }
-                uint32_t r0 = s_idx[tid];
-                dst[tid] = (r0 == 0x7FFFFFFFu) ? -1 : (int32_t)r0;
+                if (tid < K) store(tid, value == 0x7fffffffu ? -1 : int(value));
             } else {
+                static_assert(stage == TopkStage::Row);
                 int32_t v0 = s_out[tid];
                 int32_t v1 = s_out[tid + 256];
                 s_idx[tid]       = (v0 < 0) ? 0x7FFFFFFFu : (uint32_t)v0;
@@ -1084,16 +1111,12 @@ int hdlab_mqa_logits_tc_h32_d128(
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
 }
 
-int hdlab_topk_per_row_sm80(
-    const void* logits,
-    const void* cu_ks,
-    const void* cu_ke,
-    void* out_indices,
-    int M,
-    int N,
-    int logits_stride_m,
-    int K,
-    void* stream_ptr) {
+// Caller-owned, nonoverlapping, 4-byte aligned workspace, live through
+// stream completion: M * splits * K pairs of (float score, int32_t index)
+// stored as two planes. Missing/short scratch keeps the single-CTA path.
+int hdlab_topk_per_row_sm80_ws(
+    const void* logits, const void* cu_ks, const void* cu_ke, void* out_indices,
+    int M, int N, int logits_stride_m, int K, void* stream_ptr, void* ws, size_t ws_bytes) {
     if (M <= 0 || K <= 0) return 0;
     // 4-byte element accesses (the float4 row scan peels to 16 B itself); row offsets are unsigned.
     if (!logits || !cu_ks || !cu_ke || !out_indices || logits_stride_m < 0 ||
@@ -1101,6 +1124,22 @@ int hdlab_topk_per_row_sm80(
           reinterpret_cast<uintptr_t>(cu_ke) | reinterpret_cast<uintptr_t>(out_indices)) & 3u) != 0u)
         return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (M <= 8 && N >= 32768 && K <= 512 && ws && !(reinterpret_cast<uintptr_t>(ws) & 3u)) {
+        const int splits = std::min(16, 1 + (N - 1) / 8192);
+        const size_t count = size_t(M) * splits * K;
+        if (ws_bytes >= count * (sizeof(float) + sizeof(int32_t))) {
+            auto* scores = static_cast<float*>(ws);
+            auto* indices = reinterpret_cast<int32_t*>(scores + count);
+            topk_per_row_radix11_kernel<512, TopkStage::Slice><<<dim3(M, splits), 512, 0, stream>>>(
+                static_cast<const float*>(logits), static_cast<const int32_t*>(cu_ks),
+                static_cast<const int32_t*>(cu_ke), indices, M, N, logits_stride_m, K, scores);
+            if (cudaGetLastError() != cudaSuccess) return -2;
+            topk_per_row_radix11_kernel<512, TopkStage::Merge><<<M, 512, 0, stream>>>(
+                scores, nullptr, nullptr, static_cast<int32_t*>(out_indices),
+                M, splits * K, splits * K, K, nullptr, indices);
+            return cudaGetLastError() == cudaSuccess ? 0 : -2;
+        }
+    }
     if (M <= 512) {
         topk_per_row_radix11_kernel<512><<<M, 512, 0, stream>>>(
             reinterpret_cast<const float*>(logits),
@@ -1117,6 +1156,20 @@ int hdlab_topk_per_row_sm80(
             M, N, logits_stride_m, K);
     }
     return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}
+
+int hdlab_topk_per_row_sm80(
+    const void* logits,
+    const void* cu_ks,
+    const void* cu_ke,
+    void* out_indices,
+    int M,
+    int N,
+    int logits_stride_m,
+    int K,
+    void* stream_ptr) {
+    return hdlab_topk_per_row_sm80_ws(logits, cu_ks, cu_ke, out_indices, M, N,
+                                     logits_stride_m, K, stream_ptr, nullptr, 0);
 }
 
 }  // extern "C"
@@ -1176,9 +1229,12 @@ __device__ __forceinline__ int off16(int row,int col){return row*256+(col^((row&
 #else
 #define HDLAB_MQA_KS_MIN_CTAS 4
 #endif
-template<bool CLEAN, bool IS_FP4 = false>
-__global__ __launch_bounds__(128, (IS_FP4 && !CLEAN) ? 3 : HDLAB_MQA_KS_MIN_CTAS) void mqa_tc_key_stationary(const uint8_t* q,const uint8_t* k,const float* sc,const float* w,
- const int* ks,const int* ke,float* out,int M,int N,int64_t qs,int64_t kst,int64_t ws,int64_t os){
+template<bool CLEAN, bool IS_FP4 = false, bool Paged = false>
+__global__ __launch_bounds__(128, 4) void mqa_tc_key_stationary(const uint8_t* q,const uint8_t* k,const float* sc,const float* w,
+ const int* ks,const int* ke,float* out,int M,int N,int64_t qs,int64_t kst,int64_t ws,int64_t os,
+ const int* pages=nullptr, int page_size=0, int page_count=0){
+    constexpr int groups = Paged ? 2 : 4;
+    constexpr int tile = 32 * groups;
     __shared__ __align__(16) uint8_t sq[8192];
     __shared__ float sw[32];
     int t=threadIdx.x,l=t&31,warp=t/32,g=l/4,c=(l&3)*2;
@@ -1195,15 +1251,40 @@ __global__ __launch_bounds__(128, (IS_FP4 && !CLEAN) ? 3 : HDLAB_MQA_KS_MIN_CTAS
         }
         if (!__syncthreads_or(any_hit)) return;
     }
-    int nb=blockIdx.y*128+warp*32;
-    unsigned br[8][4][2];
+    int nb=blockIdx.y*tile+warp*(groups*8);
+    // Production uses BF16 queries and a shared logical page table.
+    // Cache only keys visible to at least one query in this group.
+    int last = N;
+    unsigned valid = ~0u;
+    if constexpr (Paged) {
+        int row = blockIdx.x * 32 + l;
+        last = row < M ? min(N, ke[row]) : 0;
+        for (int delta = 16; delta; delta >>= 1)
+            last = max(last, __shfl_xor_sync(0xffffffff, last, delta));
+        int key = nb + l;
+        int page = key < last ? pages[key / page_size] : -1;
+        valid = __ballot_sync(0xffffffff, unsigned(page) < unsigned(page_count));
+    }
+    unsigned br[8][groups][2];
     const uint8_t* sc_u8 = reinterpret_cast<const uint8_t*>(sc);
     #pragma unroll
     for(int d=0;d<8;d++){
         #pragma unroll
-        for(int n=0;n<4;n++){
+        for(int n=0;n<groups;n++){
             int gn=nb+n*8+g;
-            if constexpr (IS_FP4) {
+            if constexpr (Paged) {
+                unsigned x = 0, y = 0;
+                if ((valid >> (n*8+g)) & 1u) {
+                    int page = pages[gn / page_size], r = gn % page_size;
+                    auto base = k + int64_t(page)*page_size*68;
+                    unsigned scale = ue8m0_to_bf16x2_scale(base[page_size*64 + 4*r + (d>>1)]);
+                    auto kp = base + 64*r + d*8 + (l&3);
+                    x = unpack_mxfp4_byte_scaled(kp[0], scale);
+                    y = unpack_mxfp4_byte_scaled(kp[4], scale);
+                }
+                br[d][n][0]=x;
+                br[d][n][1]=y;
+            } else if constexpr (IS_FP4) {
                 if (gn < N) {
                     // MXFP4: 128 elems = 64 packed bytes (4 quant blocks of 32 elems = 16 bytes each)
                     // d in 0..7 covers 16 elems = 8 bytes; quant block = d >> 1
@@ -1221,23 +1302,25 @@ __global__ __launch_bounds__(128, (IS_FP4 && !CLEAN) ? 3 : HDLAB_MQA_KS_MIN_CTAS
             }
         }
     }
-    uint4 cur0=*reinterpret_cast<const uint4*>(q+(int64_t)(blockIdx.x*32)*qs+t*16);
-    uint4 cur1=*reinterpret_cast<const uint4*>(q+(int64_t)(blockIdx.x*32)*qs+(t+128)*16);
     #pragma unroll 1
     for(int qi=0;qi<32;qi++){
         int m=blockIdx.x*32+qi;
         if(m>=M)break;
-        uint4 nxt0=m+1<M?*reinterpret_cast<const uint4*>(q+(int64_t)(m+1)*qs+t*16):make_uint4(0,0,0,0);
-        uint4 nxt1=m+1<M?*reinterpret_cast<const uint4*>(q+(int64_t)(m+1)*qs+(t+128)*16):make_uint4(0,0,0,0);
         int lo=max(0,min(N,ks[m])),hi=max(lo,min(N,ke[m]));
-        if(int(blockIdx.y)*128>=hi || int(blockIdx.y)*128+128<=lo){
-            if constexpr(CLEAN)if(int(blockIdx.y)*128+t<N)out[(int64_t)m*os+blockIdx.y*128+t]=-INFINITY;
-            cur0=nxt0;cur1=nxt1;continue;
+        if(int(blockIdx.y)*tile>=hi || int(blockIdx.y)*tile+tile<=lo){
+            if constexpr(CLEAN) if(t<tile && int(blockIdx.y)*tile+t<N)
+                out[(int64_t)m*os+blockIdx.y*tile+t]=-INFINITY;
+            continue;
         }
+        if constexpr (Paged) {
+            for (int i=t;i<512;i+=128)
+                *reinterpret_cast<uint4*>(sq+off16(i/16,(i%16)*16)) =
+                    reinterpret_cast<const uint4*>(q+int64_t(m)*qs)[i];
+        } else
         #pragma unroll
         for(int i=t;i<256;i+=128){
             int row=i/8,col=(i%8)*16;
-            uint4 r=(i<128)?cur0:cur1;
+            uint4 r=*reinterpret_cast<const uint4*>(q+(int64_t)m*qs+i*16);
             uint4 u0=make_uint4(unpack(r.x),unpack(r.x>>16),unpack(r.y),unpack(r.y>>16));
             uint4 u1=make_uint4(unpack(r.z),unpack(r.z>>16),unpack(r.w),unpack(r.w>>16));
             *reinterpret_cast<uint4*>(sq+off16(row,col*2))=u0;
@@ -1245,7 +1328,7 @@ __global__ __launch_bounds__(128, (IS_FP4 && !CLEAN) ? 3 : HDLAB_MQA_KS_MIN_CTAS
         }
         if(t<32)sw[t]=w[(int64_t)m*ws+t];
         __syncthreads();
-        float acc[2][4][4]={};
+        float acc[2][groups][4]={};
         #pragma unroll
         for(int d=0;d<8;d++){
             #pragma unroll
@@ -1255,23 +1338,51 @@ __global__ __launch_bounds__(128, (IS_FP4 && !CLEAN) ? 3 : HDLAB_MQA_KS_MIN_CTAS
                 unsigned addr=static_cast<unsigned>(__cvta_generic_to_shared(sq+off16(rr,cc)));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3):"r"(addr));
                 #pragma unroll
-                for(int n=0;n<4;n++)mma(acc[h][n],a0,a1,a2,a3,br[d][n][0],br[d][n][1]);
+                for(int n=0;n<groups;n++)mma(acc[h][n],a0,a1,a2,a3,br[d][n][0],br[d][n][1]);
             }
         }
         float ww0=sw[g],ww1=sw[g+8],ww2=sw[g+16],ww3=sw[g+24];
         float v0=0,v1=0;
         #pragma unroll
-        for(int n=0;n<4;n++){
-            float a=fmaxf(acc[0][n][0],0)*ww0+fmaxf(acc[0][n][2],0)*ww1;
-            a+=fmaxf(acc[1][n][0],0)*ww2+fmaxf(acc[1][n][2],0)*ww3;
-            float b=fmaxf(acc[0][n][1],0)*ww0+fmaxf(acc[0][n][3],0)*ww1;
-            b+=fmaxf(acc[1][n][1],0)*ww2+fmaxf(acc[1][n][3],0)*ww3;
-            a+=__shfl_xor_sync(0xffffffff,a,4);a+=__shfl_xor_sync(0xffffffff,a,8);a+=__shfl_xor_sync(0xffffffff,a,16);
-            b+=__shfl_xor_sync(0xffffffff,b,4);b+=__shfl_xor_sync(0xffffffff,b,8);b+=__shfl_xor_sync(0xffffffff,b,16);
+        for(int n=0;n<groups;n++){
+            float a,b;
+            if constexpr (Paged) {
+                // Match score_tile's explicit FP32 rounding and reduction tree.
+                auto score = [&](int i) {
+                    // Keep subnormals even when the translation unit enables FTZ.
+                    float p[4], sum;
+                    #pragma unroll
+                    for (int h=0; h<4; ++h)
+                        asm("max.f32 %0, %1, 0f00000000;" : "=f"(p[h]) : "f"(acc[h/2][n][i+2*(h%2)]));
+                    asm("mul.rn.f32 %0, %1, %2;" : "=f"(sum) : "f"(p[1]), "f"(ww1));
+                    asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(sum) : "f"(p[0]), "f"(ww0));
+                    asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(sum) : "f"(p[2]), "f"(ww2));
+                    asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(sum) : "f"(p[3]), "f"(ww3));
+                    #pragma unroll
+                    for (int delta=16;delta>=4;delta/=2) {
+                        float other=__shfl_xor_sync(0xffffffff,sum,delta);
+                        asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(other));
+                    }
+                    return sum;
+                };
+                a=score(0);
+                b=score(1);
+            } else {
+                a=fmaxf(acc[0][n][0],0)*ww0+fmaxf(acc[0][n][2],0)*ww1;
+                a+=fmaxf(acc[1][n][0],0)*ww2+fmaxf(acc[1][n][2],0)*ww3;
+                b=fmaxf(acc[0][n][1],0)*ww0+fmaxf(acc[0][n][3],0)*ww1;
+                b+=fmaxf(acc[1][n][1],0)*ww2+fmaxf(acc[1][n][3],0)*ww3;
+                a+=__shfl_xor_sync(0xffffffff,a,4);a+=__shfl_xor_sync(0xffffffff,a,8);a+=__shfl_xor_sync(0xffffffff,a,16);
+                b+=__shfl_xor_sync(0xffffffff,b,4);b+=__shfl_xor_sync(0xffffffff,b,8);b+=__shfl_xor_sync(0xffffffff,b,16);
+            }
             if(g==n){v0=a;v1=b;}
         }
-        if(g<4){
+        if(g<groups){
             int gn=nb+g*8+c;
+            if constexpr (Paged) {
+                if (!(valid & (1u << (g*8+c)))) v0 = -INFINITY;
+                if (!(valid & (2u << (g*8+c)))) v1 = -INFINITY;
+            }
             if constexpr (IS_FP4) {
                 // MXFP4 UE8M0 scales were already folded into BF16 keys at staging time!
                 if(gn>=lo && gn+1<hi){
@@ -1294,7 +1405,7 @@ __global__ __launch_bounds__(128, (IS_FP4 && !CLEAN) ? 3 : HDLAB_MQA_KS_MIN_CTAS
             }
         }
         __syncthreads();
-        cur0=nxt0;cur1=nxt1;
+
     }
 }
 #undef HDLAB_MQA_KS_MIN_CTAS
@@ -1325,6 +1436,7 @@ extern "C" int sm80_fp8_mqa_logits_tc(const void* q,const void* k,const void* k_
 }
 
 // SM80 FP8-Q x MXFP4-K (64 B packed E2M1 + 4 B UE8M0 scale/token) TensorCore prefill MQA logits.
+#if HDLAB_DSV41_QUANT_MXFP
 extern "C" int sm80_mxfp4_mqa_logits_tc_h32_d128(const void* q,const void* k_fp4,const void* k_scale_u8,const void* weights,
  const void* cu_ks,const void* cu_ke,void* logits,int M,int N,int64_t q_stride_m,int64_t k_stride_n,
  int64_t w_stride_m,int64_t logits_stride_m,int clean_logits,void* stream_ptr){
@@ -1342,6 +1454,18 @@ extern "C" int sm80_mxfp4_mqa_logits_tc_h32_d128(const void* q,const void* k_fp4
     if(clean_logits)mqa_tc_key_stationary<true,true><<<grid,128,0,stream>>>((const uint8_t*)q,(const uint8_t*)k_fp4,(const float*)k_scale_u8,(const float*)weights,(const int*)cu_ks,(const int*)cu_ke,(float*)logits,M,N,q_stride_m,k_stride_n,w_stride_m,logits_stride_m);
     else mqa_tc_key_stationary<false,true><<<grid,128,0,stream>>>((const uint8_t*)q,(const uint8_t*)k_fp4,(const float*)k_scale_u8,(const float*)weights,(const int*)cu_ks,(const int*)cu_ke,(float*)logits,M,N,q_stride_m,k_stride_n,w_stride_m,logits_stride_m);
     return cudaGetLastError()==cudaSuccess?0:-2;
+}
+#endif
+
+// Native BF16/paged overload. The flat FP8 C ABI remains unchanged.
+int sm80_dsv41_paged_mqa_logits_tc_h32_d128(const void* q, const uint8_t* k, const float* weights,
+        const int* zero, const int* visible, const int* pages, float* out, int m, int width,
+        int page_size, int count, cudaStream_t stream) {
+    dim3 grid((m+31)/32, (width+63)/64);
+    mqa_tc_key_stationary<true,true,true><<<grid,128,0,stream>>>(
+        static_cast<const uint8_t*>(q), k, nullptr, weights, zero, visible, out,
+        m, width, 8192, 64, 32, width, pages, page_size, count);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
 }  // namespace hdlab_mqa_tc_prefill
@@ -1735,6 +1859,7 @@ extern "C" int sm80_fp8_paged_mqa_logits(
 }
 
 // SM80 FP8-Q x MXFP4-K (68 B/token) paged decode MQA logits.
+#if HDLAB_DSV41_QUANT_MXFP
 extern "C" int sm80_mxfp4_paged_mqa_logits(
     const void* q, const void* kv_cache, const void* weights, const void* context_lens,
     const void* block_table, void* logits, int batch, int next_n, int width, int page_size,
@@ -1773,6 +1898,7 @@ extern "C" int sm80_mxfp4_paged_mqa_logits(
     else paged_logits_h32_d128<QueryLayout::Packed, true><<<grid, kThreads, 0, stream>>>(p);
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
+#endif
 
 extern "C" int dsv41_paged_logits(const void* q, const uint8_t* keys, const float* weights,
                                   const int* visible, const int* pages, float* logits,
@@ -1799,4 +1925,92 @@ extern "C" int dsv41_paged_logits_batched(const void* q, const uint8_t* keys, co
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
+
+// Decode reuses the paged score arithmetic. Keep the logical scores in
+// one CTA until the finite, stable top-512 set is in sequence order.
+__global__ __launch_bounds__(128,2)
+void decode_index(const uint4* q, const float* w, const uint8_t* data, int pages, int size,
+                  const int* slots, const int* master, int stride, int kv_stride, int width,
+                  const int* starts, int ratio, int* lengths, const int* prepared, int* out) {
+    __shared__ __align__(16) uint8_t keys[64*256], query[32*256];
+    __shared__ float scales[64], weights[32], scores[4096];
+    __shared__ unsigned hist[256], cutoff, need, cursor;
+    const int r=blockIdx.x, t=threadIdx.x, slot=slots[r], lane=t%32;
+    const int end=slot<0 ? 0 : starts ? (starts[r]+1)/ratio : prepared[r];
+    const int n=max(0,min(end,width));
+    if (!t && starts) lengths[r]=end;
+    out+=r*512;
+    for (int i=t; i<512; i+=128) out[i]=-1;
+    if (!n) return;
+    auto page = [&](int j) { return master ? master[slot*stride+j] : slot*stride+j; };
+    for (int i=t; i<512; i+=128)
+        *reinterpret_cast<uint4*>(query+off16(i/16,i%16*16))=q[512*r+i];
+    if (t<32) weights[t]=w[32*r+t];
+    for (int base=0; base<n; base+=size) {
+        const int id=page(base/size), count=min(size,n-base);
+        if (unsigned(id)<unsigned(pages)) {
+            stage_keys<64,true>(data+int64_t(id)*size*68,size,0,count,keys,scales);
+            __syncthreads();
+            score_tile(query,keys,scales,weights,scores+base,count,(t/32)*16);
+        } else if (t<count) scores[base+t]=-INFINITY;
+        __syncthreads();
+    }
+    if (!t) { cutoff=0; need=512; cursor=0; }
+    __syncthreads();
+    // Select the score of the 512th element. A zero cutoff accepts all
+    // finite entries when there are too few candidates.
+    if (n>512) for (int bit=24; bit>=0; bit-=8) {
+        hist[t]=hist[t+128]=0;
+        __syncthreads();
+        const unsigned prefix=cutoff, mask=bit==24 ? 0u : ~0u<<(bit+8);
+        for (int i=t; i<n; i+=128) {
+            float v=scores[i];
+            unsigned k=hdlab_mqa_paged::float_to_ordered_u32(v);
+            if (isfinite(v) && (k&mask)==prefix) atomicAdd(hist+((k>>bit)&255),1u);
+        }
+        __syncthreads();
+        if (!t) {
+            unsigned left=need;
+            for (int j=255; j>=0; --j) {
+                if (hist[j]>=left) { cutoff=prefix|(unsigned(j)<<bit); need=left; break; }
+                left-=hist[j];
+            }
+        }
+        __syncthreads();
+    }
+    // Emit in logical order, retaining the lowest positions on ties.
+    for (int base=0; base<n; base+=128) {
+        int i=base+t;
+        float v=i<n ? scores[i] : -INFINITY;
+        unsigned k=hdlab_mqa_paged::float_to_ordered_u32(v);
+        bool valid=isfinite(v), tie=valid && k==cutoff;
+        unsigned ties=__ballot_sync(~0u,tie);
+        if (!lane) hist[t/32]=__popc(ties);
+        __syncthreads();
+        unsigned before=__popc(ties & ((1u<<lane)-1));
+        for (int j=0; j<t/32; ++j) before+=hist[j];
+        bool keep=valid && (k>cutoff || (tie && before<need));
+        unsigned bits=__ballot_sync(~0u,keep);
+        if (!lane) hist[4+t/32]=__popc(bits);
+        __syncthreads();
+        unsigned dst=cursor+__popc(bits & ((1u<<lane)-1));
+        for (int j=0; j<t/32; ++j) dst+=hist[4+j];
+        if (keep && dst<512)
+            out[dst]=master ? page(i/size)*size+i%size : slot*kv_stride+i;
+        __syncthreads();
+        if (!t) {
+            need-=min(need,hist[0]+hist[1]+hist[2]+hist[3]);
+            cursor+=hist[4]+hist[5]+hist[6]+hist[7];
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" int dsv41_decode_index(const void* q, const float* w, const uint8_t* data, int pages,
+        int size, const int* slots, const int* master, int stride, int kv_stride, int width,
+        const int* starts, int ratio, int* lengths, const int* prepared, int* out, int m, cudaStream_t st) {
+    decode_index<<<m,128,0,st>>>(static_cast<const uint4*>(q),w,data,pages,size,slots,master,stride,
+        kv_stride,width,starts,ratio,lengths,prepared,out);
+    return cudaGetLastError()==cudaSuccess ? 0 : -2;
+}
 }  // namespace hdlab_mqa_decode

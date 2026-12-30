@@ -13,10 +13,14 @@ pub(crate) struct Model {
     pub valid_ids: Arc<[u32]>,
     pub chatml: bool,
     pub muse_glimmer: bool,
+    // @card internal
     pub qwen38: bool,
     pub gemma4: bool,
     pub deepseek_v41: bool,
+    // @end
+    // @card model_deepseek_v41_flash
     pub literal: Option<hdlab_core::grammar::LiteralEncoder>,
+    // @end
     pub thinking_template: bool,
     pub reasoning_efforts: Vec<String>,
     pub think_end: Option<u32>,
@@ -33,10 +37,14 @@ impl Model {
             valid_ids: Arc::from([]),
             chatml: false,
             muse_glimmer: false,
+            // @card internal
             qwen38: false,
             gemma4: false,
             deepseek_v41: false,
+            // @end
+            // @card model_deepseek_v41_flash
             literal: None,
+            // @end
             thinking_template: false,
             reasoning_efforts: Vec::new(),
             think_end: None,
@@ -106,6 +114,7 @@ impl Model {
         Self::from_bytes(name, &bytes, &config)
     }
 
+    // @card model_deepseek_v41_flash
     pub fn bind_deepseek(&mut self) -> Result<()> {
         use hdlab_worker::profile::{DEEPSEEK_BOS_ID, DEEPSEEK_EOS_ID, DEEPSEEK_PAD_ID};
         self.deepseek_v41 = true;
@@ -129,8 +138,11 @@ impl Model {
         }
         Ok(())
     }
+    // @end
     pub fn supports_chat(&self) -> bool {
+        // @card internal
         !self.live || self.chatml || self.muse_glimmer || self.gemma4 || self.deepseek_v41
+        // @end !self.live || self.chatml || self.muse_glimmer
     }
 
     fn has_thinking(template: &str) -> bool {
@@ -222,27 +234,33 @@ impl Model {
         }
         let thinking_template = sources.iter().any(|s| Self::has_thinking(s));
         let reasoning_efforts = Self::reasoning_efforts(&sources);
+        // @card internal
         let gemma4 = source.contains("<|turn>") && source.contains("<turn|>");
+        // @end
         let muse_glimmer = source.contains("<|start|>")
             && source.contains("<|message|>")
             && source.contains("<|eot|>");
         let lookup = |name: &str| vocab.tokenizer.token_to_id(name);
+        // @card internal
         let qwen38 = lookup("<|vision_start|>") == Some(248053)
             && lookup("<|vision_end|>") == Some(248054)
             && lookup("<|image_pad|>") == Some(248056);
         let think_end = if thinking_template && gemma4 {
             lookup("<channel|>")
         } else if thinking_template && !muse_glimmer {
+        // @end let think_end = if thinking_template && !muse_glimmer {
             lookup("</think>")
         } else {
             None
         };
         // For Muse-Glimmer, <|eom|> is an inter-channel delimiter (e.g. to=self -> to=user),
         // NOT end-of-turn. Only <|eot|> (and <|end_of_text|> from config) terminates generation.
+        // @card internal
         let stop_tags: &[&str] = if gemma4 {
             eos.retain(|&id| id == 1 || id == 106);
             &["<turn|>", "<eos>"]
         } else if muse_glimmer {
+        // @end let stop_tags: &[&str] = if muse_glimmer {
             &["<|im_end|>", "<|eot|>"]
         } else {
             &["<|im_end|>", "<|eot|>", "<|eom|>"]
@@ -259,9 +277,11 @@ impl Model {
                     .filter_map(lookup),
             );
         }
+        // @card internal
         if gemma4 {
             eos.sort_unstable();
         }
+        // @end
         eos.dedup();
         let pad = ["pad_token_id", "pad_token"]
             .into_iter()
@@ -269,8 +289,10 @@ impl Model {
             .find(|v| !v.is_null())
             .map(resolve)
             .transpose()?;
+        // @card internal
         let chatml = !gemma4
             && !muse_glimmer
+        // @end let chatml = !muse_glimmer
             && (template.is_null()
                 || (template["turn_start"] == "<|im_start|>"
                     && template["turn_end"] == "<|im_end|>")
@@ -293,10 +315,14 @@ impl Model {
             width,
             chatml,
             muse_glimmer,
+            // @card internal
             qwen38,
             gemma4,
             deepseek_v41: false,
+            // @end
+            // @card model_deepseek_v41_flash
             literal: None,
+            // @end
             thinking_template,
             reasoning_efforts,
             think_end,

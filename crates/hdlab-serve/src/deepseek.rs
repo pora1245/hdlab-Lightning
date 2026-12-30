@@ -83,7 +83,14 @@ impl Prompt {
         }
         Ok(ids)
     }
-    fn tools(&mut self, tools: &[Value]) -> Result<()> {
+    fn tools(&mut self, tools: &[Value], total_tools: &mut usize, max_tools: usize) -> Result<()> {
+        *total_tools = total_tools.saturating_add(tools.len());
+        ensure!(
+            *total_tools <= max_tools,
+            "too many tools ({} > max {})",
+            *total_tools,
+            max_tools
+        );
         let mut schemas = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for t in tools {
@@ -356,17 +363,44 @@ fn merge(input: &[Value]) -> Result<Vec<Value>> {
     }
     Ok(msgs)
 }
+#[cfg(test)]
 pub fn render(r: &Request, tools: &[Value], force_chat: bool) -> Result<Prompt> {
+    render_with_forced_tool(
+        r,
+        tools,
+        &[],
+        force_chat,
+        crate::request::max_tools_per_request(),
+    )
+}
+
+pub fn render_with_forced_tool(
+    r: &Request,
+    tools: &[Value],
+    forced_tools: &[Value],
+    force_chat: bool,
+    max_tools: usize,
+) -> Result<Prompt> {
     let (thinking, budget, drop) = settings(r)?;
     let thinking = thinking && !force_chat;
     let input = r.messages.as_deref().context("messages required")?;
     ensure!(!input.is_empty() && input.len() <= 4096 && r.prompt.is_none());
+    // Enforce the request-wide tool declaration limit BEFORE merging, overriding,
+    // or suppressing embedded message tool lists in forced-tool mode.
+    let embedded_tools: usize = input.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(m.get("tools").and_then(Value::as_array).map_or(0, Vec::len))
+    });
+    let declared_tools = r.tools.len().saturating_add(embedded_tools);
+    ensure!(
+        declared_tools <= max_tools,
+        "too many tools ({declared_tools} > max {max_tools})"
+    );
     let mut msgs = merge(input)?;
-    if !tools.is_empty() {
+    if !tools.is_empty() || !forced_tools.is_empty() {
         if msgs[0]["role"] != "system" {
             msgs.insert(0, json!({"role":"system","content":""}));
         }
-        if msgs[0]["tools"].as_array().is_none_or(Vec::is_empty) {
+        if !tools.is_empty() && msgs[0]["tools"].as_array().is_none_or(Vec::is_empty) {
             msgs[0]["tools"] = json!(tools);
         }
     }
@@ -396,6 +430,7 @@ pub fn render(r: &Request, tools: &[Value], force_chat: bool) -> Result<Prompt> 
     if thinking {
         p.text.push_str(&format!("Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"));
     }
+    let mut total_tools = 0usize;
     for (i, m) in msgs.iter().enumerate() {
         let role = m["role"].as_str().context("missing role")?;
         let content = if !m["content"].is_string() && !m["content_blocks"].is_null() {
@@ -408,9 +443,20 @@ pub fn render(r: &Request, tools: &[Value], force_chat: bool) -> Result<Prompt> 
                 if i > 0 {
                     p.control(SYSTEM);
                 }
-                p.text.push_str(&blocks(content, false)?);
-                if let Some(list) = m["tools"].as_array().filter(|a| !a.is_empty()) {
-                    p.tools(list)?;
+                let sys_text = blocks(content, false)?;
+                p.text.push_str(&sys_text);
+                if !forced_tools.is_empty() {
+                    if i == 0 {
+                        if !sys_text.is_empty() {
+                            p.text.push_str("\n\n");
+                        }
+                        p.text.push_str(&crate::request::format_forced_tools_instruction(
+                            forced_tools,
+                            false,
+                        ));
+                    }
+                } else if let Some(list) = m["tools"].as_array().filter(|a| !a.is_empty()) {
+                    p.tools(list, &mut total_tools, max_tools)?;
                 }
                 if !m["response_format"].is_null() {
                     p.text.push_str(&format!("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",to_json(&m["response_format"])));
@@ -725,14 +771,127 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn forced_tool_overrides_dsml() -> Result<()> {
+        let tool_a = json!({
+            "type": "function",
+            "function": {
+                "name": "lookup_box",
+                "description": "Look up a storage box by name.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"]
+                }
+            }
+        });
+        let tool_b = json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Check weather for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        });
+        let req: Request = serde_json::from_value(json!({
+            "messages": [
+                {"role": "system", "content": "Be brief.", "tools": [tool_a.clone()]},
+                {"role": "user", "content": "Look up Orion."}
+            ]
+        }))?;
+        let forced = render_with_forced_tool(&req, &[], std::slice::from_ref(&tool_a), true, 256)?;
+        assert!(forced.text.contains("lookup_box"));
+        assert!(forced
+            .text
+            .contains("ONLY a single JSON object containing its argument values"));
+        assert!(forced.text.contains("Parameter JSON Schema:"));
+        assert!(!forced.text.contains("<｜DSML｜ calls>"));
+        assert!(!forced.text.contains("### Available Tool Schemas"));
+
+        let multi = render_with_forced_tool(&req, &[], &[tool_a, tool_b], true, 256)?;
+        assert!(multi.text.contains("lookup_box"));
+        assert!(multi.text.contains("get_weather"));
+        assert!(multi.text.contains("\"arguments\""));
+        assert!(!multi.text.contains("<｜DSML｜ calls>"));
+        Ok(())
+    }
+
+    #[test]
+    fn cumulative_tool_limit_enforced_request_wide() -> Result<()> {
+        let make_tools = |prefix: &str, count: usize| -> Vec<Value> {
+            (0..count)
+                .map(|i| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": format!("{prefix}_{i}"),
+                            "parameters": {"type": "object"}
+                        }
+                    })
+                })
+                .collect()
+        };
+        // 1. Two ordinary system tool lists summing past limit (129 + 129 > 256).
+        let multi_sys: Request = serde_json::from_value(json!({
+            "messages": [
+                {"role": "system", "content": "s1", "tools": make_tools("a", 129)},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "system", "content": "s2", "tools": make_tools("b", 129)},
+                {"role": "user", "content": "u2"}
+            ]
+        }))?;
+        let err = render_with_forced_tool(&multi_sys, &[], &[], false, 256)
+            .err()
+            .expect("cumulative embedded tools must fail");
+        assert!(err.to_string().contains("too many tools"), "{err}");
+
+        // 2. Top-level tools + embedded system tools combined exceed limit (256 + 256 > 256).
+        let combined: Request = serde_json::from_value(json!({
+            "tools": make_tools("top", 256),
+            "messages": [
+                {"role": "system", "content": "s1", "tools": make_tools("emb", 256)},
+                {"role": "user", "content": "u1"}
+            ]
+        }))?;
+        let err2 = render_with_forced_tool(&combined, &combined.tools, &[], false, 256)
+            .err()
+            .expect("combined top-level + embedded tools must fail");
+        assert!(err2.to_string().contains("too many tools"), "{err2}");
+
+        // 3. Forced tool mode still rejects oversized embedded system tool list (1 + 300 > 256).
+        let forced_one = make_tools("forced", 1);
+        let forced_oversize: Request = serde_json::from_value(json!({
+            "tools": forced_one,
+            "messages": [
+                {"role": "system", "content": "s1", "tools": make_tools("emb", 300)},
+                {"role": "user", "content": "u1"}
+            ]
+        }))?;
+        let err3 = render_with_forced_tool(
+            &forced_oversize,
+            &[],
+            &forced_oversize.tools,
+            true,
+            256,
+        )
+        .err()
+        .expect("forced mode with oversized embedded tools must fail");
+        assert!(err3.to_string().contains("too many tools"), "{err3}");
+        Ok(())
+    }
+    #[test]
     fn checkpoint_control_boundaries() -> Result<()> {
-        let dir = std::path::PathBuf::from(
-            std::env::var("HDLAB_TEST_DSV41_DIR").unwrap_or_default(),
+        let dir = std::path::Path::new(
+            "/srv/work/models/DeepSeek-V4.1-Flash-1214-Uncensored-FITQ-hybrid-3.0bpw",
         );
-        if dir.as_os_str().is_empty() || !dir.join("tokenizer.json").exists() {
+        if !dir.join("tokenizer.json").exists() {
             return Ok(());
         }
-        let mut m = Model::checkpoint("alias".into(), &dir)?;
+        let mut m = Model::checkpoint("alias".into(), dir)?;
         m.bind_deepseek()?;
         m.bind_width(129280)?;
         assert_eq!(

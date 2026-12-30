@@ -403,7 +403,7 @@ impl Session {
         live: Snapshot,
     ) -> Result<Self> {
         ensure!(
-            matches!(interval, 512 | 1024 | 2048 | 4096 | 8192)
+            matches!(interval, 512 | 1024 | 2048 | 4096 | 8192 | 16384)
                 && hdlab_sys::supported_abi_ranks(tp)
         );
         live.cut.position()?;
@@ -967,4 +967,29 @@ fn media_radix_cuts_and_branches() {
         index.remove_with_media(ns, 1, &tokens[..cut], &tags);
     }
     assert!(index.nodes.is_empty() && index.roots.is_empty());
+}
+
+#[test]
+fn full_context_page_owners_across_rank_groups() -> Result<()> {
+    let pages: Vec<u64> = (0..1_048_576 / 64).collect();
+    for tp in 1..=4 {
+        for cp_kv_degree in [1, 2, 4] {
+            let execution = Execution {
+                cp_kv_degree,
+                ..Default::default()
+            };
+            if u32::from(cp_kv_degree) > tp {
+                assert!(execution.validate_for_ranks(tp).is_err());
+                continue;
+            }
+            execution.validate_for_ranks(tp)?;
+            let header = BundleHeader::new(1, 1, tp, execution);
+            header.validate_pages(&pages)?;
+            if cp_kv_degree > 1 {
+                header.with_root_parity(1)?.validate_pages(&pages[1..])?;
+                assert!(header.validate_pages(&pages[1..]).is_err());
+            }
+        }
+    }
+    Ok(())
 }

@@ -53,9 +53,12 @@ impl Vocabulary {
         match self.bytes.get(id as usize)?.as_slice() {
             b"\xff<|channel>" | b"<|channel>" => Some("<|channel>"),
             b"\xff<channel|>" | b"<channel|>" => Some("<channel|>"),
+            // @card model_muse_glimmer15
             _ => self.glimmer_control_tag(id),
+            // @end _ => None,
         }
     }
+    // @card model_muse_glimmer15
     pub fn glimmer_control_tag(&self, id: u32) -> Option<&'static str> {
         let bytes = self.bytes.get(id as usize)?;
         match bytes.as_slice() {
@@ -75,6 +78,7 @@ impl Vocabulary {
             _ => None,
         }
     }
+    // @end
     pub fn is_suppressed_special(&self, id: u32) -> bool {
         let bytes = &self.bytes[id as usize];
         bytes != b"\xff</think>"

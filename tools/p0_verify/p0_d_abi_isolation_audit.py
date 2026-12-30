@@ -96,7 +96,7 @@ def audit(tmp):
     script = "tests/abi/abi_parity.sh"
     # Wave 1 hard-codes its target. Preserve $0, cwd, every command and assertion.
     body = (ROOT / script).read_text().replace(
-        "export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/hdlab-cargo-target}"",
+        "export CARGO_TARGET_DIR=/dev/shm/hdlab-sportscar-ram/cargo-target",
         'export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?}"')
     require("/dev/shm/" not in body, "unexpected ABI scratch path")
     run(["bash", "-c", body, script], env, ["staging_control_and_decode", "transfer_lifetime_and_generation"])

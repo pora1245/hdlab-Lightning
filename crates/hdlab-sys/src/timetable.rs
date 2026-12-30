@@ -1,6 +1,7 @@
 //! Process-wide MPSC recorder. Producers reserve one cell, then publish it with
 //! release ordering. Only the consumer touches files or formats numeric details.
 use std::{
+    borrow::Cow,
     cell::UnsafeCell,
     ffi::CStr,
     fs::{File, OpenOptions},
@@ -23,10 +24,9 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static SIGNAL: AtomicBool = AtomicBool::new(false);
 static STEP: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy)]
 struct Event {
-    name: &'static str,
-    detail: &'static str,
+    name: Cow<'static, str>,
+    detail: Cow<'static, str>,
     start: u64,
     end: u64,
     step: u64,
@@ -85,7 +85,7 @@ impl Log {
             }
             for i in start..end {
                 // SAFETY: published cells stay immutable until head is released.
-                let e = unsafe { (*self.cells[(i % CAP) as usize].value.get()).assume_init() };
+                let e = unsafe { (*self.cells[(i % CAP) as usize].value.get()).assume_init_ref() };
                 let (lane, phase) = match e.name.as_bytes() {
                     [b'g', b'w', ..] => ("GATEWAY", "req"),
                     [b'w', b'k', ..] => ("WORKER", "step"),
@@ -108,7 +108,7 @@ impl Log {
                 let detail = if e.detail.is_empty() {
                     "kind=total"
                 } else {
-                    e.detail
+                    e.detail.as_ref()
                 };
                 writeln!(out, "{detail}")?;
             }
@@ -116,7 +116,10 @@ impl Log {
             file.unlock()?;
         }
         for i in start..end {
-            self.cells[(i % CAP) as usize].ready.store(false, Relaxed);
+            let cell = &self.cells[(i % CAP) as usize];
+            // SAFETY: all readers finished and head still excludes reuse.
+            unsafe { (*cell.value.get()).assume_init_drop() };
+            cell.ready.store(false, Relaxed);
         }
         self.head.store(end, Release);
         let lost = self.lost.swap(0, Relaxed);
@@ -222,13 +225,13 @@ pub fn record(
         && let Some(log) = LOG.get()
     {
         log.push(Event {
-            name,
+            name: name.into(),
             start,
             end,
             step,
             req,
             rows,
-            detail,
+            detail: detail.into(),
         });
     }
 }
@@ -237,13 +240,13 @@ impl Span {
     #[inline]
     pub fn new(name: &'static str, step: u64, req: u64, rows: u32, detail: &'static str) -> Self {
         Self(Event {
-            name,
+            name: name.into(),
             start: now(),
             end: 0,
             step,
             req,
             rows,
-            detail,
+            detail: detail.into(),
         })
     }
 }
@@ -253,7 +256,11 @@ impl Drop for Span {
         if self.0.start != 0 {
             self.0.end = raw();
             if let Some(log) = LOG.get() {
-                log.push(self.0);
+                log.push(Event {
+                    name: self.0.name.clone(),
+                    detail: self.0.detail.clone(),
+                    ..self.0
+                });
             }
         }
     }
@@ -263,8 +270,29 @@ pub fn step() -> u64 {
     STEP.load(Relaxed)
 }
 
-// The backend passes only NUL-terminated string literals from the linked
-// library. The library remains loaded for the lifetime of the recorder.
+fn native_labels(name: &CStr, detail: &CStr) -> (Cow<'static, str>, Cow<'static, str>) {
+    (
+        Cow::Owned(name.to_str().unwrap_or("drv_unknown").to_owned()),
+        Cow::Owned(detail.to_str().unwrap_or("").to_owned()),
+    )
+}
+
+#[test]
+fn native_labels_survive_source_drop() {
+    let (name, detail) = {
+        let label = std::ffi::CString::new("gpu_한글").unwrap();
+        let info = std::ffi::CString::new("rank=1").unwrap();
+        native_labels(&label, &info)
+    };
+    assert_eq!(name, "gpu_한글");
+    assert_eq!(detail, "rank=1");
+    assert_eq!(
+        native_labels(c"\xff", c"\xff"),
+        ("drv_unknown".into(), "".into())
+    );
+}
+
+// Native spans and dynamic GPU labels are borrowed only for this call.
 unsafe extern "C" fn native(
     name: *const std::ffi::c_char,
     start: u64,
@@ -273,11 +301,21 @@ unsafe extern "C" fn native(
     rows: u32,
     detail: *const std::ffi::c_char,
 ) {
-    let name = unsafe { CStr::from_ptr(name) }
-        .to_str()
-        .unwrap_or("drv_unknown");
-    let detail = unsafe { CStr::from_ptr(detail) }.to_str().unwrap_or("");
-    record(name, start, end, step, 0, rows, detail);
+    if start != 0
+        && let Some(log) = LOG.get()
+    {
+        // SAFETY: both NUL-terminated strings live through this callback.
+        let (name, detail) = unsafe { native_labels(CStr::from_ptr(name), CStr::from_ptr(detail)) };
+        log.push(Event {
+            name,
+            detail,
+            start,
+            end,
+            step,
+            req: 0,
+            rows,
+        });
+    }
 }
 #[cfg(unix)]
 extern "C" fn stop(_: libc::c_int) {

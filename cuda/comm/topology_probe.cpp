@@ -16,10 +16,37 @@ namespace {
 bool valid_count(size_t n) { return n >= 1 && n <= max_ranks; }
 } // namespace
 
+uint32_t min_sm_count(const ProbeTable& t) {
+    if (!valid_count(t.count)) return 0;
+    uint32_t result = t.devices[0].sm_count;
+    for (uint32_t i = 1; i < t.count; ++i)
+        if (t.devices[i].sm_count < result) result = t.devices[i].sm_count;
+    return result;
+}
+
+bool all_p2p_connected(const ProbeTable& t) {
+    if (!valid_count(t.count)) return false;
+    const uint32_t all = (1u << t.count) - 1;
+    if (t.count > 1 && t.uva_mask != all) return false;
+    for (uint32_t i = 0; i < t.count; ++i)
+        if (t.devices[i].peer_mask != (all ^ (1u << i))) return false;
+    return true;
+}
+
+bool needs_host_mailbox(const ProbeTable& t) {
+    return valid_count(t.count) && t.count > 1 && !all_p2p_connected(t);
+}
+
 ProbeStatus validate_topology(const ProbeTable& t) {
+    return validate_topology_with_fallback(t, false);
+}
+
+ProbeStatus validate_topology_with_fallback(const ProbeTable& t, bool allow_host_fallback) {
     if (!valid_count(t.count)) return ProbeStatus::Invalid;
     const uint32_t all = (1u << t.count) - 1;
     if (t.count > 1 && t.uva_mask != all) return ProbeStatus::Unsupported;
+    // Mapped host memory still requires UVA, but no peer links or peer atomics.
+    const bool host = allow_host_fallback && needs_host_mailbox(t);
     for (uint32_t i = 0; i < t.count; ++i) {
         const auto& d = t.devices[i];
         const uint32_t others = all ^ (1u << i);
@@ -31,22 +58,18 @@ ProbeStatus validate_topology(const ProbeTable& t) {
         for (uint32_t j = 0; j < i; ++j) {
             const auto& p = t.devices[j];
             if (p.device_id == d.device_id) return ProbeStatus::Invalid;
+            if (host) continue;
             if (((p.peer_mask >> i) & 1) != ((d.peer_mask >> j) & 1) ||
                 ((p.atomic_mask >> i) & 1) != ((d.atomic_mask >> j) & 1))
                 return ProbeStatus::Asymmetric;
         }
     }
-    // Every directed link needs access. Native atomic support is informational.
-    for (uint32_t i = 0; i < t.count; ++i) {
-        const uint32_t others = all ^ (1u << i);
-        if (t.devices[i].peer_mask != others)
-            return ProbeStatus::Unsupported;
-    }
-    return ProbeStatus::Ok;
+    return host || all_p2p_connected(t) ? ProbeStatus::Ok : ProbeStatus::Unsupported;
 }
 
 bool export_probe(const ProbeTable& t, ProbeC& out) {
-    if (validate_topology(t) != ProbeStatus::Ok || out.abi_version != HDLAB_ABI_VERSION ||
+    if (validate_topology_with_fallback(t, t.host_mailbox_fallback) != ProbeStatus::Ok ||
+        out.abi_version != HDLAB_ABI_VERSION ||
         out.struct_size != sizeof(ProbeC) || !out.devices || out.device_capacity < t.count ||
         reinterpret_cast<uintptr_t>(out.devices) % alignof(DeviceC))
         return false;
@@ -57,8 +80,8 @@ bool export_probe(const ProbeTable& t, ProbeC& out) {
 
 ProbeStatus enable_peers(ProbeTable& t, PeerAccess& access) {
     for (auto& mask : t.mapped) mask = 0;
-    const auto status = validate_topology(t);
-    if (status != ProbeStatus::Ok) return status;
+    const auto status = validate_topology_with_fallback(t, t.host_mailbox_fallback);
+    if (t.host_mailbox_fallback || status != ProbeStatus::Ok) return status;
     uint32_t added[max_ranks]{};
     for (uint32_t i = 0; i < t.count; ++i) {
         for (uint32_t j = 0; j < t.count; ++j) {
@@ -156,6 +179,7 @@ ProbeStatus enumerate(std::span<const int32_t> ids, ProbeTable& t) {
             return ProbeStatus::Unavailable;
         if (prop.major < 8) return ProbeStatus::Unsupported;
         d.sm_count = prop.multiProcessorCount;
+        t.l2_bytes[i] = prop.l2CacheSize;
         d.available_bytes = available;
         d.total_bytes = total;
         if (prop.unifiedAddressing) t.uva_mask |= 1u << i;
@@ -171,14 +195,15 @@ ProbeStatus enumerate(std::span<const int32_t> ids, ProbeTable& t) {
 #endif
             int direct = 0, native = 0;
             if (cudaDeviceCanAccessPeer(&direct, ids[i], ids[j]) != cudaSuccess ||
-                cudaDeviceGetP2PAttribute(&native, cudaDevP2PAttrNativeAtomicSupported,
-                                          ids[i], ids[j]) != cudaSuccess)
+                (direct && cudaDeviceGetP2PAttribute(&native, cudaDevP2PAttrNativeAtomicSupported,
+                                                     ids[i], ids[j]) != cudaSuccess))
                 return ProbeStatus::Unavailable;
             if (direct) t.devices[i].peer_mask |= 1u << j;
             if (native) t.devices[i].atomic_mask |= 1u << j;
         }
     }
-    return validate_topology(t);
+    t.host_mailbox_fallback = needs_host_mailbox(t);
+    return validate_topology_with_fallback(t, t.host_mailbox_fallback);
 }
 
 class RuntimePeers final : public PeerAccess {

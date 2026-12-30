@@ -1,0 +1,12 @@
+[model]
+enabled = ["deepseek_v41_flash"]
+
+[quant]
+enabled = ["fitq20"]
+
+[capabilities]
+vision = false
+drafter_binding = "off"
+
+[compile_defines]
+HDLAB_DSV41_QUANT_FITQ20 = true

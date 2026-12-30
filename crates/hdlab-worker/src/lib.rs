@@ -1,14 +1,19 @@
 #![deny(warnings)]
 pub use hdlab_sys::timetable;
 mod adaptive;
+// @card capability_drafter
 use adaptive::AdaptiveDraftController;
+// @end
 pub use adaptive::DraftGate;
 mod batch;
 mod bundles;
 mod connection;
+// @card capability_drafter
 pub mod dspark;
+// @end
 mod guard;
 pub mod profile;
+mod replica_trace;
 mod ring;
 mod vram;
 #[cfg(windows)]
@@ -18,12 +23,15 @@ use anyhow::{Context, Result, bail, ensure};
 use batch::{Delivery, Input};
 use bundles::Bundles;
 use connection::Connection;
+pub use hdlab_core::launch::HDLAB_FEATURE_VRAM_STATE_RAM;
 pub use hdlab_core::state::MediaTag;
 use hdlab_core::state::{media_for_prefix, media_prefix_matches};
 use hdlab_core::{
-    launch::{HDLAB_FEATURE_VRAM_PREFIX_CACHE, Launch, PrefixCacheMode},
+    launch::{
+        HDLAB_FEATURE_GREEN_CTX_ACTIVE, HDLAB_FEATURE_VRAM_PREFIX_CACHE, Launch, PrefixCacheMode,
+    },
     sampling::Draw,
-    scheduler::{KvAdmission, KvWatermarks, Lane, Scheduler, Work},
+    scheduler::{KvAdmission, KvWatermarks, Lane, LpmAdmissionPolicy, Scheduler, Work},
     state::{BundleHeader, Execution, Identity, Namespace},
 };
 use hdlab_sys::files::{self, FileExt};
@@ -77,7 +85,6 @@ const VRAM_RESTORE: u64 = 20;
 const VRAM_INFO: u64 = 21;
 const POSITION: u64 = 22;
 const VRAM_RECLAIM: u64 = 23;
-pub const HDLAB_FEATURE_VRAM_STATE_RAM: u64 = 1 << 12;
 const DEFAULT_CHECKPOINT_BUDGET_BYTES: u64 = 8 << 30;
 fn operation(op: u64) -> &'static str {
     match op {
@@ -233,7 +240,11 @@ fn wants_vram_state_ram(launch: &Launch) -> bool {
             _ => {}
         }
     }
-    launch.profile().is_some_and(|p| p.glimmer())
+    launch
+        .profile()
+        // @card model_deepseek_v41_flash
+        .is_some_and(|p| p.glimmer() || p.deepseek_v41())
+        // @end .is_some_and(|p| p.glimmer())
 }
 
 fn resolve_checkpoint_budget(launch: &Launch) -> u64 {
@@ -264,7 +275,15 @@ fn resolve_checkpoint_budget(launch: &Launch) -> u64 {
     let base = launch
         .profile()
         .and_then(|p| p.checkpoint_budget_bytes)
-        .unwrap_or(DEFAULT_CHECKPOINT_BUDGET_BYTES);
+        .unwrap_or_else(|| {
+            // @card model_deepseek_v41_flash
+            if launch.profile().is_some_and(|p| p.deepseek_v41()) {
+                65536_u64 << 20
+            } else {
+                DEFAULT_CHECKPOINT_BUDGET_BYTES
+            }
+            // @end DEFAULT_CHECKPOINT_BUDGET_BYTES
+        });
     let mem_avail = host_mem_available_bytes();
     let budget = match mem_avail {
         Some(avail) if avail < (2 << 30) => 0,
@@ -426,9 +445,18 @@ impl Puncher {
     }
 }
 const CONTEXT: u64 = 1_048_576;
+
+fn request_context(native: u32, pages: u64, limit: Option<u64>) -> u32 {
+    CONTEXT
+        .min(u64::from(native))
+        .min(pages.saturating_mul(64))
+        .min(limit.filter(|&v| v > 0).unwrap_or(u64::MAX)) as u32
+}
+
 /// The catalog owns the strong references. A slot in the SHM store cannot
 /// be overwritten while a reader or a pinned entry still references it.
 pub struct Checkpoint {
+    stale: AtomicBool,
     generation: u64,
     header: BundleHeader,
     owner: Namespace,
@@ -439,6 +467,9 @@ pub struct Checkpoint {
     shm_bytes: u64,
 }
 impl Checkpoint {
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
+    }
     pub fn header(&self) -> BundleHeader {
         self.header
     }
@@ -458,7 +489,8 @@ impl Checkpoint {
         prompt: &[u32],
         media: &[MediaTag],
     ) -> bool {
-        self.generation == worker.generation
+        !self.is_stale()
+            && self.generation == worker.generation
             && self.header.same_layout(worker.header)
             && self.owner == ns
             && self.prefix.len() < prompt.len()
@@ -494,6 +526,49 @@ const TIMEOUT: Duration = Duration::from_millis(90);
 const LIVE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const CHILD_FLAG: &str = "--backend-worker";
 
+// A 1M-token reservation needs 16,384 page IDs. The ordinary u32 map
+// would fill the entire IPC frame before the BEGIN header. Use packed
+// 24-bit IDs only for those last few pages of context.
+const PACKED_PAGE_MAP: u32 = 1 << 31;
+
+fn begin_frame(ns: Namespace, shared: usize, lora_pack: u32, pages: &[u64]) -> Result<Vec<u8>> {
+    let packed = pages.len() > (MAX_BYTES - wire::BEGIN_BYTES) / 4;
+    let width = if packed { 3 } else { 4 };
+    ensure!(shared <= pages.len() && pages.len() <= (MAX_BYTES - wire::BEGIN_BYTES) / width);
+    let count = shared as u32 | if packed { PACKED_PAGE_MAP } else { 0 };
+    let mut data = Vec::with_capacity(wire::BEGIN_BYTES + width * pages.len());
+    data.extend(ns.cache_salt.to_le_bytes());
+    data.extend(ns.namespace_epoch.to_le_bytes());
+    data.extend(count.to_le_bytes());
+    data.extend(lora_pack.to_le_bytes());
+    for &page in pages {
+        ensure!(
+            page < 1u64 << (width * 8),
+            "page ID exceeds BEGIN frame width"
+        );
+        data.extend_from_slice(&page.to_le_bytes()[..width]);
+    }
+    Ok(data)
+}
+
+fn begin_pages(data: &[u8]) -> Result<(usize, Vec<u64>)> {
+    ensure!(data.len() >= wire::BEGIN_BYTES);
+    let count = u32::from_le_bytes(data[16..20].try_into()?);
+    let shared = (count & !PACKED_PAGE_MAP) as usize;
+    let width = if count & PACKED_PAGE_MAP != 0 { 3 } else { 4 };
+    let map = &data[wire::BEGIN_BYTES..];
+    ensure!(map.len().is_multiple_of(width) && shared <= map.len() / width);
+    let pages = map
+        .chunks_exact(width)
+        .map(|chunk| {
+            let mut bytes = [0; 8];
+            bytes[..width].copy_from_slice(chunk);
+            u64::from_le_bytes(bytes)
+        })
+        .collect();
+    Ok((shared, pages))
+}
+
 const MAX_PREFILL_CHUNK: u32 = 4096;
 
 fn live_timeout() -> Duration {
@@ -505,11 +580,53 @@ fn live_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+fn yoco_prefill(launch: &Launch) -> bool {
+    // @card model_deepseek_v41_flash
+    launch.profile().is_some_and(|p| {
+        p.deepseek_v41()
+            && (p.yoco_replay_tokens > 0 || p.ced_mode() != hdlab_core::prefill::CedMode::Off)
+    })
+    // @end let _ = launch; false
+}
+
+fn paired_prefill(launch: &Launch) -> bool {
+    // @card model_deepseek_v41_flash
+    launch.live()
+        && launch.profile().is_some_and(|p| {
+            p.ced_mode() == hdlab_core::prefill::CedMode::Exact && !p.dspark()
+        })
+        && std::env::var("HDLAB_DSV41_CED_MERGE_TAIL").as_deref() != Ok("0")
+    // @end let _ = launch; false
+}
+
+const PREFILL_END: u32 = u32::MAX - 1;
+
+fn take_prefill_end(ids: &mut Vec<u32>, committed: u64) -> Result<u32> {
+    ensure!(ids.pop() == Some(PREFILL_END), "missing prefill endpoint");
+    let end = ids.pop().context("missing prompt length")?;
+    ensure!(
+        !ids.is_empty()
+            && u64::from(end) <= CONTEXT
+            && committed + ids.len() as u64 <= u64::from(end)
+    );
+    Ok(end)
+}
+
+fn scheduler_boundary(launch: &Launch, prefill_rows: u32) -> u64 {
+    launch.profile().map_or(4096, |p| {
+        if p.prefix_cache_step == Some(0) {
+            u64::from(prefill_rows)
+        } else {
+            p.boundary
+        }
+    })
+}
+
 fn resolved_prefill_chunk(launch: &Launch) -> u32 {
     let raw = launch
         .profile()
         .map_or(ChaosMockBackend::MAX_ROWS.min(512), |p| p.chunk_tokens);
-    let ipc_cap = (MAX_BYTES / 4) as u32;
+    let ipc_cap = (MAX_BYTES / 4) as u32 - 2 * u32::from(yoco_prefill(launch));
     let max_chunk = std::env::var("HDLAB_MAX_PREFILL_CHUNK")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -541,12 +658,25 @@ fn reap_failed(process: &mut Child) {
     let _ = process.wait();
 }
 
-fn apply_ready_features(launch: &mut Launch, ready: &[u8]) -> Result<()> {
+fn apply_ready_features(launch: &mut Launch, ready: &[u8]) -> Result<bool> {
     let features = match ready.len() {
         48 => 0,
         56 => u64::from_le_bytes(ready[48..].try_into()?),
         _ => bail!("invalid ready length"),
     };
+    // @card model_deepseek_v41_flash
+    if launch.live()
+        && launch.profile().is_some_and(|p| {
+            p.deepseek_v41()
+                && p.ced_mode() != hdlab_core::prefill::CedMode::Off
+        })
+    {
+        ensure!(
+            features & hdlab_core::launch::HDLAB_FEATURE_CED_V1 != 0,
+            "worker/backend mismatch for CED endpoint protocol"
+        );
+    }
+    // @end
     if launch.vram_prefix_cache_enabled() && features & HDLAB_FEATURE_VRAM_PREFIX_CACHE == 0 {
         launch.set_mode(if launch.prefix_cache_mode() == PrefixCacheMode::VramRam {
             PrefixCacheMode::Ram
@@ -554,8 +684,62 @@ fn apply_ready_features(launch: &mut Launch, ready: &[u8]) -> Result<()> {
             PrefixCacheMode::Off
         })
     }
+    Ok(features & HDLAB_FEATURE_GREEN_CTX_ACTIVE != 0)
+}
+#[test]
+fn prefill_boundary_respects_explicit_cache_step() -> Result<()> {
+    let profile = hdlab_core::planner::Profile::load(include_str!(
+        "../../../configs/deepseek_v41_fitq20_tp2.toml"
+    ))?;
+    for chunk in [2048, 3072, 4096, 8192, 16384] {
+        for step in [None, Some(512), Some(0)] {
+            let mut p = profile.clone();
+            p.prefix_cache_step = step;
+            p.chunk_tokens = chunk;
+            p.boundary = 512;
+            let launch = Launch::Profile {
+                profile: Box::new(p),
+                checkpoint: Some("/weights".into()),
+            };
+            let rows = resolved_prefill_chunk(&launch);
+            assert_eq!(rows, chunk);
+            let mut scheduler = Scheduler::adaptive(rows, 10000, scheduler_boundary(&launch, rows))?;
+            scheduler.push(Work {
+                id: 1,
+                lane: Lane::Prefill,
+                remaining: 32768,
+                position: 0,
+                queued_at: 0,
+            })?;
+            let batch = scheduler.next_batch(0, 100, 1, rows);
+            assert_eq!(batch[0].remaining, if step == Some(0) { chunk } else { 512 });
+        }
+    }
     Ok(())
 }
+
+#[test]
+fn ced_live_worker_requires_endpoint_protocol() -> Result<()> {
+    use hdlab_core::launch::HDLAB_FEATURE_CED_V1;
+    let mut profile = hdlab_core::planner::Profile::load(include_str!(
+        "../../../configs/deepseek_v41_fitq20_tp2.toml"
+    ))?;
+    profile.chunk_tokens = 16384;
+    let mut launch = Launch::Profile {
+        profile: Box::new(profile),
+        checkpoint: Some("/weights".into()),
+    };
+    assert!(yoco_prefill(&launch));
+    assert_eq!(resolved_prefill_chunk(&launch), 16384);
+    assert!(resolved_prefill_chunk(&launch) as usize * 4 + 8 <= MAX_BYTES);
+    let mut ready = [0; 56];
+    assert!(apply_ready_features(&mut launch, &ready[..48]).is_err());
+    assert!(apply_ready_features(&mut launch, &ready).is_err());
+    ready[48..].copy_from_slice(&HDLAB_FEATURE_CED_V1.to_le_bytes());
+    assert!(!apply_ready_features(&mut launch, &ready)?);
+    Ok(())
+}
+
 #[test]
 fn legacy_ready_preserves_requested_ram() -> Result<()> {
     for n in [48, 56] {
@@ -569,15 +753,36 @@ fn legacy_ready_preserves_requested_ram() -> Result<()> {
     let mut launch = Launch::Mock(Default::default());
     let mut ready = [0; 56];
     ready[48..].copy_from_slice(&HDLAB_FEATURE_VRAM_PREFIX_CACHE.to_le_bytes());
-    apply_ready_features(&mut launch, &ready)?;
+    assert!(!apply_ready_features(&mut launch, &ready)?);
     assert!(launch.vram_prefix_cache_enabled());
     assert!(apply_ready_features(&mut launch, &ready[..52]).is_err());
     Ok(())
 }
 
+#[test]
+fn ready_keeps_ram_state_independent_of_green_contexts() -> Result<()> {
+    assert_eq!(HDLAB_FEATURE_VRAM_PREFIX_CACHE, 1 << 11);
+    assert_eq!(HDLAB_FEATURE_VRAM_STATE_RAM, 1 << 12);
+    assert_eq!(HDLAB_FEATURE_GREEN_CTX_ACTIVE, 1 << 13);
+    let cache = HDLAB_FEATURE_VRAM_PREFIX_CACHE | HDLAB_FEATURE_VRAM_STATE_RAM;
+    // Both probe and query can report the full set of retained capabilities.
+    for (caps, green) in [(cache, false), (cache | HDLAB_FEATURE_GREEN_CTX_ACTIVE, true)] {
+        let mut launch = Launch::Mock(Default::default());
+        let mut ready = [0; 56];
+        ready[48..].copy_from_slice(&caps.to_le_bytes());
+        assert_eq!(apply_ready_features(&mut launch, &ready)?, green);
+        assert!(launch.vram_prefix_cache_enabled());
+        assert_ne!(caps & HDLAB_FEATURE_VRAM_STATE_RAM, 0);
+    }
+    Ok(())
+}
+
 pub struct Worker {
+    green_ctx_active: bool,
     tail_pages: u64,
+    // @card capability_vision
     vision_page_bytes: u64,
+    // @end
     connection: Connection,
     path: PathBuf,
     generation: u64,
@@ -646,11 +851,13 @@ impl Worker {
         watermarks: KvWatermarks,
     ) -> Result<Self> {
         let mut launch = launch;
-        launch.set_mode(
-            launch
-                .prefix_cache_mode()
-                .for_topology(tp, launch.execution().cp_kv_degree),
-        );
+        if launch.profile().is_none() {
+            launch.set_mode(
+                launch
+                    .prefix_cache_mode()
+                    .for_topology(tp, launch.execution().cp_kv_degree),
+            );
+        }
         launch.validate(tp.try_into()?, capacity)?;
         #[cfg(windows)]
         ensure!(
@@ -703,7 +910,8 @@ impl Worker {
                     && msg.data[..8] == generation.to_le_bytes(),
                 "invalid ready handshake"
             );
-            apply_ready_features(&mut launch, &msg.data[..msg.data.len().min(56)])?;
+            let green_ctx_active =
+                apply_ready_features(&mut launch, &msg.data[..msg.data.len().min(56)])?;
             let (tail_pages, vision_page_bytes) = if msg.data.len() >= 64 {
                 (
                     u64::from(u32::from_le_bytes(msg.data[56..60].try_into()?)),
@@ -763,6 +971,7 @@ impl Worker {
                 context,
                 ckpt_base,
                 ckpt_page,
+                green_ctx_active,
             ))
         });
         let (
@@ -772,11 +981,14 @@ impl Worker {
             capacity,
             pm_slots,
             tail_pages,
+            // @card capability_vision
             vision_page_bytes,
+            // @end _vision_page_bytes,
             vocab,
             context,
             checkpoint_base_bytes,
             checkpoint_page_bytes,
+            green_ctx_active,
         ) = handshake.inspect_err(|_| reap_failed(&mut process))?;
         let checkpoint_budget = resolve_checkpoint_budget(&launch);
         let connection = Connection::new(
@@ -810,8 +1022,11 @@ impl Worker {
         };
         Ok(Self {
             connection,
+            green_ctx_active,
             tail_pages,
+            // @card capability_vision
             vision_page_bytes,
+            // @end
             state_count,
             state_ram_slots,
             state_ram_slot_bytes,
@@ -901,6 +1116,9 @@ impl Worker {
         f64::from(self.free_pages.load(Ordering::Acquire))
             / f64::from(self.total_pages.load(Ordering::Relaxed))
     }
+    pub fn green_ctx_active(&self) -> bool {
+        self.green_ctx_active
+    }
     pub fn batch_stats(&self) -> BatchStats {
         self.connection.stats()
     }
@@ -942,16 +1160,30 @@ impl Worker {
         Ok(())
     }
     pub fn begin(&mut self, id: u64, ns: Namespace, prompt: &[u32]) -> Result<bool> {
-        if !self.bind(0, id, ns, prompt, 0, None, false, None, &Arc::from([]))? {
+        if !self.bind(
+            0,
+            id,
+            ns,
+            prompt,
+            0,
+            None,
+            false,
+            None,
+            &Arc::from([]),
+            &AtomicBool::new(false),
+            None,
+            None,
+        )? {
             return Ok(false);
         }
         let guard = Rollback(Some(|| {
             let _ = self.finish(id);
         }));
-        self.prefill(id, prompt, &AtomicBool::new(false))?;
+        self.prefill(id, prompt, prompt.len(), &AtomicBool::new(false))?;
         guard.commit();
         Ok(true)
     }
+    #[allow(clippy::too_many_arguments)]
     fn bind(
         &self,
         lora_pack: u32,
@@ -963,6 +1195,9 @@ impl Worker {
         priority: bool,
         hit: Option<&VramEntry>,
         media: &Arc<[MediaTag]>,
+        cancel: &AtomicBool,
+        draining: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Result<bool> {
         ensure!(id != 0 && ns.cache_salt > 0 && ns.namespace_epoch > 0);
         ensure!(prompt.len() as u64 + u64::from(output) <= u64::from(self.context));
@@ -973,6 +1208,14 @@ impl Worker {
         let prompt = prompt.len();
         let mut cache = self.vram_cache.lock().unwrap();
         let mut kv = self.admission.lock().unwrap();
+        if cancel.load(Ordering::Acquire)
+            || draining.is_some_and(|d| d.load(Ordering::Acquire))
+        {
+            bail!("request cancelled");
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Ok(false);
+        }
         let shared = hit.map_or(&[][..], VramEntry::shared);
         let tokens = prompt as u64 + u64::from(output);
         let long_ctx = self
@@ -994,10 +1237,20 @@ impl Worker {
         if kv.paused() || !cache.make_room(&mut kv, required) {
             return Ok(false);
         }
+        // Re-check cancellation, drain, and deadline immediately before KV reservation
+        // in case cache eviction crossed the deadline or shutdown started mid-eviction.
+        if cancel.load(Ordering::Acquire)
+            || draining.is_some_and(|d| d.load(Ordering::Acquire))
+        {
+            bail!("request cancelled");
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Ok(false);
+        }
         // reserve_path takes every page after the shared blocks atomically,
         // including a private writable tail for a partial anchor.
         let reserved = if hit.is_some() {
-            kv.reserve_vram_restored(id, prompt as u64, output.into(), shared, None, 0)?
+            kv.reserve_cached_prefix(id, prompt as u64, output.into(), shared)?
         } else {
             match saved {
                 Some(header) => {
@@ -1009,21 +1262,17 @@ impl Worker {
         if !reserved {
             return Ok(false);
         }
+        let data = match begin_frame(ns, shared.len(), lora_pack, kv.page_ids(id)?) {
+            Ok(data) => data,
+            Err(err) => {
+                kv.release(id);
+                return Err(err);
+            }
+        };
         self.free_pages
             .store(kv.free_pages() as u32, Ordering::Release);
         cache.owners.insert(id, (ns, media.clone()));
         self.active_count.fetch_add(1, Ordering::Release);
-        // Send allocated IDs once. The child must use the same page map
-        // for prefill, decode and restore.
-        let pages = kv.page_ids(id)?;
-        let mut data = Vec::with_capacity(wire::BEGIN_BYTES + 4 * pages.len());
-        data.extend_from_slice(&ns.cache_salt.to_le_bytes());
-        data.extend_from_slice(&ns.namespace_epoch.to_le_bytes());
-        data.extend((shared.len() as u32).to_le_bytes());
-        data.extend(lora_pack.to_le_bytes());
-        for &page in pages {
-            data.extend_from_slice(&u32::try_from(page)?.to_le_bytes());
-        }
         drop(kv);
         drop(cache);
         let reply = self
@@ -1040,10 +1289,14 @@ impl Worker {
     fn validate_images(&self, images: &[ImageSpan], prefill: &[u32]) -> Result<Arc<[MediaTag]>> {
         ensure!(images.len() <= 16, "too many images");
         let live = self.launch.live();
+        // @card internal
         let qwen = self.launch.profile().is_some_and(profile::qwen38_vision);
+        // @end
         if live && !images.is_empty() {
             ensure!(
+                // @card internal
                 qwen || self.launch.profile().is_some_and(profile::glimmer_vision),
+                // @end self.launch.profile().is_some_and(profile::glimmer_vision),
                 "vision unavailable"
             );
         }
@@ -1075,13 +1328,17 @@ impl Worker {
             );
             let len = image.patches.len() as u64;
             let glimmer_len = u64::from(patches) * 1176;
+            // @card internal
             let qwen_len = u64::from(patches) * 1536;
+            // @end
             if live {
+                // @card internal
                 let (expected, pad) = if qwen {
                     (qwen_len, 248056)
                 } else {
                     (glimmer_len, 200092)
                 };
+                // @end let (expected, pad) = (glimmer_len, 200092);
                 ensure!(len == expected, "image patch length mismatch");
                 ensure!(
                     prefill[start..end].iter().all(|&id| id == pad),
@@ -1089,7 +1346,9 @@ impl Worker {
                 );
             } else {
                 ensure!(
+                    // @card internal
                     len == 0 || len == glimmer_len || len == qwen_len,
+                    // @end len == 0 || len == glimmer_len,
                     "invalid mock image patches"
                 );
             }
@@ -1103,10 +1362,20 @@ impl Worker {
     fn prefill_chunk_tokens(&self) -> usize {
         resolved_prefill_chunk(&self.launch) as usize
     }
-    fn prefill(&self, id: u64, prompt: &[u32], cancel: &AtomicBool) -> Result<()> {
+    fn prefill(&self, id: u64, prompt: &[u32], end: usize, cancel: &AtomicBool) -> Result<()> {
         ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
-        for chunk in prompt.chunks(self.prefill_chunk_tokens()) {
-            self.connection.call(id, PREFILL, &wire::encode(chunk))?;
+        // Legacy replay uses a local save cut. CED carries the immutable prompt end.
+        let replay = yoco_prefill(&self.launch);
+        // The scheduler still issues one chunk per step. Queue two so the
+        // backend can look up the pending chunk during the first step.
+        let chunks = if paired_prefill(&self.launch) { 2 } else { 1 };
+        for chunk in prompt.chunks(chunks * self.prefill_chunk_tokens()) {
+            let mut frame = wire::encode(chunk);
+            if replay {
+                frame.extend_from_slice(&u32::try_from(end)?.to_le_bytes());
+                frame.extend_from_slice(&PREFILL_END.to_le_bytes());
+            }
+            self.connection.call(id, PREFILL, &frame)?;
             ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
         }
         Ok(())
@@ -1219,12 +1488,14 @@ impl Worker {
         restore.commit();
         Ok(freed.saturating_add(state_freed))
     }
+    // @card model_muse_glimmer15
     #[cfg(test)]
     fn reserve_checkpoint(&self) -> Option<usize> {
         self.reserve_checkpoint_for(0, u64::MAX)
             .ok()
             .map(|(idx, _)| idx)
     }
+    // @end
     /// Returns `Ok((slot_idx, prev_bytes))` when reserved, or `Err(Some(deficit))`
     /// with the exact byte shortfall to free (`Err(None)` if disabled).
     fn reserve_checkpoint_for(
@@ -1349,6 +1620,7 @@ impl Worker {
             evict,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_media_request(
         &self,
         images: &[ImageSpan],
@@ -1360,15 +1632,74 @@ impl Worker {
         max_tokens: u32,
         priority: bool,
         cancel: &AtomicBool,
-        mut evict: impl FnMut(u64) -> bool,
+        evict: impl FnMut(u64) -> bool,
     ) -> Result<Option<Admission>> {
-        ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
+        self.begin_media_request_with_invalidation(
+            images,
+            lora_pack,
+            id,
+            ns,
+            prompt,
+            previous,
+            max_tokens,
+            priority,
+            cancel,
+            evict,
+            |_| {},
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_media_request_with_invalidation(
+        &self,
+        images: &[ImageSpan],
+        lora_pack: u32,
+        id: u64,
+        ns: Namespace,
+        prompt: &[u32],
+        previous: Option<Arc<Checkpoint>>,
+        max_tokens: u32,
+        priority: bool,
+        cancel: &AtomicBool,
+        evict: impl FnMut(u64) -> bool,
+        invalidate: impl FnMut(&Arc<Checkpoint>),
+    ) -> Result<Option<Admission>> {
+        self.begin_media_request_with_invalidation_and_deadline(
+            images, lora_pack, id, ns, prompt, previous, max_tokens, priority, cancel, None, None,
+            evict, invalidate,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_media_request_with_invalidation_and_deadline(
+        &self,
+        images: &[ImageSpan],
+        lora_pack: u32,
+        id: u64,
+        ns: Namespace,
+        prompt: &[u32],
+        previous: Option<Arc<Checkpoint>>,
+        max_tokens: u32,
+        priority: bool,
+        cancel: &AtomicBool,
+        draining: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        mut evict: impl FnMut(u64) -> bool,
+        mut invalidate: impl FnMut(&Arc<Checkpoint>),
+    ) -> Result<Option<Admission>> {
+        ensure!(
+            !cancel.load(Ordering::Acquire)
+                && !draining.is_some_and(|d| d.load(Ordering::Acquire)),
+            "request cancelled"
+        );
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Ok(None);
+        }
         let slot = lora_pack & 0xffff;
         let scale = lora_pack >> 16;
         ensure!(slot <= 16 && scale <= 2000, "invalid LoRA selection");
         let lora_pack = if slot == 0 || scale == 0 {
             0
         } else {
+            // @card internal
             ensure!(
                 self.launch.live()
                     && self
@@ -1378,12 +1709,22 @@ impl Worker {
                 "LoRA requires live Qwen 3.8"
             );
             lora_pack
+            // @end anyhow::bail!("LoRA unavailable in this pack")
         };
         // A live first draw consumes the final prompt ID exactly once.
         let prefill_len = prompt
             .len()
             .checked_sub(usize::from(self.launch.live()))
             .context("empty live prompt")?;
+        let ced = self
+            .launch
+            .profile()
+            .map(|p| hdlab_core::prefill::CedPlan::new(prefill_len, p.ced_mode(), p.dspark()))
+            .unwrap_or_default();
+        ensure!(
+            images.is_empty() || !yoco_prefill(&self.launch),
+            "unsupported replay with media"
+        );
         let media = self.validate_images(images, &prompt[..prefill_len])?;
         let mut checkpoint = previous.filter(|p| {
             self.launch.ram_checkpoint_offload_enabled() && p.matches(self, ns, prompt, &media)
@@ -1410,6 +1751,9 @@ impl Worker {
                 priority,
                 hit.as_deref(),
                 &media,
+                cancel,
+                draining,
+                deadline,
             )? {
                 return Ok(None);
             }
@@ -1436,6 +1780,17 @@ impl Worker {
                 e.prefix.len()
             } else if let Some(p) = &checkpoint {
                 let reply = self.connection.call(id, RESTORE, &p.wire())?;
+                if reply.data == u64::MAX.to_le_bytes() {
+                    // Retire every alias before a cold SAVE needs the backing slot.
+                    p.stale.store(true, Ordering::Release);
+                    invalidate(p);
+                    checkpoint = None;
+                    // ABORT the empty BEGIN lease and release its reserved page path.
+                    guard.commit();
+                    self.finish(id)?;
+                    ensure!(!cancel.load(Ordering::Acquire), "request cancelled");
+                    continue;
+                }
                 ensure!(
                     reply.data == p.shm_bytes().to_le_bytes(),
                     "checkpoint extent changed"
@@ -1474,6 +1829,14 @@ impl Worker {
             boundary_cut
         }
         .max(restored);
+        // Never cut or save inside encoder-only rows or the SWA warm-up.
+        let cut = if ced.publishable(cut) {
+            cut
+        } else if self.launch.vram_prefix_cache_enabled() {
+            (prefill_len / 128 * 128).max(restored)
+        } else {
+            restored
+        };
         let prefill_start = timetable::now();
         let staging = if self.launch.live()
             && images
@@ -1487,6 +1850,7 @@ impl Worker {
         // A streaming continuation must outlive the scratch lease. Borrow
         // ordinary low pages just for this request's longest projection.
         // Fragmented or saturated pools use the host continuation buffer.
+        // @card capability_vision
         let cache_pages = if staging.is_some() && self.tail_pages != 0 {
             let max = images
                 .iter()
@@ -1499,13 +1863,20 @@ impl Worker {
         } else {
             Vec::new()
         };
+        // @end let cache_pages: Vec<u64> = Vec::new();
         let cache_base = cache_pages.first().map_or(0, |p| (*p + 1) as u32);
         let _release_cache = Rollback((!cache_pages.is_empty()).then_some(|| {
             self.with_cache(|_, kv| kv.release_retained_pages(&cache_pages));
         }));
         let prefill = |start: usize, end: usize| -> Result<()> {
             let Some(stage) = &staging else {
-                return self.prefill(id, &prompt[start..end], cancel);
+                let endpoint = if ced.tail != 0 { prefill_len } else { end };
+                if paired_prefill(&self.launch) {
+                    return self.prefill(id, &prompt[start..end], endpoint, cancel);
+                }
+                let split = ced.split.clamp(start, end);
+                self.prefill(id, &prompt[start..split], endpoint, cancel)?;
+                return self.prefill(id, &prompt[split..end], endpoint, cancel);
             };
             let mut pos = start;
             for chunk in prompt[start..end].chunks(self.prefill_chunk_tokens()) {
@@ -1540,6 +1911,10 @@ impl Worker {
             if step >= 64 {
                 let mut next = (pos / step + 1) * step;
                 while next < cut {
+                    if !ced.publishable(next) {
+                        next = next.saturating_add(step);
+                        continue;
+                    }
                     prefill(pos, next)?;
                     let _ = self.best_effort_save_vram_intermediate(id, &prompt[..next]);
                     pos = next;
@@ -1594,6 +1969,7 @@ impl Worker {
                         slots[index].bytes = rollback_bytes;
                     }));
                     let mut fresh = Checkpoint {
+                        stale: AtomicBool::new(false),
                         generation: self.generation,
                         header: self.admission.lock().unwrap().bundle_header(id)?,
                         owner: ns,
@@ -1605,6 +1981,7 @@ impl Worker {
                     };
                     let reply = self.connection.call(id, SAVE, &fresh.wire())?;
                     fresh.shm_bytes = u64::from_le_bytes(reply.data.as_slice().try_into()?);
+                    ensure!(fresh.shm_bytes != u64::MAX, "checkpoint SAVE failed");
                     let fresh = Arc::new(fresh);
                     {
                         let mut slots = self.checkpoints.lock().unwrap();
@@ -1768,8 +2145,16 @@ impl Worker {
         depth: u32,
         submitted: impl FnOnce(),
     ) -> Result<(Vec<Draw>, usize)> {
-        ensure!(self.launch.live() && self.launch.profile().is_some_and(|p| p.dspark()));
-        let limit = dspark::draft_mode_code(&self.launch.profile().unwrap().draft)?.max_k;
+        ensure!(
+            self.launch.live()
+                && self
+                    .launch
+                    .profile()
+                    .is_some_and(|p| p.dspark() || p.no_learn())
+        );
+        // @card capability_drafter
+        let limit = dspark::profile_draft_mode(self.launch.profile().unwrap())?.max_k;
+        // @end let limit = 0;
         ensure!(input < self.vocab && (1..=limit).contains(&depth));
         ensure!(depth < sampler.remaining_tokens && sampler.lang_guard_flags == 0);
         let use_cached = self.matches_cached_mask(valid_ids);
@@ -1906,12 +2291,19 @@ pub struct Admission {
     pub restored: usize,
     pub vram_id: Option<u64>,
 }
-fn prefill_budget(rows: u32, active_decodes: usize) -> u32 {
-    if active_decodes == 0 {
-        rows
-    } else {
-        rows.min(2048)
-    }
+fn mixed_prefill_budget_us_for(deepseek_v41: bool) -> u64 {
+    let default_us = if deepseek_v41 { 82_000 } else { 130_000 };
+    std::env::var("HDLAB_MIXED_PREFILL_BUDGET_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .and_then(|ms| ms.checked_mul(1000))
+        .unwrap_or(default_us)
+}
+
+#[cfg(test)]
+fn mixed_prefill_budget_us() -> u64 {
+    mixed_prefill_budget_us_for(false)
 }
 
 // Earlier first publication starts the deadline earlier too. Protect an
@@ -1929,7 +2321,7 @@ fn collection_window_us(occupied: usize, _last_decode_width: usize, opcode: u64)
 }
 
 // Keep uncredited work out of Scheduler::next_batch while prefill is
-// pending. Even an unselected decode there would cap prefill at 640 rows.
+// pending so it cannot consume a decode turn before admission.
 // After one admission, requested draws can compete with long prompts.
 fn pipeline_ready(
     legacy_draft: bool,
@@ -1948,7 +2340,53 @@ fn pipeline_ready(
                     .any(|w| pending[&w.id].delivery != Delivery::Ahead)))
 }
 
+struct HbmEstimate {
+    weights: u64,
+    kv_per_row: u64,
+}
+impl HbmEstimate {
+    fn new(ranks: &[hdlab_sys::RankCapsC]) -> Self {
+        Self {
+            weights: ranks.iter().map(|r| r.W).sum(),
+            kv_per_row: ranks.iter().map(|r| r.kv_bytes_per_token).sum(),
+        }
+    }
+    // Propose runs the drafter alone. Charge a target scan only for target steps.
+    // This is a traffic estimate, not a hardware performance counter.
+    fn bytes(&self, step: &hdlab_sys::Step<'_>) -> u64 {
+        let rows = step.active_rows.map_or(step.rows.len() as u64, u64::from);
+        if rows == 0 {
+            return 0;
+        }
+        let weights = if step.kind == 3 { 0 } else { self.weights };
+        weights.saturating_add(rows.saturating_mul(self.kv_per_row))
+    }
+}
+
+#[test]
+fn hbm_counts_rank_weights_once_and_only_live_kv_rows() {
+    let ranks = [100, 200].map(|w| hdlab_sys::RankCapsC {
+        W: w,
+        kv_bytes_per_token: 4,
+        ..Default::default()
+    });
+    let traffic = HbmEstimate::new(&ranks);
+    let mut step = hdlab_sys::Step::default();
+    assert_eq!(traffic.bytes(&step), 0);
+    let rows = [hdlab_sys::RowC::default(); 4];
+    step.rows = &rows;
+    assert_eq!(traffic.bytes(&step), 332);
+    step.active_rows = Some(2);
+    assert_eq!(traffic.bytes(&step), 316);
+    step.kind = 3;
+    assert_eq!(traffic.bytes(&step), 16);
+    step.kind = 4;
+    assert_eq!(traffic.bytes(&step), 316);
+}
+
 struct PageGenerations {
+    hbm: HbmEstimate,
+    signal: ring::ResultSignal,
     page_gen: Vec<u64>,
     next_page_gen: u64,
 }
@@ -1978,6 +2416,18 @@ impl PageGenerations {
         s: hdlab_sys::Step<'_>,
         out: hdlab_sys::Output<'_>,
     ) -> Result<(usize, usize, usize)> {
+        let bytes = self.hbm.bytes(&s);
+        let result = self.run_with_pages(group, s, out)?;
+        self.signal.record_hbm(bytes);
+        Ok(result)
+    }
+
+    fn run_with_pages(
+        &mut self,
+        group: &mut hdlab_sys::GroupHandle,
+        s: hdlab_sys::Step<'_>,
+        out: hdlab_sys::Output<'_>,
+    ) -> Result<(usize, usize, usize)> {
         if s.pages.is_empty() && s.copies.is_empty() {
             return Ok(group.run(s, out)?);
         }
@@ -2001,9 +2451,29 @@ impl PageGenerations {
         )?)
     }
 }
+// The offload descriptor owns the slot id, bundle id and generation.
+// enqueue sets the page pointer on its private copy only.
+struct PendingSave {
+    req_id: u64,
+    op: hdlab_sys::TransferIdC,
+    offload: OffloadC,
+    index: u64,
+    path: Vec<u64>,
+    offset: u64,
+    bytes: u64,
+    deadline: Instant,
+}
+
 struct Coordinator<'a> {
+    yoco_prefill: bool,
+    paired_prefill: bool,
+    pending_save: Option<PendingSave>,
+    #[cfg(test)]
+    mock_save: save_tests::MockSave,
     boundary: u64,
+    // @card capability_drafter
     stream: Option<ring::DeviceRing>,
+    // @end
     bundles: Option<Bundles>,
     vram_state_pool: Option<bundles::StatePool>,
     puncher: Option<Puncher>,
@@ -2016,18 +2486,26 @@ struct Coordinator<'a> {
     backend: &'a mut Backend,
     vocab: u32,
     live: bool,
+    // @card capability_drafter
     draft: Option<AdaptiveDraftController>,
+    spec: Option<adaptive::SpecPlanner>,
+    // @end
     legacy_draft: bool,
+    // @card capability_drafter
     batched_draft: bool,
-    is_dflash2: bool,
+    glimmer_dflash2: bool,
     draft_tree: Option<String>,
+    // @end
     dspark_skip_multi_ingest: bool,
     dspark_ring_stale: Vec<bool>,
+    restored_prefix: Vec<u64>,
+    // @card capability_drafter
     verify_slot_cap: usize,
     verify_row_cap: usize,
     draft_max_k: u32,
     draft_confidence_threshold: f32,
     draft_cumulative_confidence_threshold: f32,
+    // @end
     decoding: HashSet<u64>,
     tails: Vec<profile::Tail>,
     slots: Vec<Option<SlotStepDescC>>,
@@ -2041,9 +2519,73 @@ struct Coordinator<'a> {
     pipeline: Vec<Work>,
     admitted: bool,
     cached_mask: Vec<u32>,
-    prefill_rows: u32,
+    mixed_prefill_us: u64,
     clock: Instant,
 }
+#[cfg_attr(not(any(test, feature = "capability-drafter")), allow(dead_code))]
+fn lane_chunks<'a>(
+    inputs: &[Input],
+    mut indices: &'a [usize],
+    cap: usize,
+    green: bool,
+) -> Vec<&'a [usize]> {
+    if green {
+        return indices.chunks(cap).collect();
+    }
+    let mut groups = Vec::new();
+    while !indices.is_empty() {
+        let n = indices
+            .iter()
+            .take(cap)
+            .take_while(|&&i| inputs[i].desc.role == 0)
+            .count()
+            .max(1);
+        let (head, rest) = indices.split_at(n);
+        groups.push(head);
+        indices = rest;
+    }
+    groups
+}
+#[cfg_attr(not(any(test, feature = "capability-drafter")), allow(dead_code))]
+fn verify_groups<'a>(
+    inputs: &[Input],
+    cohorts: &'a [(usize, Vec<usize>)],
+    slots: usize,
+    rows: usize,
+) -> Vec<&'a [usize]> {
+    let mut groups = Vec::new();
+    for (tile, indices) in cohorts {
+        if *tile != 0 {
+            let cap = slots.min((rows / (tile + 1)).max(1));
+            groups.extend(lane_chunks(inputs, indices, cap, false));
+        }
+    }
+    // Sort after splitting: a priority lane may share a tile with ordinary
+    // requests, or need a larger tile than every ordinary lane.
+    groups.sort_by_key(|g| inputs[g[0]].desc.role == 0);
+    groups
+}
+// A mixed panel can contain different chain lengths. Charge actual rows,
+// including each anchor, and split only between complete chains.
+#[cfg_attr(not(any(test, feature = "capability-drafter")), allow(dead_code))]
+fn mixed_verify_groups(depths: &[usize], slots: usize, rows: usize) -> Vec<Vec<usize>> {
+    let mut groups = Vec::new();
+    let mut group = Vec::new();
+    let mut used = 0;
+    for (i, &k) in depths.iter().enumerate().filter(|(_, k)| **k > 0) {
+        if !group.is_empty() && (group.len() == slots || used + k + 1 > rows) {
+            groups.push(std::mem::take(&mut group));
+            used = 0;
+        }
+        group.push(i);
+        used += k + 1;
+    }
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    groups
+}
+
 impl Coordinator<'_> {
     fn now(&self) -> u64 {
         self.clock.elapsed().as_micros() as u64
@@ -2166,6 +2708,7 @@ impl Coordinator<'_> {
         }
         if !save {
             self.dspark_ring_stale[slot] = false;
+            self.restored_prefix[slot] = t;
             self.slots[slot] = Some(SlotStepDescC {
                 committed_pos: t,
                 rollback_token_cursor: t,
@@ -2175,7 +2718,7 @@ impl Coordinator<'_> {
         }
         Ok(self.packed)
     }
-    fn transfer(&mut self, d: SlotStepDescC, m: &Message) -> Result<u64> {
+    fn transfer(&mut self, d: SlotStepDescC, m: &Message) -> Result<Option<u64>> {
         ensure!(m.data.len() == 33);
         let index = u64::from_le_bytes(m.data[..8].try_into()?);
         let version = u64::from_le_bytes(m.data[8..16].try_into()?);
@@ -2211,36 +2754,167 @@ impl Coordinator<'_> {
             ..Default::default()
         };
         let (offset, bytes) = bundles.prepare(index, &mut o, path)?;
+        if m.opcode == SAVE {
+            bundles.mark_dirty(index, bytes)?;
+        }
         let op = self.backend.group.enqueue(o, &pages)?;
-        let deadline = Instant::now() + if self.live { LIVE_TIMEOUT } else { TIMEOUT };
+        // Leave time to return a SAVE failure before the gateway fences us.
+        let timeout = match (self.live, m.opcode) {
+            (true, SAVE) => LIVE_TIMEOUT.saturating_sub(Duration::from_secs(10)),
+            (true, _) => LIVE_TIMEOUT,
+            (false, _) => TIMEOUT,
+        };
+        let deadline = Instant::now() + timeout;
+        if m.opcode == SAVE {
+            #[cfg(test)]
+            let deadline = if std::mem::take(&mut self.mock_save.expire) {
+                Instant::now()
+            } else {
+                deadline
+            };
+            self.pending_save = Some(PendingSave {
+                req_id: m.id,
+                op,
+                offload: o,
+                index,
+                path: path.to_vec(),
+                offset,
+                bytes,
+                deadline,
+            });
+            return Ok(None);
+        }
         loop {
-            let c = self.backend.group.poll(&op)?;
+            let c = match self.backend.group.poll(&op) {
+                Err(err) if err.0.status_class == hdlab_sys::HDLAB_RECOVERABLE_REJECTED => {
+                    // A rejected poll, unlike a rejected enqueue, may leave DMA in flight.
+                    match Self::cancel_transfer(&mut self.backend.group, &op, self.live) {
+                        Ok(terminal) => terminal,
+                        Err(e) => bail!("could not safely retire RESTORE: {e}"),
+                    }
+                }
+                result => result?,
+            };
             if c.state == 0 {
                 ensure!(Instant::now() < deadline);
                 std::hint::spin_loop();
                 continue;
             }
+            ensure!(c.bundle_generation == version && c.bundle_id == bundle_id);
+            if matches!(c.state, 2 | 3) && c.result.code != 0 {
+                ensure!(
+                    c.result.abi_version == hdlab_sys::HDLAB_ABI_VERSION
+                        && c.result.struct_size as usize == size_of::<hdlab_sys::StatusC>()
+                        && c.result.reserved0 == 0,
+                    "invalid RESTORE completion status"
+                );
+                return Err(hdlab_sys::Error(Box::new(c.result)).into());
+            }
             ensure!(
                 c.state == 1
+                    && c.result.status_class == hdlab_sys::HDLAB_OK
                     && c.result.code == 0
-                    && c.bundle_generation == version
-                    && c.bundle_id == bundle_id
                     && c.bytes_done == o.shm_bytes
             );
             break;
         }
         bundles.complete(index, &o, path, offset, bytes)?;
-        if m.opcode == RESTORE {
-            self.dspark_ring_stale[d.slot_id as usize] = false;
-            self.slots[d.slot_id as usize] = Some(SlotStepDescC {
-                committed_pos: t,
-                rollback_token_cursor: t,
-                state_restore_cursor: t,
-                ..d
-            });
-        }
-        Ok(bytes)
+        self.dspark_ring_stale[d.slot_id as usize] = false;
+        self.restored_prefix[d.slot_id as usize] = t;
+        self.slots[d.slot_id as usize] = Some(SlotStepDescC {
+            committed_pos: t,
+            rollback_token_cursor: t,
+            state_restore_cursor: t,
+            ..d
+        });
+        Ok(Some(bytes))
     }
+    fn poll_save(&mut self, ep: &mut Endpoint) -> Result<()> {
+        let Some(save) = self.pending_save.as_ref() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        let completion = self.mock_save.poll(&mut self.backend.group, &save.op);
+        #[cfg(not(test))]
+        let completion = self
+            .backend
+            .group
+            .poll(&save.op)
+            .map_err(anyhow::Error::from);
+        if matches!(&completion, Ok(c) if c.state == 0) && Instant::now() < save.deadline {
+            return Ok(());
+        }
+        let save = self.pending_save.take().unwrap();
+        // Cancellation can be asynchronous. Reap it before allowing any
+        // mutation of the slot or reuse of the checkpoint mapping.
+        if !matches!(&completion, Ok(c) if c.state != 0)
+            && let Err(err) = Self::cancel_transfer(&mut self.backend.group, &save.op, self.live)
+        {
+            // Never reuse a slot if the backend cannot confirm quiescence.
+            Self::reply_save(ep, save.req_id, Err(err))?;
+            bail!("could not safely retire SAVE for {}", save.req_id);
+        }
+        let result = completion.and_then(|c| {
+            ensure!(c.state != 0, "SAVE timed out");
+            let o = &save.offload;
+            ensure!(
+                c.state == 1
+                    && c.result.code == 0
+                    && c.bundle_generation == o.bundle_generation
+                    && c.bundle_id == o.bundle_id
+                    && c.bytes_done == o.shm_bytes,
+                "invalid SAVE completion: {c:?}"
+            );
+            self.bundles.as_mut().context("RAM disabled")?.complete(
+                save.index,
+                o,
+                &save.path,
+                save.offset,
+                save.bytes,
+            )?;
+            Ok(save.bytes)
+        });
+        Self::reply_save(ep, save.req_id, result)
+    }
+
+    fn cancel_transfer(
+        group: &mut hdlab_sys::GroupHandle,
+        op: &hdlab_sys::TransferIdC,
+        live: bool,
+    ) -> Result<hdlab_sys::CompletionC> {
+        group.cancel(op)?;
+        let limit = Instant::now()
+            + if live {
+                Duration::from_secs(5)
+            } else {
+                TIMEOUT
+            };
+        loop {
+            let completion = group.poll(op)?;
+            if completion.state != 0 {
+                return Ok(completion);
+            }
+            ensure!(Instant::now() < limit, "transfer cancellation stalled");
+            std::thread::yield_now();
+        }
+    }
+
+    fn reply_save(ep: &mut Endpoint, id: u64, result: Result<u64>) -> Result<()> {
+        let bytes = result.unwrap_or_else(|err| {
+            eprintln!("checkpoint SAVE failed for {id}: {err}");
+            u64::MAX
+        });
+        ep.respond(id, SAVE, &bytes.to_le_bytes())
+    }
+
+    fn drain_save(&mut self, ep: &mut Endpoint) -> Result<()> {
+        while self.pending_save.is_some() {
+            self.poll_save(ep)?;
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
     fn handle(
         &mut self,
         m: &Message,
@@ -2255,6 +2929,19 @@ impl Coordinator<'_> {
             .flatten()
             .find(|d| d.seq_id == id)
             .copied();
+        // All offload directions share one backend transfer slot.
+        if let Some(save) = &self.pending_save
+            && (matches!(
+                m.opcode,
+                SAVE | RESTORE | VRAM_SAVE | VRAM_RESTORE | SHUTDOWN
+            ) || existing.is_some_and(|d| d.slot_id == save.offload.slot_id)
+                && !matches!(
+                    m.opcode,
+                    POSITION | HEARTBEAT | VRAM_INFO | CACHE_MASK | RECLAIM | VRAM_RECLAIM
+                ))
+        {
+            self.drain_save(ep)?;
+        }
         match m.opcode {
             HEARTBEAT | SHUTDOWN => return ep.respond(id, m.opcode, &[]),
             STALL => std::thread::sleep(Duration::from_secs(1)),
@@ -2269,11 +2956,7 @@ impl Coordinator<'_> {
                 return ep.respond(id, CACHE_MASK, &[]);
             }
             BEGIN | BEGIN_PM => {
-                ensure!(
-                    m.data.len() >= wire::BEGIN_BYTES
-                        && m.data.len().is_multiple_of(4)
-                        && existing.is_none()
-                );
+                ensure!(m.data.len() >= wire::BEGIN_BYTES && existing.is_none());
                 let mut range = if m.opcode == BEGIN_PM {
                     self.ordinary..self.slots.len()
                 } else {
@@ -2282,16 +2965,8 @@ impl Coordinator<'_> {
                 let Some(slot) = range.find(|&i| self.slots[i].is_none()) else {
                     return ep.respond(id, PRESSURE, &[]);
                 };
-                let shared_prefix_pages = u32::from_le_bytes(m.data[16..20].try_into()?) as usize;
-                ensure!(shared_prefix_pages <= (m.data.len() - wire::BEGIN_BYTES) / 4);
-                self.shared[slot] = shared_prefix_pages;
+                (self.shared[slot], self.pages[slot]) = begin_pages(&m.data)?;
                 self.lora[slot] = u32::from_le_bytes(m.data[20..wire::BEGIN_BYTES].try_into()?);
-                self.pages[slot] = m.data[wire::BEGIN_BYTES..]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|bytes| u64::from(u32::from_le_bytes(*bytes)))
-                    .collect();
                 self.lease = self.lease.checked_add(1).context("generation exhausted")?;
                 let d = SlotStepDescC {
                     op: 1,
@@ -2316,6 +2991,12 @@ impl Coordinator<'_> {
                 // Reserve the slot before draining another BEGIN. Its owner
                 // receives the lease only after the control step succeeds.
                 self.dspark_ring_stale[slot] = false;
+                self.restored_prefix[slot] = 0;
+                // @card capability_drafter
+                if let Some(spec) = &mut self.spec {
+                    spec.reset(slot);
+                }
+                // @end
                 self.slots[slot] = Some(d);
                 controls.push(Input::new(d));
             }
@@ -2328,6 +3009,11 @@ impl Coordinator<'_> {
                 self.decoding.remove(&id);
                 self.pending.remove(&id);
                 if let Some(d) = existing {
+                    // @card capability_drafter
+                    if let Some(spec) = &mut self.spec {
+                        spec.release(d.slot_id as usize);
+                    }
+                    // @end
                     controls.push(Input::new(SlotStepDescC { op: 2, ..d }));
                 } else {
                     return ep.respond(id, ABORT, &[]);
@@ -2363,15 +3049,53 @@ impl Coordinator<'_> {
                 return ep.respond(id, m.opcode, &bytes.to_le_bytes());
             }
             RESTORE | SAVE => {
-                let bytes = self.transfer(existing.context("missing checkpoint owner")?, m)?;
-                return ep.respond(id, m.opcode, &bytes.to_le_bytes());
+                let transfer = existing.context("missing checkpoint owner").and_then(|d| {
+                    // A queued control or lookahead step predating SAVE would
+                    // otherwise be able to mutate the pinned slot.
+                    ensure!(
+                        !self.pending.contains_key(&id)
+                            && !controls.iter().any(|i| i.desc.slot_id == d.slot_id),
+                        "checkpoint owner busy"
+                    );
+                    self.transfer(d, m)
+                });
+                return match transfer {
+                    Ok(None) => self.poll_save(ep),
+                    Ok(Some(bytes)) => ep.respond(id, RESTORE, &bytes.to_le_bytes()),
+                    Err(err)
+                        if m.opcode == RESTORE
+                            && err.downcast_ref::<hdlab_sys::Error>().is_some_and(|e| {
+                                e.0.status_class == hdlab_sys::HDLAB_RECOVERABLE_REJECTED
+                            }) =>
+                    {
+                        // No restore cursor was committed. The caller releases the
+                        // BEGIN lease via ABORT before rebinding for cold prefill.
+                        ep.respond(id, RESTORE, &u64::MAX.to_le_bytes())
+                    }
+                    Err(err) if m.opcode == SAVE => {
+                        if err
+                            .downcast_ref::<hdlab_sys::Error>()
+                            .is_some_and(|e| e.0.status_class == hdlab_sys::HDLAB_FATAL_STICKY_CUDA)
+                        {
+                            ep.respond(id, SAVE, &u64::MAX.to_le_bytes())?;
+                            return Err(err);
+                        }
+                        Self::reply_save(ep, id, Err(err))
+                    }
+                    Err(err) => Err(err),
+                };
             }
             RECLAIM => {
+                ensure!(m.data.len().is_multiple_of(8));
+                let (chunks, _) = m.data.as_chunks::<8>();
+                if let Some(save) = &self.pending_save
+                    && chunks.contains(&save.index.to_le_bytes())
+                {
+                    self.drain_save(ep)?;
+                }
                 let (Some(puncher), Some(bundles)) = (&mut self.puncher, &mut self.bundles) else {
                     return ep.respond(id, RECLAIM, &0u64.to_le_bytes());
                 };
-                ensure!(m.data.len().is_multiple_of(8));
-                let (chunks, _) = m.data.as_chunks::<8>();
                 let mut jobs: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(chunks.len());
                 for raw in chunks {
                     let idx = u64::from_le_bytes(*raw);
@@ -2441,8 +3165,14 @@ impl Coordinator<'_> {
                 let ids = wire::decode(&m.data)?;
                 ensure!(!ids.is_empty() && ids.iter().all(|&id| id < self.vocab));
                 let mut seed = Input::new(SlotStepDescC { op: 3, ..d });
+                // @card capability_drafter
+                if let Some(spec) = &mut self.spec {
+                    spec.ingest(d.slot_id as usize, &ids);
+                }
+                // @end
                 seed.ids = ids;
                 self.execute(ep, 0, &[seed])?;
+                self.poll_save(ep)?;
                 return ep.respond(id, SEED, &[]);
             }
             CREDIT => {
@@ -2471,22 +3201,31 @@ impl Coordinator<'_> {
                         input.eos = wire::decode(&bytes[wire::Sample::HEADER_BYTES..])?;
                         bytes = &bytes[..wire::Sample::HEADER_BYTES];
                     }
+                    // @card capability_drafter
                     if m.opcode == CHAIN {
-                        ensure!(self.draft.is_some() && d.role == 0 && bytes.len() >= 8);
+                        ensure!(
+                            (self.draft.is_some() || self.spec.is_some())
+                                && (d.role == 0
+                                    || self
+                                        .spec
+                                        .as_ref()
+                                        .is_some_and(|s| s.profile.priority_chain()))
+                                && bytes.len() >= 8
+                        );
                         input.chain_reply = true;
                         input.depth = u32::from_le_bytes(bytes[..4].try_into()?);
                         let n = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
                         ensure!(
-                            (1..=dspark::DFLASH2_MAX_K).contains(&input.depth)
+                            (1..=self.draft_max_k).contains(&input.depth)
                                 && n <= (bytes.len() - 8) / 4
                         );
-                        input.depth = input.depth.min(self.draft_max_k);
                         input.min_confidence = self.draft_confidence_threshold;
                         input.min_cumulative_confidence =
                             self.draft_cumulative_confidence_threshold;
                         input.eos = wire::decode(&bytes[8..8 + n * 4])?;
                         bytes = &bytes[8 + n * 4..];
                     }
+                    // @end ensure!(m.opcode != CHAIN);
                     let sample = wire::Sample::unpack_with_cache(
                         bytes,
                         self.vocab,
@@ -2524,8 +3263,14 @@ impl Coordinator<'_> {
                     }
                 } else {
                     input.ids = wire::decode(&m.data)?;
+                    // @card capability_vision
                     if input.ids.first() == Some(&u32::MAX) {
                         input.images = Some(Arc::new(wire::Images::parse(&mut input.ids)?));
+                    }
+                    // @end
+                    if self.yoco_prefill {
+                        input.desc.sampler.remaining_tokens =
+                            take_prefill_end(&mut input.ids, d.committed_pos)?;
                     }
                     ensure!(input.ids.iter().all(|&id| id < self.vocab));
                     if d.role == 1 {
@@ -2551,7 +3296,8 @@ impl Coordinator<'_> {
                 if !self.legacy_draft && m.opcode == PIPE {
                     self.pipeline.push(work);
                 } else {
-                    self.scheduler.push(work)?;
+                    let hit = std::mem::take(&mut self.restored_prefix[d.slot_id as usize]);
+                    self.scheduler.push_with_prefix(work, hit)?;
                 }
                 ensure!(
                     self.pending.insert(id, input).is_none(),
@@ -2596,8 +3342,109 @@ impl Coordinator<'_> {
         Ok(())
     }
 
+    // @card capability_drafter
+    fn verify_long_chain(
+        &mut self,
+        ep: &Endpoint,
+        input: &Input,
+        proposed: &mut u32,
+    ) -> Result<Option<(wire::ChainReply, u32)>> {
+        let slot = input.desc.slot_id as usize;
+        let Some((reply, next, rows)) = dspark::run_long_chain(
+            input,
+            self.vocab,
+            &self.pages[slot],
+            &self.cached_mask,
+            &mut self.tails[slot],
+            proposed,
+            |step, out| self.gens.run(&mut self.backend.group, step, out),
+        )?
+        else {
+            return Ok(None);
+        };
+        let accepted = (next.committed_pos - input.desc.committed_pos - 1) as u32;
+        self.slots[slot] = Some(next);
+        ep.record_verify(1, rows, false);
+        Ok(Some((reply, accepted)))
+    }
+
+    /// Return only the zero-depth requests. They retain their original
+    /// CHAIN, TOKEN or PIPE framing through the normal decode fallback.
+    fn run_spec(
+        &mut self,
+        ep: &mut Endpoint,
+        inputs: Vec<Input>,
+        active: u32,
+    ) -> Result<Vec<Input>> {
+        use hdlab_core::spec_budget::MicroCohortGrouper;
+        let spec = self.spec.as_mut().context("missing speculation planner")?;
+        let mut drafts: Vec<_> = inputs.iter().map(|i| spec.propose(i, active)).collect();
+        let eligible: Vec<_> = drafts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| (d.learned_depth > 0).then_some(i))
+            .collect();
+        let green = spec.profile.green_ctx;
+        for group in lane_chunks(&inputs, &eligible, self.verify_slot_cap, green) {
+            dspark::learned_batch(&inputs, group, &mut drafts, self.vocab, |step, out| {
+                self.gens.run(&mut self.backend.group, step, out)
+            })?;
+        }
+        let depths = spec.allocate(&inputs, &mut drafts);
+        let cohorts;
+        let mixed;
+        let groups = if green
+            && inputs.iter().any(|i| i.desc.role != 0)
+            && inputs.iter().any(|i| i.desc.role == 0)
+        {
+            mixed = mixed_verify_groups(&depths, self.verify_slot_cap, self.verify_row_cap);
+            mixed.iter().map(Vec::as_slice).collect()
+        } else {
+            cohorts = MicroCohortGrouper::group(&depths);
+            verify_groups(&inputs, &cohorts, self.verify_slot_cap, self.verify_row_cap)
+        };
+        for group in groups {
+            let mut batch = dspark::LinearBatch {
+                inputs: &inputs,
+                drafts: &drafts,
+                vocab: self.vocab,
+                pages: &self.pages,
+                cached_mask: &self.cached_mask,
+                slots: &mut self.slots,
+                tails: &mut self.tails,
+                spec,
+            };
+            let chains = batch.verify(group, |step, out| {
+                let (width, rows, priority) =
+                    (step.slots.len(), step.rows.len(), step.slots[0].role != 0);
+                let counts = self.gens.run(&mut self.backend.group, step, out)?;
+                ep.record_verify(width, rows, priority);
+                Ok(counts)
+            })?;
+            let mut replies = ep.replies();
+            for (id, chain) in chains {
+                replies.push(id, CHAIN, chain.bytes())?;
+            }
+        }
+        self.poll_save(ep)?;
+        Ok(inputs
+            .into_iter()
+            .zip(depths)
+            .filter_map(|(mut i, k)| {
+                i.depth = 0;
+                (k == 0).then_some(i)
+            })
+            .collect())
+    }
+
+    // @end
+
     /// Return the number of decode streams served together (zero for prefill).
-    fn run_pass(&mut self, ep: &mut Endpoint) -> Result<usize> {
+    fn run_pass(
+        &mut self,
+        ep: &mut Endpoint,
+        replay: Option<&mut replica_trace::Replay>,
+    ) -> Result<usize> {
         if pipeline_ready(
             self.legacy_draft,
             &self.pipeline,
@@ -2609,10 +3456,12 @@ impl Coordinator<'_> {
                 self.scheduler.push(w)?;
             }
         }
-        let budget = prefill_budget(self.prefill_rows, self.decoding.len());
-        let work = self
-            .scheduler
-            .next_batch(self.now(), 1000, self.slots.len(), budget);
+        let work = self.scheduler.next_active_batch(
+            self.now(),
+            self.mixed_prefill_us,
+            self.slots.len(),
+            self.decoding.len(),
+        );
         let Some(first) = work.first() else {
             bail!("empty scheduler pass")
         };
@@ -2627,10 +3476,14 @@ impl Coordinator<'_> {
             let d = self.slots[input.desc.slot_id as usize].context("invalidated lease")?;
             ensure!(d.seq_id == w.id && d.committed_pos == w.position);
             if prefill {
+                let end = input.desc.sampler.remaining_tokens;
                 input.desc = d;
+                input.desc.sampler.remaining_tokens = end;
                 if input.ids.len() > w.remaining as usize {
-                    let mut rest = Input::new(d);
+                    let mut rest = Input::new(input.desc);
+                    // @card capability_vision
                     rest.images = input.images.clone();
+                    // @end
                     rest.ids = input.ids.split_off(w.remaining as usize);
                     self.pending.insert(w.id, rest);
                 }
@@ -2638,12 +3491,21 @@ impl Coordinator<'_> {
             ensure!(input.ids.len() == w.remaining as usize);
             inputs.push(input);
         }
+        if let Some(trace) = replay {
+            trace.align(prefill, &mut inputs)?;
+        }
         let width = inputs.len();
+        // @card capability_drafter
         let active = self.decoding.len() as u32;
-        // Mixed PIPE/TOKEN batches retain the normal batched path. CHAIN
-        // framing also supports a single draw on a baseline or skipped pass.
-        let started = (!prefill && self.draft.is_some()).then(Instant::now);
-        let cap = inputs.iter().map(|i| i.depth).min().unwrap_or(0);
+        if let Some(spec) = &mut self.spec {
+            for input in &inputs {
+                spec.ingest(input.desc.slot_id as usize, &input.ids);
+            }
+        }
+        let started = (!prefill && self.draft.is_some() && self.spec.is_none()).then(Instant::now);
+        // @end
+        // @card capability_drafter
+        let cap = batch::draft_cap(&inputs, self.batched_draft);
         if !prefill && let Some(draft) = self.draft.as_mut() {
             let has_lora = inputs
                 .iter()
@@ -2666,70 +3528,85 @@ impl Coordinator<'_> {
                 input.configure_draft(self.batched_draft, exact, with_lora);
             }
         }
+        if cap > 0 && self.spec.is_some() {
+            inputs = self.run_spec(ep, inputs, active)?;
+            if inputs.is_empty() {
+                return Ok(width);
+            }
+        }
         if cap > 0 && inputs.iter().any(|i| i.depth > 0) {
             let ctrl_depth = self
                 .draft
                 .as_mut()
                 .context("missing draft controller")?
-                .depth(active, cap, width == active as usize);
-            let (depth, roots) = if self.is_dflash2 {
+                .depth(active, cap, adaptive::near_full(width, active));
+            let (depth, roots) = if self.glimmer_dflash2 {
                 dspark::draft_layout(ctrl_depth, self.draft_tree.as_deref(), true)
             } else {
-                (ctrl_depth, 0)
+                // DeepSeek defaults to a linear chain. Only an explicit tree
+                // should select the narrower tree ABI.
+                dspark::resolve_draft_layout(ctrl_depth, None, self.draft_tree.as_deref(), false)
             };
             for input in &mut inputs {
                 input.tree_roots = dspark::trim_tree_roots(roots, input.depth.min(depth));
             }
             if depth > 0 {
-                let mut proposed_total = 0u32;
-                let (chains, accepted) = if self.batched_draft && inputs.len() > 1 {
-                    let result = self.verify_chains_batched(ep, &mut inputs, depth)?;
-                    proposed_total = result
-                        .0
-                        .iter()
-                        .map(|(_, reply)| reply.proposed_count())
-                        .sum();
-                    result
-                } else {
-                    // Each backend call has tx=0 and one persistent slot_id.
-                    // Finish commit and poll the device prefix before reusing
-                    // shadow zero. Publish together so the next round coalesces.
-                    let mut chains = Vec::with_capacity(width);
-                    let mut accepted = 0;
-                    for input in &mut inputs {
-                        input.depth = input.depth.min(depth);
-                        let mut proposed = 0;
-                        let verified = if input.depth > 0 {
-                            let verified = self.verify_chain(ep, input, &mut proposed)?;
-                            if proposed > 0 {
-                                proposed_total += proposed;
-                            } else if verified.is_none() && self.dspark_skip_multi_ingest {
-                                self.dspark_ring_stale[input.desc.slot_id as usize] = true;
-                            }
-                            verified
-                        } else {
-                            None
-                        };
-                        let reply = if let Some((reply, n)) = verified {
-                            accepted += n;
-                            reply
-                        } else {
-                            let draw = self
-                                .execute(ep, 2, std::slice::from_ref(input))?
-                                .pop()
-                                .context("missing fallback draw")?;
-                            let mut reply = wire::ChainReply::new();
-                            reply.proposed(proposed);
-                            reply.push(
-                                &draw,
-                                draw.top.iter().map(|&(id, score)| (id, score as f32)),
-                            )?;
-                            reply
-                        };
-                        chains.push((input.desc.seq_id, reply));
+                // A long linear chain has variable mask width. Isolate it from
+                // short batched chains and leave PIPE/TOKEN delivery to the batch.
+                let (mut serial, mut batched) = if self.batched_draft && width > 1 {
+                    if depth > dspark::DFLASH2_MAX_K {
+                        inputs
+                            .into_iter()
+                            .partition(|i| i.depth > dspark::DFLASH2_MAX_K)
+                    } else {
+                        (Vec::new(), inputs)
                     }
-                    (chains, accepted)
+                } else {
+                    (inputs, Vec::new())
                 };
+                let (mut chains, mut accepted) = if batched.is_empty() {
+                    (Vec::with_capacity(width), 0)
+                } else {
+                    let result = self.verify_chains_batched(
+                        ep,
+                        &mut batched,
+                        depth.min(dspark::DFLASH2_MAX_K),
+                    )?;
+                    self.poll_save(ep)?;
+                    result
+                };
+                for input in &mut serial {
+                    input.depth = input.depth.min(depth);
+                    let mut proposed = 0;
+                    let verified = if input.depth > dspark::DFLASH2_MAX_K {
+                        self.verify_long_chain(ep, input, &mut proposed)?
+                    } else if input.depth > 0 {
+                        self.verify_chain(ep, input, &mut proposed)?
+                    } else {
+                        None
+                    };
+                    self.poll_save(ep)?;
+                    let reply = if let Some((reply, n)) = verified {
+                        accepted += n;
+                        reply
+                    } else {
+                        let draw = self
+                            .execute(ep, 2, std::slice::from_ref(input))?
+                            .pop()
+                            .context("missing fallback draw")?;
+                        self.poll_save(ep)?;
+                        let mut reply = wire::ChainReply::new();
+                        reply.proposed(proposed);
+                        reply.push(
+                            &draw,
+                            draw.top.iter().map(|&(id, score)| (id, score as f32)),
+                        )?;
+                        reply
+                    };
+                    chains.push((input.desc.seq_id, reply));
+                }
+                let proposed_total: u32 =
+                    chains.iter().map(|(_, reply)| reply.proposed_count()).sum();
                 let elapsed = started.unwrap().elapsed().as_secs_f64();
                 let draft = self.draft.as_mut().unwrap();
                 if proposed_total > 0 {
@@ -2744,18 +3621,32 @@ impl Coordinator<'_> {
                 return Ok(width);
             }
         }
+        // @end
+        let execute_start = Instant::now();
         let draws = self.execute(ep, if prefill { 1 } else { 2 }, &inputs)?;
-        if !prefill && self.dspark_skip_multi_ingest && inputs.len() > 1 {
-            for input in &inputs {
-                self.dspark_ring_stale[input.desc.slot_id as usize] = true;
+        let elapsed_us = execute_start.elapsed().as_micros() as u64;
+        self.poll_save(ep)?;
+        if prefill {
+            let rows = inputs.iter().map(|input| input.ids.len() as u32).sum();
+            self.scheduler.observe_prefill(rows, elapsed_us);
+        } else {
+            self.scheduler.observe_decode(elapsed_us);
+            // @card capability_drafter
+            if let Some(spec) = &mut self.spec {
+                for input in &inputs {
+                    spec.plain(input, elapsed_us as f64 / 1000.);
+                }
             }
+            // @end
         }
+        // @card capability_drafter
         if let Some(start) = started {
             self.draft
                 .as_mut()
                 .unwrap()
                 .plain(active, width, start.elapsed().as_secs_f64());
         }
+        // @end
         let mut replies = ep.replies();
         let mut data = [0; 16 + 20 * 8];
         let mut draws = draws.into_iter();
@@ -2796,6 +3687,7 @@ impl Coordinator<'_> {
         let mut idle = Instant::now();
         let mut controls = Vec::new();
         let mut credits = Vec::with_capacity(self.slots.len());
+        let mut replay = replica_trace::Replay::from_env(self.ordinary)?;
         let mut last_decode_width = 0;
         let mut idle_start = timestamp();
         let mut recheck = None;
@@ -2803,8 +3695,9 @@ impl Coordinator<'_> {
             // Bound both command collection and the wait for slower streams.
             // A single occupied slot and already queued quanta run immediately.
             if TRACE && timetable::stopping() {
-                return Ok(());
+                return self.drain_save(ep);
             }
+            self.poll_save(ep)?;
             let mut pass = if TRACE && !self.pending.is_empty() {
                 idle_start
             } else {
@@ -2856,7 +3749,8 @@ impl Coordinator<'_> {
                         && let Some(limit) = recheck
                         && credits.is_empty()
                         && controls.is_empty()
-                        && self.pending.len() < self.slots.iter().flatten().count()
+                        && self.pending.len() + usize::from(self.pending_save.is_some())
+                            < self.slots.iter().flatten().count()
                         && Instant::now() < limit
                     {
                         std::hint::spin_loop();
@@ -2865,7 +3759,8 @@ impl Coordinator<'_> {
                     let Some(limit) = collect_until else {
                         break None;
                     };
-                    if self.pending.len() >= expected {
+                    // The pinned owner cannot submit a step until its SAVE reply.
+                    if self.pending.len() + usize::from(self.pending_save.is_some()) >= expected {
                         break None;
                     }
                     if Instant::now() >= limit {
@@ -2941,6 +3836,7 @@ impl Coordinator<'_> {
                 controls.sort_by_key(|input| std::cmp::Reverse(input.desc.role));
                 last_decode_width = 0;
                 self.execute(ep, 0, &controls)?;
+                self.poll_save(ep)?;
                 let mut replies = ep.replies();
                 for input in controls.drain(..) {
                     let d = input.desc;
@@ -2963,7 +3859,8 @@ impl Coordinator<'_> {
                 let partial = self.pipeline.len() == self.pending.len()
                     && ((!self.held.is_empty() && self.decoding.len() >= 16)
                         || (self.admitted
-                            && self.pending.len() < self.slots.iter().flatten().count()));
+                            && self.pending.len() + usize::from(self.pending_save.is_some())
+                                < self.slots.iter().flatten().count()));
                 if admitting || partial {
                     let limit =
                         *recheck.get_or_insert_with(|| Instant::now() + Duration::from_micros(100));
@@ -2975,7 +3872,13 @@ impl Coordinator<'_> {
             recheck = None;
             let ran_pass = !self.pending.is_empty();
             if ran_pass {
-                last_decode_width = self.run_pass(ep)?;
+                if let Some(trace) = replay.as_mut()
+                    && !trace.ready(self.pending.len())?
+                {
+                    ep.wait_command(Duration::from_millis(1));
+                    continue;
+                }
+                last_decode_width = self.run_pass(ep, replay.as_mut())?;
                 idle = Instant::now();
             }
             if pass != 0 {
@@ -2996,7 +3899,9 @@ impl Coordinator<'_> {
                 if last_decode_width != 0 && self.pending.is_empty() {
                     ep.spin_command(Duration::from_micros(200));
                 }
-            } else if self.puncher.as_ref().is_some_and(|p| p.in_flight > 0) {
+            } else if self.pending_save.is_some()
+                || self.puncher.as_ref().is_some_and(|p| p.in_flight > 0)
+            {
                 ep.wait_command(Duration::from_millis(1));
             } else if last_decode_width != 0 || idle.elapsed() > Duration::from_millis(5) {
                 let sleep = timestamp();
@@ -3019,7 +3924,9 @@ fn coordinator_boundary(launch: &Launch) -> u64 {
     let p = launch.profile();
     if launch.vram_prefix_cache_enabled()
         || p.is_some_and(profile::glimmer_vision)
+        // @card internal
         || p.is_some_and(profile::qwen38_vision)
+        // @end
     {
         64
     } else {
@@ -3031,7 +3938,9 @@ fn needs_device_ring(launch: &Launch) -> bool {
     launch.live()
         && launch
             .profile()
+            // @card internal
             .is_some_and(|p| p.dspark() && p.draft != "dflash2" && !p.deepseek_v41())
+            // @end .is_some_and(|p| p.dspark() && p.draft != "dflash2")
 }
 
 struct CheckpointMapping {
@@ -3066,8 +3975,25 @@ fn checkpoint_mapping(
         if launch.live() {
             let est_stride = launch
                 .profile()
-                .filter(|p| p.glimmer())
-                .map(bundles::glimmer_state_slot_stride)
+                .and_then(|p| -> Option<Result<u64>> {
+                    // @card model_deepseek_v41_flash
+                    if p.deepseek_v41() {
+                        // dsv41_snapshot.hpp: a single replicated ring image, with up to
+                        // 43 windows of 128 rows, a header and three compressor states.
+                        return Some(hdlab_core::planner::align(
+                            256 + 43 * 128 * 584 + 3 * 4096,
+                            4096,
+                        ));
+                    }
+                    // @end
+                    // @card model_muse_glimmer15
+                    if p.glimmer() {
+                        return Some(bundles::glimmer_state_slot_stride(p));
+                    }
+                    // @end
+                    let _ = p;
+                    None
+                })
                 .transpose()?
                 .unwrap_or(0);
             if est_stride == 0 || raw_budget < est_stride {
@@ -3138,6 +4064,49 @@ fn checkpoint_mapping(
         bundle_budget,
     })
 }
+#[test]
+fn deepseek_prefix_state_uses_sparse_ram_slots() -> Result<()> {
+    let mut profile = hdlab_core::planner::Profile::load(include_str!(
+        "../../../configs/deepseek_v41_fitq20_tp2.toml"
+    ))?;
+    profile.prefix_cache_mode = Some(PrefixCacheMode::Vram);
+    let launch = Launch::Profile {
+        profile: Box::new(profile),
+        checkpoint: Some("/weights".into()),
+    };
+    if std::env::var_os("HDLAB_TEST_STATE_POOL").is_none() {
+        for enabled in ["0", "1"] {
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", "deepseek_prefix_state_uses_sparse_ram_slots"])
+                .env("HDLAB_CHECKPOINT_BUDGET_MIB", "16")
+                .env("HDLAB_TEST_STATE_POOL", enabled)
+                .env_remove("HDLAB_VRAM_STATE_OFFLOAD")
+                .envs((enabled == "0").then_some(("HDLAB_VRAM_STATE_OFFLOAD", "0")))
+                .status()?;
+            assert!(status.success());
+        }
+        return Ok(());
+    }
+    let mapping = checkpoint_mapping(&launch, 1, false)?;
+    assert_eq!(mapping.ram_budget, 0);
+    if std::env::var("HDLAB_TEST_STATE_POOL")? == "0" {
+        assert_eq!(mapping.state_extent, 0);
+        assert!(mapping.file.is_none());
+    } else {
+        assert!(mapping.state_extent > 0);
+        let pool = bundles::StatePool::new(
+            mapping.file.as_ref().unwrap(),
+            mapping.state_base,
+            mapping.bundle_budget,
+            256 + 40 * 128 * 584 + 3 * 4096,
+            4096,
+        )?;
+        assert!(pool.slot_stride() > 0 && pool.slot_count() > 0);
+    }
+    Ok(())
+}
+
+// @card capability_drafter
 #[cfg(target_os = "linux")]
 #[test]
 fn sparse_device_ring_without_checkpoints() -> Result<()> {
@@ -3153,6 +4122,7 @@ fn sparse_device_ring_without_checkpoints() -> Result<()> {
     assert_eq!(file.metadata()?.blocks() * 512, budget);
     Ok(())
 }
+// @end
 
 /// Invoked on the worker's main OS thread, before constructing an async runtime.
 pub fn child(args: &[String]) -> Result<()> {
@@ -3184,9 +4154,35 @@ pub fn child(args: &[String]) -> Result<()> {
     let capacity = args[3].parse::<u32>()?;
     let launch = Launch::decode(&args[4])?;
     launch.validate(u32::try_from(tp)?, capacity)?;
+    #[cfg(unix)]
+    let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let ep = Endpoint::attach(&file, generation)?;
+    serve_worker(
+        ep,
+        generation,
+        tp,
+        capacity,
+        launch,
+        trace.start,
+        #[cfg(test)]
+        Default::default(),
+    )
+}
+
+fn serve_worker(
+    mut ep: Endpoint,
+    generation: u64,
+    tp: usize,
+    capacity: u32,
+    launch: Launch,
+    trace_start: u64,
+    #[cfg(test)] mock_save: save_tests::MockSave,
+) -> Result<()> {
     let execution = launch.execution();
     let skip_multi_ingest = launch.profile().is_some_and(adaptive::skip_multi_ingest);
+    // @card capability_drafter
     let json = launch.manifest_with_dspark(skip_multi_ingest)?;
+    // @end let json = launch.manifest()?;
     let manifest = files::temporary(c"hdlab-manifest")?;
     manifest.write_all_at(&json, 0)?;
     #[cfg(unix)]
@@ -3199,13 +4195,14 @@ pub fn child(args: &[String]) -> Result<()> {
             )
         } == 0
     );
-    #[cfg(unix)]
-    let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-    let mut ep = Endpoint::attach(&file, generation)?;
     let ram = launch.ram_checkpoint_offload_enabled();
     let device_ring = needs_device_ring(&launch);
-    let dspark = launch.live() && launch.profile().is_some_and(|p| p.dspark());
+    let learned = launch.live() && launch.profile().is_some_and(|p| p.dspark());
+    // @card capability_drafter
+    let verify = learned || (launch.live() && launch.profile().is_some_and(|p| p.no_learn()));
+    // @end
     let mapping = checkpoint_mapping(&launch, capacity, device_ring)?;
+    // @card capability_drafter
     let stream = device_ring
         .then(|| {
             ring::DeviceRing::attach(
@@ -3215,6 +4212,7 @@ pub fn child(args: &[String]) -> Result<()> {
             )
         })
         .transpose()?;
+    // @end
     let manifest_fd = (files::borrow(&manifest), json.len() as u64);
     let bundle_fd = mapping
         .file
@@ -3222,7 +4220,7 @@ pub fn child(args: &[String]) -> Result<()> {
         .map(|f| (files::borrow(f), mapping.bundle_budget));
     let default_pm = launch.profile().map_or(1, |p| p.n_pm);
     let opening = timetable::now();
-    timetable::record("cb_worker_init", trace.start, opening, 0, 0, 0, "");
+    timetable::record("cb_worker_init", trace_start, opening, 0, 0, 0, "");
     let (mut backend, caps, capacity, pm, live_plan) = if launch.live() {
         let manifest = timetable::Span::new("cb_manifest_open", 0, 0, 0, "kind=backend");
         let mut backend = Backend::with_manifest(generation, tp, manifest_fd, bundle_fd)?;
@@ -3337,7 +4335,22 @@ pub fn child(args: &[String]) -> Result<()> {
         }
         (false, false) => (None, None),
     };
+    // @card capability_drafter
+    let batched_draft = launch.profile().is_some_and(|p| {
+        #[allow(unused_mut)]
+        let mut on = p.draft == "dflash2";
+        // @card model_deepseek_v41_flash
+        on |= p.deepseek_v41() && (p.dspark() || p.no_learn());
+        // @end
+        on
+    });
+    // @end
     let mut coordinator = Coordinator {
+        yoco_prefill: yoco_prefill(&launch),
+        paired_prefill: paired_prefill(&launch),
+        pending_save: None,
+        #[cfg(test)]
+        mock_save,
         backend: &mut backend,
         pending: HashMap::with_capacity(slots),
         held: HashMap::with_capacity(slots),
@@ -3345,33 +4358,53 @@ pub fn child(args: &[String]) -> Result<()> {
         admitted: false,
         cached_mask: Vec::new(),
         clock: Instant::now(),
-        prefill_rows,
+        mixed_prefill_us: mixed_prefill_budget_us_for(
+            // @card internal
+            launch.profile().is_some_and(|p| p.deepseek_v41()),
+            // @end false,
+        ),
         dspark_skip_multi_ingest: skip_multi_ingest,
         dspark_ring_stale: vec![false; slots],
-        batched_draft: launch.profile().is_some_and(|p| p.draft == "dflash2"),
-        is_dflash2: launch.profile().is_some_and(|p| p.draft == "dflash2"),
+        restored_prefix: vec![0; slots],
+        // @card capability_drafter
+        batched_draft,
+        glimmer_dflash2: launch
+            .profile()
+            .is_some_and(|p| p.glimmer() && p.draft == "dflash2"),
         draft_tree: launch.profile().and_then(|p| p.draft_tree.clone()),
+        // @end
+        // @card capability_drafter
         verify_slot_cap: launch.profile().map_or(1, |p| {
-            let cap = live_plan.map_or(p.n_verify_cap, |(_, v)| v);
-            if p.draft == "dflash2" && cap > 0 {
+            let cap = live_plan
+                .map(|(_, v)| v)
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| p.verify_slots());
+            if batched_draft && cap > 0 {
                 cap as usize
             } else {
                 slots
             }
         }),
-        verify_row_cap: live_plan
-            .map(|(chunk, _)| chunk as usize)
-            .or_else(|| launch.profile().map(|p| p.chunk_tokens as usize))
-            .unwrap_or(prefill_rows as usize)
-            .max(dspark::CHAIN_ROWS as usize),
+        verify_row_cap: launch.profile().map_or(prefill_rows as usize, |p| {
+            let chunk = live_plan
+                .map(|(chunk, _)| chunk)
+                .unwrap_or(p.chunk_tokens);
+            if p.draft_verify_row_budget > 0 {
+                p.draft_verify_row_budget.max(p.verify_depth() + 1) as usize
+            } else {
+                chunk as usize
+            }
+        }),
+        // @end
         ordinary: capacity as usize,
         boundary: coordinator_boundary(&launch),
         vocab: caps.vocab,
         live: launch.live(),
         decoding: HashSet::with_capacity(slots),
+        // @card capability_drafter
         draft_max_k: launch
             .profile()
-            .map_or(dspark::DSPARK_MAX_K, |p| p.draft_max_k),
+            .map_or(dspark::DSPARK_MAX_K, |p| p.verify_depth()),
         draft_confidence_threshold: launch
             .profile()
             .map_or(0.0, |p| p.draft_confidence_threshold),
@@ -3380,15 +4413,24 @@ pub fn child(args: &[String]) -> Result<()> {
                 .profile()
                 .map_or(0.0, |p| p.draft_cumulative_confidence_threshold),
         ),
-        legacy_draft: dspark && !DraftGate::new(launch.profile().unwrap()).enabled(),
+        spec: launch
+            .profile()
+            .filter(|p| verify && (p.spec_planning() || p.dead_row_tau > 0.))
+            .map(|p| adaptive::SpecPlanner::new(p, slots)),
+        // @end
+        legacy_draft: learned && !DraftGate::new(launch.profile().unwrap()).enabled(),
+        // @card capability_drafter
         draft: launch
             .profile()
-            .filter(|_| dspark)
+            .filter(|_| learned)
             .map(AdaptiveDraftController::new),
         stream,
+        // @end
         tails: {
+            // @card model_deepseek_v41_flash
             let mut tail = profile::Tail::default();
             tail.deepseek = launch.profile().is_some_and(|p| p.deepseek_v41());
+            // @end let tail = profile::Tail::default();
             vec![tail; slots]
         },
         puncher,
@@ -3399,18 +4441,26 @@ pub fn child(args: &[String]) -> Result<()> {
         shared: vec![0; slots],
         lora: vec![0; slots],
         gens: PageGenerations {
+            hbm: HbmEstimate::new(&ranks),
+            signal: ep.signal(),
             page_gen: vec![0; pages as usize],
             next_page_gen: 1,
         },
         pages: vec![Vec::new(); slots],
         slots: vec![None; slots],
         lease: 0,
-        scheduler: Scheduler::new(
-            (prefill_rows.min(MAX_PREFILL_CHUNK) / 64 * 64).max(64),
+        scheduler: Scheduler::adaptive(
+            (prefill_rows / 64 * 64).max(64),
             10000,
-            100,
-            launch.profile().map_or(4096, |p| p.boundary),
-        )?,
+            scheduler_boundary(&launch, prefill_rows),
+        )?
+        .with_admission_policy(launch.profile().map_or_else(
+            LpmAdmissionPolicy::default,
+            |p| LpmAdmissionPolicy {
+                max_skips: p.lpm_max_skips,
+                max_wait_ms: p.lpm_max_wait_ms,
+            },
+        )),
     };
     let (ckpt_base, ckpt_page) = coordinator
         .bundles
@@ -3419,6 +4469,7 @@ pub fn child(args: &[String]) -> Result<()> {
         .transpose()?
         .unwrap_or_default();
     let mut ready = [0u8; 72];
+    // The backend can retain Green Contexts from probe through arena initialization.
     ready[48..56].copy_from_slice(&caps.feature_bits.to_le_bytes());
     let tail_pages = if launch.profile().is_some_and(profile::glimmer_vision) {
         caps.host_transit_bytes.div_ceil(ranks[0].page_bytes)
@@ -3434,34 +4485,28 @@ pub fn child(args: &[String]) -> Result<()> {
     ready[8..16].copy_from_slice(&caps.layout_id.to_le_bytes());
     ready[16..24].copy_from_slice(&pages.to_le_bytes());
     ready[24..28].copy_from_slice(&caps.vocab.to_le_bytes());
-    // A single request cannot exceed the model limit, the smallest rank's KV pool,
-    // or an optional user-selected --max-model-len cap.
-    let mut context = CONTEXT
-        .min(u64::from(caps.context_tokens))
-        .min(pages.saturating_mul(64));
-    if let Some(limit) = launch
-        .profile()
-        .and_then(|p| p.max_model_len)
-        .filter(|&v| v > 0)
-    {
-        context = context.min(limit);
-    }
-    ready[28..32].copy_from_slice(&(context as u32).to_le_bytes());
+    let context = request_context(
+        caps.context_tokens,
+        pages,
+        launch.profile().and_then(|p| p.max_model_len),
+    );
+    ready[28..32].copy_from_slice(&context.to_le_bytes());
     ready[32..40].copy_from_slice(&ckpt_base.to_le_bytes());
     ready[40..48].copy_from_slice(&ckpt_page.to_le_bytes());
     ready[64..68].copy_from_slice(&capacity.to_le_bytes());
     ready[68..72].copy_from_slice(&pm.to_le_bytes());
     ensure!(ep.reply(0, READY, &ready)?);
-    if trace.start != 0 {
+    if trace_start != 0 {
         let ready = timetable::now();
         timetable::record("cb_arena_seal", sealed, ready, 0, 0, 0, "kind=guard_ready");
-        timetable::record("cb_total", trace.start, ready, 0, 0, 0, "");
+        timetable::record("cb_total", trace_start, ready, 0, 0, 0, "");
         coordinator.serve::<true>(&mut ep)
     } else {
         coordinator.serve::<false>(&mut ep)
     }
 }
 
+// @card capability_drafter
 fn cumulative_confidence_threshold(profile: f32) -> f32 {
     std::env::var("HDLAB_DRAFT_CONF_CUM")
         .ok()
@@ -3499,6 +4544,7 @@ fn cumulative_confidence_override() {
         );
     }
 }
+// @end
 
 #[cfg(test)]
 fn fixture_child(sleep: bool) -> std::io::Result<Child> {
@@ -3526,8 +4572,11 @@ mod chunk_tests {
         let child = fixture_child(true)?;
         let header = BundleHeader::new(1, 1, 1, Execution::default());
         let worker = Worker {
+            green_ctx_active: false,
             tail_pages: 0,
+            // @card capability_vision
             vision_page_bytes: 0,
+            // @end
             state_count: 2,
             state_ram_slots: 0,
             state_ram_slot_bytes: 0,
@@ -3563,6 +4612,56 @@ mod chunk_tests {
             cached_mask: Arc::from([]),
         };
         Ok((worker, peer))
+    }
+
+    #[test]
+    fn paired_prefill_32k_ipc_round_trip() -> Result<()> {
+        // The kill switch and chunk cap belong to the process, not to a request.
+        if std::env::var_os("HDLAB_TEST_PAIRED_PREFILL").is_none() {
+            assert!(Command::new(std::env::current_exe()?)
+                .args(["--exact", "chunk_tests::paired_prefill_32k_ipc_round_trip"])
+                .env("HDLAB_TEST_PAIRED_PREFILL", "1")
+                .env("HDLAB_DSV41_CED_MERGE_TAIL", "1")
+                .env("HDLAB_MAX_PREFILL_CHUNK", "16384")
+                .status()?
+                .success());
+            return Ok(());
+        }
+        let (mut worker, mut peer) = test_worker()?;
+        let mut profile = hdlab_core::planner::Profile::load(include_str!(
+            "../../../configs/deepseek_v41_fitq20_tp2.toml"
+        ))?;
+        profile.chunk_tokens = 16384;
+        profile.boundary = 16384;
+        worker.launch = Launch::Profile {
+            profile: Box::new(profile),
+            checkpoint: Some("/weights".into()),
+        };
+        assert!(paired_prefill(&worker.launch));
+        assert_eq!(worker.prefill_chunk_tokens(), 16384);
+        // The live Target is outside a 32K prompt's prefill. Also exercise
+        // the full two-chunk capacity including the two endpoint words.
+        for end in [32767, 32768] {
+            let tokens: Vec<u32> = (0..end).collect();
+            std::thread::scope(|scope| -> Result<()> {
+                let send = scope.spawn(|| {
+                    worker.prefill(7, &tokens, tokens.len(), &AtomicBool::new(false))
+                });
+                peer.wait_command(Duration::from_secs(2));
+                let msg = peer.receive()?.context("missing paired PREFILL command")?;
+                assert_eq!((msg.id, msg.opcode), (7, PREFILL));
+                assert_eq!(msg.data.len(), tokens.len() * 4 + 8);
+                let mut ids = wire::decode(&msg.data)?;
+                assert_eq!(take_prefill_end(&mut ids, 0)?, end);
+                assert_eq!(ids, tokens);
+                peer.respond(msg.id, msg.opcode, &[])?;
+                send.join().unwrap()?;
+                assert!(peer.receive()?.is_none());
+                Ok(())
+            })?;
+        }
+        worker.connection.fence();
+        Ok(())
     }
 
     const IMAGE_NS: Namespace = Namespace {
@@ -3685,6 +4784,7 @@ mod chunk_tests {
         })
     }
 
+    // @card model_qwen38_fn
     #[cfg(all(feature = "capability-vision", any(target_os = "linux", windows)))]
     #[test]
     fn qwen_ram_image_checkpoint_alignment_and_identity() -> Result<()> {
@@ -3727,6 +4827,7 @@ mod chunk_tests {
         w.connection.fence();
         Ok(())
     }
+    // @end
 
     #[test]
     fn invalid_images_never_bind() -> Result<()> {
@@ -3825,7 +4926,10 @@ mod chunk_tests {
                             None,
                             false,
                             None,
-                            &Arc::from([])
+                            &Arc::from([]),
+                            &AtomicBool::new(false),
+                            None,
+                            None,
                         )?);
                     } else {
                         let a = w.begin_request(id, ns, &prompt, None, 1, false)?.unwrap();
@@ -4189,10 +5293,72 @@ mod chunk_tests {
 
     #[test]
     fn prefill_budget_tracks_competing_decodes() {
-        assert_eq!(prefill_budget(4096, 0), 4096);
-        assert_eq!(prefill_budget(4096, 1), 2048);
-        assert_eq!(prefill_budget(4096, 8), 2048);
-        assert_eq!(prefill_budget(512, 1), 512);
+        let mut scheduler = Scheduler::adaptive(4096, 10000, 4096).unwrap();
+        scheduler.observe_decode(30_000);
+        scheduler.observe_prefill(512, 163_000);
+        assert_eq!(scheduler.prefill_budget(0, 95_000), 4096);
+        assert_eq!(scheduler.prefill_budget(1, 95_000), 256);
+        assert_eq!(scheduler.prefill_budget(8, 95_000), 256);
+        if std::env::var("HDLAB_MIXED_PREFILL_BUDGET_MS").is_err() {
+            assert_eq!(mixed_prefill_budget_us_for(false), 130_000);
+            assert_eq!(mixed_prefill_budget_us_for(true), 82_000);
+        }
+    }
+
+    #[test]
+    fn mixed_prefill_env_budget_scales_chunks() {
+        // Isolate environment overrides from concurrent tests.
+        const KEY: &str = "HDLAB_MIXED_PREFILL_BUDGET_MS";
+        const EXPECTED: &str = "HDLAB_TEST_EXPECTED_PREFILL_ROWS";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let mut scheduler = Scheduler::adaptive(512, 10_000, 512).unwrap();
+            scheduler.observe_decode(30_000);
+            scheduler.observe_prefill(64, 51_000);
+            scheduler.observe_prefill(512, 163_000);
+            let budget = mixed_prefill_budget_us();
+            assert_eq!(
+                budget,
+                std::env::var(KEY).map_or(130, |v| v.parse::<u64>().unwrap()) * 1000
+            );
+            assert_eq!(
+                scheduler.prefill_budget(2, budget),
+                expected.parse::<u32>().unwrap()
+            );
+            return;
+        }
+        for (ms, rows) in [
+            (None, 256),
+            (Some(45), 64),
+            (Some(95), 256),
+            (Some(130), 256),
+            (Some(180), 512),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .arg("mixed_prefill_env_budget_scales_chunks")
+                .env_remove(KEY)
+                .env(EXPECTED, rows.to_string());
+            if let Some(ms) = ms {
+                child.env(KEY, ms.to_string());
+            }
+            assert!(child.status().unwrap().success());
+        }
+    }
+
+    #[test]
+    fn replay_prefill_endpoint_is_absolute_and_bounded() -> Result<()> {
+        let mut ids = vec![7, 9, 8192, PREFILL_END];
+        assert_eq!(take_prefill_end(&mut ids, 4096)?, 8192);
+        assert_eq!(ids, [7, 9]);
+        for mut invalid in [
+            vec![7, 9],
+            vec![7, 9, 4097, PREFILL_END],
+            vec![7, CONTEXT as u32 + 1, PREFILL_END],
+            vec![4096, PREFILL_END],
+        ] {
+            assert!(take_prefill_end(&mut invalid, 4096).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -4206,4 +5372,465 @@ mod chunk_tests {
         let s = Scheduler::new(2048, 10000, 100, 4096).unwrap();
         drop(s);
     }
+
+    #[test]
+    fn bind_enforces_deadline_and_drain_under_admission_lock() -> Result<()> {
+        let (w, _peer) = test_worker()?;
+        let ns = Namespace {
+            cache_salt: 1,
+            namespace_epoch: 1,
+            nonce: 1,
+        };
+        let prompt = vec![1, 2, 3];
+        let cancel = AtomicBool::new(false);
+        let draining = AtomicBool::new(false);
+        let free_before = w.admission.lock().unwrap().free_pages();
+
+        // Expired deadline returns Ok(false) without reserving pages or incrementing active_count.
+        let expired = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+        assert!(!w.bind(
+            0,
+            10,
+            ns,
+            &prompt,
+            1,
+            None,
+            false,
+            None,
+            &Arc::from([]),
+            &cancel,
+            Some(&draining),
+            Some(expired),
+        )?);
+        assert_eq!(w.active(), 0);
+        assert_eq!(w.admission.lock().unwrap().free_pages(), free_before);
+
+        // Draining flag aborts bind with an error before reservation.
+        draining.store(true, Ordering::Release);
+        assert!(w
+            .bind(
+                0,
+                11,
+                ns,
+                &prompt,
+                1,
+                None,
+                false,
+                None,
+                &Arc::from([]),
+                &cancel,
+                Some(&draining),
+                None,
+            )
+            .is_err());
+        assert_eq!(w.active(), 0);
+        assert_eq!(w.admission.lock().unwrap().free_pages(), free_before);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    use hdlab_sys::{CompletionC, GroupHandle, TransferIdC};
+
+    #[derive(Default)]
+    pub(super) struct MockSave {
+        pending_polls: usize,
+        corrupt: Option<fn(&mut CompletionC)>,
+        poll_error: bool,
+        pub(super) expire: bool,
+    }
+
+    impl MockSave {
+        pub(super) fn poll(
+            &mut self,
+            group: &mut GroupHandle,
+            op: &TransferIdC,
+        ) -> Result<CompletionC> {
+            if std::mem::take(&mut self.poll_error) {
+                bail!("injected poll error");
+            }
+            // Keep the real fixture transfer live so its slot checks still run.
+            // The fixture itself returns pending exactly once.
+            if self.pending_polls > 1 {
+                self.pending_polls -= 1;
+                return Ok(CompletionC {
+                    id: *op,
+                    ..Default::default()
+                });
+            }
+            let mut c = group.poll(op)?;
+            if c.state == 0 {
+                if self.pending_polls == 1 {
+                    self.pending_polls = 0;
+                    return Ok(c);
+                }
+                c = group.poll(op)?;
+            }
+            if let Some(corrupt) = self.corrupt.take() {
+                corrupt(&mut c);
+            }
+            Ok(c)
+        }
+    }
+
+    const BYTES: u64 = 128 + 64 * 256;
+    fn save() -> Vec<u8> {
+        let mut data = wire::encode(&[0, 0, 1, 0, 4096, 0, 77, 0]);
+        data.push(0);
+        data
+    }
+
+    fn token() -> Result<Vec<u8>> {
+        wire::Sample::pack(
+            4,
+            None,
+            &SamplerC {
+                top_p: 1.,
+                repetition_penalty: 1.,
+                remaining_tokens: 1,
+                ..Default::default()
+            },
+            &[],
+        )
+    }
+
+    fn reply(ep: &mut Endpoint, id: u64, opcode: u64) -> Result<Vec<u8>> {
+        let limit = Instant::now() + Duration::from_secs(2);
+        let signal = ep.signal();
+        loop {
+            if let Some(m) = ep.result()? {
+                ensure!(
+                    (m.id, m.opcode) == (id, opcode),
+                    "expected {id}/{opcode}, got {}/{}",
+                    m.id,
+                    m.opcode
+                );
+                return Ok(m.data);
+            }
+            ensure!(Instant::now() < limit, "missing {id}/{opcode}");
+            signal.wait_results(Duration::from_millis(10), || true);
+        }
+    }
+
+    fn run(mock: MockSave, test: impl FnOnce(&mut Endpoint) -> Result<()>) -> Result<()> {
+        let (mut ep, file) = Endpoint::fresh(1)?;
+        let peer = Endpoint::attach(&file, 1)?;
+        let worker = std::thread::spawn(move || {
+            serve_worker(
+                peer,
+                1,
+                1,
+                2,
+                Launch::MockWithMode(Default::default(), PrefixCacheMode::Ram),
+                0,
+                mock,
+            )
+        });
+        let result = (|| {
+            reply(&mut ep, 0, READY)?;
+            for id in [1, 2] {
+                let mut words = vec![1, 0, 1, 0, 0, 0];
+                let first = (id as u32 - 1) * 65;
+                words.extend(first..first + 65);
+                ensure!(ep.command(id, BEGIN, &wire::encode(&words), false)?);
+                reply(&mut ep, id, BEGIN)?;
+                ensure!(ep.command(id, PREFILL, &wire::encode(&vec![3; 4096]), false)?);
+                reply(&mut ep, id, PREFILL)?;
+            }
+            test(&mut ep)
+        })();
+        ensure!(ep.command(0, SHUTDOWN, &[], true)?);
+        worker.join().unwrap()?;
+        result?;
+        reply(&mut ep, 0, SHUTDOWN)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replica_trace_sorts_actual_batches() -> Result<()> {
+        if std::env::var_os("HDLAB_TEST_TRACE_BATCH").is_none() {
+            assert!(Command::new(std::env::current_exe()?)
+                .args(["--exact", "save_tests::replica_trace_sorts_actual_batches"])
+                .env("HDLAB_TEST_TRACE_BATCH", "1")
+                .env("HDLAB_REPLICA_TRACE_BATCHES", "2:2")
+                .env("HDLAB_DSV41_TRACE_REPLICA_LOGITS", "1")
+                .status()?
+                .success());
+            return Ok(());
+        }
+        let (mut ep, file) = Endpoint::fresh(1)?;
+        let peer = Endpoint::attach(&file, 1)?;
+        let worker = std::thread::spawn(move || {
+            serve_worker(
+                peer,
+                1,
+                1,
+                2,
+                Launch::MockWithMode(Default::default(), PrefixCacheMode::Ram),
+                0,
+                MockSave::default(),
+            )
+        });
+        let result = (|| -> Result<()> {
+            reply(&mut ep, 0, READY)?;
+            for id in [1, 2] {
+                let words = [1, 0, 1, 0, 0, 0, id as u32 - 1];
+                ensure!(ep.command(id, BEGIN, &wire::encode(&words), false)?);
+                reply(&mut ep, id, BEGIN)?;
+                // Request 1 arrives before request 2 is even admitted.
+                ensure!(ep.command(id, PREFILL, &wire::encode(&[4 - id as u32, 1]), false)?);
+            }
+            for id in [2, 1] {
+                reply(&mut ep, id, PREFILL)?;
+            }
+            for order in [[1, 2], [2, 1]] {
+                for id in order {
+                    ensure!(ep.command(id, TOKEN, &token()?, false)?);
+                }
+                for id in [2, 1] {
+                    wire::draw(&reply(&mut ep, id, TOKEN)?, 256)?;
+                }
+            }
+            Ok(())
+        })();
+        ensure!(ep.command(0, SHUTDOWN, &[], true)?);
+        worker.join().unwrap()?;
+        result?;
+        reply(&mut ep, 0, SHUTDOWN)?;
+        Ok(())
+    }
+
+    fn delayed() -> MockSave {
+        MockSave {
+            pending_polls: 5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn decode_progress_during_save() -> Result<()> {
+        run(delayed(), |ep| {
+            ensure!(ep.command(1, SAVE, &save(), false)?);
+            ensure!(ep.command(2, TOKEN, &token()?, false)?);
+            wire::draw(&reply(ep, 2, TOKEN)?, 256)?;
+            ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn same_slot_waits_for_save() -> Result<()> {
+        for op in [TOKEN, ABORT, SAVE] {
+            run(delayed(), |ep| {
+                let data = match op {
+                    TOKEN => token()?,
+                    SAVE => save(),
+                    _ => vec![],
+                };
+                ensure!(ep.command(1, SAVE, &save(), false)?);
+                ensure!(ep.command(1, op, &data, false)?);
+                ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+                let result = reply(ep, 1, op)?;
+                match op {
+                    TOKEN => {
+                        wire::draw(&result, 256)?;
+                    }
+                    SAVE => ensure!(result == BYTES.to_le_bytes()),
+                    _ => ensure!(result.is_empty()),
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_save_completes() -> Result<()> {
+        run(delayed(), |ep| {
+            ensure!(ep.command(1, SAVE, &save(), false)?);
+            ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn restore_waits_for_other_slots_save() -> Result<()> {
+        run(delayed(), |ep| {
+            ensure!(ep.command(2, ABORT, &[], true)?);
+            reply(ep, 2, ABORT)?;
+            let mut words = vec![1, 0, 1, 0, 0, 0];
+            words.extend(130..195);
+            ensure!(ep.command(3, BEGIN, &wire::encode(&words), false)?);
+            reply(ep, 3, BEGIN)?;
+            ensure!(ep.command(1, SAVE, &save(), false)?);
+            ensure!(ep.command(3, RESTORE, &save(), false)?);
+            ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+            ensure!(reply(ep, 3, RESTORE)? == BYTES.to_le_bytes());
+            ensure!(ep.command(3, POSITION, &[], false)?);
+            ensure!(reply(ep, 3, POSITION)? == 4096u64.to_le_bytes());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn shutdown_drains_pending_save() -> Result<()> {
+        run(delayed(), |ep| {
+            ensure!(ep.command(1, SAVE, &save(), false)?);
+            // Use the same lane to guarantee SHUTDOWN follows SAVE.
+            ensure!(ep.command(0, SHUTDOWN, &[], false)?);
+            ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn immediate_save_replies_before_next_command() -> Result<()> {
+        run(MockSave::default(), |ep| {
+            ensure!(ep.command(1, SAVE, &save(), false)?);
+            ensure!(ep.command(0, HEARTBEAT, &[], false)?);
+            ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+            reply(ep, 0, HEARTBEAT)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn terminal_save_at_deadline_succeeds() -> Result<()> {
+        run(
+            MockSave {
+                expire: true,
+                ..Default::default()
+            },
+            |ep| {
+                ensure!(ep.command(1, SAVE, &save(), false)?);
+                ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn reclaim_drains_pending_save_before_punching() -> Result<()> {
+        run(
+            MockSave {
+                pending_polls: 32,
+                ..Default::default()
+            },
+            |ep| {
+                ensure!(ep.command(1, SAVE, &save(), false)?);
+                // The matching index is second and the request has a different owner.
+                ensure!(ep.command(0, RECLAIM, &wire::encode(&[1, 0, 0, 0]), false)?);
+                ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+                ensure!(reply(ep, 0, RECLAIM)? == BYTES.to_le_bytes());
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn failed_save_releases_slot() -> Result<()> {
+        for mock in [
+            MockSave {
+                corrupt: Some(|c| c.result.code = 7),
+                ..delayed()
+            },
+            MockSave {
+                corrupt: Some(|c| c.state = 2),
+                ..delayed()
+            },
+            MockSave {
+                corrupt: Some(|c| c.bytes_done += 1),
+                ..delayed()
+            },
+            MockSave {
+                corrupt: Some(|c| c.bundle_id += 1),
+                ..delayed()
+            },
+            MockSave {
+                corrupt: Some(|c| c.bundle_generation += 1),
+                ..delayed()
+            },
+            MockSave {
+                expire: true,
+                ..delayed()
+            },
+            MockSave {
+                poll_error: true,
+                ..delayed()
+            },
+        ] {
+            run(mock, |ep| {
+                ensure!(ep.command(1, SAVE, &save(), false)?);
+                ensure!(reply(ep, 1, SAVE)? == u64::MAX.to_le_bytes());
+                ensure!(ep.command(0, RECLAIM, &0u64.to_le_bytes(), false)?);
+                ensure!(reply(ep, 0, RECLAIM)? == BYTES.to_le_bytes());
+                ensure!(ep.command(1, SAVE, &save(), false)?);
+                ensure!(reply(ep, 1, SAVE)? == BYTES.to_le_bytes());
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn full_context_fits_begin_frame() -> Result<()> {
+    let native = 1_048_576;
+    let count = u64::from(native) / 64;
+    assert_eq!(request_context(native, count, None), native);
+    assert_eq!(request_context(native, count * 2, Some(0)), native);
+    assert_eq!(request_context(native, count, Some(262_144)), 262_144);
+    assert_eq!(request_context(native, count / 2, None), native / 2);
+    let ns = Namespace {
+        cache_salt: 7,
+        namespace_epoch: 2,
+        nonce: 1,
+    };
+    for len in [512, count - 6, count - 5, count] {
+        let pages: Vec<_> = (0..len).map(|i| 128_000 + i * 4).collect();
+        let frame = begin_frame(ns, 16, 0, &pages)?;
+        assert!(frame.len() <= MAX_BYTES);
+        assert_eq!(begin_pages(&frame)?, (16, pages));
+        assert!(begin_pages(&frame[..frame.len() - 1]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn priority_chains_are_solo_unless_green() {
+    let inputs = [1, 0, 0, 0, 1, 0].map(|role| {
+        Input::new(SlotStepDescC {
+            role,
+            ..Default::default()
+        })
+    });
+    let indices = [0, 1, 2, 3, 4, 5];
+    let cohorts = hdlab_core::spec_budget::MicroCohortGrouper::group(&[63, 3, 3, 31, 31, 0]);
+    assert_eq!(lane_chunks(&inputs, &indices, 2, true)[0], &[0, 1]);
+    assert_eq!(
+        mixed_verify_groups(&[15, 3, 3, 31, 31, 0], 2, 32),
+        vec![vec![0, 1], vec![2], vec![3], vec![4]]
+    );
+    let groups = verify_groups(&inputs, &cohorts, 2, 64);
+    assert_eq!(
+        groups,
+        [
+            &indices[4..5],
+            &indices[0..1],
+            &indices[1..3],
+            &indices[3..4]
+        ]
+    );
+    assert_eq!(
+        lane_chunks(&inputs, &indices, 2, false),
+        vec![
+            &indices[0..1],
+            &indices[1..3],
+            &indices[3..4],
+            &indices[4..5],
+            &indices[5..]
+        ]
+    );
 }

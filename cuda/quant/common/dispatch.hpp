@@ -107,16 +107,6 @@ Status bucket(MatrixView in, const WeightView& w, const Job* jobs, uint32_t n,
         case 6: return launch.template operator()<6>();
         default: return Status::Unsupported;
         }
-    } else if constexpr (Format == F::GgufCompat) {
-        switch (w.code) {
-        case 0: return launch.template operator()<0>();
-        case 1: return launch.template operator()<1>();
-        case 8: return launch.template operator()<8>();
-        case 12: return launch.template operator()<12>();
-        case 20: return launch.template operator()<20>();
-        case 30: return launch.template operator()<30>();
-        default: return Status::Unsupported;
-        }
     } else return launch.template operator()<0>();
 }
 
@@ -201,9 +191,6 @@ Status bucketed_moe(MatrixView in, std::span<const Route> routes, std::span<cons
             case F::Int8Row: return call.template operator()<F::Int8Row>();
             case F::FitqPacked: return call.template operator()<F::FitqPacked>();
             case F::PackedRow: return call.template operator()<F::PackedRow>();
-#endif
-#if HDLAB_ENABLE_GGUF_CODECS
-            case F::GgufCompat: return call.template operator()<F::GgufCompat>();
 #endif
             default: return Status::Unsupported;
             }

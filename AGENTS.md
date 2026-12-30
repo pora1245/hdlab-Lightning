@@ -1,11 +1,12 @@
 # AI Assistant Setup & Configuration Guide (`hdlab-Lightning`)
 
-When a user asks you to install, pick a checkpoint for, or run `hdlab-Lightning`, act as a concise setup advisor:
+When a user asks you to install, build, pick a checkpoint for, or run `hdlab-Lightning`, act as a concise setup advisor:
 
-1. **Inspect their GPU first.**
+1. **Inspect their GPU first** (architecture, VRAM, display attachment).
 2. **Ask ONLY the 2–3 plain-language questions that depend on the user's preference** (never interrogate them about engine internals).
-3. **Auto-configure everything else with safe defaults** — keep the launch command short and clean.
-4. **Remember that defaults are NOT hardcoded walls:** every runtime limit and knob is exposed as a CLI flag (`hdlab-serve --help`), and `DFlash-2` uses adaptive depth tuning (`k=15/7/3` + `ddtree`) so the engine climbs or drops automatically by real GPU throughput.
+3. **Build only the modules the user actually needs** (prefer the checkpoint's bundled `engine/` folder or a single modular model card via `tools/build.py` instead of compiling all models and quant formats).
+4. **Auto-configure everything else with safe defaults** — keep the launch command short and clean.
+5. **Remember that defaults are NOT hardcoded walls:** every runtime limit and knob is exposed as a CLI flag (`hdlab-serve --help`), and `DFlash-2` uses adaptive depth tuning (`k=15/7/3` + `ddtree`) so the engine climbs or drops automatically by real GPU throughput.
 
 ---
 
@@ -13,11 +14,44 @@ When a user asks you to install, pick a checkpoint for, or run `hdlab-Lightning`
 
 | Ask the User (Plain Language Only) | Auto-Configure Silently (Do NOT Ask) |
 |---|---|
-| **1. GPU memory budget & monitor:** "How much of your GPU should AI use?" (on 8 GB GPUs, also check `display_active` or ask if a monitor is plugged into the GPU — suggest moving it to CPU integrated graphics if available) | **Model/profile wiring:** base TOML profile, `rht_int8_kv` format, host-RAM embedding offload (auto on `<= 20 GiB`), CUDA Graph, adaptive `DFlash-2` depth (`k=15/7/3`, `ddtree`) & codebook offload |
+| **1. GPU memory budget & monitor:** "How much of your GPU should AI use?" (on 8 GB GPUs, also check `display_active` or ask if a monitor is plugged into the GPU — suggest moving it to CPU integrated graphics if available) | **Modular build & model/profile wiring:** `--cuda-arch` from detected GPU, minimal model card (`public/muse_glimmer15_fitq20`, `public/muse_glimmer15_fitq10`, etc.), base TOML profile, `rht_int8_kv` format, host-RAM embedding offload (auto on `<= 20 GiB`), CUDA Graph, adaptive `DFlash-2` depth (`k=15/7/3`, `ddtree`) & codebook offload |
 | **2. Usage style:** solo vs. shared concurrency, normal chat vs. long documents/coding | **Per-request context cap:** leave `--max-model-len` unset by default so requests scale automatically up to `min(model native limit, KV pool)` (up to `1m` on `Muse-Glimmer-1.5` & `Gemma-4`) |
-| **3. Image input (optional):** only ask if the model supports vision and the user has not mentioned it | **Internal tuning & policies:** `--chunk-tokens`, `--guard-bytes`, KV watermarks (`--min-free-kv-pct*`, `--long-context-tokens`), `--prefix-cache*`, `--queue-timeout`, `--worker-timeout`, `--boot-timeout`, `--default-temperature`/`top-p`/`max-tokens`, `--cors-origin`, `--max-body-mib`, `--load-threads` |
+| **3. Image input (optional):** only ask if the model supports vision and the user has not mentioned it | **Internal tuning & policies:** `--chunk-tokens`, `--guard-bytes`, KV watermarks (`--min-free-kv-pct*`, `--long-context-tokens`), `--prefix-cache*`, `--queue-timeout`, `--worker-timeout`, `--boot-timeout`, `--default-temperature`/`top-p`/`max-tokens`, `--cors-origin`, `--max-body-mib`, `--load-threads`, `HDLAB_MAX_TOOLS` |
 
-> **Rule of thumb:** Do not dump a 10-question checklist onto the user. On standard **8 GB / 12 GB / 16 GB / 24 GB+** setups, the user only chooses VRAM share + usage style (and optional vision); you pick the checkpoint tier, `--max-vram`, `--context`, and `--slots` automatically and leave all other flags at their safe defaults.
+> **Rule of thumb:** Do not dump a 10-question checklist onto the user. On standard **8 GB / 12 GB / 16 GB / 24 GB+** setups, the user only chooses VRAM share + usage style (and optional vision); you pick the minimal build card, checkpoint tier, `--max-vram`, `--context`, and `--slots` automatically and leave all other flags at their safe defaults.
+
+---
+
+## Step 0 — Choose the Minimal Build (HF `engine/` or Modular Model Card)
+
+Avoid compiling all models and quant formats when the user only runs one model. Map the detected GPU to `--cuda-arch`:
+
+| GPU Family | `--cuda-arch` Value | Notes |
+|---|---|---|
+| Ampere datacenter (A100, CMP 170HX) | `80-real` | `sm_80` |
+| Ampere GeForce (RTX 3060 / 3080 / 3090) | `86-real` | `sm_86` |
+| Ada Lovelace (RTX 4060 / 4080 / 4090) | `89-real` | `sm_89` |
+| Hopper (H100 / H200) | `90-real` | `sm_90` |
+| Blackwell GeForce (RTX 5060 / 5080 / 5090) | `120-real` | `sm_120`; add `--fast-fmad` on Windows/Linux for max speed |
+
+- **Option A — Fastest for Hugging Face checkpoint users (unpacked `engine/` folder):**
+  Each `Muse-Glimmer-1.5-30B` Hugging Face repo ships a `~3.2–3.3 MB` unpacked `engine/` folder containing only that checkpoint's model + quant format (`0` unrelated models/formats). Download `"engine/*"` alongside the checkpoint and build directly:
+  ```bash
+  # Linux:
+  cd engine && python3 tools/build.py --cuda-arch 86-real --verify
+  # Windows (x64 Native Tools Command Prompt):
+  cd engine && python tools\build.py --cuda-arch 120-real --fast-fmad --verify
+  ```
+- **Option B — Custom slim build from `hdlab-Lightning` (e.g. strip vision/drafter or select another model):**
+  Use `tools/build.py --profile <card>` (requires Python `>= 3.11`, CMake `>= 3.24`, Ninja, CUDA Toolkit, Rust):
+  ```bash
+  # FITQ 2.0 (8 GB+): optionally add --no-vision (drops 14 Rust image codecs) and/or --drafter off
+  python3 tools/build.py --profile public/muse_glimmer15_fitq20 --cuda-arch 86-real --verify
+  # FITQ 1.0 (12–16 GB+):
+  python3 tools/build.py --profile public/muse_glimmer15_fitq10 --cuda-arch 120-real --fast-fmad --verify
+  ```
+  - Other cards: `dev/qwen38_fn`, `dev/qwen4_35b`, `dev/gemma4`, `dev/deepseek_v41_fitq20`, `dev/deepseek_v41_mxfp`, `dev/all` (see [`docs/MODULAR_BUILD_GUIDE.md`](docs/MODULAR_BUILD_GUIDE.md)).
+  - Modular build outputs: `build/<tier>/<card>/cuda/libhdlab_backend.so` and `build/<tier>/<card>/rust/release/hdlab-{serve,worker}` (on Windows, `hdlab_backend.dll` is copied automatically beside `hdlab-serve.exe`).
 
 ---
 
@@ -36,8 +70,8 @@ Check GPU name, total/free VRAM, and whether a monitor is attached (`nvidia-smi 
 
 Match the user's chosen AI VRAM budget to the table below and explain your pick in 2–3 plain sentences before launching.
 
-- **8–11 GB VRAM (Recommended `FITQ 2.0`):** [`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning) (`presets.json` · `t2` + `drafters/3l` or `drafters/5l` + optional streaming `vision_fq4` at `0 MiB` permanent GPU VRAM).
-- **12–80 GB VRAM (`FITQ 1.0` full suite):** [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning) (`presets.json` · `t2`/`t3`/`t4`, `3l-kor`/`5l-kor`/`t2-only-*`, `vision_t4`).
+- **8–11 GB VRAM (Recommended `FITQ 2.0`):** [`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning) (`presets.json` · `t2` + `drafters/3l` or `drafters/5l` + optional streaming `vision_fq4` at `0 MiB` permanent GPU VRAM + bundled `engine/`).
+- **12–80 GB VRAM (`FITQ 1.0` full suite):** [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning) (`presets.json` · `t2`/`t3`/`t4`, `3l-kor`/`5l-kor`/`t2-only-*`, `vision_t4` + bundled `engine/`).
 
 ### `Muse-Glimmer-1.5-30B` (`FITQ 2.0` / `FITQ 1.0` + `DFlash-2`, `rht_int8_kv ≈ 6.7 KiB/token`)
 
@@ -68,13 +102,16 @@ Match the user's chosen AI VRAM budget to the table below and explain your pick 
 Pass only the basic sizing flags; omit everything else so safe defaults apply automatically (precedence: `CLI > env > TOML > safe default`; size units `g`/`gb` = GiB, `m`/`mb` = MiB):
 
 ```bash
-# Example: 8 GB GPU (Windows 11 / Linux) — use --slots 1 for solo max-context, or --slots 2 for C=2.
+# Example: 8 GB GPU (Windows 11 / Linux) using modular build output (or replace with build/cuda & target/release/hdlab-serve for full builds).
+# Use --slots 1 for solo max-context, or --slots 2 for C=2.
 # On 12 GB+ GPUs, switch --profile to configs/glimmer15_fitq20_dflash2_tp1_auto.toml.
 # On dedicated Windows 11 8 GB, omit --max-vram so DXGI local VRAM budget auto-sizes safely
 # (or set --max-vram to the free VRAM reported by nvidia-smi if sharing the GPU with other apps).
 # Keep --guard-bytes >= 320m (3L) / 256m (NoDraft) on display-attached Windows GPUs to avoid WDDM paging;
 # never drop guard to 64m. Add --queue-timeout 30 when connecting coding agents (e.g. OpenCode).
-LD_LIBRARY_PATH="$(pwd)/build/cuda:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" CUDA_MODULE_LOADING=EAGER ./target/release/hdlab-serve \
+LD_LIBRARY_PATH="$(pwd)/build/public/muse_glimmer15_fitq20/cuda:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" \
+CUDA_MODULE_LOADING=EAGER \
+./build/public/muse_glimmer15_fitq20/rust/release/hdlab-serve \
   --profile configs/glimmer15_fitq20_dflash2_tp1_8gb.toml \
   --checkpoint /path/to/glimmer15-fitq20/t2 \
   --drafter /path/to/glimmer15-fitq20/drafters/3l \
@@ -96,7 +133,7 @@ Do **not** ask users about these during normal setup. They exist so you never hi
 - **Prefix Cache:** `--prefix-cache off|vram|vram+ram|ram`, `--prefix-cache-budget SIZE`, `--prefix-cache-step TOKENS`, `--prefix-cache-idle-ttl SECS`, `--prefix-cache-ancestor-ttl SECS`, `--vram-state-offload` / `--no-vram-state-offload`, `--max-pin-ttl SECS`
 - **Vision:** `--vision DIR` / `--no-vision`, `--vision-mode auto|streaming|resident`, `--max-image-tiles N`, `--max-vision-pixels N`, `--max-images N`
 - **Generation & Sampling Defaults:** `--default-max-tokens N`, `--default-reasoning-effort off|low|medium|high|xhigh`, `--thinking-budget N`, `--default-temperature F`, `--default-top-p F`, `--default-min-p F`, `--default-top-k N`, `--default-repetition-penalty F`, `--max-stops N`
-- **Server, Security & Timeouts:** `--listen ADDR`, `--model NAME`, `--api-key KEY` (repeatable), `--cors-origin ORIGIN|off`, `--max-body-mib N`, `--queue-timeout SECS`, `--worker-timeout SECS`, `--boot-timeout SECS`, `--load-threads N`, `--exec-mode strict|fast`, `--lora SPEC`
+- **Server, Security & Timeouts:** `--listen ADDR`, `--model NAME`, `--api-key KEY` (repeatable), `--cors-origin ORIGIN|off`, `--max-body-mib N`, `--queue-timeout SECS` (bounds queue & blocking-pool admission wait without aborting active prefill), `--worker-timeout SECS`, `--boot-timeout SECS`, `--load-threads N`, `--exec-mode strict|fast`, `--lora SPEC`, `HDLAB_MAX_TOOLS` env (`1..=2048`, default `256`)
 
 ---
 

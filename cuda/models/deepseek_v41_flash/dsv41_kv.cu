@@ -1,3 +1,4 @@
+#include "dsv41_yarn.hpp"
 // SPDX-License-Identifier: Apache-2.0
 // Clean-room SM80+ CUDA vectorized paged FP8-E4M3FN + UE8M0 KV-cache
 // dequantize-and-gather kernel for DeepSeek-V4.1 sparse MLA & SWA prefill.
@@ -17,6 +18,8 @@
 // e == 0 (2^-127, FP32 subnormal) scale or subnormal products to zero.
 // Zero host-device synchronization: seq_lens / gather_lens stay on device.
 
+#include "dsv41_kv_batch.hpp"
+#include "core/bf16_tc_gemm.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -427,44 +430,13 @@ extern "C" int hdlab_dequantize_gather_k_hybrid_sm80(
 // ===========================================================================
 namespace {
 
-template <bool POS_I32, bool SLOT_I32, bool HYBRID = false>
-__global__ void hdlab_rope_quant_insert_fp4_sm80_kernel(
-    const uint16_t* __restrict__ latent,     // BF16 [num_tokens, 512]
-    const void* __restrict__ positions,      // [num_tokens] int64 or int32
-    const float* __restrict__ cos_sin,       // FP32 [max_pos, cos_stride]
-    uint8_t* __restrict__ kv_cache,          // uint8 [num_blocks, cache_block_size, 384]
-    const void* __restrict__ slot_mapping,   // [num_tokens] int64 or int32
-    int64_t cos_stride,
-    int64_t cache_stride,
-    int cache_block_size,
-    int compress_ratio,
-    int num_tokens,
-    uint8_t* __restrict__ hot_cache = nullptr,
-    const int32_t* __restrict__ blk_map = nullptr,
-    int write_cold = 1,
-    int hot_blocks = 0,
-    int cold_blocks = 0
-) {
-    const int warp_in_cta = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warps_per_cta = static_cast<int>(blockDim.x) >> 5;
-    const int t = static_cast<int>(blockIdx.x) * warps_per_cta + warp_in_cta;
-    if (t >= num_tokens) return;
-
-    int64_t slot = -1;
-    int64_t pos = -1;
-    if (lane == 0) {
-        slot = SLOT_I32
-            ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(slot_mapping)[t])
-            : reinterpret_cast<const int64_t*>(slot_mapping)[t];
-        pos = POS_I32
-            ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(positions)[t])
-            : reinterpret_cast<const int64_t*>(positions)[t];
-    }
-    slot = __shfl_sync(0xffffffffu, slot, 0);
-    pos = __shfl_sync(0xffffffffu, pos, 0);
-    if (slot < 0 || ((pos + 1LL) % compress_ratio) != 0LL) return;
-
+// One full warp per group, shared by scalar and multi-slot insert paths.
+template <bool HYBRID>
+__device__ __forceinline__ void insert_fp4_warp(
+    const uint16_t* latent, int t, int lane, int64_t slot, int64_t pos,
+    const float* cos_sin, int64_t cos_stride, uint8_t* kv_cache, int64_t cache_stride,
+    int cache_block_size, int compress_ratio, uint8_t* hot_cache = nullptr,
+    const int32_t* blk_map = nullptr, int write_cold = 1, int hot_blocks = 0, int cold_blocks = 0) {
     const int64_t blk = slot / cache_block_size;
     if constexpr (HYBRID) {
         if (cold_blocks > 0 && blk >= static_cast<int64_t>(cold_blocks)) return;
@@ -598,6 +570,49 @@ __global__ void hdlab_rope_quant_insert_fp4_sm80_kernel(
             page[s_off] = 0u;
         }
     }
+}
+
+template <bool POS_I32, bool SLOT_I32, bool HYBRID = false>
+__global__ void hdlab_rope_quant_insert_fp4_sm80_kernel(
+    const uint16_t* __restrict__ latent,     // BF16 [num_tokens, 512]
+    const void* __restrict__ positions,      // [num_tokens] int64 or int32
+    const float* __restrict__ cos_sin,       // FP32 [max_pos, cos_stride]
+    uint8_t* __restrict__ kv_cache,          // uint8 [num_blocks, cache_block_size, 384]
+    const void* __restrict__ slot_mapping,   // [num_tokens] int64 or int32
+    int64_t cos_stride,
+    int64_t cache_stride,
+    int cache_block_size,
+    int compress_ratio,
+    int num_tokens,
+    uint8_t* __restrict__ hot_cache = nullptr,
+    const int32_t* __restrict__ blk_map = nullptr,
+    int write_cold = 1,
+    int hot_blocks = 0,
+    int cold_blocks = 0
+) {
+    const int warp_in_cta = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warps_per_cta = static_cast<int>(blockDim.x) >> 5;
+    const int t = static_cast<int>(blockIdx.x) * warps_per_cta + warp_in_cta;
+    if (t >= num_tokens) return;
+
+    int64_t slot = -1;
+    int64_t pos = -1;
+    if (lane == 0) {
+        slot = SLOT_I32
+            ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(slot_mapping)[t])
+            : reinterpret_cast<const int64_t*>(slot_mapping)[t];
+        pos = POS_I32
+            ? static_cast<int64_t>(reinterpret_cast<const int32_t*>(positions)[t])
+            : reinterpret_cast<const int64_t*>(positions)[t];
+    }
+    slot = __shfl_sync(0xffffffffu, slot, 0);
+    pos = __shfl_sync(0xffffffffu, pos, 0);
+    if (slot < 0 || ((pos + 1LL) % compress_ratio) != 0LL) return;
+
+    insert_fp4_warp<HYBRID>(latent, t, lane, slot, pos, cos_sin, cos_stride, kv_cache, cache_stride,
+                            cache_block_size, compress_ratio, hot_cache, blk_map, write_cold,
+                            hot_blocks, cold_blocks);
 }
 
 template <bool VEC16>
@@ -976,7 +991,7 @@ extern "C" int hdlab_dequantize_gather_k_fp4_hybrid_sm80(
 #include <cmath>
 #include <cstdint>
 
-namespace hdlab_dspark_kv_sm80 {
+namespace hdlab_window_kv_sm80 {
 namespace {
 
 constexpr int kThreads = 64;  // 2 warps per token
@@ -1010,7 +1025,7 @@ __device__ __forceinline__ uint8_t f32_to_e4m3fn_rne(float v) {
 }
 
 template <bool FUSE_RMSNORM, bool FULL_MX = false>
-__global__ __launch_bounds__(kThreads) void dspark_kv_norm_rope_fp8_insert_kernel(
+__global__ __launch_bounds__(kThreads) void window_kv_norm_rope_fp8_insert_kernel(
     const __nv_bfloat16* __restrict__ kv_in_bf16,
     int64_t kv_row_stride_elems,
     const __nv_bfloat16* __restrict__ kv_norm_w_bf16,
@@ -1153,19 +1168,20 @@ __global__ __launch_bounds__(kThreads) void dspark_kv_norm_rope_fp8_insert_kerne
 
 }  // namespace
 
-} // namespace hdlab_dspark_kv_sm80
+} // namespace hdlab_window_kv_sm80
 namespace hdlab::dsv41 {
-using hdlab_dspark_kv_sm80::dspark_kv_norm_rope_fp8_insert_kernel;
+using hdlab_window_kv_sm80::window_kv_norm_rope_fp8_insert_kernel;
 int pack_window(const __nv_bfloat16* x, const __nv_bfloat16* norm, const int64_t* pos,
                 const float* table, uint8_t* packed, int m, cudaStream_t stream) {
-    if (!x || !norm || !pos || !table || !packed || m < 1 || m > 262144) return -1;
-    dspark_kv_norm_rope_fp8_insert_kernel<true, true><<<m, 64, 0, stream>>>(
-        x, 512, norm, packed, nullptr, pos, table, 1, m, 584, 262144, 1e-20f);
+    if (!x || !norm || !pos || !table || !packed || m < 1 || m > max_position) return -1;
+    window_kv_norm_rope_fp8_insert_kernel<true, true><<<m, 64, 0, stream>>>(
+        x, 512, norm, packed, nullptr, pos, table, 1, m, 584, max_position, 1e-20f);
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 }
 
-namespace hdlab_dspark_kv_sm80 {
+#if HDLAB_DSV41_DRAFTER
+namespace hdlab_window_kv_sm80 {
 extern "C" int sm80_dspark_kv_norm_rope_fp8_insert(
     const void* kv_in_bf16,
     int64_t kv_row_stride_elems,
@@ -1193,7 +1209,7 @@ extern "C" int sm80_dspark_kv_norm_rope_fp8_insert(
     }
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (kv_norm_w_bf16_opt != nullptr) {
-        dspark_kv_norm_rope_fp8_insert_kernel<true><<<n_ctx, kThreads, 0, stream>>>(
+        window_kv_norm_rope_fp8_insert_kernel<true><<<n_ctx, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(kv_in_bf16),
             kv_row_stride_elems,
             static_cast<const __nv_bfloat16*>(kv_norm_w_bf16_opt),
@@ -1207,7 +1223,7 @@ extern "C" int sm80_dspark_kv_norm_rope_fp8_insert(
             max_cos_pos,
             eps);
     } else {
-        dspark_kv_norm_rope_fp8_insert_kernel<false><<<n_ctx, kThreads, 0, stream>>>(
+        window_kv_norm_rope_fp8_insert_kernel<false><<<n_ctx, kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(kv_in_bf16),
             kv_row_stride_elems,
             nullptr,
@@ -1224,7 +1240,8 @@ extern "C" int sm80_dspark_kv_norm_rope_fp8_insert(
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
-}  // namespace hdlab_dspark_kv_sm80
+}  // namespace hdlab_window_kv_sm80
+#endif
 
 // SPDX-License-Identifier: Apache-2.0
 // HDLAB v10.1 (OPT-2): Fused SM80 TP-local greedy argmax + 16B packet pack + post-AllGather reduce.
@@ -2984,3 +3001,217 @@ extern "C" int sm80_pld_suffix_override(
 }
 
 }  // namespace hdlab_argmax_sm80
+
+namespace hdlab::dsv41 {
+namespace comp_detail {
+
+// Use the same unsplit K reduction as Compressor::prepare, including when
+// several short segments together cross the common decode dispatch threshold.
+template <class T>
+void project_batch(cudaStream_t st, const BFloat* w, const BFloat* x, int m, int n, int k, T* out) {
+    int tiles = ((m + 63) / 64) * (n / 64);
+    bf16_tc::detail::prefill<64, 64, 256, T, false><<<tiles, 256, 0, st>>>(w, nullptr, x, m, n, k, out);
+}
+
+template <int N>
+__device__ BFloat normalize(float x, const BFloat* w) {
+    __shared__ float sum[N];
+    int d = threadIdx.x;
+    sum[d] = x * x;
+    for (int stride = N / 2; stride; stride /= 2) {
+        __syncthreads();
+        if (d < stride) sum[d] += sum[d + stride];
+    }
+    __syncthreads();
+    return BFloat(x * rsqrtf(sum[0] / N + 1e-20f) * float(w[d]));
+}
+
+// Group outputs occupy the front of each segment so an existing at_row()
+// view can commit any prefix. Zero the gaps for the single dense wk launch.
+__global__ void pool_batch(CompressionScratch scratch, const BFloat* norm, int ratio,
+                           const BatchCompSlot* slots, int count) {
+    int row = blockIdx.x, d = threadIdx.x;
+    const auto& s = owner(slots, count, row);
+    int g = row - s.row_start;
+    if (unsigned(g) >= unsigned(s.length)) {
+        scratch.latent[int64_t(row) * 512 + d] = BFloat(0.f);
+        return;
+    }
+    if (!d) {
+        int visible = comp_detail::visible(s, ratio, g);
+        scratch.visible[row] = visible;
+        if (s.visible_out_ptr) s.visible_out_ptr[g] = visible;
+        scratch.positions[row] = (s.pos_start / ratio + g) * ratio;
+    }
+    BFloat v = BFloat(0.f);
+    if (g < groups(s, ratio)) {
+        float x = pooled(s, ratio, g, d, scratch.kv, scratch.score);
+        v = normalize<512>(float(BFloat(x)), norm);
+    }
+    scratch.latent[int64_t(row) * 512 + d] = v;
+}
+
+__device__ void pack_index(uint8_t* data, int size, int slot, float v) {
+    int d = threadIdx.x;
+    auto page = data + page_byte_offset(slot / size, size, 68);
+    float peak = fabsf(v);
+    for (int i = 16; i; i /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, i));
+    int e = int(ceilf(log2f(fmaxf(peak, 6 * 0x1p-126f) * (1.f / 6))));
+    int code = kvd_f32_to_e2m1(ldexpf(v, -e));
+    int other = __shfl_xor_sync(0xffffffff, code, 1);
+    if (!(d & 1)) page[64LL * (slot % size) + d / 2] = code | (other << 4);
+    if (!(d % 32)) page[64LL * size + 4LL * (slot % size) + d / 32] = 127 + e;
+}
+
+__global__ void insert_batch(CompressionScratch scratch, const BFloat* norm, const float* rope,
+                             int ratio, const BatchCompSlot* slots, int count, bool fused) {
+    int row = blockIdx.x, d = threadIdx.x;
+    const auto& s = owner(slots, count, row);
+    int g = row - s.row_start;
+    if (unsigned(g) >= unsigned(s.length)) return;
+    // The pool launch has retired all reads of the old carry, including
+    // when the same segment consumes and replaces it in one step.
+    if (!g && s.length > 0 && s.commit_or_preview_flag == CompAction::Commit)
+        for (int i = d; i < 512; i += 128)
+            update_carry(s, ratio, s.length, scratch.kv, scratch.score, i);
+    if (g >= groups(s, ratio)) return;
+
+    int group = s.pos_start / ratio + g;
+    int pos = group * ratio;
+    int slot = physical(s, group);
+    auto key = scratch.key + int64_t(row) * 128;
+    float v = float(normalize<128>(float(key[d]), norm));
+    if (d >= 64) {
+        float other = __shfl_xor_sync(0xffffffff, v, 1);
+        const float* cs = rope + int64_t(pos) * 64 + (d - 64) / 2;
+        float a = (d & 1) ? other : v, b = (d & 1) ? v : other;
+        v = float(BFloat(rotate_key(a, b, cs[0], cs[32], d & 1, fused)));
+    }
+    key[d] = BFloat(v);
+    if (!d) {
+        scratch.slots[row] = slot;
+        scratch.positions[row] = pos + ratio - 1;
+    }
+    if (slot < 0) return;
+    pack_index(s.index_pages_ptr, s.page_size, slot, v);
+    if (d < 32)
+        insert_fp4_warp<false>(reinterpret_cast<const uint16_t*>(scratch.latent), row, d,
+                               slot, pos + ratio - 1, rope, 64, s.key_pages_ptr,
+                               384LL * s.page_size, s.page_size, ratio);
+}
+
+// Compact RoPE uses the completing row of each group. Keep the
+// absolute-position kernel above unchanged for callers with full tables.
+__global__ void insert_live_batch(CompressionScratch scratch, const BFloat* norm, const float* rope,
+                             int ratio, const BatchCompSlot* slots, int count, bool fused) {
+    int row = blockIdx.x, d = threadIdx.x;
+    const auto& s = owner(slots, count, row);
+    int g = row - s.row_start;
+    if (unsigned(g) >= unsigned(s.length)) return;
+    // The pool launch has retired all reads of the old carry, including
+    // when the same segment consumes and replaces it in one step.
+    if (!g && s.length > 0 && s.commit_or_preview_flag == CompAction::Commit)
+        for (int i = d; i < 512; i += 128)
+            update_carry(s, ratio, s.length, scratch.kv, scratch.score, i);
+    if (g >= groups(s, ratio)) return;
+
+    int group = s.pos_start / ratio + g;
+    int pos = s.row_start + group_end_row(s.pos_start, g, ratio);
+    int slot = physical(s, group);
+    auto key = scratch.key + int64_t(row) * 128;
+    float v = float(normalize<128>(float(key[d]), norm));
+    if (d >= 64) {
+        float other = __shfl_xor_sync(0xffffffff, v, 1);
+        const float* cs = rope + int64_t(pos) * 64 + (d - 64) / 2;
+        float a = (d & 1) ? other : v, b = (d & 1) ? v : other;
+        v = float(BFloat(rotate_key(a, b, cs[0], cs[32], d & 1, fused)));
+    }
+    key[d] = BFloat(v);
+    if (!d) {
+        scratch.slots[row] = slot;
+        scratch.positions[row] = pos + ratio - 1;
+    }
+    if (slot < 0) return;
+    pack_index(s.index_pages_ptr, s.page_size, slot, v);
+    if (d < 32)
+        insert_fp4_warp<false>(reinterpret_cast<const uint16_t*>(scratch.latent), row, d,
+                               slot, pos, rope, 64, s.key_pages_ptr,
+                               384LL * s.page_size, s.page_size, 1);
+}
+
+__global__ void finish_batch(CompressionScratch scratch, const BatchCompSlot* slots, const int* accepted) {
+    const auto& s = slots[blockIdx.x];
+    if (s.length <= 0) return;
+    if (s.commit_or_preview_flag != CompAction::Preview) return;
+    int n = accepted[blockIdx.x];
+    if (unsigned(n) <= unsigned(s.length))
+        update_carry(s, 2, n, scratch.kv, scratch.score, threadIdx.x);
+}
+} // namespace comp_detail
+
+int compress_batch(const BFloat* x, int rows, CompressionWeights w, CompressionScratch s,
+                   const float* rope, int ratio, const BatchCompSlot* slots, int count, cudaStream_t st, bool compact) {
+    if (!x || !slots || count <= 0 || rows <= 0 || rows > max_position || !rope ||
+        (ratio != 1 && ratio != 2) || !w.kv || !w.norm || !w.wk || !w.k_norm ||
+        !s.kv || !s.latent || !s.key || !s.visible || !s.positions || !s.slots ||
+        (ratio == 2 && (!w.gate || !s.score))) return -1;
+    if ((uintptr_t(x) & 15u) || (uintptr_t(w.kv) & 15u) || (uintptr_t(w.wk) & 15u) ||
+        (uintptr_t(s.latent) & 15u) || (ratio == 2 && (uintptr_t(w.gate) & 15u)) ||
+        (uintptr_t(rope) & 3u)) return -1;
+    if (ratio == 2)
+        bf16_tc::detail::prefill_pair<<<dim3(8 * ((rows+63)/64), 2),256,0,st>>>(
+            w.kv, w.gate, x, rows, 512, 5120, s.kv, s.score);
+    else comp_detail::project_batch(st, w.kv, x, rows, 512, 5120, s.kv);
+    comp_detail::pool_batch<<<rows, 512, 0, st>>>(s, w.norm, ratio, slots, count);
+    comp_detail::project_batch(st, w.wk, s.latent, rows, 128, 512, s.key);
+    if (compact)
+        comp_detail::insert_live_batch<<<rows, 128, 0, st>>>(s, w.k_norm, rope, ratio, slots, count,
+                                                            fast_projection() && !(uintptr_t(s.key) & 3));
+    else comp_detail::insert_batch<<<rows, 128, 0, st>>>(s, w.k_norm, rope, ratio, slots, count,
+                                                   fast_projection() && !(uintptr_t(s.key) & 3));
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+int finish_comp_batch(CompressionScratch scratch, int ratio, const BatchCompSlot* slots,
+                      int count, const int* accepted, cudaStream_t st) {
+    if (!slots || count <= 0 || !accepted || (ratio != 1 && ratio != 2)) return -1;
+    if (ratio == 1) return 0;
+    if (!scratch.kv || !scratch.score) return -1;
+    comp_detail::finish_batch<<<count, 512, 0, st>>>(scratch, slots, accepted);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+} // namespace hdlab::dsv41
+
+namespace hdlab::dsv41 {
+// The input IDs include the SWA prefix. Preserve ordering, holes, repeated
+// keys and the original FP4 decoder's BF16 rounding.
+__global__ void gather_top_kernel(Pages pages, const int* top, int width, int win,
+                                  BFloat* dense, int* remap) {
+    int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    int id = top[i] - win;
+    int page = unsigned(id) < unsigned(width) ? pages.table[id / pages.size] : -1;
+    bool valid = unsigned(page) < unsigned(pages.count);
+    if (!lane) remap[i] = valid ? win + i : -1;
+    if (!valid) return;
+    int row = id % pages.size;
+    auto block = pages.data + size_t(page) * pages.size * 384;
+    auto src = block + row * 352;
+    auto dst = reinterpret_cast<uint32_t*>(dense + size_t(win + i) * 512 + lane * 16);
+    if (lane < 28) {
+        float hs = kvd_e4m3fn_pos_to_f32(block[352 * pages.size + row * 32 + lane]) * .5f;
+        uint2 raw = reinterpret_cast<const uint2*>(src)[lane];
+        uint32_t v[8];
+        kvd_dequant_fp4_word(raw.x, hs, v);
+        kvd_dequant_fp4_word(raw.y, hs, v + 4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = v[j];
+    } else {
+        auto tail = reinterpret_cast<const uint4*>(src + 224 + (lane - 28) * 32);
+        reinterpret_cast<uint4*>(dst)[0] = tail[0];
+        reinterpret_cast<uint4*>(dst)[1] = tail[1];
+    }
+}
+void gather_top_rows(Pages p, const int* top, int width, int win, int n, BFloat* dst, int* ids, cudaStream_t st) {
+    gather_top_kernel<<<n * 64, 256, 0, st>>>(p, top, width, win, dst, ids);
+}
+} // namespace hdlab::dsv41

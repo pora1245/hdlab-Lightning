@@ -2928,7 +2928,7 @@ __device__ __forceinline__ uint32_t pack_bf16x2_u32(float x, float y) {
 // Uses mma.sync.m16n8k16 (M=16 Q heads sharing 1 KV head, BN=16 tokens/warp/iter).
 // 1 CTA (4 warps = 128 threads) per (kv_head, row). Reuses K/V 16x across Q heads!
 template<class OutT = __nv_bfloat16>
-__global__ __launch_bounds__(128, 2)
+__global__ __launch_bounds__(128, 4)
 void gqa_attn_gated_tc16_kernel(const __nv_bfloat16* __restrict__ q,
                                 const __nv_bfloat16* __restrict__ gate,
                                 const __nv_bfloat16* __restrict__ kv_pool,

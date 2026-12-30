@@ -11,10 +11,13 @@ use hdlab_sys::files::FileExt;
 use hdlab_sys::{ModelCapsC, OffloadC};
 use std::fs::File;
 
+// @card model_gemma4
 fn gemma4_ring_bytes(chunk_tokens: u32) -> u64 {
     50 * 2 * (1023 + u64::from(chunk_tokens.max(32))) * 16 * 256 * 2
 }
+// @end
 
+// @card model_muse_glimmer15
 /// Exact packed SWA + DFlash-2 state-ring extent (including 256B header)
 /// for Glimmer 1.5 profiles. Matches `glimmer15_driver.cu::bundle_layout`.
 pub fn glimmer_state_bytes(profile: &hdlab_core::planner::Profile) -> Result<u64> {
@@ -50,6 +53,7 @@ pub fn glimmer_state_bytes(profile: &hdlab_core::planner::Profile) -> Result<u64
 pub fn glimmer_state_slot_stride(profile: &hdlab_core::planner::Profile) -> Result<u64> {
     hdlab_core::planner::align(glimmer_state_bytes(profile)?, 4096)
 }
+// @end
 
 /// Sparse memfd slot pool for 2-tier VRAM prefix cache state rings (SWA + draft).
 /// Global KV pages remain zero-copy in VRAM; only the state ring occupies host RAM.
@@ -149,31 +153,43 @@ impl StatePool {
 pub fn mapping_budget(profile: &hdlab_core::planner::Profile, slots: u32) -> Result<u64> {
     use hdlab_core::planner::{GIB, align};
     let kv = crate::profile::profile_kv(profile)?;
+    // @card model_deepseek_v41_flash
     if profile.deepseek_v41() {
-        // Three complete rank images, including 128 rows of every ring and carry.
-        return Ok(2 * u64::from(slots) * 3 * ((4 << 20) + CONTEXT * 1152));
+        // Each rank serializes its own rings, carry and padded KV pages.
+        let rank_image = (4 << 20) + CONTEXT * align(kv.target, 64)?;
+        return rank_image
+            .checked_mul(u64::from(profile.tp))
+            .and_then(|bytes| bytes.checked_mul(2 * u64::from(slots)))
+            .context("DeepSeek checkpoint mapping overflow");
     }
+    // @end
+    // @card model_gemma4
     if profile.gemma4() {
         let ring = gemma4_ring_bytes(profile.chunk_tokens);
         return (4096 + ring + 2048 * 64 * kv.target)
             .checked_mul(2 * u64::from(slots))
             .context("Gemma checkpoint mapping overflow");
     }
+    // @end
+    // @card model_muse_glimmer15
     if profile.glimmer() {
         let state = glimmer_state_bytes(profile)?;
         return (state + 2048 * 64 * kv.target)
             .checked_mul(2 * u64::from(slots))
             .context("Glimmer checkpoint mapping overflow");
     }
+    // @end
     let ceiling = profile.available_bytes.unwrap_or(80 * GIB);
     let ranks = profile.tp;
     // The recurrent state is resident for every slot. Include one draft
     // ring image and space for serialized state and page headers.
+    // @card capability_drafter
     let draft = if profile.dspark() && profile.draft != "dflash2" {
         crate::dspark::dspark_ring_bytes(1, profile.execution.draft_window_cap)?
     } else {
         0
     };
+    // @end let draft = 0;
     let state = (ceiling / u64::from(slots.max(1)))
         .checked_add(draft)
         .and_then(|n| n.checked_add(4096))
@@ -331,6 +347,15 @@ impl Bundles {
             self.stage(path, op.shm_bytes, offset, bytes, true)?;
         }
         Ok((offset, bytes))
+    }
+
+    /// A failed SAVE may have written any part of the requested extent.
+    /// Preserve the old tail until a successful completion can punch it.
+    pub fn mark_dirty(&mut self, index: u64, bytes: u64) -> Result<()> {
+        let slot = usize::try_from(index)?;
+        ensure!(slot < self.allocated.len(), "checkpoint slot out of range");
+        self.allocated[slot] = self.allocated[slot].max(bytes);
+        Ok(())
     }
 
     pub fn complete(
@@ -615,5 +640,20 @@ fn state_pool_reclaim_punches_memfd_pages() -> Result<()> {
     assert_eq!(file.metadata()?.blocks() * 512, 0);
     assert!(pool.begin_reclaim(1)?.is_none());
     assert_eq!(pool.slot_offset(1)?, off1);
+    Ok(())
+}
+
+#[test]
+fn deepseek_mapping_scales_with_actual_ranks() -> Result<()> {
+    let mut p = hdlab_core::planner::Profile::load(include_str!(
+        "../../../configs/deepseek_v41_fitq20_tp2.toml"
+    ))?;
+    for ranks in 1..=4 {
+        p.tp = ranks;
+        assert_eq!(
+            mapping_budget(&p, 32)?,
+            2 * 32 * u64::from(ranks) * ((4 << 20) + 1_048_576 * 1152)
+        );
+    }
     Ok(())
 }

@@ -6,7 +6,7 @@ build_dir=$(mktemp -d /tmp/hdlab-core.XXXXXXXX)
 trap 'rm -r -- "$build_dir"' EXIT
 
 flags=(-std=c++20 -Wall -Wextra -Werror -ffp-contract=off -Iinclude -Icuda)
-modules=(static_arena staging_ring verify_rollback sampling_ops tap_vision_hooks)
+modules=(green_context static_arena staging_ring verify_rollback sampling_ops tap_vision_hooks)
 for module in "${modules[@]}"; do
     "${CXX:-g++}" "${flags[@]}" -c "cuda/core/$module.cpp" -o "$build_dir/$module.o"
 done

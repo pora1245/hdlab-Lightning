@@ -472,7 +472,7 @@ template<class Shape,unsigned T,Code Fixed,bool Bucketed = false,bool TailGu = B
 template<class Shape,unsigned T,Code Fixed,bool Bucketed = false,bool TailGu = Bucketed,bool FastRs = false>
 #endif
 __global__ __launch_bounds__((stream_tail<Shape,T,Fixed,Bucketed> ? 256 : Stage<T>::threads),
-                            hdlab::sm90_relax_blocks(stream_tail<Shape,T,Fixed,Bucketed> ? 4 : T == 8 ? 3 : 512/Stage<T>::threads, 2))
+                            hdlab::sm90_relax_blocks(stream_tail<Shape,T,Fixed,Bucketed> ? 4 : 512/Stage<T>::threads, 2))
 void routed_kernel(const ExpertDesc* table,const Route* routes,Queue* queue,
                    unsigned slots,RhtRows rows,MatrixView output,bool gu
 #if HDLAB_FAST_FMAD
@@ -577,6 +577,12 @@ void routed_kernel(const ExpertDesc* table,const Route* routes,Queue* queue,
         const unsigned lanes = w.layout.lanes(tile);
         const uint8_t* w_base = w_data + uint64_t(tile) * 32ull * k_tiles * w_words * 4ull;
 
+        // Keep the slice descriptor out of the unrolled dequantization loop.
+        __shared__ unsigned saved_base;
+        if constexpr (T == 8) {
+            if (!tid) saved_base = part.base;
+            __syncthreads();
+        }
         Acc d[T / 8u][J]{};
         if constexpr (Fixed != Code::invalid) {
             rk_accumulate<Fixed, T>(stage, w_base, k_tiles, lanes, x_src, n_rows, d);
@@ -587,6 +593,7 @@ void routed_kernel(const ExpertDesc* table,const Route* routes,Queue* queue,
             dispatch_code<OtherOnly>(runtime_code, compute);
         }
 
+        if constexpr (T == 8) part.base = saved_base;
         // Hoist FP16 row scales and output sign bits across all slices of this pass.
         const unsigned w_rows = w.layout.rows;
         const unsigned rot_out = w.rot_out;
@@ -1091,7 +1098,23 @@ __device__ __forceinline__ float2 rs_scales(const uint8_t* scales, unsigned row)
 
 // Each live row reserves M_CTA ints. Full pairs share an interleaved
 // int4 layout and odd tails use int2. All row starts are 16-byte aligned,
-// and the four planes occupy exactly slots * Shape::hidden int32s.
+// and the four planes precede the output in scratch. Callers with a
+// dedicated split layout also reserve counter space after the tasks.
+template<class Shape>
+struct SplitLayout : Shape {
+    static constexpr unsigned partial_words = 4*Shape::expert_width;
+    static constexpr unsigned counter_bytes = Shape::gu_chunks*sizeof(unsigned);
+    static constexpr unsigned queue_stride = sizeof(unsigned) + sizeof(Task) + counter_bytes;
+};
+
+// Ordinary callers reuse the down buffer and the prefill lists. A caller
+// opting into SplitLayout provisions both regions independently.
+template<class Shape>
+inline constexpr bool split_fits = Shape::hidden >= 4*Shape::expert_width &&
+    Shape::gu_chunks*sizeof(unsigned) <= lists*sizeof(uint16_t);
+template<class Shape>
+inline constexpr bool split_fits<SplitLayout<Shape>> = true;
+
 template<class Shape>
 __device__ __forceinline__ int2* rs_partial(MatrixView output, unsigned slots,
         unsigned plane, unsigned chunk, unsigned row) {
@@ -1114,7 +1137,7 @@ __device__ __forceinline__ void rs_job(const ExpertDesc* table, const Route* rou
     static_assert(T == 8 || T == 16);
     static_assert(T != 0 && Shape::expert_width % M_CTA == 0 && Shape::hidden % M_CTA == 0);
     static_assert(T != 0 && 65535ull * (Shape::hidden + 63u) <= INT32_MAX);
-    static_assert(!Adaptive || (Shape::hidden == 4*Shape::expert_width && Shape::hidden%128 == 0));
+    static_assert(!Adaptive || (split_fits<Shape> && Shape::hidden%128 == 0));
     constexpr unsigned Slices = T / 8u;
     constexpr unsigned Width = Gu ? Shape::expert_width : Shape::hidden;
     const unsigned chunk = blockIdx.x;
@@ -1237,7 +1260,7 @@ __device__ __forceinline__ void rs_job(const ExpertDesc* table, const Route* rou
 
         if constexpr (Gu) {
             if (Split) {
-                // Both callers lay out dbuf immediately before mid. Down only
+                // The partials may alias the down buffer. Down only
                 // starts after this kernel and the intermediate quantization.
 #pragma unroll
                 for (unsigned i = 0; i < Slices; ++i) {
@@ -1454,8 +1477,7 @@ void routed_stream_kernel(const ExpertDesc* table, const Route* routes, Queue* q
     // Split gate/up and then K only when needed to fill a resident wave.
     // A split job list occupies at most two waves. Cover the unsplit list
     // too so adaptive GU never carries grid-stride state across the K loop.
-    constexpr bool adaptive = Decode && Gu && Shape::hidden == 4*Shape::expert_width &&
-                              Shape::gu_chunks*sizeof(unsigned) <= lists*sizeof(uint16_t);
+    constexpr bool adaptive = Decode && Gu && split_fits<Shape>;
     if constexpr (adaptive) {
 #if HDLAB_FAST_FMAD
         // Grid Y also covers the unsplit list. Never drop the second half

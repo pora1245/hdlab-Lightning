@@ -23,6 +23,7 @@ int main(int argc, char **argv) try {
         prompt.push_back(token);
     require(!prompt.empty() && prompt.size() <= 2048, "expected 1..2048 input IDs");
     Options opt{argv[1], argv[2], hdlab::TableMode::NvmeCache};
+    opt.device_ids = {0, 1, 2};
     opt.enable_dspark = true;
     opt.debug_check_rank_determinism = true;
     Engine engine(opt);

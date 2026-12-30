@@ -51,7 +51,7 @@ without writing files using the following command. Omitting `--check`
 explicitly regenerates both tables.
 
 ```sh
-python3 -B tests/vectors_src/extract_codes.py $HDLAB_REFS/fitq10/codes_fitq10.json --check
+python3 -B tests/vectors_src/extract_codes.py /dev/shm/hdlab-sportscar-ram/refs/fitq10/codes_fitq10.json --check
 ```
 
 ## Model vectors

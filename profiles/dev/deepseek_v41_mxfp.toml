@@ -1,0 +1,12 @@
+[model]
+enabled = ["deepseek_v41_flash"]
+
+[quant]
+enabled = []
+
+[capabilities]
+vision = false
+drafter_binding = "off"
+
+[compile_defines]
+HDLAB_DSV41_QUANT_MXFP = true

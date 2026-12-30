@@ -1,0 +1,15 @@
+[model]
+enabled = ["qwen38_fn", "qwen4_35b", "deepseek_v41_flash", "muse_glimmer15", "gemma4"]
+optional = ["glm53_flash"]
+
+[quant]
+enabled = ["fitq10", "fitq20"]
+
+[capabilities]
+vision = true
+drafter_binding = "dynamic"
+
+[compile_defines]
+HDLAB_DSV41_QUANT_FITQ20 = true
+HDLAB_DSV41_QUANT_MXFP = true
+# Experimental DeepSeek features (e.g., DCP) stay opt-in via -DHDLAB_DSV41_EXPERIMENTAL=ON.

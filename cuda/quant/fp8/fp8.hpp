@@ -1,9 +1,7 @@
 #pragma once
 
-// Keep the comparison codec on the host. Even an opt-in build must never
-// instantiate these KV helpers for sm_80.
-#if !defined(__CUDA_ARCH__) || \
-    (defined(HDLAB_ENABLE_HW_FP8_KV) && HDLAB_ENABLE_HW_FP8_KV && __CUDA_ARCH__ >= 890)
+// Host comparison codec only.
+#ifndef __CUDA_ARCH__
 #include "hdlab/model_descriptor.hpp"
 #include "quant/fp8/weights.hpp"
 #include <span>

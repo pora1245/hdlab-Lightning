@@ -198,7 +198,7 @@ __device__ __forceinline__ uint32_t eval_step_quad_s8(uint32_t w0, uint32_t w1,
         }
     } else if constexpr (g.mode_id == ModeId::Q3) {
         const uint32_t Bw = st * K1(ph);
-        cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+        cw = detail::q3_nibble_sum(A, Bw);
     } else if constexpr (g.mode_id == ModeId::Q4) {
         const uint32_t Bw = st * K1(ph);
         cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
@@ -340,7 +340,7 @@ struct LaneDecodePlan {
         } else if constexpr (g.mode_id == ModeId::Q3) {
             const uint32_t A = st * k0;
             const uint32_t Bw = st * k1;
-            cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+            cw = detail::q3_nibble_sum(A, Bw);
         } else if constexpr (g.mode_id == ModeId::Q4) {
             const uint32_t A = st * k0;
             const uint32_t Bw = st * k1;

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/platform_os.hpp"
-#include "quant/fitq10/canonical_json.hpp"
+#include <stdexcept>
 #include <algorithm>
 #include <charconv>
 #include <cstdint>

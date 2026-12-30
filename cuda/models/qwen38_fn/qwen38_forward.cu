@@ -2470,7 +2470,7 @@ bool run_exact(void* stream,unsigned count,const Exact& op,Workspace work = {},b
         if (op.w.cols == 2560 && !(op.w.rows&127) && !(count&63) && !(uintptr_t(op.y)&15) &&
             tc64_tiles >= 4ull*split.sms) {
             const dim3 wide(op.w.rows/128,count/64);
-            if (single) exact_prefill_tile_kernel<2560,false,true><<<wide,128,0,st>>>(op,count);
+            if (single) exact_prefill_tile_kernel<2560,false,true><<<dim3(op.w.rows/64,count/64),128,0,st>>>(op,count);
             else exact_bf16_tc_128_kernel<64,2560,true><<<wide,256,0,st>>>(op,count);
             return cudaGetLastError() == cudaSuccess;
         }

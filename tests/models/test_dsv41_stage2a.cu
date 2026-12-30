@@ -91,7 +91,7 @@ void test_engram(string dir, string oracle) {
         for (auto mode : {TableMode::Hybrid, TableMode::Ram}) {
             bool rejected = false;
             try {
-                EngramTables guard(dir, m, mode, 2ull << 30, true);
+                EngramTables guard(dir, m, std::array{0, 1, 2}, mode, 2ull << 30, true);
             } catch (const std::runtime_error& e) {
                 rejected = string(e.what()).find("locked memory limit") != string::npos;
             }
@@ -100,7 +100,7 @@ void test_engram(string dir, string oracle) {
         printf("Strict mlock hybrid and RAM rejected before allocation at memlock=%llu B\n",
                (unsigned long long)limit.rlim_cur);
     }
-    EngramTables tables(dir, m, TableMode::NvmeCache);
+    EngramTables tables(dir, m, std::array{0, 1, 2}, TableMode::NvmeCache);
     GPU(cudaSetDevice(0));
     for (int l : {14, 1}) {
         tables.broadcast(l, masked, 1, targets);

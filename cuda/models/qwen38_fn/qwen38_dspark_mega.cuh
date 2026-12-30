@@ -323,7 +323,7 @@ __device__ __forceinline__ void dense(Stage& s,const Weight& w,sm::RhtRows x,
     }
 }
 
-static __global__ void head_project(const __grid_constant__ Weight w,FastOptions opt,
+static __global__ __launch_bounds__(128, 4) void head_project(const __grid_constant__ Weight w,FastOptions opt,
                                     void* scratch,float* dst,const ProposeParams* params) {
     if (params && params->skip) return;
     __shared__ Stage stage;

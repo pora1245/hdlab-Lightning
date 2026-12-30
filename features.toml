@@ -1,18 +1,31 @@
 [build]
 cuda_arch = "80-real"
-rust_version = "1.100.1"
+default_profile = "dev/all"
 
+# Cargo keys map to native component names. Profiles select the enabled set.
 [features]
-model_qwen38_fn = true
-model_qwen4_35b = true
-model_glm53_flash = false
-model_deepseek_v41_flash = true
-model_muse_glimmer15 = true
-model_gemma4 = true
-quant_fitq10 = true
-quant_fitq20 = true
-quant_gguf_compat = false
-capability_vision = true
-capability_drafter = true
-# Policy sentinel only. Never generate a build switch or route for this key.
-anthropic_api = false
+model_qwen38_fn = "MODEL_QWEN38"
+model_qwen4_35b = "MODEL_QWEN4_35B"
+model_glm53_flash = "MODEL_GLM53"
+model_deepseek_v41_flash = "MODEL_DEEPSEEK_V41"
+model_muse_glimmer15 = "MODEL_MUSE_GLIMMER15"
+model_gemma4 = "MODEL_GEMMA4"
+quant_fitq10 = "QUANT_FITQ10"
+quant_fitq20 = "QUANT_FITQ20"
+capability_vision = "VISION"
+capability_drafter = "DRAFTER"
+
+[requires]
+model_glm53_flash = "cuda/models/glm53_flash/CMakeLists.txt"
+
+[switches]
+HDLAB_DSV41_QUANT_FITQ20 = "HDLAB_ENABLE_QUANT_FITQ20"
+HDLAB_DSV41_QUANT_MXFP = ""
+HDLAB_DSV41_DRAFTER = "HDLAB_ENABLE_DRAFTER"
+HDLAB_DSV41_EXPERIMENTAL = ""
+
+[owners]
+HDLAB_DSV41_QUANT_FITQ20 = "model_deepseek_v41_flash"
+HDLAB_DSV41_QUANT_MXFP = "model_deepseek_v41_flash"
+HDLAB_DSV41_DRAFTER = "model_deepseek_v41_flash"
+HDLAB_DSV41_EXPERIMENTAL = "model_deepseek_v41_flash"

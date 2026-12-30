@@ -48,6 +48,7 @@
 // The legacy export ignores its workspace argument for every M.
 
 #include "dsv41_plan.hpp"
+#include "dsv41_ops.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <atomic>
@@ -139,7 +140,11 @@ __device__ __forceinline__ float lds_f32(uint32_t smem_addr) {
 }
 
 
-inline int sm_count() { return hdlab::dsv41::min_sm_count; }
+inline int sm_count() {
+    if (!hdlab::dsv41::fast_projection()) return hdlab::dsv41::runtime_group_min_sm();
+    int dev;
+    return cudaGetDevice(&dev) == cudaSuccess ? hdlab::dsv41::device_sms(dev) : 0;
+}
 
 // One-time (per device ordinal, per kernel instantiation) opt-in to > 48 KiB dynamic SMEM.
 // cudaFuncSetAttribute acts on the CURRENT device's context only, so the "done" bit is kept per device;
@@ -389,6 +394,12 @@ woa_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w, c
             const __nv_bfloat162 o = __floats2bfloat162_rn(sum.x, sum.y);
             const int n = r0 + (wn * NT + j) * 8 + 2 * t;
             __nv_bfloat16* dst = optr + (i * 2 + h) * O8 + n;
+            if constexpr (WK == 4 && XP == 1 && MT == 1 && S >= 2) {
+                if (n + 1 < r1 && !(uintptr_t(dst) & 3)) {
+                    *reinterpret_cast<__nv_bfloat162*>(dst) = o;
+                    continue;
+                }
+            }
             if (n < r1) dst[0] = o.x;
             if (n + 1 < r1) dst[1] = o.y;
         }
@@ -786,12 +797,18 @@ int64_t bigm_ws(int M, int G, int R, int D, int requested) {
 inline int run_single(const void* x, const void* w_u8, const void* scale, void* out, int M, int G, int R, int D,
                       cudaStream_t stream) {
     int rc = -1;
+    // Keep two weight chunks in flight even for a full M16 tile. Four
+    // K warps reduce the cross-warp gather and let multiple slabs reside.
+    if (hdlab::dsv41::fast_projection() && M <= 16 && D % (64 * 4) == 0) {
+        if (M <= 8) return launch_small<4, 3, 1, 1>(x, w_u8, scale, out, M, G, R, D, stream);
+        return launch_small<4, 2, 1, 0>(x, w_u8, scale, out, M, G, R, D, stream);
+    }
     if (M <= 8) rc = launch_small<8, 2, 0, 1>(x, w_u8, scale, out, M, G, R, D, stream);
     else if (M <= 16) rc = launch_small<16, 1, 1, 0>(x, w_u8, scale, out, M, G, R, D, stream);
     else if (M <= 32) rc = launch<2, 3, 1, 16, 1, 1, 0>(x, w_u8, scale, out, M, G, R, D, 4, stream);
     else if (M <= 48) rc = launch<1, 4, 2, 8, 1, 1, 0>(x, w_u8, scale, out, M, G, R, D, 4, stream);
-    else if (M <= 96) rc = launch<3, 5, 1, 8, 1, 1, 0>(x, w_u8, scale, out, M, G, R, D, 4, stream);
-    else rc = launch<3, 5, 1, 4, 1, 1, 0>(x, w_u8, scale, out, M, G, R, D, 8, stream);
+    else if (M <= 96) rc = launch<2, 3, 1, 8, 1, 1, 0>(x, w_u8, scale, out, M, G, R, D, 4, stream);
+    else rc = launch<2, 3, 1, 4, 1, 1, 0>(x, w_u8, scale, out, M, G, R, D, 8, stream);
     if (rc >= 0) return rc;
     return launch<1, 4, 1, 1, 2, 1, 0>(x, w_u8, scale, out, M, G, R, D, 4, stream);  // any D % 64 == 0
 }
@@ -800,21 +817,11 @@ inline int run_single(const void* x, const void* w_u8, const void* scale, void* 
 // G = 2, R = 1024, D = 4096, A/B interleaved, best of 40 rounds), ms per 40 layers, single-pass -> this path:
 //   M =  48: 0.680 -> 0.666     M =  64: 0.888 -> 0.755     M =  80: 0.934 -> 0.829     M =  96: 0.951 -> 0.928
 //   M = 112: 1.566 -> 1.084     M = 128: 1.558 -> 1.097     M = 160: 1.524 -> 1.282     M = 192: 1.535 -> 1.496
-// The winner is one shape family: 4 warps of 16 columns (BN = 64), two CTAs per SM, the token tile covering
-// the batch up to M = 128 and two token slabs above (dequantizing twice beats the register cost of > 128
-// tokens per warp). Below M = 48 the single-pass kernel is used.
+// Large batches use additional token slabs to bound register pressure.
 constexpr int BIGM_MIN_M = 48;
-#define WOA_BIGM_TABLE(X)                                                   \
-    X(48, 6, 2, 4, 3, 2)      /*  M <= 48 : one slab of 48 tokens       */ \
-    X(64, 8, 1, 8, 3, 2)      /*  M <= 64 : one slab of 64              */ \
-    X(80, 10, 1, 4, 3, 2)     /*  M <= 80                               */ \
-    X(96, 12, 1, 4, 2, 2)     /*  M <= 96                               */ \
-    X(112, 14, 1, 4, 3, 2)    /*  M <= 112                              */ \
-    X(128, 16, 1, 4, 3, 2)    /*  M <= 128                              */ \
-    X(160, 10, 1, 4, 3, 2)    /*  M <= 160: two slabs of 80             */ \
-    X(192, 12, 1, 4, 2, 2)    /*  M <= 192: two slabs of 96             */ \
-    X(224, 14, 1, 4, 3, 2)    /*  M <= 224: two slabs of 112            */ \
-    X(1 << 30, 16, 1, 4, 3, 2) /* larger M: slabs of 128               */
+// Keep the token slab bounded by the register budget, using more slabs
+// at large M. Workspace planning and launch consume the same table.
+#define WOA_BIGM_TABLE(X) X(64, 8, 1, 8, 3, 2) X(1 << 30, 10, 1, 4, 3, 2)
 
 inline int64_t bigm_ws_bytes(int M, int G, int R, int D, int requested) {
 #define WOA_BIGM_WS(mmax, tt, cw, wn, s, cps) \

@@ -106,13 +106,6 @@ static void codecs() {
     w.data = {q.data(),64,64,1,Dtype::Fp8E4M3};
     w.scales = {s,1,1,1,Dtype::E8M0};
     CHECK(Linear<F::Fp8E4M3>(mat(x.data(),1,64),w,mat(&y,1,1),{}) == S::Ok && y == 128);
-    w.format = F::GgufCompat;
-    w.code = uint32_t(gguf::Type::Q8_0);
-    w.columns = 32;
-    q.fill(2);
-    q[0] = 0; q[1] = 0x3c;
-    w.data = {q.data(),34,34,1,Dtype::U8};
-    CHECK(Linear<F::GgufCompat>(mat(x.data(),1,32),w,mat(&y,1,1),{}) == S::Ok && y == 64);
 }
 
 static void trellis(const std::filesystem::path& dir) {

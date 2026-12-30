@@ -18,7 +18,7 @@ void require(bool ok, const char *what) {
         throw std::runtime_error(what);
 }
 enum Mode { Host, Fused, Graph, Split, Overlap, FastMla, AsyncEngram, BatchIndex, FusedMhc, Combined };
-constexpr const char *keys[]{"HOST_EMBED", "FUSED_PATH", "CUDA_GRAPH", "ATTN_SP", "OVERLAP_SHARED",
+constexpr const char *keys[]{"HOST_EMBED", "FUSED_PATH", "CUDA_GRAPH", "ATTN_MODE", "OVERLAP_SHARED",
                              "FAST_MLA", "ASYNC_ENGRAM_L1", "BATCH_INDEX", "FUSED_MHC", "ALL"};
 struct Measurement {
     std::string label;
@@ -85,7 +85,7 @@ void check_cross_m(const char *label, std::span<const float> reference, const Ou
     fflush(stdout);
     require(rel < 0.01 || cosine > 0.999, "cross-M logit drift");
 }
-void verify_replay(Engine &engine, std::span<const int> prefix, bool graphs, Run &run) {
+void verify_replay(Engine &engine, std::span<const int> prefix, int expected, Run &run) {
     auto step = [&](Phase phase, int slot, std::span<const int> ids) {
         Request request{slot, ids, {}, phase == Phase::Prefill};
         return engine.step(phase, {&request, 1}, phase != Phase::Prefill).front();
@@ -96,7 +96,7 @@ void verify_replay(Engine &engine, std::span<const int> prefix, bool graphs, Run
     std::vector<float> logits;
     for (int i = 0; i < 6; ++i) {
         auto out = step(Phase::Target, 0, {&chain.back(), 1});
-        require(out.graph_launches == (graphs && i ? 44 : 0), "single-slot graph warmup/replay");
+        require(out.graph_launches == (i ? expected : 0), "single-slot graph warmup/replay");
         require(out.logits.size() == 129280, "missing sequential logits");
         tokens.push_back(out.token);
         logits.insert(logits.end(), out.logits.begin(), out.logits.end());
@@ -110,15 +110,25 @@ void verify_replay(Engine &engine, std::span<const int> prefix, bool graphs, Run
     require(!verified.graph_launches && verified.matched == 5 && verified.tokens == tokens,
             "Verify vs sequential tokens");
     check_cross_m("Verify M=6 vs sequential M=1", logits, verified);
+    if (expected == 3) {
+        for (int slot : {1, 0}) {
+            step(Phase::Prefill, slot, prefix);
+            auto repeat = step(Phase::Verify, slot, chain);
+            require(repeat.graph_launches == 3 && repeat.matched == 5 && repeat.tokens == tokens,
+                    "fixed-width Verify graph capture/replay");
+            check_cross_m("Verify graph vs eager", verified.logits, repeat);
+        }
+        step(Phase::Prefill, 1, prefix);
+    }
     run.samples.push_back({"Verify M=6", std::move(verified), 0});
 
     auto after = step(Phase::Target, 0, {&tokens.back(), 1});
-    require(after.graph_launches == (graphs ? 44 : 0) && after.token == next.token,
+    require(after.graph_launches == expected && after.token == next.token,
             "decode after Verify");
     check_cross_m("decode after Verify", next.logits, after);
     // Reuse the same graph on a different slot still at the original prefix.
     auto other = step(Phase::Target, 1, {&anchor, 1});
-    require(other.graph_launches == (graphs ? 44 : 0) && other.token == tokens.front() &&
+    require(other.graph_launches == expected && other.token == tokens.front() &&
                 other.logits.size() == 129280 &&
                 !std::memcmp(other.logits.data(), logits.data(), 129280 * sizeof(float)),
             "decode replay on slot 1");
@@ -377,6 +387,7 @@ void profile_steps(Engine &engine, std::span<const int> prompt, Run &run) {
 Run run(Options opt, Mode mode, bool enabled, bool profile) {
     const bool optimized = mode == FastMla || mode == AsyncEngram || mode == BatchIndex || mode == FusedMhc;
     for (int i = 0; i < Combined; ++i) {
+        if (i == Split) continue;
         auto key = std::string("HDLAB_DSV41_") + keys[i];
         bool on = false;
         // Keep the prefill math and embedding path fixed across timed runs.
@@ -385,22 +396,22 @@ Run run(Options opt, Mode mode, bool enabled, bool profile) {
         else if (mode == Combined || mode == i)
             on = enabled;
         else if (mode == Graph)
-            on = i == Host || i == Fused || i == Overlap;
+            on = i == Host || i == Fused || i == Overlap || i == FastMla || i == BatchIndex;
         else if (mode == Overlap)
-            on = i == Host || i == Fused || i == Graph;
+            on = i == Host || i == Fused || i == Graph || i == FastMla || i == BatchIndex;
         else if (optimized)
             on = true;
         require(!setenv(key.c_str(), on ? "1" : "0", 1), "toggle");
     }
-    require(!setenv("HDLAB_DSV41_ATTN_SP_MIN_M", "128", 1), "threshold");
+    if (mode == Split) opt.attn_mode = enabled ? AttnModePolicy::Auto : AttnModePolicy::Tp;
     bool replay = mode == Graph || mode == Overlap || optimized;
     opt.enable_dspark = profile || mode == Host || replay;
     if (opt.enable_dspark)
         opt.slots = 2;
-    opt.debug_check_rank_determinism = mode == Split;
+    opt.debug_check_rank_determinism = mode == Split || mode == PrefillPipe;
     if (mode == Graph)
         opt.draft_max_active = 7;
-    opt.rows = mode == Split ? 2048 : 512;
+    opt.rows = opt.debug_check_rank_determinism ? 2048 : 512;
     opt.context = profile ? 16 * (4096 + 512) : 8192;
     if (profile)
         opt.slots = 16;
@@ -416,10 +427,20 @@ Run run(Options opt, Mode mode, bool enabled, bool profile) {
         profile_steps(engine, prompt, result);
         return result;
     }
-    bool graphs = replay && (mode != Graph || enabled);
+    const auto exec = ExecutionOptions::environment();
+    const bool graphs = replay && exec.cuda_graph;
+    const bool three = opt.three_graph && opt.batch_comp && exec.fast_mla && exec.batch_index;
+    hdlab::comm::Config comm{hdlab::Topology::Tp3BlockInt8, hdlab::Tp2Mode::Unset, unsigned(opt.rows), 5120};
+    comm.allow_bf16_override = true;
+    auto decode_launches = [&](int m) {
+        using hdlab::CollectivePrecision;
+        auto precision = m <= 3 ? CollectivePrecision::Bf16 : CollectivePrecision::BlockInt8;
+        (void)hdlab::comm::transfer_path_for(comm, {1, 0, 1, unsigned(m), 5120, m > 8, precision});
+        return graphs ? (three ? 3 : 44) : 0;
+    };
     if (opt.enable_dspark)
-        verify_replay(engine, std::span(prompt).first(100), graphs, result);
-    auto measure = [&](std::string label, auto forward, int reps = 1, int launches = 44) {
+        verify_replay(engine, std::span(prompt).first(100), decode_launches(1), result);
+    auto measure = [&](std::string label, auto forward, int reps = 1, int launches = 0) {
         using Clock = std::chrono::steady_clock;
         auto start = Clock::now();
         Output output;
@@ -433,6 +454,12 @@ Run run(Options opt, Mode mode, bool enabled, bool profile) {
                     "unexpected graph count");
         result.samples.push_back({label, std::move(output), elapsed});
     };
+    // A single-slot TP prefill always reduces attention and FFN per layer.
+    // Both slice lanes advance together. Only an explicit FFN pipeline
+    // consumes two primary tickets per layer. Argmax takes one exchange.
+    auto prefill_tickets = [&](int rows) {
+        return 1u + !exec.host_embed + 40u * (2 + opt.use_prefill_pipe(rows, false, false, false));
+    };
     if (mode == Split) {
         for (int context : {0, 4096}) {
             for (int m : {128, 256, 512, 2048}) {
@@ -442,7 +469,7 @@ Run run(Options opt, Mode mode, bool enabled, bool profile) {
                 auto start = engine.sequence();
                 measure("prefill M=" + std::to_string(m) + " context=" + std::to_string(context),
                         [&](bool full) { return engine.forward_raw(input, !context, full); });
-                require(engine.sequence() - start == (enabled ? 164u : 84u), "attention ticket count");
+                require(engine.sequence() - start == 2 * prefill_tickets(m), "single-slot TP tickets");
                 const auto &out = result.samples.back().output;
                 // Engine::step rejects any cross-rank h or router ID mismatch.
                 for (int i = 0; i < 40; ++i)
@@ -459,11 +486,11 @@ Run run(Options opt, Mode mode, bool enabled, bool profile) {
                 return engine.forward_raw(ids, false, full, false, {}, true);
             };
             auto warm = engine.forward_raw(ids, true, false, false, {}, true);
-            // verify_replay has already captured the single-row graph.
-            require(warm.graph_launches == (graphs && m == 1 ? 44 : 0), "decode warmup");
-            decode(false);
-            measure("decode M=" + std::to_string(m), decode, 8,
-                    m < int(hdlab::comm::bf16_staged_min_rows) ? 44 : 0);
+            const int expected = decode_launches(m);
+            // Only legacy graphs reuse verify_replay's M=1 entry across partitions 2 -> 1.
+            require(warm.graph_launches == (!three && m == 1 ? expected : 0), "decode warmup");
+            require(decode(false).graph_launches == expected, "decode capture");
+            measure("decode M=" + std::to_string(m), decode, 8, expected);
         }
         if (mode == BatchIndex) {
             // Reverse the slot order and mix a wrapped prefix with a reset row.
@@ -472,9 +499,15 @@ Run run(Options opt, Mode mode, bool enabled, bool profile) {
             Request prefix{1, std::span(prompt).first(257), {}, true};
             engine.step(Phase::Prefill, {&prefix, 1}, false);
             Request pair[]{{1, {&token, 1}}, {0, {&token, 1}, {}, true}};
-            auto outputs = engine.step(Phase::Target, pair, true);
-            for (int r = 0; r < 2; ++r)
-                result.samples.push_back({"mixed row " + std::to_string(r), std::move(outputs.at(r)), 0});
+            // Keep resetting slot 0 while slot 1 advances through warmup, capture and replay.
+            for (int rep = 0; rep < 3; ++rep) {
+                auto outputs = engine.step(Phase::Target, pair, true);
+                require(outputs.front().graph_launches == (three && rep ? decode_launches(2) : 0),
+                        "mixed-position replay");
+                for (int r = 0; r < 2; ++r)
+                    result.samples.push_back({"mixed row " + std::to_string(r) + " step " + std::to_string(rep),
+                                              std::move(outputs.at(r)), 0});
+            }
         }
         if (mode == Graph) {
             // An eight-way reset disables draft ingest until reset. Replay each
@@ -487,8 +520,7 @@ Run run(Options opt, Mode mode, bool enabled, bool profile) {
                 requests.push_back({m - 1, {&ids[m - 1], 1}});
                 for (int rep = 0; rep < 3; ++rep) {
                     auto batch = engine.step(Phase::Target, requests, rep == 2);
-                    bool replay_graph = graphs && rep && m < int(hdlab::comm::bf16_staged_min_rows);
-                    require(batch.front().graph_launches == (replay_graph ? 44 : 0), "untapped replay");
+                    require(batch.front().graph_launches == (rep ? decode_launches(m) : 0), "untapped replay");
                     if (rep == 2)
                         for (auto &out : batch)
                             result.samples.push_back({"untapped M=" + std::to_string(m), std::move(out), 0});
@@ -523,10 +555,7 @@ Run run(Options opt, Mode mode, bool enabled, bool profile) {
         };
         auto start = engine.sequence();
         prefill(false);
-        auto ops = enabled && mode != Fused ? 41u : 42u;
-        if (mode == Combined && enabled)
-            ops += 40;
-        require(engine.sequence() - start == ops, "prefill ticket count");
+        require(engine.sequence() - start == prefill_tickets(opt.rows), "prefill ticket count");
         measure("prefill", prefill, 2);
         int t = 135;
         auto decode = [&](bool full) {
@@ -612,7 +641,7 @@ void compare(Options opt, Mode mode, bool profile = false) {
 }
 } // namespace
 int main(int argc, char **argv) try {
-    constexpr std::string_view names[]{"host", "fused", "graph", "split", "overlap",
+    constexpr std::string_view names[]{"host", "fused", "graph", "split", "prefill_pipe", "overlap",
                                        "fast_mla", "async_engram", "batch_index", "fused_mhc", "combined"};
     static_assert(std::size(names) == Combined + 1);
     bool profile = argc > 1 && std::string_view(argv[1]) == "--profile";
@@ -637,16 +666,21 @@ int main(int argc, char **argv) try {
     }
     require(argc <= 3 && (argc == 1 || !std::string_view(argv[1]).starts_with("--")),
             "usage: test_dsv41_stage5b [--profile | --mode NAME] [checkpoint [tables]]");
-    Options opt{argc > 1 ? argv[1] : test::model,
-                argc > 2 ? argv[2] : "./deepseek-v41-flash-engram",
+    const char *tables = argc > 2 ? argv[2] : std::getenv("HDLAB_DSV41_ENGRAM_DIR");
+    if (!tables || !*tables) {
+        puts("SKIP Set HDLAB_DSV41_ENGRAM_DIR or pass the Engram directory as the second argument");
+        return 0;
+    }
+    Options opt{argc > 1 ? argv[1] : test::model, tables,
                 hdlab::TableMode::NvmeCache};
+    opt.device_ids = {0, 1, 2};
     if (profile) {
         puts("Profiling OVERLAP_SHARED, FAST_MLA, ASYNC_ENGRAM_L1, BATCH_INDEX and FUSED_MHC together");
         compare(opt, Combined, true);
     } else if (selected >= 0)
         compare(opt, static_cast<Mode>(selected));
     else
-        for (auto mode : {Host, Fused, Graph, Split, Overlap, FastMla, AsyncEngram, BatchIndex, FusedMhc, Combined})
+        for (auto mode : {Host, Fused, Graph, Split, PrefillPipe, Overlap, FastMla, AsyncEngram, BatchIndex, FusedMhc, Combined})
             compare(opt, mode);
     return 0;
 } catch (const std::exception &e) {

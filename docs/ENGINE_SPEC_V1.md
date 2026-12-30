@@ -1,6 +1,6 @@
-# HDLab Lightning · Engine specification v1
+# hdlab-sportscar · Engine specification v1
 
-**Target** — Linux x86-64, Rust and CUDA C++20 (`sm_80` baseline; extended to `sm_80`/`sm_86` in current releases).
+**Target** — hd-server, Linux x86-64, Rust and CUDA C++20, exclusively `sm_80`.
 This is an architecture and acceptance contract. Capacity estimates and tests
 below do not certify a GPU run.
 
@@ -13,12 +13,12 @@ at a time, then submit the binary and evidence for an independent Opus audit.
 
 | Artifact | Role and status at this revision |
 |---|---|
-| `qwen38-fn-4.50bpw.fitq` | Primary, quantization in progress. Estimate 65–66 GiB GPU and about 48.3–50 GiB host `int8row` PLE. The job omits Vision and MTP. Phase B requires the separate assets in §7.1. |
+| `qwen38-fn-uncensored-4.50bpw.fitq` | Primary, quantization in progress. Estimate 65–66 GiB GPU and about 48.3–50 GiB host `int8row` PLE. The job omits Vision and MTP. Phase B requires the separate assets in §7.1. |
 | GLM-5.3-Flash FITQ 1.0 | Stage 2, TP2 attention and non-experts, EP2 routed experts. About 131.8–145 GiB of weights across two cards. Plan and dry run only. |
 | DeepSeek-V4.1-Flash | Future TP4 plugin. The host Engram ledger and role schema define compatibility requirements. |
 | VX-P6 GGUF | Interim AmpereXceed P0-E control and optional secondary loader only. 67.67 GiB core, 26.82 GiB host `IQ4_NL` PLE, bundled `mtp.vxd`. These trunk bytes never size FITQ 1.0. |
 
-**Evidence.** Paths are relative to read-only `$HDLAB_REFS/`.
+**Evidence.** Paths are relative to read-only `/dev/shm/hdlab-sportscar-ram/refs/`.
 Use `p0a_fitq10_primary_ledger.txt` for byte accounting, `fitq10/fitq10_container_spec.txt`
 and `fitq10/codes_fitq10.json` for binary semantics and geometry. The three model
 schemas and job files in `fitq10/` supply roles, sharding and plan provenance
@@ -1066,7 +1066,7 @@ and recheck shared host limits. No aggregate throughput follows from slots.
 
 ### 4.2 Qwen3.8-FN · C1 TP1
 
-`run-qwen38-450bpw-3gpu.sh` describes a three-GPU **conversion**
+`run-qwen38-uncensored-450bpw-3gpu.sh` describes a three-GPU **conversion**
 for `--quality max --bpw 4.5 --cards 1 --reserve 2GiB --kv-dtype q8`
 with `--vision omit --mtp omit --table int8row --embedding int8row`. The ≈123.4 GB
 preflight is an estimate. Reconcile the final artifact before serving.
@@ -2118,7 +2118,7 @@ internal contracts add no public fields, symbols or per-layer FFI calls.
 ### Read-only external reference corpus (zero wholesale porting, zero Zig runtime)
 
 Four `ashhart/TensorFold` read-only artifacts cached under
-`$HDLAB_REFS/tensorfold/` serve as strict architectural/math
+`/dev/shm/hdlab-sportscar-ram/refs/tensorfold/` serve as strict architectural/math
 references without porting the Zig host runtime:
 
 | TensorFold reference (read-only) | Consumer worktree / tier | Purpose & mandatory local gate |
@@ -2138,7 +2138,7 @@ changes go to their owner and trigger a coordinated rebuild and rebase.
 | Astra worktree | Sole writable paths | Deliverable |
 |---|---|---|
 | `w0-engine-spec-v1` | `docs/ENGINE_SPEC_V1.md` | Architecture and contract decisions. |
-| `w1-plan-v2` | `docs/integration/`, `.github/workflows/`, `ci/`, `features.toml`, `rust-toolchain.toml`, direct files in `tests/` including `tests/tolerances.toml`, `tests/golden/` | Release plan, CI gates, single feature manifest, test entry points, independent evidence review and locked thresholds. |
+| `w1-plan-v2` | `docs/integration/`, `docs/SPORTSCAR_ENGINE_PLAN.md`, `.github/CODEOWNERS`, `.github/workflows/`, `ci/`, `features.toml`, `rust-toolchain.toml`, direct files in `tests/` including `tests/tolerances.toml`, `tests/golden/` | Release plan, CI gates, single feature manifest, test entry points, independent evidence review and locked thresholds. |
 | `w2-abi-rust` | `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `include/hdlab_backend_abi.h`, `crates/`, `cuda/abi/`, `configs/`, `tests/abi/`, `tests/serving/` | C ABI, shims, mock, logical planner, Rust control, host image decode and preprocessing, serving and commit. |
 | `w4-cuda-core-build` | `CMakeLists.txt`, `CMakePresets.json`, `cmake/` including native toolchain files, `cuda/CMakeLists.txt`, `include/hdlab/`, `cuda/core/`, `tests/core/` | Shared descriptors, native build, physical layout, common execution, verification and optional hooks. |
 | `w5-cuda-dma-ple` | `cuda/dma/`, `cuda/table_store/`, `tests/dma/`, `tests/table_store/` | Async transfers, direct I/O, residency and completion fences. |
@@ -2216,20 +2216,20 @@ suite against the adversarial mock and real backend. Test shared TP
 mechanisms in isolated transport fixtures. Run future model-specific rows
 before enabling those targets, outside the milestone-one binary.
 
-**P0-0 asset prerequisites.** The reference conversion job
-produces `qwen38-fn-4.50bpw` with `--vision omit --mtp omit`.
+**P0-0 asset prerequisites.** The recorded container `optimistic_grothendieck`
+runs `qwen38-fn-uncensored-4.50bpw` with `--vision omit --mtp omit`.
 Require the following inventory before Phase B sign-off. The last two
 conversion jobs are required new builds, with names assigned here. The
 references contain no completed sidecar runs. Use the same pinned
 `fitq-fast:cu130-fla` image and converter revision as
-`run-qwen38-450bpw-3gpu.sh`, the same
-`Qwen3.8-Flash-Next-BF16` source and `qwen4_exp-tf517.json`.
+`run-qwen38-uncensored-450bpw-3gpu.sh`, the same
+`Qwen3.8-Flash-Next-Uncensored-BF16` source and `qwen4_exp-tf517.json`.
 Record actual image and source digests, job logs, output hashes and byte
 inventories. Give each job separate scratch and output paths.
 
 | Job / container | Required output and binding |
 |---|---|
-| `qwen38-fn-4.50bpw` | Completed, verified text FITQ 1.0 including PLE, tokenizer, chat template, config and trusted target `weights_sha256`. |
+| `qwen38-fn-uncensored-4.50bpw` / `optimistic_grothendieck` | Completed, verified text FITQ 1.0 including PLE, tokenizer, chat template, config and trusted target `weights_sha256`. |
 | `qwen38-fn-vision` / `hdlab-qwen38-vision` | Export and verify `vision-bf16.fitq` from `model.visual.*` including projector, processor config and placeholder mapping. Produce `vision-int8.fitq` with scales for P3. Bind both to the target and supply independent image, embedding and position fixtures. |
 | `qwen38-fn-mtp` / `hdlab-qwen38-mtp` | Convert and verify `mtp.fitq` from `mtp.*` including `mtp.fc_embedding.weight`, hidden projection, one full attention layer, indexer, experts, norms and signs. Bind to the completed target digest, tokenizer, vocabulary, hidden width and head/embedding sharing policy. |
 

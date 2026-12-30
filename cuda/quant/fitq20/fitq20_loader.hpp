@@ -16,6 +16,7 @@ using Bytes = std::span<const uint8_t>;
 
 enum class VerifyMode : uint8_t {
     Immediate, // Verify all shard SHA-256s, pad tensors, source files, and every tensor SHA-256 + payload on open().
+    Streamed,  // Verify on demand, then release completed tensor mappings with discard_tensor().
     Lazy,      // Verify manifest signature, weights_sha256, schema, shard headers/alignments on open(); verify tensors on demand.
 };
 
@@ -116,7 +117,10 @@ public:
 
     static Container open(const std::string& checkpoint_dir, ReadOptions opts = {});
 
+    void discard_tensor(const Tensor&) const;
     void verify_tensor(std::string_view name) const;
+    void verify_tensors(std::span<const std::string_view> names, size_t num_threads) const;
+    void discard_pages() const;
     void verify_all_tensors(size_t num_threads = 8) const;
     void verify_full(size_t num_threads = 8) const;
 

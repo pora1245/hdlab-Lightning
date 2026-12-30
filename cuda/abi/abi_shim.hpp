@@ -6,6 +6,8 @@
 namespace hdlab::abi {
 inline constexpr uint64_t HDLAB_FEATURE_VRAM_PREFIX_CACHE = 1ULL << 11;
 inline constexpr uint64_t HDLAB_FEATURE_VRAM_STATE_RAM = 1ULL << 12;
+inline constexpr uint64_t HDLAB_FEATURE_GREEN_CTX_ACTIVE = 1ULL << 13;
+inline constexpr uint64_t HDLAB_FEATURE_CED_V1 = 1ULL << 14;
 
 // VRAM transfers repurpose shm_offset as the number of leading slot pages when
 // state pages live in VRAM (page_count == state_start + state_count). When
@@ -65,8 +67,22 @@ struct ManifestSpec {
     uint32_t draft_sink_tokens{16};
     bool draft_kv_offload{false};
     bool dspark_skip_multi_ingest{false};
-    uint32_t draft_max_active{1};
-    float confidence_threshold{};
+    bool target_verify{}, prompt_lookup{}, suffix_draft{}, token_recycle{};
+    bool copy_verify{}, varlen_verify_budget{}, relax_thinking_only{true};
+    bool relax_auto_backoff{true}, draft_typical{}, moe_renorm{}, green_ctx{}, dbo{};
+    uint32_t draft_verify_row_budget{}, draft_proposal_max_k{}, relax_topk{};
+    uint32_t prefill_version{}, prefill_ced_mode{};
+    uint32_t moe_min_experts{1}, yoco_replay_tokens{}, priority_sm_count{};
+    uint32_t dbo_min_rows{32};
+    float relax_logit_delta{}, draft_typical_eps{0.09f}, draft_typical_alpha{0.3f};
+    float draft_fuzzy_js{}, moe_mass_threshold{}, moe_relative_drop{};
+    float sere_threshold{}, dead_row_tau{}, priority_sm_pct{28.f};
+    std::string drafter_ko{}, drafter_batch{};
+    uint32_t draft_max_active{1}, draft_max_k{5};
+    std::string attn_mode{"auto"}, moe_balance{"auto"}, comm_mode{"auto"};
+    bool engram_prefetch{true}, ram_kv_offload{false}, tp_fused_ar{true};
+    uint64_t ram_kv_budget_bytes{0};
+    float confidence_threshold{}, draft_cum_conf{};
     uint32_t cp_kv_degree{1};
     std::string attn_kv_shard_mode{"tp_sharded"};
     uint64_t available_bytes{};

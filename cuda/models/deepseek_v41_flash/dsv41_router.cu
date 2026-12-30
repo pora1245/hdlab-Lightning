@@ -1,3 +1,5 @@
+#include "dsv41_plan.hpp"
+#include "dsv41_ops.hpp"
 #include "core/sm80_common.hpp"
 // SPDX-License-Identifier: Apache-2.0
 // Clean-Room SM80 (Ampere) Fused MoE Gate GEMM + SqrtSoftplus TopK + Block Align
@@ -476,7 +478,7 @@ __device__ __forceinline__ void cta_fast_align(
     auto count_one = [&](int idx, int16_t& reg_b) {
         if (idx < total_items) {
             int g = topk_ids[idx];
-            int b = filt_inv ? __ldg(expert_map + g) : g;
+            int b = filt_inv && g >= 0 ? __ldg(expert_map + g) : g;
             if (b >= 0 && b < E_cnt) {
                 reg_b = (int16_t)b;
                 atomicAdd(&al.cnt[b], 1);
@@ -490,7 +492,7 @@ __device__ __forceinline__ void cta_fast_align(
     if (total_items > 4 * THREADS) count_one(tid + 4 * THREADS, reg_b4);
     for (int idx = tid + 5 * THREADS; idx < total_items; idx += THREADS) {
         int g = topk_ids[idx];
-        int b = filt_inv ? __ldg(expert_map + g) : g;
+        int b = filt_inv && g >= 0 ? __ldg(expert_map + g) : g;
         if (b >= 0 && b < E_cnt) atomicAdd(&al.cnt[b], 1);
     }
     __syncthreads();
@@ -552,7 +554,7 @@ __device__ __forceinline__ void cta_fast_align(
     if (total_items > 4 * THREADS) scatter_smem(tid + 4 * THREADS, reg_b4);
     for (int idx = tid + 5 * THREADS; idx < total_items; idx += THREADS) {
         int g = topk_ids[idx];
-        int b = filt_inv ? __ldg(expert_map + g) : g;
+        int b = filt_inv && g >= 0 ? __ldg(expert_map + g) : g;
         if (b >= 0 && b < E_cnt) {int p=atomicAdd(&al.cur[b],1);if constexpr(GROUP_ONLY)sorted_token_ids[p]=idx;else al.packed[p]=(uint16_t)idx;}
     }
     if constexpr(!GROUP_ONLY){
@@ -798,6 +800,40 @@ __global__ __launch_bounds__(512, 2) void router_fast_align_512_kernel(
     cta_fast_align<512>(
         al, topk_ids, expert_map, sorted_token_ids, expert_ids, num_tokens_post_padded,
         M, E_cnt, topk, block_size, max_num_tokens_padded, max_num_m_blocks, ignore_invalid_experts);
+}
+
+// For opt-in policies, run the original top-k producer without alignment.
+// One CTA then owns the entire batch, so no host readback or grid barrier is
+// needed between pruning, the SERE activity snapshot and block alignment.
+__global__ void router_policy_align_kernel(
+    hdlab::dsv41::RoutingPolicy policy, float* weights, int32_t* ids,
+    const int32_t* expert_map, int32_t* sorted, int32_t* experts, int32_t* padded,
+    int m, int num_experts, int local_count, int topk, int block_size,
+    int max_tokens, int max_blocks, int ignore_invalid) {
+    constexpr int threads = 256;
+    __shared__ AlignSmem al;
+    const int t = threadIdx.x;
+    for (int r = t; r < m; r += threads)
+        apply_routing_policy_row(policy, r, topk, ids + r * topk, weights + r * topk);
+    if (sere_enabled(policy, m)) {
+        for (int e = t; e < num_experts; e += threads) al.cnt[e] = 0;
+        __syncthreads();
+        // Secondary slots can move in this pass and cannot anchor a destination.
+        for (int r = t; r < m; r += threads) {
+            const int id = ids[r * topk];
+            if (id >= 0 && id < num_experts) atomicExch(&al.cnt[id], 1);
+        }
+        __syncthreads();
+        for (int i = t; i < m * topk; i += threads)
+            if (i % topk) ids[i] = sere_destination(policy, ids[i], num_experts, al.cnt);
+        __syncthreads();
+        for (int r = t; r < m; r += threads)
+            hdlab::dsv41::merge_sere_duplicates(topk, ids + r * topk, weights + r * topk);
+    }
+    if (!sorted) return;
+    __syncthreads();
+    cta_fast_align<threads>(al, ids, expert_map, sorted, experts, padded, m, local_count,
+                            topk, block_size, max_tokens, max_blocks, ignore_invalid);
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,7 +1169,8 @@ static int launch_reduce_topk_align(
         auto run384=[&](auto rows){
             constexpr int R=decltype(rows)::value;
             auto kern=topk_only ? router_warp384_kernel<8,R,false> : router_warp384_kernel<8,R,true>;
-            kern<<<(M+R-1)/R,256,0,stream>>>(
+            // Without alignment, exactly R warps do useful work.
+            kern<<<(M+R-1)/R,topk_only ? R*32 : 256,0,stream>>>(
                 part_buf,bias_ptr,expert_map,bias_vl_ptr,input_ids,barrier_ptr,
                 topk_weights,topk_ids,sorted_token_ids,expert_ids,num_tokens_post_padded,
                 M,E_cnt,block_size,max_num_tokens_padded,max_num_m_blocks,routed_scaling_factor,
@@ -1145,7 +1182,8 @@ static int launch_reduce_topk_align(
     }
     const bool fuse_align = !topk_only && (M <= 192) && (M <= 2 || barrier_ptr != nullptr);
     int grid_x = (M + 1) / 2;
-    if (grid_x > 108) grid_x = 108;
+    if (!topk_only || M <= MAX_M_FUSED)
+        grid_x = std::min(grid_x, hdlab::dsv41::runtime_group_min_sm());
 
     auto dispatch_all = [&](auto iters_c, auto topk_c, auto align_c) {
         constexpr int IT = iters_c.value;
@@ -1224,11 +1262,17 @@ static int fused_gate_topk_align(
     int M, int K, int num_experts, int num_local_experts, int topk, int block_size,
     int max_num_tokens_padded, int max_num_m_blocks,
     float routed_scaling_factor, int ignore_invalid_experts, int64_t image_sentinel_lo,
-    void* stream_ptr, bool ep4_topk_consumer) {
-    if (M <= 0 || M > MAX_M_FUSED || K <= 0 || (K & 63) != 0 ||
+    void* stream_ptr, bool ep4_topk_consumer, int32_t* private_barrier = nullptr,
+    size_t workspace_bytes = 0) {
+    // Neither the alignment buffer nor the fallback allocation is involved
+    // in a sized top-k-only panel. Bound the worst split-K scratch explicitly.
+    const bool panel = workspace_ptr && !sorted_token_ids_i32 &&
+        M > MAX_M_FUSED && M <= 65535 && num_experts > 0 &&
+        size_t(M)*num_experts*8*sizeof(float) <= workspace_bytes;
+    if (M <= 0 || (!panel && M > MAX_M_FUSED) || K <= 0 || (K & 63) != 0 ||
         num_experts <= 0 || num_experts > MAX_EXPERTS ||
         topk <= 0 || topk > MAX_TOPK || block_size <= 0 ||
-        M * topk > MAX_SMEM_SORT_ITEMS) {
+        (!panel && M * topk > MAX_SMEM_SORT_ITEMS)) {
         return -1;
     }
 
@@ -1249,14 +1293,14 @@ static int fused_gate_topk_align(
     if (E_cnt > MAX_EXPERTS) return -1;
 
     if (ensure_device_state(dev, stream, !workspace_ptr) != 0) return -3;
-    auto* barrier_ptr = g_dev_state[dev].barrier;
+    auto* barrier_ptr = private_barrier ? private_barrier : g_dev_state[dev].barrier;
     auto* part_buf = workspace_ptr ? static_cast<float*>(workspace_ptr) : g_dev_state[dev].part_buf;
 
-    // The dedicated top-k API represents the EP4 consumer without an expert map.
-    const bool ep4 = K == 5120 && num_experts == SMALL_E && topk == SMALL_TOPK &&
-                     ((E_cnt == 96 && expert_map_i32 && ignore_invalid_experts) ||
-                      ep4_topk_consumer);
-    if (ep4 && M <= router_small_m_max()) {
+    // Top-k only consumes global IDs. Its GEMM and tickets are independent
+    // of the number of local experts. Keep the specialized alignment bound.
+    const bool fast_shape = !(K % (128 * SMALL_SPLIT)) && num_experts == SMALL_E && topk == SMALL_TOPK &&
+        (topk_only || ep4_topk_consumer || (E_cnt == 96 && expert_map_i32 && ignore_invalid_experts));
+    if (fast_shape && M <= router_small_m_max()) {
         ensure_smem_attrs(dev);
         dim3 grid(SMALL_TILES, SMALL_SPLIT);
         auto run = [&](auto align_c) {
@@ -1306,6 +1350,18 @@ static int fused_gate_topk_align(
     if(K==5120 && num_experts==384 && M<=192) {
         split_k=8;
         mode=M<=16?0:(M<=32?1:4);
+    }
+    if (panel) {
+        const int tiles = ((M+63)/64)*((num_experts+63)/64);
+        const int sms = hdlab::dsv41::runtime_group_min_sm();
+        if (sms > 0 && tiles >= sms) split_k = 1;
+        else if (sms > 0 && tiles*4 >= sms) split_k = std::min(4,split_k);
+        // Only the sized, top-k-only panel reaches this branch. Preserve
+        // split-K reduction order and the small-M/policy dispatch.
+        if (split_k == 1 && M >= 2048 && K == 5120 && !(num_experts % 64)) {
+            const char* wide = std::getenv("HDLAB_DSV41_ROUTER_WIDE_TILE");
+            if (!wide || *wide != '0') mode = 3;
+        }
     }
     if (split_k < 1) split_k = 1;
 
@@ -1358,7 +1414,57 @@ static int fused_gate_topk_align(
         M, num_experts, E_cnt, topk, split_k, block_size,
         max_num_tokens_padded, max_num_m_blocks,
         routed_scaling_factor, ignore_invalid_experts, image_sentinel_lo, stream,
-        ep4, topk_only);
+        fast_shape, topk_only);
+}
+
+int sm80_router_topk_panel(const void* x, const void* w, const void* bias,
+    float* scores, int* ids, void* ws, size_t bytes, int rows, int cols, int experts,
+    int topk, float scale, void* stream) {
+    return fused_gate_topk_align(x, w, bias, nullptr, nullptr, nullptr, scores, ids,
+        nullptr, nullptr, nullptr, ws, rows, cols, experts, experts, topk, 1, 0, 0,
+        scale, 0, 0, stream, false, nullptr, bytes);
+}
+
+int sm80_fused_gate_topk_align_policy(
+    const void* x_bf16,
+    const void* w_gate_bf16,
+    const void* e_score_bias_fp32,
+    const void* expert_map_i32,
+    const void* bias_vl_fp32,
+    const void* input_ids_i64,
+    void* topk_weights_fp32,
+    void* topk_ids_i32,
+    void* sorted_token_ids_i32,
+    void* expert_ids_i32,
+    void* num_tokens_post_padded_i32,
+    void* workspace_ptr,
+    int M, int K, int num_experts, int num_local_experts, int topk, int block_size,
+    int max_num_tokens_padded, int max_num_m_blocks,
+    float routed_scaling_factor, int ignore_invalid_experts, int64_t image_sentinel_lo,
+    hdlab::dsv41::RoutingPolicy policy, void* stream_ptr) {
+    const bool apply = policy.active_row_mask || policy.mass_threshold < 1 ||
+                       policy.relative_drop_tau > 0 || sere_enabled(policy, M);
+    const bool align = sorted_token_ids_i32 != nullptr;
+    if (align != (expert_ids_i32 != nullptr) || align != (num_tokens_post_padded_i32 != nullptr))
+        return -1;
+    int rc = fused_gate_topk_align(
+        x_bf16, w_gate_bf16, e_score_bias_fp32, expert_map_i32, bias_vl_fp32, input_ids_i64,
+        topk_weights_fp32, topk_ids_i32, apply ? nullptr : sorted_token_ids_i32,
+        apply ? nullptr : expert_ids_i32, apply ? nullptr : num_tokens_post_padded_i32,
+        workspace_ptr, M, K, num_experts, num_local_experts, topk, block_size,
+        max_num_tokens_padded, max_num_m_blocks, routed_scaling_factor, ignore_invalid_experts,
+        image_sentinel_lo, stream_ptr, false, policy.router_barrier);
+    if (rc || !apply) return rc;
+
+    const int count = expert_map_i32 && ignore_invalid_experts && num_local_experts > 0
+                          ? num_local_experts : num_experts;
+    router_policy_align_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream_ptr)>>>(
+        policy, static_cast<float*>(topk_weights_fp32), static_cast<int32_t*>(topk_ids_i32),
+        static_cast<const int32_t*>(expert_map_i32), static_cast<int32_t*>(sorted_token_ids_i32),
+        static_cast<int32_t*>(expert_ids_i32), static_cast<int32_t*>(num_tokens_post_padded_i32),
+        M, num_experts, count, topk, block_size, max_num_tokens_padded, max_num_m_blocks,
+        ignore_invalid_experts);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
 int sm80_fused_gate_topk_align(
@@ -1378,12 +1484,12 @@ int sm80_fused_gate_topk_align(
     int max_num_tokens_padded, int max_num_m_blocks,
     float routed_scaling_factor, int ignore_invalid_experts, int64_t image_sentinel_lo,
     void* stream_ptr) {
-    return fused_gate_topk_align(
+    return sm80_fused_gate_topk_align_policy(
         x_bf16, w_gate_bf16, e_score_bias_fp32, expert_map_i32, bias_vl_fp32, input_ids_i64,
         topk_weights_fp32, topk_ids_i32, sorted_token_ids_i32, expert_ids_i32, num_tokens_post_padded_i32,
         workspace_ptr, M, K, num_experts, num_local_experts, topk, block_size,
         max_num_tokens_padded, max_num_m_blocks, routed_scaling_factor, ignore_invalid_experts,
-        image_sentinel_lo, stream_ptr, false);
+        image_sentinel_lo, hdlab::dsv41::RoutingPolicy{}, stream_ptr);
 }
 
 int sm80_fused_topk_align_from_logits(
