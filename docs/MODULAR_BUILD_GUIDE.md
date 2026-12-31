@@ -9,8 +9,8 @@ Python 3.11 이상, CMake 3.21 이상, Ninja, nvcc, Rust가 필요하다. Linux 
 | 대상 VRAM / 장비 | 선택 카드 (`--profile` + 옵션) | 포함 부품 | 0줄 제외 | 백엔드 크기 |
 |---|---|---|---|---:|
 | **8~12 GB** *(RTX 3060 · 텍스트/초슬림)* | `public/muse_glimmer15_fitq10 --no-vision` *(AR은 `--drafter off`)* | 글리머 + FITQ 1.0 + DFlash-2 *(선택)* | `fitq20`·비전/이미지코덱 14종·`comm`·`dma`·타 모델·개발 옵션 | 8.3~9.3 MB |
-| **12~16 GB** *(RTX 5080 · T3/T4 + 5L/3L + 비전)* | `public/muse_glimmer15_fitq10 --cuda-arch 120-real --fast-fmad` | 글리머 + FITQ 1.0 + 비전 + DFlash-2 | `fitq20`·`comm`·`dma`·Qwen 모듈·타 모델·개발 옵션 | 9.4 MB *(5080: 11.0 MB)* |
-| **8~16 GB** *(글리머 FITQ 2.0)* | `public/muse_glimmer15_fitq20` *(텍스트만 `--no-vision`)* | 글리머 + FITQ 2.0 + 비전 + DFlash-2 | `fitq10`·`comm`·`dma`·타 모델·개발 옵션 | 15.5~16.6 MB |
+| **12~16 GB** *(RTX 5080 · T3/T4 + 5L/3L + 비전)* | `public/muse_glimmer15_fitq10 --cuda-arch 120-real --fast-fmad` | 글리머 + FITQ 1.0 (Dense) + 비전 + DFlash-2 | `fitq20`·`fractional_q4`·`fp8`·MoE·`comm`·`dma`·비호환 설정·타 모델·개발 옵션 | 8.5 MB *(5080: ~10 MB)* |
+| **8~16 GB** *(글리머 FITQ 2.0)* | `public/muse_glimmer15_fitq20` *(텍스트만 `--no-vision`)* | 글리머 + FITQ 2.0 (Dense) + 비전 + DFlash-2 | `fitq10`·`fractional_q4`·`fp8`·MoE·`comm`·`dma`·비호환 설정·타 모델·개발 옵션 | 15.9~16.0 MB |
 | **64~80 GB** *(단일 A100/170HX)* | `dev/qwen38_fn` · `dev/qwen4_35b` · `dev/gemma4` | 선택한 단일 모델 + 해당 포맷 | 타 모델·미선택 포맷 *(Gemma는 `fitq`/`comm`/`dma` 0)* | 1.7~15.2 MB |
 | **160 GB** *(2× 170HX · 딥시크 TP2)* | `dev/deepseek_v41_fitq20` *(드래프터 시 `--drafter dynamic`)* | 딥시크 + FITQ 2.0 + Engram + 통신 | `fitq10`·MXFP·비전/이미지코덱·타 모델 | 25.5~26.1 MB |
 | **320 GB** *(4× 170HX · 딥시크 TP4)* | `dev/deepseek_v41_mxfp` | 딥시크 + MXFP4/FP8 + Engram + 통신 | `fitq10`·`fitq20`·비전/이미지코덱·타 모델 | 21.6 MB |

@@ -2,12 +2,12 @@
 
 Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 2.0`, `FITQ 1.0`, `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, speculative decoding (`DFlash-2`, `DSpark`), multimodal vision, prefix caching, CUDA Graph execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports all INT8 Tensor Core-capable NVIDIA GPUs (`sm_80`–`sm_121` + `compute_80` PTX forward compatibility); physically verified on Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
 
-**Latest release:** [`v0.93.1`](https://github.com/pora1245/hdlab-Lightning/tags) — `--vision` CLI & TOML `vision_path` support for Muse Glimmer 1.5 (plus `configs/glimmer15_fitq20_dflash2_8gb_vision.toml`), best-effort RAM prefix-cache `SAVE` skip (no HTTP 503 on 128K+ `vram+ram` offload), Windows `--no-vision` build fix, and Issue #9 `tool_choice: auto` + `reasoning_effort` ATEM tool-call recovery ([release benchmarks](docs/BENCHMARKS.md)).
+**Latest release:** [`v0.93.1`](https://github.com/pora1245/hdlab-Lightning/tags) — `--vision` CLI & TOML `vision_path` support for Muse Glimmer 1.5 (plus `configs/glimmer15_fitq20_dflash2_8gb_vision.toml`), strict 0-leak Dense single-quant public `engine/` isolation (strips `fractional_q4`/`fp8`/MoE/mismatched configs; `16.0 MB` FITQ 2.0 / `8.5 MB` FITQ 1.0 backend), best-effort RAM prefix-cache `SAVE` skip, Windows `--no-vision` fix, and Issue #9 ATEM tool-call recovery ([release benchmarks](docs/BENCHMARKS.md)).
 
 ## Footprint
 
 Measured on Release builds:
-- Modular single-model card (Linux `sm_80`, `tools/build.py`): `libhdlab_backend.so` `8.3–9.4 MB` (`FITQ 1.0`) or `15.5–18.1 MB` (`FITQ 2.0`) vs. `60.7 MB` full multi-model build (`dev/all`).
+- Modular single-model card (Linux `sm_80`, `tools/build.py`): `libhdlab_backend.so` `8.5 MB` (`FITQ 1.0`) or `15.9–16.0 MB` (`FITQ 2.0`) vs. `60.7 MB` full multi-model build (`dev/all`).
 - Native Windows 11 single-arch (`sm_120`): `hdlab-serve.exe` `9.0 MiB` + `hdlab-worker.exe` `0.95 MiB` + `hdlab_backend.dll` `9.1 MiB` (`19.0 MiB` total).
 - Linux dual-arch (`sm_80;sm_86`): `hdlab-serve` `12.6 MiB` + `hdlab-worker` `1.9 MiB` + `libhdlab_backend.so` `40.3 MiB` (`54.8 MiB` total).
 

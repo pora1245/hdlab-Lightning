@@ -13,7 +13,7 @@ Key fixes since `v0.93.0`:
 | Verification Target | Result | Measured Details |
 |---|---|---|
 | Full workspace host CI & blind audit | **pass** | `RUSTFLAGS=-Dwarnings cargo test --workspace --locked --offline` (`0` failed, `0` ignored), `ci/test_native.sh`, 6 Python CI gates (incl. 4-combo `test_modular_cards`), 4-round cross-model blind audit (`0` P0 / `0` P1) |
-| Slim HF `engine/` (`public/muse_glimmer15_fitq20`, vision ON / OFF) | **pass** | Vision ON: `190` files (`3.2 MB`, `0` leaks), `libhdlab_backend.so` `18 MB` (`0` cuBLAS, `0` spills); Vision OFF: `186` files (`0` leaks, `0` `MappedRegion`/`*_vision.toml`), `libhdlab_backend.so` `18 MB` |
+| Slim HF `engine/` (`public/muse_glimmer15_fitq20` & `fitq10`) | **pass** | FITQ 2.0 Vis ON: `143` files (`2.77 MB`, `0` leaks, `0` `fractional_q4`/`fp8`/MoE/`bf16`/`int4`), `15` TUs, `libhdlab_backend.so` **`16.02 MB`** (`ctest 3/3`, `0` cuBLAS, `0` spills, `symbols=[]`, `strings=[]`); FITQ 2.0 Vis OFF: `139` files (`2.66 MB`, `image_codecs=0`), **`15.91 MB`**; FITQ 1.0 Vis ON: `159` files (`3.17 MB`), **`8.51 MB`** (`0` leaks, `0` spills); Dev `deepseek_v41_fitq20` MoE=ON: `245` files, `29.54 MB` (`0` spills) |
 | `Muse-Glimmer-1.5-30B-Uncensored` `FITQ 2.0` (`t4`/`t3`/`t2` + 4 drafters + `vision_fq4`) | **pass** | Win11 Strict VRAM-cap live measurements (`v0.93.0`): 16 GB `t4+5l` `320K` ctx (`152.3` tok/s, `98.7%` STD24 / `99.9%` KO16), 12 GB `t3+5l`/`3l` `185K`/`250K` ctx (`172.0`/`131.3` tok/s), 8 GB `t2+3l` `105K` ctx (`161.8` tok/s); `88K`–`262K` NIAH PASS & streaming vision E2E PASS |
 
 ---
