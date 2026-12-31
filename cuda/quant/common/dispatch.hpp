@@ -185,7 +185,9 @@ Status bucketed_moe(MatrixView in, std::span<const Route> routes, std::span<cons
             switch (w.format) {
             case F::Bf16: return call.template operator()<F::Bf16>();
             case F::Exact: return call.template operator()<F::Exact>();
+#ifdef HDLAB_ENABLE_QUANT_FP8
             case F::Fp8E4M3: return call.template operator()<F::Fp8E4M3>();
+#endif
 #if HDLAB_ENABLE_QUANT_FITQ10
             case F::Plain8: return call.template operator()<F::Plain8>();
             case F::Int8Row: return call.template operator()<F::Int8Row>();

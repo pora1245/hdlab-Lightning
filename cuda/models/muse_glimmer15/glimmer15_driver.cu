@@ -276,10 +276,12 @@ struct LinearScratch {
             return;
 #endif
         } else {
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
             max_k = std::max({cfg.hidden_size * 5u, cfg.num_attention_heads * cfg.head_dim, cfg.intermediate_size});
             act_q_bytes = align_up(uint64_t(rows) * max_k, 256);
             act_s_bytes = align_up(uint64_t(rows) * sizeof(float), 256);
             act_g_bytes = align_up(uint64_t(rows) * (max_k / fq4::GROUP_SIZE) * sizeof(int32_t), 256);
+#endif
         }
         // Tensor Core verify shares each KV tile across 16 heads and up to four rows.
         // Reserve more splits to keep small verify batches parallel even on low-SM devices.
@@ -306,9 +308,13 @@ struct LinearScratch {
 
     void bind_activations(qlinear::Context& ctx, uint8_t* base) const {
         ctx.max_k = max_k;
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
         ctx.act_q = act_q_bytes ? reinterpret_cast<int8_t*>(base) : nullptr;
         ctx.act_scale = act_s_bytes ? reinterpret_cast<float*>(base + act_q_bytes) : nullptr;
         ctx.act_gsum = act_g_bytes ? reinterpret_cast<int32_t*>(base + act_q_bytes + act_s_bytes) : nullptr;
+#else
+        (void)base;
+#endif
     }
 };
 
@@ -330,10 +336,12 @@ bool env_use_graph(const char* name = "HDLAB_GLIMMER_GRAPH") {
     return available <= (20ull << 30);
 }
 
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
 bool valid_int4_mode() {
     const char* s = std::getenv("HDLAB_GLIMMER_INT4_MODE");
     return !s || !*s || std::strcmp(s, "w4a8") == 0 || std::strcmp(s, "W4A8") == 0;
 }
+#endif
 
 struct LayerWeights {
     qlinear::Weight q_proj, k_proj, v_proj, gate_attn, o_proj;
@@ -1301,6 +1309,7 @@ struct Driver::Impl {
                 w.bf16 = {reinterpret_cast<const uint16_t*>(p), N, K};
                 return true;
             } else {
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
                 const uint32_t G = cfg.quant_group_size;
                 if (G == 0u || (K % 2u) != 0u || (K % G) != 0u) {
                     if (err) *err = "invalid FQ4 group geometry for: " + prefix;
@@ -1318,6 +1327,10 @@ struct Driver::Impl {
                 w.fq4 = {pp, reinterpret_cast<const uint16_t*>(ps), reinterpret_cast<const uint16_t*>(po),
                          N, K, G};
                 return true;
+#else
+                if (err) *err = "unsupported checkpoint format: " + prefix;
+                return false;
+#endif
             }
         };
 
@@ -2192,9 +2205,12 @@ struct Driver::Impl {
 #endif
         if ((!is_fitq && !qlinear::configure_linear_kernels()) || !qlinear::configure_kernels(
                 rmsnorm_weightless_kernel, rmsnorm_centered_kernel<true>, rmsnorm_centered_kernel<false>,
-                rmsnorm_centered_res_prenorm_kernel, rmsnorm_centered_prequant_kernel,
-                rmsnorm_centered_res_prenorm_prequant_kernel, rmsnorm_standard_indexed_kernel,
-                decode_res_prenorm_kernel<true>, decode_res_prenorm_kernel<false>,
+                rmsnorm_centered_res_prenorm_kernel,
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
+                rmsnorm_centered_prequant_kernel, rmsnorm_centered_res_prenorm_prequant_kernel,
+                decode_res_prenorm_kernel<true>,
+#endif
+                rmsnorm_standard_indexed_kernel, decode_res_prenorm_kernel<false>,
                 qk_norm_rope_store_kv_kernel<true>, qk_norm_rope_store_kv_kernel<false>,
                 gqa_attn_gated_kernel<true, false>, gqa_attn_gated_kernel<false, false>,
                 gqa_attn_gated_kernel<true, true>, gqa_attn_gated_kernel<false, true>, merge_attention_kernel,
@@ -2469,6 +2485,7 @@ struct Driver::Impl {
             draft_ctx = lctx;
             draft.lctx.legacy = &draft_ctx;
         }
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
         if (draft.loaded && cfg.quant_kind == qlinear::QuantKind::Bf16 &&
             draft.cfg.quant_kind == qlinear::QuantKind::FractionalQ4) {
             // A quantized assistant paired with a BF16 target can borrow C.
@@ -2480,13 +2497,18 @@ struct Driver::Impl {
             }
             assistant.bind_activations(draft_ctx, c_buf);
         }
+#endif
 
         // After sampling the target activations are dead. Borrow their tail
         // for gathered taps, outside the optional assistant activation prefix.
         if (draft.loaded) {
             const uint64_t bytes = uint64_t(max_chunk_rows) * draft.cfg.hidden_size * draft.cfg.num_taps() * 2;
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
             const uint64_t prefix = draft_ctx.act_q == reinterpret_cast<int8_t*>(c_buf)
                 ? LinearScratch(cfg, max_chunk_rows, draft.cfg.quant_kind).bytes() : 0;
+#else
+            const uint64_t prefix = 0;
+#endif
             if (bytes + prefix <= forward_bytes)
                 compact_taps = reinterpret_cast<__nv_bfloat16*>(c_buf + forward_bytes - bytes);
         }
@@ -3637,11 +3659,11 @@ struct Driver::Impl {
         const uint32_t H = cfg.hidden_size;
         const uint32_t V = cfg.vocab_size;
         const float attn_scale = 1.0f / std::sqrt(float(cfg.head_dim));
-        const bool is_w4a8 = (cfg.quant_kind == qlinear::QuantKind::FractionalQ4 &&
-                              lctx.int4_mode == qlinear::Int4Mode::W4A8);
-
         const uint32_t heads = cfg.num_attention_heads;
         const bool decode = opt_decode && opts.exec_mode == ExecMode::Fast && (rows <= decode_rows || verify);
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
+        const bool is_w4a8 = (cfg.quant_kind == qlinear::QuantKind::FractionalQ4 &&
+                              lctx.int4_mode == qlinear::Int4Mode::W4A8);
         const bool fast_q8 = decode && is_w4a8;
         const bool fuse_norm = decode && (is_w4a8 || cfg.quant_kind == qlinear::QuantKind::Bf16) &&
                                H <= norm_threads * 8u && H % (is_w4a8 ? fq4::GROUP_SIZE : 8u) == 0u;
@@ -3659,6 +3681,16 @@ struct Driver::Impl {
                     d_norm, d_hidden, d_proj_out, post, pre, hidden_act, cfg.post_norm_eps, cfg.rms_norm_eps);
             }
         };
+#else
+        constexpr bool fast_q8 = false;
+        const bool fuse_norm = decode && cfg.quant_kind == qlinear::QuantKind::Bf16 &&
+                               H <= norm_threads * 8u && H % 8u == 0u;
+        constexpr bool split_kv = false;
+        auto norm_pair = [&](const __nv_bfloat16* post, const __nv_bfloat16* pre) {
+            decode_res_prenorm_kernel<false><<<rows, norm_threads, 0, stream>>>(
+                d_norm, d_hidden, d_proj_out, post, pre, H, cfg.post_norm_eps, cfg.rms_norm_eps);
+        };
+#endif
 
         if (profile_enabled && !(opts.trace && opts.trace->on_tensor)) {
             if (prof_cur_rows != rows || prof_cur_lrows != num_logit_rows) {
@@ -3686,6 +3718,7 @@ struct Driver::Impl {
             const qlinear::MultiTarget qkvg_t[4] = {
                 {&lw.q_proj, d_q}, {&lw.k_proj, d_k}, {&lw.v_proj, d_v}, {&lw.gate_attn, d_gate}
             };
+            #ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
             if (is_w4a8) {
                 auto act = hidden_act;
                 if (fuse_norm && l != 0u) {
@@ -3712,6 +3745,9 @@ struct Driver::Impl {
                     }
                 }
             } else {
+#else
+            {
+#endif
                 if (!fuse_norm || l == 0u) {
                     rmsnorm_centered_kernel<false><<<rows, 256, 0, stream>>>(
                         d_norm, nullptr, d_hidden, lw.input_norm, rows, H, cfg.rms_norm_eps);
@@ -3792,6 +3828,7 @@ struct Driver::Impl {
             if (opts.trace && l == 0) emit_trace("l0_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
             if (opts.trace && l == 3) emit_trace("l3_attn_out", d_proj_out + size_t(rows - 1) * H, H, false);
 
+            #ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
             if (is_w4a8) {
                 auto act = hidden_act;
                 if (fuse_norm) {
@@ -3822,6 +3859,9 @@ struct Driver::Impl {
                         d_mlp_gate, d_mlp_up, d_mlp_act, total_i);
                 }
             } else {
+#else
+            {
+#endif
                 if (fuse_norm) {
                     norm_pair(lw.post_attn_norm, lw.pre_ffn_norm);
                 } else {
@@ -3985,8 +4025,10 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     if (!abi::header(&o) || !abi::header(&g) || !abi::header(&out) || o.device_count != 1 || !o.device_ids)
         return abi::status(1, "invalid probe request");
     if (o.required_features & ~features) return abi::status(2, "unsupported Glimmer feature");
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
     if (options_.int4_mode != qlinear::Int4Mode::W4A8 || (options_.prefer_env_int4_mode && !valid_int4_mode()))
         return abi::status(1, "only w4a8 is supported for INT4");
+#endif
     auto supported = [](KvFormat f) { return f == KvFormat::Bf16 || f == KvFormat::RhtInt8Kv; };
     if (!supported(options_.kv_format) || !supported(options_.draft_kv_format))
         return abi::status(1, "unsupported Glimmer KV format");

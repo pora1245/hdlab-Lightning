@@ -105,6 +105,7 @@ inline bool row_window(const Fitq20Weight& w, unsigned begin, unsigned count, Fi
     if (out.out_signs) out.out_signs += begin / 32;
     return true;
 }
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 inline bool column_window_supported(const Fitq20Weight& w, unsigned begin, unsigned count) {
     return w.valid() && w.layout == 1 && count && begin <= w.cols && count <= w.cols - begin &&
            w.rot_in > 1 && w.rot_out && w.rot_out <= 128 && w.a8_block_size == 128 &&
@@ -112,9 +113,11 @@ inline bool column_window_supported(const Fitq20Weight& w, unsigned begin, unsig
 }
 DispatchStatus linear_columns(MatrixView input, const Fitq20Weight& w, unsigned begin,
                               MatrixView output, Workspace scratch, unsigned sms);
+#endif
 
 // Device API (implemented in fitq20_kernels.cu).
 DispatchStatus init_gpu();
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 struct M1Residency {
     unsigned dense[unsigned(Code::invalid)]{};
     // Indexed by M8 accumulator count minus one, then by weight code.
@@ -151,6 +154,7 @@ struct DecodePolicy {
 };
 // Per host submission thread. The graph holds only device pointers and scalars.
 DecodePolicy& decode_state();
+#endif
 
 DispatchStatus repack_packed_kstrip_sm80(const void* src_strip, void* dst_sm80,
                                          Code code, uint32_t rows, uint32_t cols,
@@ -192,6 +196,7 @@ DispatchStatus linear_group(MatrixView input, const SegTab& tab, Workspace scrat
                             unsigned sms = 0u,
                             void* f32_out_scratch = nullptr, uint64_t f32_out_scratch_bytes = 0u);
 
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 // Independent adjacent input groups, common packed shape and rotation.
 // The packed row must outlive the next projection and be disjoint from
 // both projections' scratch. Reserve a second scale row for block terms.
@@ -216,6 +221,7 @@ DispatchStatus linear_bases(MatrixView input, const SegTab& tab, RhtA8Rows stagi
                             unsigned sms, M1Pack pack = {});
 DispatchStatus linear_independent(MatrixView input, const SegTab& tab, Workspace scratch, unsigned sms,
                                   M1Pack pack = {});
+#endif
 
 DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
                                      void* stream, unsigned sms = 0u,

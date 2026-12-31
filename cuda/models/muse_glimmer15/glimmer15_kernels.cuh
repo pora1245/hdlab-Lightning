@@ -1,6 +1,8 @@
 #pragma once
 
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
 #include "quant/fractional_q4/fractional_q4.cuh"
+#endif
 #ifdef HDLAB_ENABLE_QUANT_FITQ10
 #include "quant/fitq10/fitq10_rht.cuh"
 #endif
@@ -203,6 +205,7 @@ void rmsnorm_centered_res_prenorm_kernel(__nv_bfloat16* __restrict__ norm_out,
 }
 
 
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
 // Fused CenteredRMSNorm + W4A8 ActQ8 prequantization (shared epilogue helper in quant/fractional_q4).
 // Eliminates separate prequant launch & global round-trip of normalized hidden state.
 __global__ __launch_bounds__(256, 4)
@@ -317,6 +320,8 @@ void rmsnorm_centered_res_prenorm_prequant_kernel(__nv_bfloat16* __restrict__ no
         gsum_out + size_t(r) * num_groups, dim, sm_max, sm_inv_scale);
 }
 
+#endif
+
 // One vector per thread. Fold the four stripes in the same order as the
 // 256-thread kernels before reducing the eight warp sums. Each invocation
 // has its own warp sums, so the broadcast needs no trailing CTA barrier.
@@ -351,6 +356,7 @@ __device__ __forceinline__ float absmax_u4(uint4 v) {
                  fmaxf(absmax_pair(v.z), absmax_pair(v.w)));
 }
 
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
 // Reuse the backend's exact per-row FP16 scale, signed packing and group sums.
 // Its first block barrier also publishes the BF16 values to the quantizing warps.
 template<uint32_t Warps>
@@ -362,6 +368,7 @@ __device__ __forceinline__ void quant_decode_row(const uint4* values, float amax
         act.q + size_t(r) * act.K, act.scale + r,
         act.gsum + size_t(r) * (act.K / fq4::GROUP_SIZE), act.K, maxima, inv);
 }
+#endif
 
 template<bool Quantize>
 __global__ __launch_bounds__(norm_threads)
@@ -370,11 +377,20 @@ void decode_res_prenorm_kernel(__nv_bfloat16* __restrict__ norm_out,
                                const __nv_bfloat16* __restrict__ proj,
                                const __nv_bfloat16* __restrict__ post_w,
                                const __nv_bfloat16* __restrict__ pre_w,
-                               fq4::ActQ8View act, float post_eps, float pre_eps) {
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
+                               fq4::ActQ8View act,
+#else
+                               uint32_t dim_arg,
+#endif
+                               float post_eps, float pre_eps) {
     __shared__ float stripes[norm_threads], post[8], pre[8];
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
     extern __shared__ uint4 values[];
-    const uint32_t t = threadIdx.x;
     const uint32_t dim = act.K;
+#else
+    const uint32_t dim = dim_arg;
+#endif
+    const uint32_t t = threadIdx.x;
     const bool valid = t < dim / 8u;
     const size_t idx = size_t(blockIdx.x) * (dim / 8u) + t;
     uint4* residual = reinterpret_cast<uint4*>(hidden);
@@ -388,12 +404,18 @@ void decode_res_prenorm_kernel(__nv_bfloat16* __restrict__ norm_out,
     if (valid) residual[idx] = res;
     const float inv2 = rsqrtf(decode_sum_sq(sum_sq_u4(res), stripes, pre) / float(dim) + pre_eps);
     const uint4 y = scale_centered_u4(res, next, inv2);
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
     if constexpr (Quantize) {
         if (valid) values[t] = y;
         quant_decode_row<norm_threads / 32u>(values, absmax_u4(y), act);
     } else if (valid) {
         reinterpret_cast<uint4*>(norm_out)[idx] = y;
     }
+#else
+    if (valid) {
+        reinterpret_cast<uint4*>(norm_out)[idx] = y;
+    }
+#endif
 }
 
 // Batched Standard RMSNorm (final model.language_model.norm: scale = w, NOT 1.0 + w)

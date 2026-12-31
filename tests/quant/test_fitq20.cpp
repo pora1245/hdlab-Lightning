@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "quant/fitq20/fitq20_loader.hpp"
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 #include "quant/fitq20/fitq20_moe.cuh"
+#endif
 #include "quant/fitq20/fitq20_linear.cuh"
 #include "quant/bf16/bf16.hpp"
 #include "quant/fitq20/fitq20_sha256.hpp"
@@ -249,6 +251,7 @@ static int test_vectors_v2_dir(const std::string& vec_root) {
     return 0;
 }
 
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 // Host model of the routed projection boundary. Use FP32 at each butterfly
 // (the general host decoder's FP64 transform has different rounding).
 static int test_routed_swiglu_a8() {
@@ -347,6 +350,7 @@ static int test_routed_swiglu_a8() {
     std::cout << "PASS FITQ 2.0 routed BF16 SwiGLU, RHT128 and A8 host parity\n";
     return 0;
 }
+#endif
 
 int main(int argc, char** argv) {
     int8_t q[1024]{};
@@ -354,7 +358,9 @@ int main(int argc, char** argv) {
     auto row = hdlab::fitq20::a8_row({q, scales, sums, 2, 512, 128, 4}, 1, 384, 0);
     CHECK(row.b_a8 == 384 && row.num_blocks == 1 && row.xq == q + 512 && row.scales == scales + 4,
           "whole-token A8 keeps padded expert pitch");
+#ifdef HDLAB_ENABLE_FITQ20_MOE
     if (test_routed_swiglu_a8() != 0) return 1;
+#endif
     if (test_normative_weights_sha256() != 0) return 1;
     if (test_codes_and_pad_refusals() != 0) return 1;
     std::cout << "PASS FITQ 2.0 unit checks (normative weights_sha256, 15 codes, pad refusals, v1 refusals)\n";

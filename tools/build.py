@@ -136,6 +136,17 @@ def cmake_defaults(profile):
         print(f'if(NOT DEFINED {flag})\n  set({flag} {"ON" if flag in switches else "OFF"})\nendif()')
         if dependency:
             print(f'if(NOT {dependency})\n  set({flag} OFF)\nendif()')
+    # internal-begin
+    public_single_fitq = name.startswith('public/') and len(selected & {'quant_fitq10', 'quant_fitq20'}) == 1
+    moe_models = {'model_deepseek_v41_flash', 'model_qwen38_fn', 'model_qwen4_35b', 'model_glm53_flash'}
+    derived = {
+        'HDLAB_ENABLE_QUANT_FRACTIONAL_Q4': not public_single_fitq,
+        'HDLAB_ENABLE_QUANT_FP8': not public_single_fitq,
+        'HDLAB_ENABLE_FITQ20_MOE': ('quant_fitq20' in selected) and bool(selected & moe_models),
+    }
+    for flag, on in derived.items():
+        print(f'if(NOT DEFINED {flag})\n  set({flag} {"ON" if on else "OFF"})\nendif()')
+    # internal-end
 
 def run(args, **kwargs):
     print("+", *args, flush=True)

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "quant/fitq20/fitq20_prefill.cuh"
-#include "quant/fitq20/fitq20_grouped_prefill.cuh"
-#include "quant/fitq20/fitq20_expert_prefill.cuh"
+#include "quant/fitq20/fitq20_linear.cuh"
 #include <cstdlib>
 #include <bit>
-#include "quant/fitq20/fitq20_moe.cuh"
-#include "quant/fitq20/fitq_decode_plan.hpp"
 #include "quant/fitq20/fitq_rht_block.cuh"
 #include "core/sm80_common.hpp"
 
@@ -14,13 +10,23 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#ifdef HDLAB_ENABLE_FITQ20_MOE
+#include "quant/fitq20/fitq20_prefill.cuh"
+#include "quant/fitq20/fitq20_grouped_prefill.cuh"
+#include "quant/fitq20/fitq20_expert_prefill.cuh"
+#include "quant/fitq20/fitq20_moe.cuh"
+#include "quant/fitq20/fitq_decode_plan.hpp"
 #include "quant/fitq20/fitq20_reuse_types.cuh"
+#endif
 
 namespace hdlab::fitq20 {
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 static thread_local DecodePolicy decode_policy{};
 DecodePolicy& decode_state() { return decode_policy; }
+#endif
 namespace gpu {
 
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 // FP32 projection storage may be a full global row or just one shared tile.
 // Round both inputs before signing/clamping, exactly as at the old BF16 boundary.
 struct RoutedInput {
@@ -45,6 +51,7 @@ __device__ __forceinline__ float4 load_epilogue4(RoutedInput input, uint32_t, ui
     return make_float4(activate(g.x, u.x, base), activate(g.y, u.y, base + 1),
                        activate(g.z, u.z, base + 2), activate(g.w, u.w, base + 3));
 }
+#endif
 
 // Share the RHT and Block-A8 reductions with ordinary input quantization.
 // Compile out the activation entirely for the original linear path.
@@ -2324,8 +2331,10 @@ DispatchStatus maybe_rot_out_wide(const Fitq20Weight& w, MatrixView src_in, Matr
 }
 
 #include "quant/fitq20/fitq20_sm80.cuh"
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 #include "quant/fitq20/fitq_independent.cuh"
 #include "quant/fitq20/fitq_split.cuh"
+#endif
 
 } // namespace gpu
 
@@ -2411,6 +2420,7 @@ DispatchStatus repack_to_sm80(const void* src_canonical, void* dst_sm80,
     return repack_packed_kstrip_sm80(src_canonical, dst_sm80, code, rows, cols, 0u, cols >> 6, stream_ptr);
 }
 
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 // Set before engine initialization and keep constant across graph capture/replay.
 static bool deterministic_moe() {
     static const bool enabled = [] {
@@ -2422,8 +2432,10 @@ static bool deterministic_moe() {
 static bool init_m1_residency(M1Residency& m1);
 
 bool configure_reuse();
+#endif
 
 DispatchStatus init_gpu() {
+#ifdef HDLAB_ENABLE_FITQ20_MOE
     if (!configure_reuse()) return DispatchStatus::Invalid;
     if (!init_m1_residency(decode_policy.m1)) return DispatchStatus::Invalid;
     int resident = 0;
@@ -2431,6 +2443,7 @@ DispatchStatus init_gpu() {
                                                       256, 0) != cudaSuccess || resident < 1)
         return DispatchStatus::Invalid;
     decode_policy.resident = unsigned(resident);
+#endif
     auto cfg = [](const void* fn, size_t smem = 0u) -> bool {
         return configure_sm80_kernel_attrs(fn, smem) == cudaSuccess;
     };
@@ -2517,6 +2530,7 @@ DispatchStatus prequant_rht_a8(MatrixView input, const uint32_t* sign_in, uint32
         return DispatchStatus::Unsupported;
     // Consume only an exact signed basis and a contiguous subview. The
     // submitting scope clears the binding when the activation is overwritten.
+#ifdef HDLAB_ENABLE_FITQ20_MOE
     const auto& cache = decode_policy.prepacked;
     if (decode_policy.source && input.dtype == Dtype::Bf16 && b_a8 == 128 &&
         input.columns == cache.cols && sign_in == decode_policy.signs && rot_in == decode_policy.rotation &&
@@ -2529,6 +2543,7 @@ DispatchStatus prequant_rht_a8(MatrixView input, const uint32_t* sign_in, uint32
             return DispatchStatus::Ok;
         }
     }
+#endif
     if (!bind_rht_workspace(scratch, input.rows, input.columns, b_a8, out))
         return DispatchStatus::Capacity;
 
@@ -2684,8 +2699,10 @@ DispatchStatus linear_prequant(const RhtA8Rows& x, const Fitq20Weight& w, Matrix
         grp.tab.count = 1u;
         grp.tab.segments[0] = {w, proj_out};
         grp.chunk_end[0] = n_chunks128;
+#ifdef HDLAB_ENABLE_FITQ20_MOE
         const auto split = gpu::try_split(grp.tab, x, sms, f32_out_scratch, f32_out_scratch_bytes, st, false);
         if (split != DispatchStatus::Unsupported) return split;
+#endif
         auto launch_sm80 = [&]<Code C>() -> DispatchStatus {
             if (M <= 8u) {
                 const bool use_wk4 = (x.num_blocks >= 4u) &&
@@ -2892,6 +2909,7 @@ DispatchStatus linear_a16(MatrixView input, const Fitq20Weight& w, MatrixView ou
     return gpu::dispatch_code(w.code, launch);
 }
 
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 DispatchStatus linear_columns(MatrixView input, const Fitq20Weight& w, unsigned begin,
                               MatrixView output, Workspace ws, unsigned sms) {
     using S = DispatchStatus;
@@ -2919,6 +2937,7 @@ DispatchStatus linear_columns(MatrixView input, const Fitq20Weight& w, unsigned 
         return cudaGetLastError() == cudaSuccess ? S::Ok : S::Invalid;
     });
 }
+#endif
 
 DispatchStatus linear(MatrixView input, const Fitq20Weight& w, MatrixView output,
                       Workspace scratch, unsigned sms,
@@ -2957,7 +2976,12 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
         const Dtype dt0 = s0.output.dtype;
         const bool sm80_prefill_cand = (layout0 == 1u && x.rows >= 96u && x.b_a8 == 128u &&
                                         geometry(code0).W <= 28u);
-        bool fusable = (((layout0 == 1u) ? (x.rows <= (decode_policy.split ? 64u : 16u)) : (x.rows <= 8u)) || sm80_prefill_cand) &&
+#ifdef HDLAB_ENABLE_FITQ20_MOE
+        const uint32_t max_sm80_fuse_rows = decode_policy.split ? 64u : 16u;
+#else
+        const uint32_t max_sm80_fuse_rows = 16u;
+#endif
+        bool fusable = (((layout0 == 1u) ? (x.rows <= max_sm80_fuse_rows) : (x.rows <= 8u)) || sm80_prefill_cand) &&
                        (layout0 <= 1u) &&
                        (dt0 == Dtype::Bf16 || dt0 == Dtype::F32) &&
                        (layout0 == 1u ? (x.b_a8 == 128u && (reinterpret_cast<uintptr_t>(x.xq) & 15u) == 0u)
@@ -2987,8 +3011,10 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
         if (fusable) {
             auto st = static_cast<cudaStream_t>(stream_ptr);
             const uint32_t M = x.rows;
+#ifdef HDLAB_ENABLE_FITQ20_MOE
             const auto split = gpu::try_split(tab, x, sms, f32_out_scratch, f32_out_scratch_bytes, st, false);
             if (split != DispatchStatus::Unsupported) return split;
+#endif
             if (layout0 == 1u) {
                 gpu::GroupLaunch grp{};
                 grp.tab = tab;
@@ -3116,6 +3142,7 @@ DispatchStatus linear_group_prequant(const RhtA8Rows& x, const SegTab& tab,
     return DispatchStatus::Ok;
 }
 
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 DispatchStatus linear_bases(MatrixView input, const SegTab& tab, RhtA8Rows staging, Workspace partial, unsigned sms, M1Pack pack) {
     using S = DispatchStatus;
     if (!decode_policy.split || tab.count != 2 || staging.rows != 2 * input.rows ||
@@ -3187,6 +3214,7 @@ DispatchStatus linear_independent(MatrixView input, const SegTab& tab, Workspace
     });
 }
 
+#endif
 DispatchStatus linear_group(MatrixView input, const SegTab& tab, Workspace scratch,
                             unsigned sms,
                             void* f32_out_scratch, uint64_t f32_out_scratch_bytes) {
@@ -3219,6 +3247,7 @@ DispatchStatus linear_group(MatrixView input, const SegTab& tab, Workspace scrat
 
 } // namespace hdlab::fitq20
 
+#ifdef HDLAB_ENABLE_FITQ20_MOE
 namespace hdlab::fitq20 {
 namespace gpu {
 struct DeviceRoutes {
@@ -3820,3 +3849,5 @@ DispatchStatus moe_routed_forward(MatrixView x, MatrixView y, std::span<const Fi
 #include "quant/fitq20/fitq20_grouped.cuh"
 #include "quant/fitq20/fitq20_dense_lt.cuh"
 #include "quant/fitq20/fitq20_twostage.cuh"
+
+#endif // HDLAB_ENABLE_FITQ20_MOE

@@ -9,7 +9,10 @@ endif()
 if(TARGET hdlab::quant_fitq20)
   list(APPEND _glimmer_quant_libs hdlab::quant_fitq20)
 endif()
-target_link_libraries(hdlab_glimmer15 PUBLIC hdlab::core hdlab::quant_safetensors hdlab::quant_fractional_q4 ${_glimmer_quant_libs}
+if(TARGET hdlab::quant_fractional_q4)
+  list(APPEND _glimmer_quant_libs hdlab::quant_fractional_q4)
+endif()
+target_link_libraries(hdlab_glimmer15 PUBLIC hdlab::core hdlab::quant_safetensors ${_glimmer_quant_libs}
   PRIVATE Threads::Threads CUDA::cudart)
 target_compile_definitions(hdlab_glimmer15 PUBLIC HDLAB_ENABLE_MODEL_MUSE_GLIMMER15=1
   HDLAB_ENABLE_DRAFTER=$<BOOL:${HDLAB_ENABLE_DRAFTER}>)

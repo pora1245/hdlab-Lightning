@@ -16,7 +16,11 @@ MODELS = {
 }
 
 
-def forbidden(selected, switches):
+def is_public_single_fitq(selected, public):
+    return public and len(selected & {"quant_fitq10", "quant_fitq20"}) == 1
+
+
+def forbidden(selected, switches, public=False):
     patterns = [v for k, v in MODELS.items() if "model_" + k not in selected]
     # Match C++ names and CMake targets without shipping target names in
     # single-device manifests. Multi-device cards still exclude DMA.
@@ -38,6 +42,15 @@ def forbidden(selected, switches):
         patterns.append(r"(?<![a-z])vision")
     if "capability_drafter" not in selected:
         patterns.append("drafter")
+    if is_public_single_fitq(selected, public):
+        patterns.extend([
+            r"fractional_q4|fq4_w4a8|quant_fractional_q4|Int4Mode|valid_int4_mode|HDLAB_GLIMMER_INT4_MODE",
+            r"quant/fp8|quant_fp8|fp8_weights",
+        ])
+    if not (selected & MOE):
+        patterns.append(
+            r"router_topk|moe_routed|fitq20_moe|fitq20_grouped|fitq20_expert|smem_reuse|fitq20_twostage|fitq_grouped_decode"
+        )
     return re.compile("|".join(patterns) or "(?!)", re.I)
 
 
@@ -81,7 +94,14 @@ PUBLIC_DENY = re.compile(
 
 
 QWEN = {"model_qwen38_fn", "model_qwen4_35b"}
-COMM = QWEN | {"model_deepseek_v41_flash", "model_glm53_flash"}
+MOE = QWEN | {"model_deepseek_v41_flash", "model_glm53_flash"}
+COMM = MOE
+FITQ20_DENSE_FILES = {
+    "CMakeLists.txt", "fitq20_codes.hpp", "fitq20_decode.cpp", "fitq20_decode.hpp",
+    "fitq20_device.cuh", "fitq20_json.hpp", "fitq20_kernels.cu", "fitq20_linear.cuh",
+    "fitq20_loader.cpp", "fitq20_loader.hpp", "fitq20_packets.cuh", "fitq20_rht.cuh",
+    "fitq20_sha256.hpp", "fitq20_sm80.cuh", "fitq_rht_block.cuh",
+}
 
 
 def public_deny(selected):
@@ -92,10 +112,19 @@ def public_deny(selected):
             patterns.append(q)
     if "capability_drafter" not in selected:
         patterns.append("dflash.?2")
+    if len(selected & {"quant_fitq10", "quant_fitq20"}) == 1:
+        patterns.extend([
+            r"fractional_q4|fq4_w4a8|quant_fractional_q4|Int4Mode|valid_int4_mode|HDLAB_GLIMMER_INT4_MODE",
+            r"quant/fp8|quant_fp8|fp8_weights",
+        ])
+    if not (selected & MOE):
+        patterns.append(
+            r"router_topk|moe_routed|fitq20_moe|fitq20_grouped|fitq20_expert|smem_reuse|fitq20_twostage|fitq_grouped_decode|fitq_split|fitq_independent|Fitq20ExpertSlot|M1Residency|DecodePolicy"
+        )
     return re.compile("|".join(patterns), re.I)
 
 
-def source_file(path, selected, switches):
+def source_file(path, selected, switches, public=False, base=ROOT):
     s = path.as_posix()
     if path.name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "CMakeLists.txt") and len(path.parts) == 1:
         return True
@@ -108,11 +137,18 @@ def source_file(path, selected, switches):
     if s.startswith("configs/"):
         if "fitq_hybrid" in s and "quant_fitq10" not in selected:
             return False
-        return any(k in selected and path.name.startswith(prefix) for k, prefix in [
+        if not (any(k in selected and path.name.startswith(prefix) for k, prefix in [
             ("model_muse_glimmer15", "glimmer15"), ("model_gemma4", "gemma4"),
             ("model_qwen38_fn", "qwen38"), ("model_qwen4_35b", "qwen4"),
             ("model_deepseek_v41_flash", "deepseek_v41_")
-        ]) and not forbidden(selected, switches).search(s)
+        ]) and not forbidden(selected, switches, public).search(s)):
+            return False
+        if is_public_single_fitq(selected, public):
+            active = next(iter(selected & {"quant_fitq10", "quant_fitq20"})).removeprefix("quant_")
+            cfg_file = base / path
+            if cfg_file.is_file():
+                return tomllib.loads(cfg_file.read_text(encoding="utf-8")).get("quant") == active
+        return True
     if s.startswith("crates/"):
         if "tests" in path.parts or path.name not in ("Cargo.toml", "build.rs", "windows_manifest.rs") and "src" not in path.parts:
             return False
@@ -163,16 +199,32 @@ def source_file(path, selected, switches):
         return False  # BounceDma is used only by tests/dma/run_host.sh.
     if s.startswith("cuda/comm/"):
         return bool(selected & COMM)
+    if s == "cuda/core/router_topk.cuh":
+        return bool(selected & MOE)
     if s.startswith("cuda/epilogue/"):
+        if not (selected & (COMM | MOE)):
+            return False
         if path.name in ("rope_dense.cuh", "prefill_dense.cuh"):
-            return "quant_fitq20" in selected
+            return "model_deepseek_v41_flash" in selected
         if path.name == "output_columns.hpp":
-            return "quant_fitq20" in selected or bool(selected & COMM)
+            return ("quant_fitq20" in selected and bool(selected & MOE)) or bool(selected & COMM)
         return "model_deepseek_v41_flash" in selected or bool(selected & COMM)
     if s.startswith("cuda/table_store/"):
         return any("model_" + k in selected for k in ("qwen38_fn", "qwen4_35b", "deepseek_v41_flash"))
+    if s.startswith("cuda/quant/fractional_q4/"):
+        return not is_public_single_fitq(selected, public)
+    if s.startswith("cuda/quant/fp8/"):
+        return not is_public_single_fitq(selected, public)
+    if s.startswith("cuda/quant/common/"):
+        if path.name not in ("CMakeLists.txt", "sha256.hpp") and "quant_fitq10" not in selected and not (selected & (COMM | MOE)):
+            return False
+        return True
     if s.startswith("cuda/quant/fitq"):
-        return "quant_" + path.parts[2] in selected
+        if "quant_" + path.parts[2] not in selected:
+            return False
+        if path.parts[2] == "fitq20" and not (selected & MOE):
+            return path.name in FITQ20_DENSE_FILES
+        return True
     if s.startswith("cuda/capabilities/"):
         if not selected & QWEN:
             return False
@@ -220,12 +272,14 @@ def unit_tests(text, selected, public):
     if public:
         excluded += ["qwen", "gemma"]
         excluded.extend(q for q in ("fitq10", "fitq20") if "quant_" + q not in selected)
+        if is_public_single_fitq(selected, public):
+            excluded += ["fractional_q4", "glimmer15_int4_"]
     other = re.compile("|".join(excluded) or "(?!)", re.I)
     item = r"(?ms)^(?P<i>[ \t]*)(?:#\[[^\n]*\]\n(?P=i))+(?:async )?fn \w+[^\n]*\{.*?^(?P=i)\}\n"
     return re.sub(item, lambda m: "" if "test" in m[0].split("fn ")[0] and other.search(m[0]) else m[0], text)
 
 
-def minimal_cmake(s, path, selected):
+def minimal_cmake(s, path, selected, public=False):
     if path == "CMakeLists.txt":
         s = s.split("add_subdirectory(cuda)\n")[0] + "add_subdirectory(cuda)\n"
         s += """
@@ -307,13 +361,20 @@ endif()
                 else:
                     s = s.replace(f"    if(HDLAB_ENABLE_{cap.upper()})\n      hdlab_subdir(capabilities/{cap})\n    endif()\n", "")
         s = re.sub(r"foreach\(module quant_fitq10 .*\)", "foreach(module " + " ".join(modules) + ")", s)
-    if path in ("cuda/quant/CMakeLists.txt", "cuda/models/muse_glimmer15/CMakeLists.txt"):
+    if path in ("cuda/quant/CMakeLists.txt", "cuda/quant/common/CMakeLists.txt", "cuda/models/muse_glimmer15/CMakeLists.txt"):
         for q in ("fitq10", "fitq20"):
             if "quant_" + q not in selected:
                 s = re.sub(r"(?ms)^if\((?:TARGET hdlab::quant_" + q + "|HDLAB_ENABLE_QUANT_" + q.upper()
                            + r")\)\n.*?^endif\(\)\n", "", s)
                 s = re.sub(r"\(TARGET hdlab::quant_fitq10 OR TARGET hdlab::quant_fitq20\)",
                            "TARGET hdlab::quant_" + ("fitq10" if q == "fitq20" else "fitq20"), s)
+        if is_public_single_fitq(selected, public):
+            for tok in ("NOT DEFINED HDLAB_ENABLE_QUANT_FP8", "HDLAB_ENABLE_QUANT_FP8", "TARGET hdlab::quant_fp8",
+                        "NOT DEFINED HDLAB_ENABLE_QUANT_FRACTIONAL_Q4", "HDLAB_ENABLE_QUANT_FRACTIONAL_Q4", "TARGET hdlab::quant_fractional_q4"):
+                s = re.sub(r"(?ms)^if\(" + re.escape(tok) + r"\)\n.*?^endif\(\)\n", "", s)
+    if path == "cuda/quant/fitq20/CMakeLists.txt" and not (selected & MOE):
+        s = re.sub(r"(?ms)^if\(NOT DEFINED HDLAB_ENABLE_FITQ20_MOE\)\n.*?^endif\(\)\n", "", s)
+        s = re.sub(r"(?ms)^([ \t]*)if\(HDLAB_ENABLE_FITQ20_MOE\)\n.*?^\1endif\(\)\n", "", s)
     if "/deepseek_v41_flash/" in path:
         s = re.sub(r"(?ms)^  if\(BUILD_TESTING\)\n.*?^  endif\(\)\n", "", s)
         s = re.sub(r"(?ms)^if\(BUILD_TESTING AND HDLAB_DSV41_DRAFTER.*?^endif\(\)\n", "", s)
@@ -321,7 +382,7 @@ endif()
         s = re.sub(r"(?ms)^([ \t]*)if\(BUILD_TESTING.*?^\1endif\(\)\n", "", s)
     return s
 
-def prune_guards(source, selected):
+def prune_guards(source, selected, public=False):
     """Resolve card guards only. Preserve unrelated and nested platform conditions."""
     disabled = {"HDLAB_ENABLE_QUANT_" + q.upper() for q in ("fitq10", "fitq20")
                 if "quant_" + q not in selected}
@@ -329,6 +390,11 @@ def prune_guards(source, selected):
         disabled.add("HDLAB_ENABLE_VISION")
     if "capability_drafter" not in selected:
         disabled.add("HDLAB_ENABLE_DRAFTER")
+    if is_public_single_fitq(selected, public):
+        disabled.add("HDLAB_ENABLE_QUANT_FRACTIONAL_Q4")
+        disabled.add("HDLAB_ENABLE_QUANT_FP8")
+    if not (selected & MOE):
+        disabled.add("HDLAB_ENABLE_FITQ20_MOE")
     out, stack, keep = [], [], True
     for line in source.splitlines(keepends=True):
         token = line.strip()
@@ -369,13 +435,22 @@ def single_quant(text, path, selected):
         return text
     active = next(iter(keys)).removeprefix("quant_")
     omitted = "fitq20" if active == "fitq10" else "fitq10"
+    ar_cfg = "glimmer15_fitq20_tp1_8gb.toml" if active == "fitq20" else "glimmer15_fitq10_tp1_5080.toml"
+    df_cfg = "glimmer15_fitq20_dflash2_tp1.toml" if active == "fitq20" else "glimmer15_fitq10_dflash2_tp1_a100.toml"
     if path.suffix == ".rs":
+        text = text.replace('"bf16" | "fractional_q4" | "fitq10" | "fitq20"', f'"{active}"')
         text = text.replace('"fitq10" | "fitq20"', f'"{active}"')
+        text = text.replace("glimmer15_bf16_dflash2_tp1_e1.toml", df_cfg)
+        text = text.replace("glimmer15_bf16_tp1_e1.toml", ar_cfg)
         if path.name == "planner.rs":
+            text = text.replace(
+                'let mut valid_quant = matches!(self.quant.as_str(), "bf16" | "fractional_q4");',
+                'let mut valid_quant = false;',
+            )
             if active == "fitq10":
                 text = re.sub(r'(?ms)^        if self.quant == "fitq20" \{\n            ensure!\(\n.*?^        \}\n', "", text)
             text = re.sub(r'(?ms)^        if self.quant == "fitq20" \{\n            ensure!\(cfg!.*?^        \}\n',
-                          f'        ensure!(matches!(self.quant.as_str(), "{active}" | "bf16" | "fractional_q4"));\n', text)
+                          f'        ensure!(self.quant == "{active}");\n', text)
         if path.name == "adaptive.rs" and active == "fitq10":
             text = text.replace("RTX 3060 FITQ 2.0", "RTX 3060")
         if path.name == "adaptive.rs" and active == "fitq20":
@@ -413,9 +488,10 @@ def single_quant(text, path, selected):
         text = text.replace(omitted.upper() + " disabled at build time", "unsupported checkpoint format")
         text = text.replace(omitted.upper() + " checkpoint detected, but binary was built without quant_" + omitted,
                             "unsupported checkpoint format")
-    if path.name in ("glimmer15_config.hpp", "linear_backend.hpp", "glimmer15_driver.cu", "glimmer15_dflash2.cuh"):
+    if path.name in ("glimmer15_config.hpp", "linear_backend.hpp", "glimmer15_driver.cu", "glimmer15_dflash2.cuh", "glimmer15_dflash2.hpp"):
         # Preserve enum values and detection of incompatible checkpoint containers.
         text = text.replace(omitted.capitalize(), "Unsupported")
+        text = text.replace("FractionalQ4", "UnusedQ4")
     return text
 
 
@@ -447,7 +523,7 @@ def materialize(path, text, selected, public):
     if path.name == "CMakeLists.txt":
         if public:
             text = text.replace("explicit fused operations", "explicit FMA instructions")
-        return minimal_cmake(text, name, selected)
+        return minimal_cmake(text, name, selected, public)
     if name.startswith("configs/") and path.suffix == ".toml" and "capability_drafter" not in selected:
         # Align bundled configs with drafter_binding="off" so validate_build() accepts them.
         text = re.sub(r"(?m)^n_verify_cap = \d+$", "n_verify_cap = 0", text)
@@ -472,8 +548,8 @@ def materialize(path, text, selected, public):
         text = text.replace('"compile_defines", ', '')
     if name == "tools/build.py" or (public and name == "tools/sass.py"):
         return re.sub(r"(?ms)^ *# internal-begin\n.*?^ *# internal-end\n", "", text)
-    if name.startswith(("cuda/models/muse_glimmer15/", "cuda/quant/common/", "cuda/quant/linear_backend.hpp")):
-        text = prune_guards(text, selected)
+    if name.startswith(("cuda/models/muse_glimmer15/", "cuda/quant/common/", "cuda/quant/linear_backend.hpp", "cuda/quant/fitq20/", "tests/quant/test_fitq20.cpp")):
+        text = prune_guards(text, selected, public)
     if name == "cuda/models/registry.cpp":
         def block(match):
             return match[0] if match[1] == "HDLAB_ENABLE_MODEL_MUSE_GLIMMER15" else ""
@@ -550,15 +626,17 @@ def materialize(path, text, selected, public):
         text = unit_tests(text, selected, public or (mock_vision and path.name == "vision.rs"))
         if path.name == "profile.rs" and text.count("check_formats(") == 1:
             # The mixed profile tables need an assistant, the AR row does not.
-            text = text.replace("    fn check_formats(text: &str) -> Profile {", """
+            ar_toml = "glimmer15_fitq20_tp1_8gb.toml" if (public and "quant_fitq20" in selected) else (
+                "glimmer15_fitq10_tp1_5080.toml" if (public and "quant_fitq10" in selected) else "glimmer15_bf16_tp1_e1.toml")
+            text = text.replace("    fn check_formats(text: &str) -> Profile {", f"""
     #[test]
-    fn glimmer_ar_kv() {
-        let p = check_formats(include_str!("../../../configs/glimmer15_bf16_tp1_e1.toml"));
+    fn glimmer_ar_kv() {{
+        let p = check_formats(include_str!("../../../configs/{ar_toml}"));
         assert_eq!(p.draft, "off");
         assert_eq!(p.n_verify_cap, 0);
-    }
+    }}
 
-    fn check_formats(text: &str) -> Profile {""")
+    fn check_formats(text: &str) -> Profile {{""")
         if path.name == "scheduler.rs" and text.count("drain_mixed_prompt(") == 1:
             text = re.sub(r"(?ms)^#\[cfg\(test\)\]\nfn drain_mixed_prompt\(.*?^\}\n", "", text)
         if path.name == "wire.rs" and "assert_restored_suffix(&" not in text:
@@ -615,9 +693,15 @@ def audit_sources(root, name, selected, switches):
         if not path.is_file():
             continue
         total += 1
-        if rel.as_posix() not in ("sources.json", "features.toml", f"profiles/{name}.toml") and not source_file(rel, selected, switches):
+        public = name.startswith("public/")
+        if rel.as_posix() not in ("sources.json", "features.toml", f"profiles/{name}.toml") and not source_file(rel, selected, switches, public, root):
             matches.append(f"unexpected file {rel}")
-        if name.startswith("public/"):
+        if public:
+            if rel.parts[0] == "configs" and rel.suffix == ".toml" and is_public_single_fitq(selected, public):
+                active = next(iter(selected & {"quant_fitq10", "quant_fitq20"})).removeprefix("quant_")
+                qval = tomllib.loads(path.read_text(encoding="utf-8")).get("quant")
+                if qval != active:
+                    matches.append(f"{rel}: quant={qval!r} != {active!r}")
             for i, line in enumerate([rel.as_posix(), *path.read_text().splitlines()]):
                 if banned.search(line):
                     matches.append(f"{rel}:{i} {line[:110]}")
@@ -638,7 +722,7 @@ def export(root, name, selected, switches, features):
         raise ValueError("no public release recipe for this card")
     root.mkdir(parents=True, exist_ok=True)
     for path in inventory(ROOT):
-        if not source_file(path, selected, switches):
+        if not source_file(path, selected, switches, public, ROOT):
             continue
         text = materialize(path, (ROOT / path).read_text(), selected, public)
         # The two hook families share a translation unit in the full engine.

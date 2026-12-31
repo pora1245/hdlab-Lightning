@@ -1,7 +1,9 @@
 #pragma once
 #include "quant/common/epilogues.hpp"
 #include "quant/common/views.hpp"
+#ifdef HDLAB_ENABLE_QUANT_FP8
 #include "quant/fp8/weights.hpp"
+#endif
 #if HDLAB_ENABLE_QUANT_FITQ10
 #include "quant/fitq10/fitq10_decode.hpp"
 #endif
@@ -11,7 +13,10 @@ using F = QuantFormatId;
 using Status = DispatchStatus;
 
 template<F Format>
-constexpr bool enabled = Format == F::Bf16 || Format == F::Exact || Format == F::Fp8E4M3
+constexpr bool enabled = Format == F::Bf16 || Format == F::Exact
+#ifdef HDLAB_ENABLE_QUANT_FP8
+    || Format == F::Fp8E4M3
+#endif
 #if HDLAB_ENABLE_QUANT_FITQ10
     || Format == F::FitqPacked || Format == F::PackedRow || Format == F::Plain8 || Format == F::Int8Row
 #endif
@@ -39,15 +44,20 @@ inline Status validate(const WeightView& w) {
     case F::Bf16: case F::Exact:
         if (w.format == F::Bf16 && dtype != Dtype::Bf16) return Status::Invalid;
         if (dtype != Dtype::Bf16 && dtype != Dtype::F16 && dtype != Dtype::F32 &&
-            dtype != Dtype::Fp8E4M3 && dtype != Dtype::I8 && dtype != Dtype::U8 && dtype != Dtype::U32)
+#ifdef HDLAB_ENABLE_QUANT_FP8
+            dtype != Dtype::Fp8E4M3 &&
+#endif
+            dtype != Dtype::I8 && dtype != Dtype::U8 && dtype != Dtype::U32)
             return Status::Unsupported;
         ok = valid_storage(w.data, n, uint64_t(k) * item_bytes(dtype));
         break;
+#ifdef HDLAB_ENABLE_QUANT_FP8
     case F::Fp8E4M3:
         ok = dtype == Dtype::Fp8E4M3 && valid_storage(w.data, n, k) &&
              (w.scales.dtype == Dtype::F16 || w.scales.dtype == Dtype::E8M0) &&
              valid_storage(w.scales, n, ceil_div(k, 64) * item_bytes(w.scales.dtype));
         break;
+#endif
     default: return Status::Unsupported;
     }
     return ok && w.input_rotation == 1 && w.output_rotation == 1 &&
@@ -61,14 +71,18 @@ HDLAB_HD float weight_at(const WeightView& w, uint32_t r, uint32_t c) {
         return fitq10::rotated<Format>(w, r, c);
 #endif
     const uint8_t* row = static_cast<const uint8_t*>(w.data.data) + r * w.data.stride_bytes;
+#ifdef HDLAB_ENABLE_QUANT_FP8
     if constexpr (Format == F::Fp8E4M3) {
         const auto* p = static_cast<const uint8_t*>(w.scales.data) + r * w.scales.stride_bytes;
         const float s = w.scales.dtype == Dtype::F16 ? from_fp16(load16(p + (c / 64) * 2))
                                                       : fp8_weights::scale(p[c / 64]);
         return mul(fp8_weights::decode(row[c]), s);
     }
+#endif
     if constexpr (Format == F::Exact) {
+#ifdef HDLAB_ENABLE_QUANT_FP8
         if (w.data.dtype == Dtype::Fp8E4M3) return fp8_weights::decode(row[c]);
+#endif
         if (w.data.dtype == Dtype::I8) return float(int8_t(row[c]));
         if (w.data.dtype == Dtype::U8) return float(row[c]);
         if (w.data.dtype == Dtype::U32) return float(load32(row + uint64_t(c) * 4));

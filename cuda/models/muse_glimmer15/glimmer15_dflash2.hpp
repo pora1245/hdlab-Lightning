@@ -533,6 +533,7 @@ struct DFlash2Config {
 #endif
         out.quant_kind = qlinear::QuantKind::Bf16;
         if (const Val* qc = root.get("quantization_config"); qc && qc->kind == Val::Obj) {
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
             const Val* qm = qc->get("quant_method");
             if (qm && qm->kind == Val::Str && qm->s == "fractional_q4") {
                 out.quant_kind = qlinear::QuantKind::FractionalQ4;
@@ -540,7 +541,11 @@ struct DFlash2Config {
             } else {
                 return fail("unsupported drafter quantization_config.quant_method");
             }
+#else
+            return fail("unsupported drafter quantization_config.quant_method");
+#endif
         }
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
         // Some packed exports put quantization metadata only in the sidecar.
         if (out.quant_kind == qlinear::QuantKind::Bf16 &&
             safetensors::detail::read_file_bytes(dir + "/packed_quant_config.json", txt)) {
@@ -553,6 +558,7 @@ struct DFlash2Config {
             (out.quant_group_size != fq4::GROUP_SIZE || out.hidden_size % fq4::GROUP_SIZE ||
              out.intermediate_size % fq4::GROUP_SIZE || (out.num_attention_heads * out.head_dim) % fq4::GROUP_SIZE))
             return fail("invalid drafter fractional_q4 group geometry");
+#endif
         if (!out.conv_group_size || !out.selector_rank || !out.sliding_window || out.hidden_size % 8u ||
             out.mask_token_id >= out.vocab_size || out.selector_top_k > out.vocab_size ||
             out.conv_kernel_size != 2u || out.block_size < 2u || out.block_size > 16u ||

@@ -21,8 +21,10 @@ struct DriverOptions {
     std::string checkpoint_dir{};
     uint64_t available_bytes{};
     ExecMode exec_mode{ExecMode::Fast};
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
     qlinear::Int4Mode int4_mode{qlinear::Int4Mode::W4A8};
     bool prefer_env_int4_mode{true};
+#endif
     bool from_manifest{};
     TraceHooks* trace{};
     std::string draft_dir{};

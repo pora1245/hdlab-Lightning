@@ -260,15 +260,19 @@ struct ModelConfig {
             out.quant_kind = qlinear::QuantKind::Fitq10;
         } else if (const Val* qc = root.get("quantization_config"); qc && qc->kind == Val::Obj) {
             const Val* qm = qc->get("quant_method");
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
             if (qm && qm->kind == Val::Str && qm->s == "fractional_q4") {
                 out.quant_kind = qlinear::QuantKind::FractionalQ4;
                 req_u32(qc, "group_size", out.quant_group_size);
-            } else if (qm && qm->kind == Val::Str && qm->s == "fitq") {
+            } else
+#endif
+            if (qm && qm->kind == Val::Str && qm->s == "fitq") {
                 out.quant_kind = qlinear::QuantKind::Fitq20;
             } else {
                 return fail("unsupported quantization_config.quant_method");
             }
         }
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
         if (out.quant_kind == qlinear::QuantKind::FractionalQ4) {
             bool bad_i = (out.intermediate_size % fq4::GROUP_SIZE) != 0u;
             for (uint32_t l = 0; !bad_i && l < out.num_hidden_layers; ++l)
@@ -277,6 +281,7 @@ struct ModelConfig {
                 bad_i || (out.num_attention_heads * out.head_dim) % fq4::GROUP_SIZE)
                 return fail("invalid fractional_q4 group geometry");
         }
+#endif
         if (out.head_dim != 128 || out.num_attention_heads == 0 ||
             out.num_key_value_heads == 0 || (out.num_attention_heads % out.num_key_value_heads) != 0)
             return fail("invalid attention geometry");

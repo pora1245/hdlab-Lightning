@@ -1,3 +1,4 @@
 add_library(hdlab_quant_fractional_q4 INTERFACE)
 add_library(hdlab::quant_fractional_q4 ALIAS hdlab_quant_fractional_q4)
 target_link_libraries(hdlab_quant_fractional_q4 INTERFACE hdlab::headers)
+target_compile_definitions(hdlab_quant_fractional_q4 INTERFACE HDLAB_ENABLE_QUANT_FRACTIONAL_Q4=1)

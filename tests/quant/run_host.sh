@@ -5,7 +5,7 @@ work=$(mktemp -d /tmp/hdlab-quant.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 export TMPDIR="$work"
 cxx="${CXX:-g++}"
-flags=(-std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -Iinclude -Icuda)
+flags=(-std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DHDLAB_ENABLE_QUANT_FP8=1 -DHDLAB_ENABLE_FITQ20_MOE=1 -Iinclude -Icuda)
 if [[ "${SANITIZE:-0}" == 1 ]]; then
     flags+=(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie)
 fi

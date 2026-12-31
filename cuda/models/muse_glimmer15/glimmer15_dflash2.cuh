@@ -1565,6 +1565,7 @@ struct DFlash2Engine : DraftScratch {
                 w.bf16 = {reinterpret_cast<const uint16_t*>(data), N, K};
                 return true;
             }
+#ifdef HDLAB_ENABLE_QUANT_FRACTIONAL_Q4
             if (!force_bf16) {
                 auto ip = ptrs.find(pfx + ".weight_packed");
                 auto is = ptrs.find(pfx + ".weight_scale");
@@ -1580,6 +1581,9 @@ struct DFlash2Engine : DraftScratch {
                     return true;
                 }
             }
+#else
+            (void)force_bf16;
+#endif
             if (err) *err = "missing DFlash-2 weight: " + pfx;
             return false;
         };

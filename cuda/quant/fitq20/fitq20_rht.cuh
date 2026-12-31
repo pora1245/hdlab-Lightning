@@ -92,5 +92,15 @@ __device__ __forceinline__ float4 load_signed_input4(MatrixView input, uint32_t 
     return v;
 }
 
+
+__device__ __forceinline__ float swiglu_bf16(float gate, float value, float limit) {
+    if (limit > 0.f) {
+        gate = fminf(gate, limit);
+        value = fminf(fmaxf(value, -limit), limit);
+    }
+    float v = __fmul_rn(__fdiv_rn(gate, __fadd_rn(1.f, __expf(-gate))), value);
+    return __bfloat162float(__float2bfloat16_rn(v));
+}
+
 } // namespace hdlab::fitq20::gpu
 #endif // __CUDACC__

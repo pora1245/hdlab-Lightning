@@ -35,7 +35,28 @@ class ModelCards(unittest.TestCase):
                     with self.subTest(quant=q, vision=vision, drafter=drafter):
                         root, paths = self.export("public/muse_glimmer15", quant=q, vision=vision, drafter=drafter)
                         self.assertIn(f"cuda/quant/{q}/{q}_kernels.cu", paths)
-                        self.assertFalse(any(p.startswith(("cuda/comm/", "cuda/capabilities/")) for p in paths))
+                        self.assertFalse(any(p.startswith((
+                            "cuda/comm/", "cuda/capabilities/", "cuda/quant/fractional_q4/",
+                            "cuda/quant/fp8/", "cuda/epilogue/",
+                        )) for p in paths))
+                        self.assertNotIn("cuda/core/router_topk.cuh", paths)
+                        if q == "fitq20":
+                            for moe_f in (
+                                "cuda/quant/fitq20/fitq20_smem_reuse.cu",
+                                "cuda/quant/fitq20/fitq20_moe.cuh",
+                                "cuda/quant/fitq20/fitq20_grouped.cuh",
+                                "cuda/quant/fitq20/fitq20_expert_prefill.cuh",
+                                "cuda/quant/fitq20/fitq_split.cuh",
+                            ):
+                                self.assertNotIn(moe_f, paths)
+                        cfgs = [p for p in paths if p.startswith("configs/") and p.endswith(".toml")]
+                        self.assertTrue(cfgs, "expected at least one config")
+                        for cfg in cfgs:
+                            self.assertEqual(
+                                build.tomllib.loads((root / cfg).read_text()).get("quant"),
+                                q,
+                                f"config quant mismatch in {cfg}",
+                            )
                         self.assertEqual("cuda/models/muse_glimmer15/glimmer15_vision.cuh" in paths, vision)
                         self.assertEqual("cuda/models/muse_glimmer15/glimmer15_dflash2.cuh" in paths, drafter == "dynamic")
                         win32 = (root / "crates/hdlab-worker/src/win32.rs").read_text()
@@ -68,6 +89,12 @@ class ModelCards(unittest.TestCase):
                         self.assertRegex(term, deny)
                         self.assertFalse(any(term in (root / path).read_text() for path in paths))
                 self.assertEqual("cuda/comm/collective.cpp" in paths, model != "gemma4")
+                if model == "deepseek_v41_fitq20":
+                    self.assertIn("cuda/quant/fitq20/fitq20_smem_reuse.cu", paths)
+                    self.assertIn("cuda/quant/fitq20/fitq20_moe.cuh", paths)
+                    cm = (root / "cuda/quant/fitq20/CMakeLists.txt").read_text()
+                    self.assertIn("HDLAB_ENABLE_FITQ20_MOE", cm)
+                    self.assertIn("HDLAB_ENABLE_MODEL_DEEPSEEK_V41", cm)
                 self.assertEqual("cuda/capabilities/vision/vision_encoder.cpp" in paths, model == "qwen38_fn")
                 self.assertEqual("cuda/capabilities/drafter/drafter_suite.cpp" in paths, model == "qwen38_fn")
         _, selected, switches = build.resolve("dev/deepseek_v41_fitq20", quant="mxfp", drafter="dynamic")
