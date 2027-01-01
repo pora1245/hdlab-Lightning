@@ -37,18 +37,18 @@ Avoid compiling all models and quant formats when the user only runs one model. 
 - **Option A — Fastest for Hugging Face checkpoint users (unpacked `engine/` folder):**
   Each `Muse-Glimmer-1.5-30B` Hugging Face repo ships a `~3.2–3.3 MB` unpacked `engine/` folder containing only that checkpoint's model + quant format (`0` unrelated models/formats). Download `"engine/*"` alongside the checkpoint and build directly:
   ```bash
-  # Linux:
+  # Linux (fast_fmad=ON by default):
   cd engine && python3 tools/build.py --cuda-arch 86-real --verify
-  # Windows (x64 Native Tools Command Prompt):
-  cd engine && python tools\build.py --cuda-arch 120-real --fast-fmad --verify
+  # Windows (x64 Native Tools Command Prompt, fast_fmad=ON by default):
+  cd engine && python tools\build.py --cuda-arch 120-real --verify
   ```
 - **Option B — Custom slim build from `hdlab-Lightning` (e.g. strip vision/drafter or select another model):**
   Use `tools/build.py --profile <card>` (requires Python `>= 3.11`, CMake `>= 3.24`, Ninja, CUDA Toolkit, Rust):
   ```bash
-  # FITQ 2.0 (8 GB+): optionally add --no-vision (drops 14 Rust image codecs) and/or --drafter off
+  # FITQ 2.0 (8 GB+, fast_fmad=ON + DFlash-2 + vision by default; optional --no-vision / --drafter off):
   python3 tools/build.py --profile public/muse_glimmer15_fitq20 --cuda-arch 86-real --verify
-  # FITQ 1.0 (12–16 GB+):
-  python3 tools/build.py --profile public/muse_glimmer15_fitq10 --cuda-arch 120-real --fast-fmad --verify
+  # FITQ 1.0 (12–24 GB+, fast_fmad=ON + DFlash-2 + vision by default):
+  python3 tools/build.py --profile public/muse_glimmer15_fitq10 --cuda-arch 86-real --verify
   ```
   - Other cards: `dev/qwen38_fn`, `dev/qwen4_35b`, `dev/gemma4`, `dev/deepseek_v41_fitq20`, `dev/deepseek_v41_mxfp`, `dev/all` (see [`docs/MODULAR_BUILD_GUIDE.md`](docs/MODULAR_BUILD_GUIDE.md)).
   - Modular build outputs: `build/<tier>/<card>/cuda/libhdlab_backend.so` and `build/<tier>/<card>/rust/release/hdlab-{serve,worker}` (on Windows, `hdlab_backend.dll` is copied automatically beside `hdlab-serve.exe`).
@@ -88,7 +88,7 @@ Match the user's chosen AI VRAM budget to the table below and explain your pick 
   - `Muse-Glimmer-1.5 FITQ 2.0 + DFlash-2 + Streaming Vision (8 GB+ GPUs)`: **`configs/glimmer15_fitq20_dflash2_8gb_vision.toml`** (or pass `--vision /path/to/vision_fq4 --vision-mode streaming` directly on any Glimmer 1.5 profile)
   - `Muse-Glimmer-1.5 FITQ 2.0 + DFlash-2 (12 GB+ GPUs)`: `configs/glimmer15_fitq20_dflash2_tp1_auto.toml` or `configs/glimmer15_fitq20_dflash2_tp1.toml` (auto-shrinks slots/chunk if VRAM is tighter; add `--vision /path/to/vision_fq4 --vision-mode streaming` if vision is desired)
   - `Muse-Glimmer-1.5 FITQ 2.0 (8 GB NoDraft / Max Context)`: `configs/glimmer15_fitq20_tp1_8gb.toml` (`n_active=2, n_pm=0, chunk=256, guard=256 MiB`)
-  - `Muse-Glimmer-1.5 FITQ 1.0 + DFlash-2`: `configs/glimmer15_fitq10_dflash2_24gb_coexist.toml` (up to 4 slots) or `configs/glimmer15_fitq10_dflash2_tp1_a100.toml` (shrink with `--slots N`)
+  - `Muse-Glimmer-1.5 FITQ 1.0 + DFlash-2`: **`configs/glimmer15_fitq10_dflash2_tp1_auto.toml`** (`ddtree`, `confidence=0.0`, `vision=false`, auto-shrinks slots/chunk; add `--vision` if needed), `configs/glimmer15_fitq10_dflash2_24gb_coexist.toml` (24 GB coexist + vision, up to 4 slots), or `configs/glimmer15_fitq10_dflash2_tp1_a100.toml` (high-concurrency 80 GB)
   - `Qwen4-35B FITQ 1.0`: `configs/qwen4_35b_fitq10_tp1.toml`
   - `Gemma-4-31B BF16`: `configs/gemma4_31b_bf16_tp1.toml`
 - **Shared KV pool sizing:**

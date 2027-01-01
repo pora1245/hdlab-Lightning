@@ -36,27 +36,58 @@ using Status = DispatchStatus;
 using F = QuantFormatId;
 
 #if HDLAB_FAST_FMAD
-#ifdef __CUDACC__
 namespace prefill {
-static bool dense_128t_fast() {
+bool fwht_interleave() {
     static const bool enabled = [] {
-        const char* v = std::getenv("HDLAB_DENSE_128T");
-        return !v || std::strcmp(v, "0") != 0;
+        const char* v = std::getenv("HDLAB_FWHT_INTERLEAVE");
+        return !v || v[0] != '0' || v[1] != 0;
     }();
     return enabled;
+}
+
+bool h128_half2() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("HDLAB_H128_HALF2");
+        return !v || v[0] != '0' || v[1] != 0;
+    }();
+    return enabled;
+}
+
+static int dense_128t_env() {
+    static const int override_en = [] {
+        const char* v = std::getenv("HDLAB_DENSE_128T");
+        return v ? (std::strcmp(v, "0") != 0 ? 1 : 0) : -1;
+    }();
+    return override_en;
+}
+
+bool dense_128t_fast() {
+    // Strip-mined 4-panel 2x2 IMMA128 reloads weights 4x per 128-row CTA;
+    // on GPUs with small L2 (< 24 MiB), prefer single-pass 256-thread IMMA128.
+    const int env = dense_128t_env();
+    return env >= 0 ? (env != 0) : sm80::decode_large_l2();
 }
 } // namespace prefill
 
-bool t4_prefill_direct() {
-    // Match the rollback and rounding policy of the existing 2x2 path.
-    static const bool enabled = [] {
-        const char* v = std::getenv("HDLAB_T4_PREFILL_DIRECT");
-        return (!v || std::strcmp(v, "0") != 0) && prefill::fwht_interleave() &&
-               prefill::h128_half2() && prefill::dense_128t_fast();
-    }();
-    return enabled;
+bool t4_prefill_direct_policy(bool env_ok, bool fwht_ok, bool half2_ok, int dense128_env) {
+    return env_ok && fwht_ok && half2_ok && dense128_env != 0;
 }
-#endif
+
+bool t4_prefill_direct() {
+    // Match the rollback and rounding policy of the existing 2x2 path,
+    // independent of L2 wide-kernel preference so M = 33..511 stays unchanged.
+    static const bool env_ok = [] {
+        const char* v = std::getenv("HDLAB_T4_PREFILL_DIRECT");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return t4_prefill_direct_policy(env_ok, prefill::fwht_interleave(),
+                                    prefill::h128_half2(), prefill::dense_128t_env());
+}
+
+bool wide_prefill_direct(Code code) {
+    if (!prefill::dense_128t_fast()) return false;
+    return code == Code::t2 || code == Code::t3 || (code == Code::t4 && t4_prefill_direct());
+}
 
 bool sm80::dense_out_bf16_fast() {
     static const bool enabled = [] {
@@ -192,6 +223,7 @@ void set_test_decode_device(unsigned sms, unsigned l2_bytes, unsigned sm_mhz, un
 #endif
 
 unsigned decode_sms() { return decode_device().sms; }
+bool decode_large_l2() { return decode_device().large_l2(); }
 
 #if HDLAB_FAST_FMAD
 static bool t4_packed_gemv(unsigned sms, unsigned blocks, unsigned rows) {
@@ -231,6 +263,17 @@ struct Plan {
     bool packed_direct{}; // Tile 64 also serves generic and unpacked projections.
 };
 
+#if HDLAB_FAST_FMAD
+static bool wide_dense_grid(unsigned rows, unsigned chunks, Code code = Code::invalid) {
+    if (rows < 512u) return false;
+    if (code == Code::t2 || code == Code::t3 || code == Code::t4) {
+        const unsigned sms = decode_device().sms;
+        if (sms) return uint64_t(chunks) * (rows / 128u) >= uint64_t(2u) * sms;
+    }
+    return uint64_t(chunks) * (rows / 128u) >= (chunks == 20u ? 480u : 512u);
+}
+#endif
+
 static unsigned linear_tile(const SegTab& table, unsigned chunks, LaunchOptions options) {
     const auto& dst = table.segments[0].output;
     const bool compact = dst.columns % M_CTA != 0;
@@ -250,10 +293,9 @@ static unsigned linear_tile(const SegTab& table, unsigned chunks, LaunchOptions 
 #if HDLAB_FAST_FMAD
     tile = packed_linear_tile(dst.rows, chunks, options.linear_sms, t4_imma64_policy(),
                               decode_device().prefer_reuse());
-#ifdef __CUDACC__
     if (code == Code::t4 && !t4_prefill_direct()) tile = 32;
     if (code == Code::t2 && tile == 64u) tile = 128u;
-#endif
+    if (!compact && !wide_prefill_direct(code) && wide_dense_grid(dst.rows, chunks, code)) return 0;
 #else
     (void)chunks;
     (void)options;
@@ -301,6 +343,60 @@ static bool plan(const SegTab& table, LaunchOptions options, Plan& p) {
             !checked_add(p.total, p.partial_bytes, p.total) ||
             !checked_add(p.total, cnt_bytes, p.total)) return false;
     }
+    return true;
+}
+
+#if HDLAB_FAST_FMAD
+static WideUnpackKind select_wide_unpack_kind() {
+    const bool fast = prefill::fwht_interleave();
+    if (fast && prefill::h128_half2() && prefill::dense_128t_fast()) return WideUnpackKind::Imma128_2x2;
+    if (fast && prefill::h128_half2()) return WideUnpackKind::Imma128_256tFast;
+    return WideUnpackKind::Imma128_256tBase;
+}
+#endif
+
+bool inspect_plan(const SegTab& table, LaunchOptions options, PlanInfo& info) {
+    Plan p{};
+    if (!plan(table, options, p)) return false;
+    info.tile = p.tile;
+    info.packed_direct = p.packed_direct;
+    info.total_bytes = p.total;
+    const auto code = dense_code(table, true);
+    const auto rows = table.segments[0].output.rows;
+#if HDLAB_FAST_FMAD
+    info.wide_grid = p.tile == 64u && options.splits == 1u && wide_dense_grid(rows, p.chunks, code);
+#ifndef HDLAB_QWEN38_SCALED_TEST
+    const bool preunpacked = options.preunpacked_weights != nullptr;
+#else
+    const bool preunpacked = false;
+#endif
+    info.wide_direct = info.wide_grid && !preunpacked && wide_prefill_direct(code);
+    if (p.packed_direct || p.tile == 128u) {
+        info.wide_unpack = WideUnpackKind::None;
+        const bool use64 = p.packed_direct && p.tile == 64u && (code == Code::t3 || code == Code::t4);
+        info.kernel_path = use64 ? "packed_imma64_2x2" : "packed_imma128_2x2";
+    } else if (info.wide_direct) {
+        info.wide_unpack = WideUnpackKind::None;
+        info.kernel_path = "wide_direct_imma128_2x2";
+    } else if (info.wide_grid) {
+        info.wide_unpack = select_wide_unpack_kind();
+        info.kernel_path = info.wide_unpack == WideUnpackKind::Imma128_2x2
+            ? "wide_unpack_imma128_2x2"
+            : (info.wide_unpack == WideUnpackKind::Imma128_256tFast
+                ? "wide_unpack_imma128_256t_fast"
+                : "wide_unpack_imma128_256t_base");
+    } else {
+        info.wide_unpack = WideUnpackKind::None;
+        info.kernel_path = "dense_fallback";
+    }
+#else
+    (void)code;
+    (void)rows;
+    info.wide_grid = false;
+    info.wide_direct = false;
+    info.wide_unpack = WideUnpackKind::None;
+    info.kernel_path = "legacy_fmad_off";
+#endif
     return true;
 }
 
@@ -2001,18 +2097,7 @@ static bool rht512_pair() {
 }
 
 #endif
-static bool wide_dense_grid(unsigned rows, unsigned chunks, Code code = Code::invalid) {
-    if (rows < 512u) return false;
-#ifdef __CUDACC__
-    if (code == Code::t2 || code == Code::t3 || code == Code::t4) {
-        const unsigned sms = sm80::decode_device().sms;
-        if (sms) return uint64_t(chunks) * (rows / 128u) >= uint64_t(2u) * sms;
-    }
-#else
-    (void)code;
-#endif
-    return uint64_t(chunks) * (rows / 128u) >= (chunks == 20u ? 480u : 512u);
-}
+using sm80::wide_dense_grid;
 
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST) && defined(__CUDACC__)
 uint64_t sm80::dense_unpack_bytes(const SegTab& table) {
@@ -2430,7 +2515,7 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
 #ifndef HDLAB_QWEN38_SCALED_TEST
         !options.preunpacked_weights &&
 #endif
-        (code == Code::t2 || code == Code::t3 || (code == Code::t4 && t4_prefill_direct()));
+        wide_prefill_direct(code);
     if (p.packed_direct || tile == 128u || wide_direct) {
         const bool use64 = p.packed_direct && tile == 64u && (w.layout.code == Code::t3 || w.layout.code == Code::t4);
         static const bool tail_stream_en = []() {
@@ -2561,11 +2646,12 @@ Status integer_mma(MatrixView input, const SegTab& table, Workspace scratch, Lau
             const dim3 grid128(p.chunks, ceil_div(input.rows, 128u));
 #if HDLAB_FAST_FMAD
             const bool fast = prefill::fwht_interleave();
+            const auto unpack_kind = sm80::select_wide_unpack_kind();
             auto launch_dense = [&]<bool Bf16>() {
-                if (fast && prefill::h128_half2() && prefill::dense_128t_fast())
+                if (unpack_kind == sm80::WideUnpackKind::Imma128_2x2)
                     dense_u8s8_imma128_2x2_kernel<Bf16><<<grid128, 128, sizeof(PrefillU8Storage<3>), stream>>>(
                         table, x, unpacked, options.skip);
-                else if (fast && prefill::h128_half2())
+                else if (unpack_kind == sm80::WideUnpackKind::Imma128_256tFast)
                     dense_u8s8_imma128_kernel<true,Bf16><<<grid128, 256, sizeof(PrefillU8Stage), stream>>>(
                         table, x, unpacked, options.skip, fast);
                 else
@@ -2982,6 +3068,7 @@ Status init_sm80() {
         return ok;
     };
     if (!configure(dense_fast_kernel<128, Code::plain8, false>, sizeof(DenseFastStage<128, Code::plain8>)) ||
+        !configure(dense_fast_kernel<128, Code::t2, false>, sizeof(DenseFastStage<128, Code::t2>)) ||
         !configure(dense_fast_kernel<128, Code::t3, false>, sizeof(DenseFastStage<128, Code::t3>)) ||
         !configure(dense_fast_kernel<128, Code::t4, false>, sizeof(DenseFastStage<128, Code::t4>)) ||
         !configure(dense_fast_kernel<128, Code::t5, false>, sizeof(DenseFastStage<128, Code::t5>)) ||

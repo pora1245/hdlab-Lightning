@@ -209,22 +209,6 @@ static_assert(sizeof(GateTile<Code::t5, 128>) <= tile_kib * 1024u);
 static_assert(sizeof(GateTile<Code::invalid, 128>) <= tile_kib * 1024u);
 
 #if HDLAB_FAST_FMAD
-bool fwht_interleave() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("HDLAB_FWHT_INTERLEAVE");
-        return !v || v[0] != '0' || v[1] != 0;
-    }();
-    return enabled;
-}
-
-bool h128_half2() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("HDLAB_H128_HALF2");
-        return !v || v[0] != '0' || v[1] != 0;
-    }();
-    return enabled;
-}
-
 // Logical column bits are [register j | subwarp lane t | float4 component].
 // The three butterflies act on disjoint bits, so doing j before t preserves order.
 template<unsigned Groups>

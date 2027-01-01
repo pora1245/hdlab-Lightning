@@ -121,6 +121,9 @@ def requires_cublas(path):
 # internal-end
 def cmake_defaults(profile):
     name, selected, switches = resolve(profile, cmake=True)
+    config = tomllib.loads((ROOT / f"profiles/{name}.toml").read_text(encoding="utf-8")).get("build", {})
+    default_fmad = config.get("fast_fmad", name.startswith("public/"))
+    print(f'set(HDLAB_FAST_FMAD_DEFAULT {"ON" if default_fmad else "OFF"})')
     print('set(HDLAB_COMPONENTS', *FEATURES.values(), ')')
     for key, flag in FEATURES.items():
         default = "ON" if key in selected else "OFF"
@@ -257,7 +260,7 @@ def check_manifest(root):
     print(f"source_files={len(actual) + 1} manifest=ok", flush=True)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))
@@ -274,7 +277,7 @@ def main():
     parser.add_argument("--audit-dir", type=Path)
     parser.add_argument("--sync-cargo", action="store_true")
     # internal-end
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     profile = args.profile or CATALOG["build"]["default_profile"]
     if args.cmake_defaults:
         cmake_defaults(profile)
@@ -286,7 +289,7 @@ def main():
         parser.error("this source pack is fixed to its exported components")
     config = tomllib.loads((ROOT / f"profiles/{name}.toml").read_text(encoding="utf-8")).get("build", {})
     arch = args.cuda_arch or config.get("cuda_arch", CATALOG["build"]["cuda_arch"])
-    fmad = args.fast_fmad if args.fast_fmad is not None else config.get("fast_fmad", False)
+    fmad = args.fast_fmad if args.fast_fmad is not None else config.get("fast_fmad", name.startswith("public/"))
     if not isinstance(fmad, bool) or config.keys() - {"fast_fmad", "cuda_arch"}:
         parser.error("invalid build options")
     root = ROOT

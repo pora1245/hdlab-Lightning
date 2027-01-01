@@ -368,8 +368,10 @@ inline bool launch_group(cudaStream_t st,
     // Bound the legacy unpack buffer to one segment. Direct T4 shares the entire grid.
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
     if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
-        if (!did_split_prequant && direct_bf16 && count > 1u && M >= 512u && ws[0].w.layout.code == fitq10::Code::t4 &&
-            !fitq10::t4_prefill_direct()) {
+        const auto c0 = ws[0].w.layout.code;
+        if (!did_split_prequant && direct_bf16 && count > 1u && M >= 512u &&
+            (c0 == fitq10::Code::t2 || c0 == fitq10::Code::t3 || c0 == fitq10::Code::t4) &&
+            !fitq10::wide_prefill_direct(c0)) {
             uint64_t sum_chunks = 0;
             for (uint32_t i = 0; i < count; ++i) sum_chunks += ws[i].w.layout.n_tiles();
             const uint64_t kt = ceil_div(uint64_t(K), 64ull);

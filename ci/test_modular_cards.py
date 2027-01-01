@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path, PureWindowsPath
 import sys
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -70,6 +71,14 @@ class ModelCards(unittest.TestCase):
                         if drafter == "dynamic":
                             self.assertIn('if p.dspark() { "block-tap" } else { p.draft.as_str() }', launch)
                             self.assertIn("fn glimmer_dflash2_manifest_maps_to_block_tap()", launch)
+                        exported_card = build.tomllib.loads((root / "profiles/public/muse_glimmer15.toml").read_text())
+                        self.assertTrue(exported_card.get("build", {}).get("fast_fmad"),
+                                        "exported public card must default fast_fmad=true")
+                        if q == "fitq10" and drafter == "dynamic":
+                            self.assertIn("configs/glimmer15_fitq10_dflash2_tp1_auto.toml", paths)
+                            auto_cfg = build.tomllib.loads((root / "configs/glimmer15_fitq10_dflash2_tp1_auto.toml").read_text())
+                            self.assertEqual(auto_cfg["draft_tree"], "ddtree")
+                            self.assertEqual(auto_cfg["draft_confidence_threshold"], 0.0)
                         compile((root / "tools/build.py").read_bytes(), "build.py", "exec")
 
     def test_bindings(self):
@@ -131,6 +140,58 @@ class ModelCards(unittest.TestCase):
                 exe.write_bytes(exe.read_bytes() + "cuBLASLt".encode("utf-16le"))
                 with self.assertRaisesRegex(ValueError, "cuBLAS"):
                     build.inspect_binary(exe, components.PUBLIC_DENY)
+
+
+    def test_public_fast_fmad_default(self):
+        for card in sorted((build.ROOT / "profiles/public").glob("*.toml")):
+            data = build.tomllib.loads(card.read_text(encoding="utf-8"))
+            self.assertTrue(
+                data.get("build", {}).get("fast_fmad"),
+                f"{card.relative_to(build.ROOT)} must set [build] fast_fmad = true",
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(build.ROOT / "profiles", root / "profiles")
+            with (patch.object(build, "ROOT", root), patch.object(build, "run") as run,
+                  patch.object(components, "export")):
+                cases = [
+                    (["--profile", "public/muse_glimmer15_fitq10"], "-DHDLAB_FAST_FMAD=ON"),
+                    (["--profile", "public/muse_glimmer15_fitq10", "--no-fast-fmad"], "-DHDLAB_FAST_FMAD=OFF"),
+                    (["--profile", "public/muse_glimmer15_fitq10", "--fast-fmad"], "-DHDLAB_FAST_FMAD=ON"),
+                    (["--profile", "public/muse_glimmer15_fitq20"], "-DHDLAB_FAST_FMAD=ON"),
+                    (["--profile", "dev/all"], "-DHDLAB_FAST_FMAD=OFF"),
+                    (["--profile", "dev/all", "--fast-fmad"], "-DHDLAB_FAST_FMAD=ON"),
+                    (["--profile", "dev/deepseek_v41_fitq20"], "-DHDLAB_FAST_FMAD=OFF"),
+                ]
+                for argv, expected_flag in cases:
+                    run.reset_mock()
+                    build.main(argv)
+                    cmake_cmd = run.call_args_list[0].args[0]
+                    self.assertIn(expected_flag, cmake_cmd, f"argv={argv} got {cmake_cmd}")
+                # Verify cmake_defaults() emits matching HDLAB_FAST_FMAD_DEFAULT for public vs dev profiles.
+                import contextlib, io
+                for prof, expect in (
+                    ("public/muse_glimmer15_fitq10", "set(HDLAB_FAST_FMAD_DEFAULT ON)"),
+                    ("public/muse_glimmer15_fitq20", "set(HDLAB_FAST_FMAD_DEFAULT ON)"),
+                    ("dev/all", "set(HDLAB_FAST_FMAD_DEFAULT OFF)"),
+                    ("dev/deepseek_v41_fitq20", "set(HDLAB_FAST_FMAD_DEFAULT OFF)"),
+                ):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        build.cmake_defaults(prof)
+                    self.assertIn(expect, buf.getvalue())
+                # Card explicitly opting out must default OFF unless overridden by --fast-fmad.
+                pub_f10 = root / "profiles/public/muse_glimmer15_fitq10.toml"
+                pub_f10.write_text(pub_f10.read_text(encoding="utf-8").replace("fast_fmad = true", "fast_fmad = false"),
+                                   encoding="utf-8")
+                for argv, expected_flag in (
+                    (["--profile", "public/muse_glimmer15_fitq10"], "-DHDLAB_FAST_FMAD=OFF"),
+                    (["--profile", "public/muse_glimmer15_fitq10", "--fast-fmad"], "-DHDLAB_FAST_FMAD=ON"),
+                ):
+                    run.reset_mock()
+                    build.main(argv)
+                    cmake_cmd = run.call_args_list[0].args[0]
+                    self.assertIn(expected_flag, cmake_cmd, f"argv={argv} got {cmake_cmd}")
 
 
 if __name__ == "__main__":

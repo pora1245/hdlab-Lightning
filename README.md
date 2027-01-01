@@ -2,7 +2,7 @@
 
 Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 2.0`, `FITQ 1.0`, `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, speculative decoding (`DFlash-2`, `DSpark`), multimodal vision, prefix caching, CUDA Graph execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports all INT8 Tensor Core-capable NVIDIA GPUs (`sm_80`–`sm_121` + `compute_80` PTX forward compatibility); physically verified on Ampere (`sm_80`, `sm_86`) and Blackwell (`sm_120`).
 
-**Latest release:** [`v0.93.1`](https://github.com/pora1245/hdlab-Lightning/tags) — `--vision` CLI & TOML `vision_path` support for Muse Glimmer 1.5 (plus `configs/glimmer15_fitq20_dflash2_8gb_vision.toml`), strict 0-leak Dense single-quant public `engine/` isolation (strips `fractional_q4`/`fp8`/MoE/mismatched configs; `16.0 MB` FITQ 2.0 / `8.5 MB` FITQ 1.0 backend), best-effort RAM prefix-cache `SAVE` skip, Windows `--no-vision` fix, and Issue #9 ATEM tool-call recovery ([release benchmarks](docs/BENCHMARKS.md)).
+**Latest release:** [`v0.93.2`](https://github.com/pora1245/hdlab-Lightning/tags) — `fast_fmad=ON` default across all `public/*` cards, standalone packs, and `public/*` CMake builds, L2-aware (`< 24 MiB`) `FITQ 1.0` wide prefill dispatch (single-pass 256t IMMA128; `1.83×–2.26×` faster measured `M=1024` Glimmer/Qwen38/Qwen4 `T2/T3/T4` kernels on RTX 3060), new `configs/glimmer15_fitq10_dflash2_tp1_auto.toml`, `README.md` `--drafter off` trap removal, and startup `quant`/`draft`/`HDLAB_FAST_FMAD=OFF` + CUDA Graph replay diagnostics ([release benchmarks](docs/BENCHMARKS.md)).
 
 ## Footprint
 
@@ -42,14 +42,14 @@ The CUDA backend pre-allocates and seals all weight, activation, and paged KV ar
 Build only the model, quantization format, vision, and drafter components you need with `tools/build.py` (strips unused models, formats, multi-GPU `comm`/`dma`, and — with `--no-vision` — all 14 Rust image codec crates). Requires Python `>= 3.11`, CMake `>= 3.24`, Ninja, CUDA Toolkit (`12.8+`/`13.x`), and Rust matching [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```bash
-# Single-model FITQ 2.0 build (e.g. RTX 30xx sm_86; use 80-real for A100/170HX, 89-real for 40xx, 120-real for 50xx):
+# Single-model FITQ 2.0 build (fast_fmad=ON + DFlash-2 + vision by default; use 80-real/86-real/89-real/120-real):
 python3 tools/build.py --profile public/muse_glimmer15_fitq20 --cuda-arch 86-real --verify
 
-# Single-model FITQ 1.0 build (optional further trimming with --no-vision and/or --drafter off):
-python3 tools/build.py --profile public/muse_glimmer15_fitq10 --no-vision --drafter off --cuda-arch 86-real --verify
+# Single-model FITQ 1.0 build (fast_fmad=ON + DFlash-2 + vision by default; optional --no-vision or --drafter off):
+python3 tools/build.py --profile public/muse_glimmer15_fitq10 --cuda-arch 86-real --verify
 
 # Native Windows 11 (x64 Native Tools Command Prompt, e.g. RTX 5080):
-python tools\build.py --profile public/muse_glimmer15_fitq10 --cuda-arch 120-real --fast-fmad --verify
+python tools\build.py --profile public/muse_glimmer15_fitq10 --cuda-arch 120-real --verify
 ```
 
 Outputs are written to `build/public/<card>/cuda/libhdlab_backend.so` and `build/public/<card>/rust/release/hdlab-{serve,worker}` (on Windows, `hdlab_backend.dll` is automatically copied beside `hdlab-serve.exe`). See [`docs/MODULAR_BUILD_GUIDE.md`](docs/MODULAR_BUILD_GUIDE.md) for all model cards (`public/*` and `dev/*`) and standalone Hugging Face `engine/` packs.
@@ -155,7 +155,7 @@ All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOC
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 142.0 tok/s (`FMAD`) / 110.7 | 1,736.7 tok/s (`C=32`) | 11,263 tok/s (`4K`, 0 `cuBLASLt`) | 129.0 tok/s (`DSpark`) |
 | Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen4-35B-A3B` | `BF16` / `FITQ 1.0 4.50 bpw` | 96.7 / 63.5 tok/s | 340.8 (`C=16`) / 1,312.5 tok/s (`C=32`) | 3,400 / 3,678 tok/s (`3.3K`) | — (`1.05M / 5.16M` KV) |
 
-Ready-to-run `Muse-Glimmer 1.5 30B` checkpoints (each bundling an unpacked model-scoped `engine/` folder for direct local builds): `FITQ 2.0` Uncensored full suite `t4`/`t3`/`t2` + 4 dedicated `DFlash-2` drafters + `vision_fq4` ([`pora1245/Muse-Glimmer-1.5-30B-Uncensored-FITQ-2.0-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-Uncensored-FITQ-2.0-Lightning)), `FITQ 2.0` 8 GB `t2` + `DFlash-2` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning)), and `FITQ 1.0` suite `t4`/`t3`/`t2` + `vision_t4` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning)). Full engine version history (`v0.87`–`v0.93.1`), concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Ready-to-run `Muse-Glimmer 1.5 30B` checkpoints (each bundling an unpacked model-scoped `engine/` folder for direct local builds): `FITQ 2.0` Uncensored full suite `t4`/`t3`/`t2` + 4 dedicated `DFlash-2` drafters + `vision_fq4` ([`pora1245/Muse-Glimmer-1.5-30B-Uncensored-FITQ-2.0-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-Uncensored-FITQ-2.0-Lightning)), `FITQ 2.0` 8 GB `t2` + `DFlash-2` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-2.0-t2-Lightning)), and `FITQ 1.0` suite `t4`/`t3`/`t2` + `vision_t4` ([`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning)). Full engine version history (`v0.87`–`v0.93.2`), concurrency sweeps, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Host gates
 

@@ -12,9 +12,19 @@
 
 namespace hdlab::fitq10 {
 
-#if defined(__CUDACC__) && HDLAB_FAST_FMAD
+#if HDLAB_FAST_FMAD
+namespace prefill {
+bool fwht_interleave();
+bool h128_half2();
+bool dense_128t_fast();
+}
 // Shared by the arena planner and the dense dispatcher.
+bool t4_prefill_direct_policy(bool env_ok, bool fwht_ok, bool half2_ok, int dense128_env);
 bool t4_prefill_direct();
+bool wide_prefill_direct(Code code);
+#endif
+
+#if defined(__CUDACC__) && HDLAB_FAST_FMAD
 
 // Both Fast paths share one process-wide rollback switch.
 inline bool qsa_norm_rope_fuse() {
@@ -204,6 +214,23 @@ constexpr bool wide_rht(unsigned rows, unsigned k, unsigned sms, unsigned l2, ui
 }
 
 unsigned decode_sms();
+bool decode_large_l2();
+enum class WideUnpackKind : uint8_t {
+    None = 0,
+    Imma128_2x2 = 1,
+    Imma128_256tFast = 2,
+    Imma128_256tBase = 3,
+};
+struct PlanInfo {
+    uint32_t tile{};
+    bool packed_direct{};
+    bool wide_grid{};
+    bool wide_direct{};
+    WideUnpackKind wide_unpack{};
+    const char* kernel_path{};
+    uint64_t total_bytes{};
+};
+bool inspect_plan(const SegTab& table, LaunchOptions options, PlanInfo& info);
 // Zero delegates unsupported layouts to the legacy schedule.
 unsigned packed_stream_splits(const SegTab& table, unsigned sms, uint64_t bytes);
 

@@ -7,3 +7,6 @@ enabled = ["fitq10"]
 [capabilities]
 vision = true
 drafter_binding = "dynamic"
+
+[build]
+fast_fmad = true

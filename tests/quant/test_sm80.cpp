@@ -341,6 +341,68 @@ static void packed_wave_splits() {
     for (auto d : devices) {
         const unsigned l2 = d.l2 << 20;
         sm80::set_test_decode_device(d.sms, l2, d.mhz, d.gbps, d.arch);
+        CHECK(sm80::decode_large_l2() == (d.l2 >= 24u));
+#if HDLAB_FAST_FMAD
+        // Exhaustive policy truth table (shared identically by host and CUDA).
+        for (int env_ok = 0; env_ok <= 1; ++env_ok)
+            for (int fwht_ok = 0; fwht_ok <= 1; ++fwht_ok)
+                for (int half2_ok = 0; half2_ok <= 1; ++half2_ok)
+                    for (int d128_env : {-1, 0, 1})
+                        CHECK(fitq10::t4_prefill_direct_policy(env_ok, fwht_ok, half2_ok, d128_env) ==
+                              (env_ok && fwht_ok && half2_ok && d128_env != 0));
+        const char* env_d128 = std::getenv("HDLAB_DENSE_128T");
+        const char* env_t4 = std::getenv("HDLAB_T4_PREFILL_DIRECT");
+        const char* env_fwht = std::getenv("HDLAB_FWHT_INTERLEAVE");
+        const char* env_h2 = std::getenv("HDLAB_H128_HALF2");
+        const int d128_ov = env_d128 ? (std::strcmp(env_d128, "0") != 0 ? 1 : 0) : -1;
+        const bool expect_d128 = d128_ov >= 0 ? (d128_ov != 0) : (d.l2 >= 24u);
+        const bool expect_t4 = (!env_t4 || std::strcmp(env_t4, "0") != 0) &&
+                               (!env_fwht || env_fwht[0] != '0' || env_fwht[1] != 0) &&
+                               (!env_h2 || env_h2[0] != '0' || env_h2[1] != 0) &&
+                               d128_ov != 0;
+        CHECK(fitq10::prefill::dense_128t_fast() == expect_d128);
+        CHECK(fitq10::t4_prefill_direct() == expect_t4);
+        for (auto l2_code : {Code::t2, Code::t3, Code::t4}) {
+            const bool expect_wd = expect_d128 && (l2_code != Code::t4 || expect_t4);
+            CHECK(fitq10::wide_prefill_direct(l2_code) == expect_wd);
+            for (unsigned m_rows : {32u, 33u, 64u, 128u, 256u, 511u, 512u, 513u, 1024u}) {
+                // Non-compact projection (6656x6656, chunks=52)
+                Sm80Weight lw{{6656, 6656, l2_code}, 512, 128, 1.f, false, {}, data};
+                SegTab lt;
+                CHECK(lt.append(lw.group(1, 0, 0), {lw, matrix(data, m_rows, 6656, Dtype::Bf16)}) == S::Ok);
+                LaunchOptions lo{Mode::Fast, 1};
+                lo.linear_sms = d.sms;
+                sm80::PlanInfo pi{};
+                CHECK(sm80::inspect_plan(lt, lo, pi));
+                const uint64_t expected_rht = uint64_t(m_rows) * (6656ull + 8ull);
+                CHECK(workspace_bytes(lt, lo) == expected_rht && pi.total_bytes == expected_rht);
+                if (m_rows >= 33u && m_rows <= 511u) {
+                    // M=33..511 must follow packed_linear_tile (unchanged by L2 wide-kernel preference).
+                    unsigned exp_tile = sm80::packed_linear_tile(m_rows, 52u, d.sms, 1u,
+                                                                 (d.l2 >= 24u) || !d.mhz || !d.gbps || uint64_t(d.sms) * d.mhz * 128 >= 16000ull * d.gbps);
+                    if (l2_code == Code::t4 && !expect_t4) exp_tile = 32u;
+                    if (l2_code == Code::t2 && exp_tile == 64u) exp_tile = 128u;
+                    CHECK(pi.tile == exp_tile);
+                    CHECK(pi.packed_direct == (exp_tile == 64u || exp_tile == 128u));
+                    CHECK(!pi.wide_grid && !pi.wide_direct);
+                } else if (m_rows == 512u && uint64_t(52u) * 4u >= uint64_t(2u) * d.sms) {
+                    if (!expect_wd) {
+                        CHECK(pi.tile == 64u && !pi.packed_direct && pi.wide_grid && !pi.wide_direct);
+                    }
+                } else if (m_rows >= 513u && uint64_t(52u) * (m_rows / 128u) >= uint64_t(2u) * d.sms) {
+                    CHECK(pi.tile == 64u && !pi.packed_direct && pi.wide_grid && pi.wide_direct == expect_wd);
+                }
+                // Compact projection (192x6656, rot_out=1): wide L2 gate never applies.
+                Sm80Weight cw{{192, 6656, l2_code}, 512, 1, 1.f, false, {}, data};
+                SegTab ct;
+                CHECK(ct.append(cw.group(1, 0, 0), {cw, matrix(data, m_rows, 192, Dtype::Bf16)}) == S::Ok);
+                sm80::PlanInfo cpi{};
+                CHECK(sm80::inspect_plan(ct, lo, cpi));
+                CHECK(workspace_bytes(ct, lo) == expected_rht && cpi.total_bytes == expected_rht);
+                if (m_rows >= 33u && m_rows <= 512u) CHECK(!cpi.wide_grid);
+            }
+        }
+#endif
         const auto tile = sm80::packed_linear_tile(256, 52, d.sms);
         CHECK(tile == (d.sms >= 139 ? 32u : 128u));
         const auto band = sm80::l2_band_tiles(l2, 128, 19968);

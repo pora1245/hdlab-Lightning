@@ -2397,6 +2397,7 @@ fn verify_budget_env_and_no_draft_are_scoped() -> Result<()> {
     assert!(p.no_learn());
     assert_eq!(p.draft_verify_row_budget, 128);
     for (file, rows) in [
+        ("glimmer15_fitq10_dflash2_tp1_auto", 64),
         ("glimmer15_fitq20_dflash2_tp1_auto", 64),
         ("qwen4_35b_fitq10_tp1", 0),
         ("gemma4_31b_bf16_tp1", 0),

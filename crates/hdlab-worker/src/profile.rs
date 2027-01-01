@@ -353,7 +353,10 @@ pub(crate) fn initialize(group: &mut GroupHandle, p: &Profile) -> Result<Initial
         );
     }
     eprintln!(
-        "hdlab-worker: sealed arena pages={} kv_tokens={} serve_peak_mib={:.1} usable_mib={:.1} W_mib={:.1} S_mib={:.1} P_mib={:.1} F_mib={:.1} T_mib={:.1}",
+        "hdlab-worker: sealed arena quant={} draft={} n_active={} pages={} kv_tokens={} serve_peak_mib={:.1} usable_mib={:.1} W_mib={:.1} S_mib={:.1} P_mib={:.1} F_mib={:.1} T_mib={:.1}",
+        p.quant,
+        p.draft,
+        plan.config.n_active,
         plan.config.pages,
         plan.config.pages * 64,
         mib(r.w + r.f + r.c + r.s + r.p + r.t),

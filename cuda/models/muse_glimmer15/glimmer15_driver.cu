@@ -237,7 +237,7 @@ struct LinearScratch {
             fitq_in_bytes = align_up(uint64_t(rows) * input_k * sizeof(float), 256);
             fitq_ws_bytes = 152ull << 20;
 #if HDLAB_FAST_FMAD
-            if (mode == ExecMode::Fast && fitq10::t4_prefill_direct() && !draft_f32_out) {
+            if (mode == ExecMode::Fast && fitq10::wide_prefill_direct(fitq10::Code::t4) && !draft_f32_out) {
                 fitq_ws_bytes = (rows <= 256u) ? (24ull << 20) : (64ull << 20);
                 // Fused QKV needs three independently aligned workspace leases.
                 const auto width = std::max(cfg.hidden_size, draft_hidden);
@@ -1060,6 +1060,9 @@ struct Driver::Impl {
     bool opt_decode{true};
     std::array<cudaGraphExec_t, decode_rows + 1> decode_graphs{};
     std::vector<cudaGraphExec_t> verify_graphs;  // Indexed by padded row count, null between buckets.
+    uint64_t decode_graph_hits{0};
+    uint64_t verify_graph_hits{0};
+    uint64_t eager_steps{0};
     void destroy_verify_graphs() {
         for (auto exec : verify_graphs)
             if (exec) cudaGraphExecDestroy(exec);
@@ -1072,6 +1075,21 @@ struct Driver::Impl {
         }
     }
     void destroy_graphs() {
+        if (initialized) {
+            const char* tt = std::getenv("HDLAB_TIMETABLE");
+            const char* gp = std::getenv("HDLAB_GLIMMER_PROFILE");
+            if ((tt && tt[0] == '1') || (gp && gp[0] == '1')) {
+                std::fprintf(stderr,
+                             "glimmer15: runtime_summary decode_graph_hits=%llu verify_graph_hits=%llu eager_steps=%llu post_seal_allocs=%llu\n",
+                             static_cast<unsigned long long>(decode_graph_hits),
+                             static_cast<unsigned long long>(verify_graph_hits),
+                             static_cast<unsigned long long>(eager_steps),
+                             static_cast<unsigned long long>(post_seal_allocs));
+            }
+        }
+        decode_graph_hits = 0;
+        verify_graph_hits = 0;
+        eager_steps = 0;
         destroy_verify_graphs();
         destroy_decode_graphs();
     }
@@ -3639,8 +3657,11 @@ struct Driver::Impl {
         if (!verify && rows <= decode_rows && num_logit_rows == rows && !d_logit_rows_ptr &&
             decode_graphs[rows] && !(opts.trace && opts.trace->on_tensor)) {
             if (!stage_host_embed(rows, host_ids, err)) return false;
-            return cuda_ok(cudaGraphLaunch(decode_graphs[rows], stream));
+            const bool launched = cuda_ok(cudaGraphLaunch(decode_graphs[rows], stream));
+            if (launched) ++decode_graph_hits;
+            return launched;
         }
+        if (rows <= decode_rows || verify) ++eager_steps;
         return run_forward_eager(rows, d_logit_rows_ptr, num_logit_rows, uniform_slot, err, verify, host_ids);
     }
 
@@ -4251,6 +4272,12 @@ StatusC Driver::init(const GroupC& g, const ArenaConfigC& c, uint64_t layout_id,
 StatusC Driver::seal(const GroupC& g) {
     if (!abi::header(&g) || !impl_->initialized) return abi::status(2, "not initialized");
     if (impl_->sealed) return abi::status(0, "ok");
+#if defined(HDLAB_ENABLE_QUANT_FITQ10) && !HDLAB_FAST_FMAD
+    if (impl_->cfg.quant_kind == qlinear::QuantKind::Fitq10) {
+        std::fprintf(stderr,
+                     "glimmer15: WARNING: built with HDLAB_FAST_FMAD=OFF (slow legacy fallback; rebuild with fast_fmad=ON for full speed)\n");
+    }
+#endif
     impl_->post_seal_allocs = 0;
     impl_->sealed = true;
     return abi::status(0, "ok");
@@ -4792,11 +4819,17 @@ StatusC Driver::step(const GroupC& g, const StepPlanC& p, StepResultC& out) {
         :
 #endif
         graph
-        ? b.stage_host_embed(bucket, b.toks.data(), &b.step_error) && cuda_ok(cudaGraphLaunch(graph, b.stream))
+        ? (b.stage_host_embed(bucket, b.toks.data(), &b.step_error) && cuda_ok(cudaGraphLaunch(graph, b.stream)))
         : b.run_forward(b.toks.data(), rows, indices, samples, p.num_slots == 1, &b.step_error,
                         verify ? b.d_verify_rows : nullptr);
     if (!ok)
         return abi::status(2, b.step_error.empty() ? "target forward failed" : b.step_error.c_str());
+    if (graph
+#ifdef HDLAB_ENABLE_VISION
+        && !p.num_vision_spans
+#endif
+    )
+        ++b.verify_graph_hits;
 
     const uint32_t mask_words = (vocab + 31u) / 32u;
     uint32_t gpu_n = 0, num_masks = 0;

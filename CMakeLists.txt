@@ -35,7 +35,7 @@ if(HDLAB_WITH_CUDA)
     message(FATAL_ERROR "CUDA builds require nvcc")
   endif()
 endif()
-option(HDLAB_FAST_FMAD "Enable fast kernels with explicit fused operations" OFF)
+option(HDLAB_FAST_FMAD "Enable fast kernels with explicit fused operations" ${HDLAB_FAST_FMAD_DEFAULT})
 add_compile_definitions(HDLAB_FAST_FMAD=$<BOOL:${HDLAB_FAST_FMAD}>)
 if(MSVC)
   add_compile_options(
